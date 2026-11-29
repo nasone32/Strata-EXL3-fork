@@ -96,7 +96,7 @@ inline std::vector<std::string> apply_exl3_fast_defaults(bool rdna34, bool nativ
     if (native_serial) {
         for (const auto& [key, value] : serial_prefill_defaults) set_default(key, value);
         const char* borrow_env = exl3_env("STRATA_EXL3_PEER_PREFILL_BORROW");
-        if (borrow_env && std::string(borrow_env) == "0")
+        if (!borrow_env || std::string(borrow_env) == "0")
             set_default("STRATA_EXL3_PEER_ARENA", "1");
     }
     return changed;

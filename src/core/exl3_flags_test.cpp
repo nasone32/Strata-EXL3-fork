@@ -114,6 +114,7 @@ int main() {
     unset("STRATA_PF_QSA_SPLIT_NORM");
     unset("STRATA_EXL3_PEER_DEVICE_OUT");
     unset("STRATA_EXL3_PEER_PREFILL_BORROW");
+    unset("STRATA_EXL3_PEER_ARENA");
     put("STRATA_GDN_PP", "0");
     CHECK(apply_exl3_fast_defaults(false, true).empty());
     CHECK(std::getenv("STRATA_EXL3_PREFILL_INDEXED_BATCH") == nullptr);
@@ -124,9 +125,17 @@ int main() {
     const char* split_norm = exl3_env("STRATA_PF_QSA_SPLIT_NORM");
     CHECK(indexed && std::string(indexed) == "1");
     CHECK(split_norm && std::string(split_norm) == "1");
+    CHECK(std::getenv("STRATA_EXL3_PEER_ARENA") != nullptr &&
+          std::string(std::getenv("STRATA_EXL3_PEER_ARENA")) == "1");
     CHECK(std::string(std::getenv("STRATA_GDN_PP")) == "0");
     CHECK(std::getenv("STRATA_EXL3_PEER_DEVICE_OUT") == nullptr);
     CHECK(std::getenv("STRATA_EXL3_PEER_PREFILL_BORROW") == nullptr);
+    // Explicit loan request (e.g. --qwen-16k-peer sets BORROW=400) keeps PEER_ARENA unset
+    unset("STRATA_EXL3_PEER_ARENA");
+    put("STRATA_EXL3_PEER_PREFILL_BORROW", "400");
+    (void)apply_exl3_fast_defaults(true, true);
+    CHECK(std::getenv("STRATA_EXL3_PEER_ARENA") == nullptr);
+    unset("STRATA_EXL3_PEER_PREFILL_BORROW");
     CHECK(std::getenv("STRATA_QWEN_BAND8") == nullptr);
     CHECK(std::getenv("STRATA_EXL3_RESIDENT") == nullptr);
     CHECK(std::getenv("STRATA_EXL3_CPU_TIER") == nullptr);

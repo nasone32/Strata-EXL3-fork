@@ -6995,7 +6995,10 @@ int main(int argc, char** argv) {
             (void) cudaGetDevice(&device);
             const int64_t requested = device == 0 ? o.vram_reserve_mib
                 : std::max<int64_t>(o.vram_reserve_mib, o.vram_reserve_later_mib);
-            size_t reserve = (size_t) std::max<int64_t>(512, requested) << 20;
+            // Account for verify-window HIP graph capture (~300-380 MiB) allocated after expert sizing
+            // so `--vram-reserve-mib 512` leaves >=512 MiB free at steady state without driver paging.
+            const int64_t graph_allowance = (device == 0 && o.serve) ? 384 : 0;
+            size_t reserve = (size_t) (std::max<int64_t>(512, requested) + graph_allowance) << 20;
             if (o.prefill_chunk > 0)
                 reserve += strata::prefill::Prefill::bytes_needed_owned(g, state, o.prefill_chunk, false, df2_n_taps);
             if (!o.mtp.empty() && head.loaded() && mtp.device() == device) {

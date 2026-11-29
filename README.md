@@ -233,7 +233,7 @@ excluded, no prompt/prefix cache reuse), plus an `8,192`-token 3-needle fresh pr
 | --- | --- | ---: | ---: | ---: |
 | **3.05 bpw — 2 GPUs** (`165` main + `11,200` peer) | MTP (`--spec 4`) | **94.3 / 95.1** | **81.7 / 78.9** | **1,501** |
 | **3.05 bpw — 1 GPU** (`165` main, peer off) | MTP (`--spec 4`) | **77.8 / 77.4** | **68.3 / 64.8** | **1,305** |
-| **4.05 bpw — 2 GPUs** (`124` main + `8,400` peer) | MTP (`--spec 4`) | **90.5 / 91.2** | **77.6 / 76.4** | **1,539** |
+| **4.05 bpw — 2 GPUs** (`126` main + `8,513` peer, `PEER_ARENA=1`) | MTP (`--spec 4`) | **91.8 / 89.9** | **77.2 / 79.0** | **1,558** |
 | **4.05 bpw — 2 GPUs** (`124` main + `8,400` peer) | EXL3 DFlash2 (`--spec 4`) | **88.0 / 91.7** | **71.8 / 76.1** | **1,530** |
 | **4.05 bpw — 1 GPU in-RAM Band-8 + CPU help** (`HYBRID=3`) | MTP (`--spec 4`) | **70.9 / 70.6** | **60.5 / 62.7** | **1,288** |
 | **4.05 bpw — 1 GPU in-RAM Band-8, GPU only** (`CPU_TIER=0`) | MTP (`--spec 4`) | 63.3 / 63.6 | 56.1 / 56.1 | 1,291 |
