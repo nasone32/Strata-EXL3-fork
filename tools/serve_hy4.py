@@ -136,6 +136,10 @@ class Hy4ChatTemplate:
             mc = dict(m)
             if mc.get("content") is None:
                 mc["content"] = ""
+            if mc.get("tool_calls"):
+                # Some stored histories omit call IDs. The template uses an empty ID
+                # to fall back to the given order when it cannot match a result.
+                mc["tool_calls"] = [{"tool_call_id": "", **call} for call in mc["tool_calls"]]
             clean_msgs.append(mc)
         return self.template.render(
             messages=clean_msgs,
@@ -389,6 +393,7 @@ def main() -> int:
         fit_max_tokens=a.fit_max_tokens,
     )
     svc.stop_ids = {eos_id}
+    svc.hy4_tools = True
     svc.set_aliases(["hy4", "hy4-flash", "hunyuan-hy4-flash", "qwen3.8-flash-next"])
     svc.backend = "hip"
     svc.gpu_indices = [a.gpu] + ([a.peer] if a.peer is not None else [])

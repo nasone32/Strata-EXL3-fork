@@ -540,7 +540,7 @@ def tool_arguments(raw) -> dict:
     return {"arguments": json.dumps(raw, ensure_ascii=False)}
 
 
-def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
+def openai_to_messages(req: dict, *, keep_tool_ids: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
     messages = []
     for i, m in enumerate(_object_list(req.get("messages"), "messages")):
@@ -561,7 +561,11 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
                 calls.append({"function": {"name": fn.get("name"), "arguments": tool_arguments(fn.get("arguments"))}})
+                if keep_tool_ids and c.get("id"):
+                    calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
+        if keep_tool_ids and role == "tool" and m.get("tool_call_id"):
+            out["tool_call_id"] = m["tool_call_id"]
         messages.append(out)
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
@@ -609,7 +613,8 @@ def pin_billing_stamp(system: str) -> str:
     return "".join(s)
 
 
-def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
+def anthropic_to_messages(req: dict, think_unasked: bool = True, *,
+                          keep_tool_ids: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, template tools, template kwargs).  `think_unasked`: a request
     without "thinking", an effort or a budget gets the template's default (it thinks), as through 0.1.31; False
     renders it without thinking (#278, the config's "anthropic_thinking": "on_request")."""
@@ -639,11 +644,15 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
                 calls.append({"function": {"name": block.get("name"), "arguments": tool_arguments(block.get("input"))}})
+                if keep_tool_ids and block.get("id"):
+                    calls[-1]["id"] = block["id"]
             elif kind == "tool_result":
                 # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
                 # path's tool messages already do; a text-only result is one string, as before.
                 messages.append({"role": "tool", "content": _parts_of(_check_parts(
                     block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))})
+                if keep_tool_ids and block.get("tool_use_id"):
+                    messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning or parts:
             # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
@@ -694,6 +703,14 @@ class Event:
 THINK_END = "</think>"
 CALL_START = "<tool_call>"
 CALL_END = "</tool_call>"
+HY4_CALLS_START = "<tool_calls:opensource>"
+HY4_CALLS_END = "</tool_calls:opensource>"
+HY4_CALL_START = "<tool_call:opensource>"
+HY4_CALL_END = "</tool_call:opensource>"
+HY4_KEY_START = "<arg_key:opensource>"
+HY4_KEY_END = "</arg_key:opensource>"
+HY4_VALUE_START = "<arg_value:opensource>"
+HY4_VALUE_END = "</arg_value:opensource>"
 
 
 PARAM_END = "</parameter>"
@@ -775,7 +792,7 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
     return "unknown", None
 
 
-def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
+def forced_call(tool_choice, tools: list[dict] | None, *, hy4_tools: bool = False) -> str | None:
     """`tool_choice` -> the text that opens the call the reply must make, or None (the model decides).
     There is no grammar here: the server writes this opening itself, so the model can only go on with a call.
     "required" / Anthropic "any": any of the tools; a named function: that one.  A value it cannot honour (an
@@ -788,9 +805,9 @@ def forced_call(tool_choice, tools: list[dict] | None) -> str | None:
     if kind == "required" and len(names) == 1:     # one tool to call: name it, the model cannot invent another
         kind, name = "named", next(iter(names))
     if kind == "required" and names:
-        return CALL_START + "\n<function="
+        return HY4_CALLS_START + HY4_CALL_START if hy4_tools else CALL_START + "\n<function="
     if kind == "named" and name in names:
-        return CALL_START + f"\n<function={name}>\n"
+        return HY4_CALLS_START + HY4_CALL_START + name if hy4_tools else CALL_START + f"\n<function={name}>\n"
     print(f"[strata] tool_choice {json.dumps(tool_choice)[:200]} is not supported here (or names no tool of the "
           "request): the model decides, as with \"auto\"", flush=True)
     return None
@@ -889,6 +906,43 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     return ToolCall(name=name, arguments=args)
 
 
+def parse_hy4_calls(body: str, schemas: dict) -> list[ToolCall]:
+    """Parse one Hy4 tool cluster. Return no calls if any member is incomplete or undeclared."""
+    calls = []
+    body = body.strip()
+    while body.startswith(HY4_CALL_START):
+        call, close, body = body[len(HY4_CALL_START):].partition(HY4_CALL_END)
+        name, key_open, rest = call.partition(HY4_KEY_START)
+        name = name.strip()
+        if not close or name not in schemas:
+            return []
+        args = {}
+        props = (schemas[name].get("parameters") or {}).get("properties") or {}
+        rest = key_open + rest
+        while rest:
+            if not rest.startswith(HY4_KEY_START):
+                return []
+            key, key_close, rest = rest[len(HY4_KEY_START):].partition(HY4_KEY_END)
+            rest = rest.lstrip()
+            if not key_close or not key.strip() or not rest.startswith(HY4_VALUE_START):
+                return []
+            value, value_close, rest = rest[len(HY4_VALUE_START):].partition(HY4_VALUE_END)
+            if not value_close or key.strip() in args:
+                return []
+            key = key.strip()
+            prop = props.get(key) if isinstance(props, dict) else None
+            if not isinstance(prop, dict) or prop.get("type") != "string":
+                try:
+                    value = json.loads(value)
+                except ValueError:
+                    pass
+            args[key] = value
+            rest = rest.lstrip()
+        calls.append(ToolCall(name=name, arguments=args))
+        body = body.lstrip()
+    return calls if not body else []
+
+
 RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
 
 
@@ -897,7 +951,7 @@ class OutputParser:
     until it is complete, so clients never see `<tool_` or `</thi`."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
-                 recover: bool = False):
+                 recover: bool = False, hy4_tools: bool = False):
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
@@ -914,6 +968,8 @@ class OutputParser:
         # line, and for those streams nothing changes).
         self.self_opened = False
         self.schemas = {t.get("name"): t for t in tools or []}
+        self.hy4_tools = hy4_tools
+        self.call_start = HY4_CALLS_START if hy4_tools else CALL_START
         # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
         # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
         # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
@@ -929,7 +985,7 @@ class OutputParser:
         # recover (opt-in, the config's "tool_call_recovery"): a declared tool's call written next to the template's
         # form is the call - `<parameter=NAME>` as the opener, JSON inside <tool_call>, a bare <function=NAME> at the
         # start of a line outside code, or a second call in the same <tool_call> (which otherwise merges into one).
-        self.recover = recover
+        self.recover = recover and not hy4_tools
         self.bare = False            # the call being read opened with <function= alone (no <tool_call> around it)
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._reset_scan()
@@ -1196,7 +1252,33 @@ class OutputParser:
         self.buf += delta
         out: list[Event] = []
         while True:
-            if self.state == "rcall":
+            if self.hy4_tools and self.state in ("hy4_call", "rcall"):
+                in_reasoning = self.state == "rcall"
+                begin = len(HY4_CALLS_START)
+                end = self.buf.find(HY4_CALLS_END, begin)
+                think = self.buf.find(THINK_END, begin) if in_reasoning else -1
+                if end >= 0 and (think < 0 or end < think):
+                    stop = end + len(HY4_CALLS_END)
+                    raw, self.buf = self.buf[:stop], self.buf[stop:]
+                    calls = parse_hy4_calls(raw[begin:end], self.schemas)
+                    if in_reasoning and (calls or self.pending):
+                        self.pending.extend([raw if i == 0 else "", call]
+                                            for i, call in enumerate(calls or [None]))
+                    elif calls:
+                        out.extend(Event("tool_call", call=call) for call in calls)
+                    else:
+                        out.append(Event("reasoning" if in_reasoning else "content", self._track(raw)))
+                    self.state = "reasoning" if in_reasoning else "content"
+                    self.lead = not in_reasoning and bool(calls)
+                elif in_reasoning and (think >= 0 or len(self.buf) > RCALL_MAX):
+                    stop = think if think >= 0 else len(self.buf)
+                    out += self._release(False)
+                    out.append(Event("reasoning", self._track(self.buf[:stop])))
+                    self.buf = self.buf[stop:]
+                    self.state = "reasoning"
+                else:
+                    return out
+            elif self.state == "rcall":
                 # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
                 # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 body = self.buf[len(CALL_START):]
@@ -1252,17 +1334,17 @@ class OutputParser:
                         self.buf = stripped
                     if not self.buf:
                         return out
-                    if self.buf.startswith(CALL_START):
+                    if self.buf.startswith(self.call_start):
                         self.state = "rcall"
                     elif self.buf.startswith(THINK_END):
                         out += self._release(True)
-                    elif CALL_START.startswith(self.buf) or THINK_END.startswith(self.buf):
+                    elif self.call_start.startswith(self.buf) or THINK_END.startswith(self.buf):
                         return out
                     else:
                         out += self._release(False)
                     continue
                 i = self.buf.find(THINK_END)
-                tool = self.buf.find(CALL_START) if self.schemas else -1
+                tool = self.buf.find(self.call_start) if self.schemas else -1
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
                         out.append(Event("reasoning", self._track(self.buf[:tool])))
@@ -1270,11 +1352,11 @@ class OutputParser:
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
                     else:                            # mid-sentence, in a fence or in inline code: a quote
-                        out.append(Event("reasoning", self._track(CALL_START)))
-                        self.buf = self.buf[tool + len(CALL_START):]
+                        out.append(Event("reasoning", self._track(self.call_start)))
+                        self.buf = self.buf[tool + len(self.call_start):]
                     continue
                 if i < 0:
-                    keep = self._hold(self.buf, (THINK_END, CALL_START) if self.schemas else (THINK_END,))
+                    keep = self._hold(self.buf, (THINK_END, self.call_start) if self.schemas else (THINK_END,))
                     if len(self.buf) > keep:
                         out.append(Event("reasoning", self._track(self.buf[:len(self.buf) - keep])))
                         self.buf = self.buf[len(self.buf) - keep:]
@@ -1303,7 +1385,7 @@ class OutputParser:
                             return out                          # answer's own text and stay in it
                         self.buf = stripped
                     self.lead = False
-                i = self.buf.find(CALL_START)
+                i = self.buf.find(self.call_start) if self.schemas or not self.hy4_tools else -1
                 b, decided = self._bare_opener() if self.recover and self.schemas else (-1, False)
                 if b >= 0 and (i < 0 or b < i):
                     # recover: <function=NAME> alone at the start of a line - the call without its <tool_call>.
@@ -1323,7 +1405,7 @@ class OutputParser:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.  (self_opened keeps
                     # them - such a template writes nothing before a call - so they can go out at once.)
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START,))
+                    j = len(self.buf) - self._hold(self.buf, (self.call_start,))
                     if self.recover and self.schemas:            # a line that may be becoming a bare <function=
                         k = self.buf.rfind("\n") + 1
                         tail = self.buf[k:]
@@ -1343,8 +1425,14 @@ class OutputParser:
                 in_code = self._in_code()
                 self.fence, self.line, self.ticks = snap
                 if in_code:
-                    out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
-                    self.buf = self.buf[i + len(CALL_START):]
+                    out.append(Event("content", self._track(self.buf[:i + len(self.call_start)])))
+                    self.buf = self.buf[i + len(self.call_start):]
+                    continue
+                if self.hy4_tools:
+                    if i:
+                        out.append(Event("content", self._track(self.buf[:i])))
+                    self.buf = self.buf[i:]
+                    self.state = "hy4_call"
                     continue
                 # A call is `<tool_call>` and then (after whitespace) `<function=`; the tag with anything else after
                 # it is prose that names the format ("I'll use a <tool_call> block") - content, not a malformed call

@@ -3,8 +3,49 @@ import copy
 from pathlib import Path
 import unittest
 
-from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
+from serve.frontend import ChatTemplate, OutputParser, anthropic_to_messages, forced_call, openai_to_messages
 from serve.server import ByteTokenizer, MockEngine, Service
+
+
+class Hy4ToolCalls(unittest.TestCase):
+    tools = [{"name": "execute_code", "parameters": {"properties": {"code": {"type": "string"}}}},
+             {"name": "lookup", "parameters": {"properties": {"limit": {"type": "integer"}}}}]
+    code = '\n  print("ciao")\n'
+    block = ("<tool_calls:opensource><tool_call:opensource>execute_code<arg_key:opensource>code"
+             "</arg_key:opensource><arg_value:opensource>" + code + "</arg_value:opensource>"
+             "</tool_call:opensource><tool_call:opensource>lookup<arg_key:opensource>limit</arg_key:opensource>"
+             "<arg_value:opensource>2</arg_value:opensource></tool_call:opensource></tool_calls:opensource>")
+
+    def events(self, text, thinking=False, finish="stop"):
+        parser = OutputParser(thinking=thinking, tools=self.tools, stream_tools=True, hy4_tools=True)
+        return [ev for char in text for ev in parser.feed(char)] + parser.finish(finish)
+
+    def test_streamed_hy4_block_and_reasoning(self):
+        for prefix, thinking in (("", False), ("Check tools.</think>", True), ("Check tools.\n", True)):
+            with self.subTest(prefix=prefix):
+                events = self.events(prefix + self.block, thinking=thinking)
+                calls = [event.call for event in events if event.kind == "tool_call"]
+                self.assertEqual([(c.name, c.arguments) for c in calls],
+                                 [("execute_code", {"code": self.code}), ("lookup", {"limit": 2})])
+                self.assertFalse(any(event.kind == "content" for event in events))
+
+    def test_truncated_undeclared_and_quoted_calls_remain_text(self):
+        for content in (self.block[:-5], self.block.replace(">lookup<", ">unknown<"), "`" + self.block + "`"):
+            with self.subTest(content=content):
+                events = self.events(content, finish="length")
+                self.assertEqual({event.kind for event in events}, {"content"})
+                self.assertEqual("".join(event.text for event in events), content)
+
+    def test_named_choice_and_openai_history_ids(self):
+        prefix = forced_call({"type": "function", "function": {"name": "execute_code"}},
+                             self.tools, hy4_tools=True)
+        self.assertEqual(prefix, "<tool_calls:opensource><tool_call:opensource>execute_code")
+        messages, _, _ = openai_to_messages({"messages": [
+            {"role": "assistant", "tool_calls": [{"id": "call_1", "function": {
+                "name": "execute_code", "arguments": '{"code":"print(2)"}'}}]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "2"},
+        ]}, keep_tool_ids=True)
+        self.assertEqual(messages[0]["tool_calls"][0]["id"], messages[1]["tool_call_id"])
 
 
 class EmptyAssistantHistory(unittest.TestCase):
