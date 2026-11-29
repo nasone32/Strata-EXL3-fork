@@ -70,7 +70,7 @@ Use **available** RAM (`MemAvailable` in `/proc/meminfo`), not just installed RA
 | Available System RAM | Recommended Choice |
 | --- | --- |
 | **>= 72 GiB free** | Qwen `4.05 bpw` (`~56.7 GiB` arena), Qwen `3.05 bpw` (`~42.7 GiB` arena), or Hy4-Flash `3.08 bpw` (`~52 GiB` Band-8 arena). Full RAM residency works cleanly. |
-| **56 – 71 GiB free** | Qwen `3.05 bpw` (`--resident all`), or Qwen `4.05 bpw` with `--resident 0`, or Hy4-Flash with `--no-expert-arena`. |
+| **56 – 71 GiB free** | Qwen `3.05 bpw` (`--resident all`), Qwen `4.05 bpw` on 2 GPUs with `--resident peer` (~`40.1 GiB` peer-complement RAM), or Hy4-Flash with `--no-expert-arena`. |
 | **< 56 GiB free** | Qwen `3.05 bpw` with `--resident 0` (file-backed staging), or Hy4-Flash with `--no-expert-arena` (experts stay mmap'd on SSD). |
 
 **GPU ordering on 2-GPU systems:**

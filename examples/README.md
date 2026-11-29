@@ -11,6 +11,8 @@ automatically at startup.
 | --- | --- | --- | --- |
 | `qwen-exl3-1gpu.sh` | Qwen3.8-Flash-Next EXL3 | 1 GPU | Auto VRAM cache, pinned RAM expert pool, bounded CPU singleton-miss help (`STRATA_EXL3_CPU_HYBRID=3`). Accepts `--mtp-dir`, `--draft dflash2 --dflash2-dir`, or `--experts <pack.strata-experts.json>`. |
 | `qwen-exl3-2gpu-peer.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | Primary GPU 0 + peer expert offload on GPU 1, automatic VRAM sizing (`768 MiB` primary / `2048 MiB` display-peer reserves), host collection (P2P off). |
+| `qwen-exl3-3bpw-resident-all.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | 250K-context 3.05 bpw preset (`--resident all`, automatic primary & peer sizing). |
+| `qwen-exl3-4bpw-resident-peer.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | Lower-RAM 4.05 bpw preset (`--resident peer`: peer-owned experts live only in peer VRAM). |
 | `hy4-exl3-1gpu.sh` | Tencent Hy4-Flash EXL3 | 1 GPU | GPU-resident 42-layer forward + auto VRAM expert cache + 52 GiB Band-8 RAM arena (when >=60 GiB RAM is free) + CPU Band-8 cold-miss overlap + bundled GPU DFly2 drafter (`block=3`). |
 | `hy4-exl3-2gpu-peer.sh` | Tencent Hy4-Flash EXL3 | 2 GPUs | Primary GPU 0 + peer GPU 1 hot expert caches (`auto`), 52 GiB Band-8 RAM arena, async WMMA prefill stager, and bundled GPU DFly2 drafter (`auto 2..6`). |
 
@@ -47,6 +49,7 @@ environment JSON without starting the server or loading weights.
     VRAM above the reserve, `strata-hy4` keeps dense/MLA/DFly2 on the GPU and
     runs routed experts on the CPU tier).
 - On machines with **under 64 GB of system RAM**:
+  - Qwen on 2 GPUs: use `qwen-exl3-4bpw-resident-peer.sh` (`--resident peer`).
   - Qwen native (unrepacked): pass `--resident 0` for file-backed expert staging.
   - Hy4: `serve_hy4.py` automatically skips `--expert-arena` when under 60 GiB of
     RAM is available (or pass `--no-expert-arena` explicitly).

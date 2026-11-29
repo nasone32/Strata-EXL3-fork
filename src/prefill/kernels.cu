@@ -1633,6 +1633,8 @@ __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__
     __syncthreads();
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) r[c] = s * r[c] * w[c];
 }
+// Keep the generic loop and runtime column count: specializing to one
+// element per lane changed the generated FP32 reduction on gfx1100.
 __global__ void rms_rows_out_kernel(const float* __restrict__ src, const float* __restrict__ w,
                                     float* __restrict__ dst, int64_t cols, int64_t src_ld, float eps) {
     __shared__ float sh[32];

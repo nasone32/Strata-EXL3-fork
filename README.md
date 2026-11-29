@@ -45,6 +45,8 @@ For EXL3, **do not use the upstream GGUF setup wizard or prebuilt GGUF binaries*
 ### 1. Python environment & GPU architecture check
 
 ```sh
+git clone --branch amd-exl3-community https://github.com/nasone32/Strata-EXL3-fork.git
+cd Strata-EXL3-fork
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt -r tools/exl3/requirements.txt
@@ -108,9 +110,12 @@ the engines. Ready-made scripts are in the root directory and in [`examples/`](e
 ./run-peer.sh --model-dir /path/to/qwen-4.05bpw \
   --draft dflash2 --dflash2-dir /path/to/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw
 
-# 2 GPUs (primary GPU 0 + peer expert cache on GPU 1):
+# 2 GPUs (primary GPU 0 + peer expert cache on GPU 1, full RAM residency):
 ./run-peer.sh --model-dir /path/to/qwen-3.05bpw --gpu 0,1 --peer-device 1 --mtp-dir /path/to/mtp/rt
 ./run-peer-4bpw.sh --model-dir /path/to/qwen-4.05bpw --gpu 0,1 --peer-device 1 --mtp-dir /path/to/mtp/rt
+
+# 2 GPUs with lower pinned-RAM footprint (--resident peer: peer-owned experts live only in peer VRAM):
+./examples/qwen-exl3-4bpw-resident-peer.sh --model-dir /path/to/qwen-4.05bpw --mtp-dir /path/to/mtp/rt
 ```
 
 ### Tencent Hy4-Flash EXL3
@@ -144,8 +149,10 @@ above `--reserve` (`--vram-reserve-mib`):
   - Default `32K`–`64K` context works directly; `--expert-cache auto` fills the remaining VRAM.
 - **Display GPU headroom:** Keep `--reserve 2048` (or `--peer-reserve 2048`) on whichever
   card drives your desktop monitor; headless cards can use `--reserve 640` or `768`.
-- **Under 64 GB system RAM:**
-  - Qwen (unrepacked): add `--resident 0` for file-backed expert staging.
+- **Lower system RAM:**
+  - Qwen on 2 GPUs: `--resident peer` keeps peer-owned experts only in peer VRAM (~`40.1 GiB`
+    instead of `56.7 GiB` pinned RAM at 4.05 bpw with 7,200 peer experts).
+  - Qwen (unrepacked, 1 or 2 GPUs): `--resident 0` uses file-backed expert staging.
   - Hy4: `run-hy4.sh` automatically skips `--expert-arena` when under 60 GiB of RAM is
     available (or pass `--no-expert-arena` explicitly).
 
@@ -250,6 +257,8 @@ excluded, no prompt/prefix cache reuse), plus an `8,192`-token 3-needle fresh pr
 - The server binds to **`127.0.0.1:8085`** by default. Listening on a LAN/non-local
   interface requires `--host ADDRESS --api-key SECRET`; never expose it without an API key.
 - Run `--dry-run` first to verify paths without loading weights.
+- Moving a physical display cable between GPUs while Linux is running can throttle ROCm
+  clocks/links until reboot; reboot if speeds suddenly drop after moving a monitor.
 - When reporting an issue in [nasone32/Strata-EXL3-fork/issues](https://github.com/nasone32/Strata-EXL3-fork/issues),
   include the quant name, CPU, RAM, GPU(s) (`rocminfo`), ROCm version, `--max-context`,
   launch command, and engine log (without API keys or private prompts).

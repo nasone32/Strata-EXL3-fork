@@ -77,6 +77,7 @@
 #include <utility>
 #include <vector>
 
+namespace strata { class Exl3ExpertBacking; }
 namespace strata::kernels {
 
 // Experimental bounded fp16 transport with device-side completion/scatter. Owns its
@@ -131,8 +132,10 @@ public:
 
     // min_free_bytes optionally preserves a device reserve DURING allocation, not only after
     // a trial open. STRATA_EXL3_PEER_ARENA=1 packs weight planes into one aligned allocation.
+    // vram_short is only set for device-memory exhaustion or a reserve refusal.
     bool open(int device, int n_embd, const std::vector<Entry>& subset,
-              int max_tokens, int max_k, std::string& err, size_t min_free_bytes = 0);
+              int max_tokens, int max_k, std::string& err, size_t min_free_bytes = 0,
+              bool* vram_short = nullptr);
     void close();
 
     /// false while closed OR failed (a failed tier advertises nothing until close()).
@@ -206,7 +209,7 @@ public:
     // launch_prefill refuses until the buffers exist (never a null-pointer dereference), and a
     // lend that cannot allocate them fails the request honestly.
     bool enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64_t max_rows, std::string& err,
-                        bool defer_device = false);
+                        bool defer_device = false, bool* vram_short = nullptr);
     bool prefill_enabled() const;
     int64_t prefill_rows_cap() const;
     /// `x16` is the caller's MAPPED pinned FP16 image of the layer's mixed activations (T x n_embd),
@@ -248,6 +251,13 @@ public:
     // (the primary computes lent rows through its bounded one-wave scratch); the total loan is
     // capped at a quarter of the subset.  Nothing here runs unless the engine opts in.
     bool lend_experts(int count, std::string& err);   ///< lend up to `count` MORE tail experts
+    /// STRATA_EXL3_RESIDENT=peer (Qwen peer-complement RAM): the identities lend_experts(count)
+    /// WOULD free next, in lend order, without mutating anything.  Pure walk of the same state
+    /// lend_experts reads (tail order, the 32-per-layer cap, the quarter-of-subset cap, the
+    /// already-lent skip); the caller runs it and the matching lend_experts back to back on one
+    /// thread, so the two agree.  A caller that needs the planes' bytes somewhere else before
+    /// they are freed (the resident arena's GPU->RAM return) copies them between the two calls.
+    bool lend_tail_preview(int count, std::vector<std::pair<int32_t, int32_t>>& out) const;
     bool restore_lent(const std::vector<Entry>& sources, std::string& err);
     int64_t lent_experts() const;          ///< currently lent (0 = no loan out)
     size_t lent_expert_bytes() const;

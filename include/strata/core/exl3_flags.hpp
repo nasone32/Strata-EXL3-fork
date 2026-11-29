@@ -75,6 +75,10 @@ inline std::vector<std::string> apply_exl3_fast_defaults(bool rdna34, bool nativ
         {"STRATA_EXL3_RESIDENT_DIRECT_DMA", "1"},
     };
     const std::pair<const char*, const char*> serial_prefill_defaults[] = {
+        {"STRATA_EXL3_PF_SMALL_WMMA_SILU", "1"},
+        {"STRATA_EXL3_PEER_SMALL_BATCH", "1"},
+        {"STRATA_EXL3_PEER_DOWN_ACCUMULATE", "1"},
+        {"STRATA_EXL3_PREFILL_INDEXED_BATCH", "1"},
         {"STRATA_GDN_CONVL2", "1"}, {"STRATA_GDN_HEAD", "1"}, {"STRATA_GDN_PP", "2"},
         {"STRATA_HC_NO_FLOAT_ATTN", "1"}, {"STRATA_PF_QSA_SPLIT_NORM", "1"},
         {"STRATA_EXL3_PEER_PF_F16", "1"},
@@ -91,7 +95,8 @@ inline std::vector<std::string> apply_exl3_fast_defaults(bool rdna34, bool nativ
     for (const auto& [key, value] : defaults) set_default(key, value);
     if (native_serial) {
         for (const auto& [key, value] : serial_prefill_defaults) set_default(key, value);
-        if (!exl3_flag("STRATA_EXL3_PEER_PREFILL_BORROW", nullptr, false))
+        const char* borrow_env = exl3_env("STRATA_EXL3_PEER_PREFILL_BORROW");
+        if (borrow_env && std::string(borrow_env) == "0")
             set_default("STRATA_EXL3_PEER_ARENA", "1");
     }
     return changed;
