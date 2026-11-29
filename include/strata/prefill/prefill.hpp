@@ -16,10 +16,12 @@
 #include "strata/core/session.hpp"
 #include "strata/core/weights.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <string>
 
 namespace strata::core { class PeerExperts; }
@@ -98,16 +100,16 @@ public:
     /// Device bytes `init` needs for a chunk of `chunk` tokens (what a borrowed region must hold).  `src`: init gets an
     /// ExpertSource (carve picks the fused MoE layout only then).
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                 bool src = true);
+                                 bool src = true, int n_taps = 0);
 
     /// The same without the streamed ring: what the chunk's own buffers cost.  The auto chunk scan sizes the chunk
     /// first and hands the ring what the chunk leaves over, so it needs the chunk priced on its own.
     /// What `init` allocates when the prompt path OWNS its buffers: each cudaMalloc rounded up to a 2 MiB page and the
     /// ring as one allocation (the startup sizing of a cache without a loan).
     static uint64_t bytes_needed_owned(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                       bool src = true);
+                                       bool src = true, int n_taps = 0);
     static uint64_t bytes_needed_no_ring(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                         bool src = true);
+                                         bool src = true, int n_taps = 0);
 
     /// The streamed ring's byte budget as a slot count for this pack (the measured slot count x Q2_0's blob, over
     /// max_blob, never past ring_cap()):
@@ -157,6 +159,13 @@ public:
     /// K/V from them.  The prefill stream is synchronized before the call.
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
 
+    /// DFlash2 (--draft dflash2, opt-in; set_taps first): called after every chunk with the chunk's TAP rows
+    /// (device, [T][set_taps' layers][n_embd] - the mean of the hyper-connection streams of each requested
+    /// layer's completed output) and the chunk's first position.  The prefill stream is synchronized before
+    /// the call.  The default empty layer list keeps the staging buffer, the kernel and the callback out of
+    /// the prompt path entirely.
+    std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
+
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a
@@ -165,6 +174,32 @@ public:
 
     /// Checked before every chunk: true stops the prompt early (`run` returns false with err "cancelled").
     std::function<bool()> should_stop;
+
+    /// DFlash2: ask this prompt path to tap the completed output of each layer in `layers` (zero-based) into
+    /// the staging `on_taps` reads.  Before `init`; empty (the default) allocates and launches nothing.
+    /// The layer ids are validated HERE and only here: non-negative, no duplicates, and at most 1024 (a
+    /// sanity bound that keeps the layer->slot table small; no real model approaches it).  Whether a
+    /// requested layer exists is the CALLER's contract - the engine's only caller is the DFlash2
+    /// drafter's loader, which validates the exact tap set {5,15,25,35,45} against the checkpoint
+    /// before this is ever called; a layer id this model does not have is simply never tapped (the
+    /// write site tests the loop's own layer index against the table).
+    void set_taps(const std::vector<int>& layers) {
+        tap_layers_ = layers;
+        tap_slot_.clear();
+        int64_t top = -1;
+        for (int l : layers) {
+            if (l < 0) throw std::invalid_argument("prefill: set_taps: a layer id is negative");
+            if (l > 1024) throw std::invalid_argument("prefill: set_taps: a layer id is beyond the sanity bound of 1024");
+            top = std::max<int64_t>(top, l);
+        }
+        tap_slot_.assign((size_t) top + 1, -1);
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (tap_slot_[(size_t) layers[i]] >= 0)
+                throw std::invalid_argument("prefill: set_taps: a layer id appears twice");
+            tap_slot_[(size_t) layers[i]] = (int) i;
+        }
+    }
+    const std::vector<int>& tap_layers() const { return tap_layers_; }
 
     /// The vision path: HOST rows (n_embd floats) indexed by absolute position, read in place of the token
     /// embedding where non-null (an image's <|image_pad|> cells).  Null (default): every position embeds its token.
@@ -206,9 +241,11 @@ public:
 
 private:
     static uint64_t bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                      bool owned_pages, bool src);
+                                      bool owned_pages, bool src, int n_taps = 0);
     kernels::cpu::ExpertPool* cpu_pool_ = nullptr;   ///< set_cpu_pool
     kernels::Exl3ExpertStream* exl3_experts_ = nullptr;
+    std::vector<int> tap_layers_;               ///< set_taps (DFlash2); empty = off
+    std::vector<int> tap_slot_;                 ///< layer -> slot in tap_layers_, or -1
     // Stage-1 pipeline: intermediate stages return after handing their chunk to
     // the direct successor. The public run() drains the chain once at prompt end.
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);

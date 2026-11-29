@@ -249,7 +249,7 @@ class Cursor {
 public:
     Cursor(const uint8_t* base, size_t size) : base_(base), size_(size) {}
     void need(size_t n) const {
-        if (pos_ + n > size_) throw std::runtime_error("GGUF: unexpected end of file in header");
+        if (n > size_ - pos_) throw std::runtime_error("GGUF: unexpected end of file in header");
     }
     template <class T> T read() {
         need(sizeof(T));
@@ -287,7 +287,7 @@ struct MetaValue {
     double num() const { return (type == MetaType::F32 || type == MetaType::F64) ? f : (double)u; }
 };
 
-inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
+inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, bool full_array = false) {
     if (depth > 2) throw std::runtime_error("GGUF: array nesting too deep");
     MetaValue v;
     v.type = t;
@@ -335,10 +335,11 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
         v.elem = (MetaType)c.read<uint32_t>();
         v.count = c.read<uint64_t>();
         if (v.count > (1u << 24)) throw std::runtime_error("GGUF: implausible array length");
-        v.items.reserve((size_t)std::min<uint64_t>(v.count, 64));
+        const uint64_t retained = full_array ? v.count : std::min<uint64_t>(v.count, 64);
+        v.items.reserve((size_t)retained);
         for (uint64_t i = 0; i < v.count; ++i) {
             MetaValue e = read_value(c, v.elem, depth + 1);
-            if (i < 64) v.items.push_back(std::move(e)); // keep a sample; the count is what matters
+            if (i < retained) v.items.push_back(std::move(e));
         }
         break;
     }
@@ -350,8 +351,10 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0) {
 
 class GgufFile {
 public:
-    explicit GgufFile(const std::string& path) : path_(path) {
-        try { open(); }
+    // Large metadata arrays are sampled unless the caller explicitly needs
+    // their contents (for example, a token map indexed by token ID).
+    explicit GgufFile(const std::string& path, const std::set<std::string>& full_arrays = {}) : path_(path) {
+        try { open(full_arrays); }
         catch (...) { close(); throw; }
     }
     ~GgufFile() { close(); }
@@ -384,7 +387,7 @@ public:
     const uint8_t* tensor_data(const TensorInfo& t) const { return base_ + data_start_ + t.offset; }
 
 private:
-    void open() {
+    void open(const std::set<std::string>& full_arrays) {
 #ifdef _WIN32
         HANDLE h = CreateFileA(path_.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -416,7 +419,7 @@ private:
         if (p == MAP_FAILED) throw std::runtime_error("mmap failed");
         base_ = (const uint8_t*)p;
 #endif
-        parse();
+        parse(full_arrays);
     }
     void close() {
 #ifdef _WIN32
@@ -429,7 +432,7 @@ private:
 #endif
     }
 
-    void parse() {
+    void parse(const std::set<std::string>& full_arrays) {
         Cursor c(base_, size_);
         const uint32_t magic = c.read<uint32_t>();
         if (magic != 0x46554747u) throw std::runtime_error("not a GGUF file (bad magic)");
@@ -442,7 +445,8 @@ private:
         for (uint64_t i = 0; i < n_kv; ++i) {
             std::string key = c.str();
             MetaType t = (MetaType)c.read<uint32_t>();
-            meta_.emplace(std::move(key), read_value(c, t));
+            auto value = read_value(c, t, 0, full_arrays.count(key) != 0);
+            meta_.emplace(std::move(key), std::move(value));
         }
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
@@ -518,9 +522,10 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
 // and a tensor name present in two shards (GGUF has no index to say which one is meant).
 class GgufModel {
 public:
-    explicit GgufModel(const std::vector<std::string>& paths) {
+    explicit GgufModel(const std::vector<std::string>& paths, const std::set<std::string>& full_arrays = {}) {
         if (paths.empty()) throw std::runtime_error("GGUF: a model needs at least one shard");
-        for (const auto& p : paths) shards_.push_back(std::make_unique<GgufFile>(p));
+        shards_.push_back(std::make_unique<GgufFile>(paths.front(), full_arrays));
+        for (size_t i = 1; i < paths.size(); ++i) shards_.push_back(std::make_unique<GgufFile>(paths[i]));
         validate_split();
         for (size_t i = 0; i < shards_.size(); ++i)
             for (const auto& t : shards_[i]->tensors()) {
@@ -532,7 +537,9 @@ public:
             }
     }
     /// Opens every shard of the model that `any_shard` belongs to (throws when one is missing).
-    static GgufModel open(const std::string& any_shard) { return GgufModel(gguf_split_paths(any_shard)); }
+    static GgufModel open(const std::string& any_shard, const std::set<std::string>& full_arrays = {}) {
+        return GgufModel(gguf_split_paths(any_shard), full_arrays);
+    }
 
     size_t size() const { return shards_.size(); }
     const GgufFile& shard(size_t i) const { return *shards_[i]; }

@@ -911,7 +911,7 @@ int joint_main(int argc, char** argv) {
     const int devs[2] = {0, 1};
     for (int d : devs) {
         hipDeviceProp_t prop{}; jck(cudaSetDevice(d)); jck(hipGetDeviceProperties(&prop, d));
-        jreq(gfx_arch_is_gfx11_wmma(prop.gcnArchName), "both devices must be gfx11 wmma");
+        jreq(gfx_arch_is_rdna34_wmma(prop.gcnArchName), "both devices must be gfx11 wmma");
     }
     jreq(Exl3CpuMoe::supported(), "CPU service unsupported here");
 

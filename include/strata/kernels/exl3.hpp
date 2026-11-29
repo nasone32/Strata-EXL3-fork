@@ -62,10 +62,19 @@ void exl3_gemv_f32(const float* x, const uint16_t* suh, const uint16_t* svh, con
 // STRATA_EXL3_DENSE_RDNA=1 routes exl3_gemv_f32's m == 1 calls here too.
 void exl3_dense_gemv_multi(int slot, const float* x, long x_stride, const uint16_t* trellis,
                            const uint16_t* suh, const uint16_t* svh, int ki, int nj, int bits, int cb,
-                           int rows, float* y, long y_stride, void* stream, int frac = 0);
+                           int rows, float* y, long y_stride, void* stream, int frac = 0, int n_out = 0);
+// Paired dense trellis GEMV (`grid.z = 2`, e.g. `k|v` or `gate|up`) sharing the same input `x` and `(ki, nj, bits)`.
+// When `fuse_swiglu` is true, postscale computes `silu(ya) * yb` directly into `ya` (`yb` may be nullptr).
+void exl3_dense_gemv_pair_multi(int slot, const float* x, long x_stride,
+                                const uint16_t* tr_a, const uint16_t* suh_a, const uint16_t* svh_a,
+                                const uint16_t* tr_b, const uint16_t* suh_b, const uint16_t* svh_b,
+                                int ki, int nj, int bits, int cb, int rows,
+                                float* ya, long ya_stride, float* yb, long yb_stride,
+                                void* stream, bool fuse_swiglu = false, int frac = 0);
 // Pre-grow that slot's workspace for one (ki, nj) shape.  The engine walks every trellis role and
 // reserves BEFORE any graph capture; a lazy cudaMalloc inside a capture is fatal.
 void exl3_dense_mr_reserve_shape(int slot, int ki, int nj);
+void exl3_dense_mr_reserve_pair_shape(int slot, int ki, int nj, int max_rows = 8);
 bool exl3_dense_mr_available();   // false on builds without the gfx11 kernels
 bool exl3_dense_rdna_enabled();   // STRATA_EXL3_DENSE_RDNA
 

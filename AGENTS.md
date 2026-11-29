@@ -1,16 +1,22 @@
 # AGENTS.md
 
-Strata runs the Qwen3.8-Flash-Next mixture-of-experts model (and its Coder, Swift 1.5 and Unsloth variants) on a
-normal PC: one NVIDIA or AMD graphics card plus system RAM, on Windows or Linux. It has a C++/CUDA/HIP engine
-(`src/`, `include/`), a Python server with an OpenAI- and Anthropic-compatible API and a web app (`serve/`), and a
-one-click installer (`setup.py`, started by `START-HERE.bat` / `setup.sh`).
+This fork runs **Qwen3.8-Flash-Next EXL3** (`3.05` / `4.05 bpw`, with MTP or compressed EXL3 DFlash2) and
+**Tencent Hy4-Flash EXL3** (`3.08 bpw`, with bundled GPU DFly2) — as well as upstream GGUF models — on a normal PC:
+one or two AMD RDNA3/RDNA4 graphics cards (or NVIDIA on upstream GGUF paths) plus system RAM. It has C++/HIP/CUDA
+engines (`strata` and `strata-hy4` in `src/`, `include/`), an OpenAI- and Anthropic-compatible Python server and web
+app (`serve/`, `tools/run_exl3.py`, `tools/serve_hy4.py`), and minimal launchers (`run-peer.sh`, `run-hy4.sh`,
+`run-hy4-peer.sh`, `examples/`).
 
 ## Installing Strata for a user
 
-Follow **[docs/AI_SETUP.md](docs/AI_SETUP.md)**: check the PC, pick the model by RAM, run setup non-interactively,
-start and verify the server, and connect the user's apps. Never expose the server beyond `127.0.0.1` without
-`--api-key`. As an alternative to shell commands, Strata's MCP server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md))
-offers the same steps as tools.
+- **For EXL3 on AMD ROCm (Qwen3.8-Flash-Next, Hy4-Flash, MiMo):** follow
+  **[docs/AI_SETUP_EXL3_AMD.md](docs/AI_SETUP_EXL3_AMD.md)** — inspect the PC (`rocminfo`, `free -h`, `lscpu`), build
+  `strata` / `exl3_band8_build` or `strata-hy4` for the user's exact `gfx11*` or `gfx12*` target, optionally build a
+  Band-8 pack (`tools/strata_experts.py repack`), and start on `127.0.0.1:8085` with the clean launchers (all kernel
+  and prefill optimizations are enabled by default in C++).
+- **For upstream GGUF installs:** see [docs/INSTALL.md](docs/INSTALL.md) and [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
+- Never expose the server beyond `127.0.0.1` without `--api-key`. As an alternative to shell commands, Strata's MCP
+  server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers management tools.
 
 ## Working on the code
 

@@ -1687,22 +1687,24 @@ __global__ void quantize_q8_1_kernel(const float* __restrict__ x, block_q8_1* __
 // kernels': the SwiGLU product is rounded on its own - it must not contract into the first add of q8_1_store's block
 // sum, as it could not when it went through memory (CUDA: __fmul_rn; HIP's __fmul_rn is a plain product, so there
 // the product is written here under contract(off)) - then q8_1_store unchanged: the same blocks, bit for bit.
+template<bool Clamp = false>
 __global__ void __launch_bounds__(256) swiglu_q8_1_entries_kernel(const float* __restrict__ gate,
                                                                   const float* __restrict__ up,
                                                                   const int32_t* __restrict__ grp_start,
                                                                   const int32_t* __restrict__ n_groups, int n_ff,
-                                                                  block_q8_1* __restrict__ hq) {
+                                                                  block_q8_1* __restrict__ hq, float clamp = 0.f) {
 #if defined(__HIPCC__)
 #pragma clang fp contract(off)
 #endif
     const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
     for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
          i += (long long) gridDim.x * blockDim.x) {
-        const float g = gate[i];
+        const float g = Clamp ? fminf(gate[i],clamp) : gate[i];
+        const float u = Clamp ? fmaxf(-clamp,fminf(up[i],clamp)) : up[i];
 #if defined(__HIPCC__)
-        const float h = (g / (1.0f + __expf(-g))) * up[i];
+        const float h = (g / (1.0f + __expf(-g))) * u;
 #else
-        const float h = __fmul_rn(g / (1.0f + __expf(-g)), up[i]);
+        const float h = __fmul_rn(g / (1.0f + __expf(-g)), u);
 #endif
         q8_1_store(h, hq, i);
     }
@@ -3780,8 +3782,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
     } else {
-        swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
-                                                                                (int) L.n_ff, hq);
+        swiglu_q8_1_entries_kernel<><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, grp_start, n_groups,
+                                                                                  (int) L.n_ff, hq);
     }
     check("native_expert_grouped/swiglu");
     }
@@ -3819,6 +3821,26 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
+}
+
+void native_q4k_grouped_clamped(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                               const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                               const int32_t* ent_tok, int groups, int entries, const void* x_q8_1,
+                               void* scratch, float* out, float clamp, void* stream) {
+    if (groups <= 0 || entries <= 0) return;
+    const auto s = static_cast<cudaStream_t>(stream);
+    const size_t f = size_t(entries)*L.n_ff*sizeof(float), fa = (f+255)&~size_t(255);
+    auto* gate = static_cast<float*>(scratch);
+    auto* up = reinterpret_cast<float*>(static_cast<uint8_t*>(scratch)+fa);
+    auto* hq = reinterpret_cast<block_q8_1*>(static_cast<uint8_t*>(scratch)+3*fa);
+    const dim3 gu(unsigned((2*L.n_ff+GU_ROWS-1)/GU_ROWS),unsigned(groups));
+    const dim3 dn(unsigned((L.n_embd+7)/8),unsigned(groups));
+    launch_gu<12>(gu,s,grp_ptr,grp_start,n_groups,ent_tok,static_cast<const block_q8_1*>(x_q8_1),L,gate,up);
+    const long long nh = static_cast<long long>(entries)*L.n_ff;
+    swiglu_q8_1_entries_kernel<true><<<unsigned((nh+255)/256),256,0,s>>>(
+        gate,up,grp_start,n_groups,int(L.n_ff),hq,clamp);
+    launch_down<12>(dn,s,grp_ptr,grp_start,n_groups,ent_dst,hq,L,out);
+    check("native_q4k_grouped_clamped");
 }
 
 }  // namespace strata::kernels

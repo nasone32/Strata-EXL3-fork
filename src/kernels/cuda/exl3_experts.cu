@@ -5,6 +5,7 @@
 #include "strata/core/expert_frequency.hpp"
 #include "strata/kernels/exl3_route_plan.hpp"
 #include "strata/kernels/exl3_arena_layout.hpp"
+#include "strata/kernels/cpu/f16_convert.hpp"
 #include "strata/platform/aux_cpus.hpp"
 
 #include <cuda_runtime.h>
@@ -635,6 +636,7 @@ struct Exl3ExpertStream::Impl {
     // with a full stream barrier, so rebuilding between waves/tiles is safe under the same
     // pageable-source contract the route arrays use.
     std::vector<int> sm_gfirst[2], sm_grows[2];
+    bool singleton_grouped = false;
     bool append_small_group(int pass, int& prefix, int rows, const Exl3Mat& g,
                             const Exl3Mat& u, const Exl3Mat& d, int& widest) {
         if (primary_multirow && (g.cb != 2 || u.cb != 2 || d.cb != 2)) return false;
@@ -1052,12 +1054,20 @@ struct Exl3ExpertStream::Impl {
         }
         if (jobs.empty()) return;
         stage_error.store(0, std::memory_order_relaxed);
-        const bool small_inline = host_decode && stage_inline > 0 && jobs.size() <= (size_t)stage_inline;
+        bool all_direct = stage_inline > 0;
+        for (size_t i = 0; all_direct && i < jobs.size(); ++i) all_direct = (jobs[i].fd == -3);
+        const bool small_inline = (host_decode && stage_inline > 0 && jobs.size() <= (size_t)stage_inline) || all_direct;
         if (workers.empty() || small_inline) {
             // Every preceding wave joined all participating workers. No new generation is
-            // published here, so stage[0] is exclusively ours. Its existing
-            // per-buffer DMA events still guard reuse and work_stream ordering.
-            for (const Job& j : jobs) stage_one(j, stage[0]);
+            // published here, so stage[0] and work_stream are exclusively ours (zero CV wake / mutex contention).
+            if (all_direct) {
+                for (const Job& j : jobs) {
+                    if (j.wait != nullptr && !staged(cudaStreamWaitEvent(work_stream, j.wait, 0))) break;
+                    if (!staged(cudaMemcpyAsync(j.dst, j.src, j.bytes, cudaMemcpyHostToDevice, work_stream))) break;
+                }
+            } else {
+                for (const Job& j : jobs) stage_one(j, stage[0]);
+            }
             if (small_inline) { ++inline_waves; inline_jobs += (long long)jobs.size(); }
         } else {
         const bool limited = host_decode && stage_wake_limit;
@@ -1235,6 +1245,10 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         if (exl3_fused_multirow_supported()) {
             impl_->primary_multirow = std::max(2, std::min(4, std::atoi(v)));
             impl_->small_m = true;
+            const char* sg = std::getenv("STRATA_EXL3_SINGLETON_GROUPED");
+            const char* ng = std::getenv("STRATA_EXL3_NATIVE_GROUPED");
+            const char* rn = std::getenv("STRATA_EXL3_RDNA_NATIVE");
+            impl_->singleton_grouped = sg && sg[0] == '1' && ng && ng[0] != '0' && rn && rn[0] == '1';
         } else std::fprintf(stderr, "exl3 primary multirow: needs gfx11 RDNA=1/FUSE=3; using established dispatch\n");
     }
     if(const char* v=std::getenv("STRATA_EXL3_SKIP_EMPTY_STAGE");v && v[0] && v[0]!='0') impl_->skip_empty_stage=true;
@@ -3085,9 +3099,10 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
         // the mixed shapes by +21..50%) widen to tokens >= 2 / reuse >= 1.2.
         auto small_m_take = [&](long long routes_pass, int groups_pass, int widest) {
             if (!small_m_on) return false;
-            if (tokens < 2) { ++impl_->small_m_stays[0]; return false; }
+            if (!impl_->singleton_grouped && tokens < 2) { ++impl_->small_m_stays[0]; return false; }
             if (widest > (impl_->primary_multirow ? impl_->primary_multirow : 6)) { ++impl_->small_m_stays[1]; return false; }
-            if (groups_pass < 1 || (double) routes_pass / (double) groups_pass < 1.2) {
+            const double min_reuse = impl_->singleton_grouped ? 1.0 : 1.2;
+            if (groups_pass < 1 || (double) routes_pass / (double) groups_pass < min_reuse) {
                 ++impl_->small_m_stays[2]; return false;
             }
             return true;
@@ -3382,7 +3397,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             // SEPARATE host sets so the miss pass's tables never overwrite the hit pass's while
             // its pageable uploads are still being consumed.  Declared before both pass blocks.
             int sm_groups[2] = {0, 0}, sm_widest[2] = {0, 0};
-            const bool sm_candidate = small_m_on && tokens >= 2;
+            const bool sm_candidate = small_m_on && (tokens >= 2 || impl_->singleton_grouped);
             if (overlap_arm) {
                 input_rows.clear(); route_g.clear(); route_u.clear(); route_d.clear(); bank.ov_dest.clear();
                 for (int pass = 0; pass < 2; ++pass) {   // pass 0: the hit routes, pass 1: the misses
@@ -3455,9 +3470,6 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     if (prof) impl_->prof_arm_routes[0] += nh;
                     indexed_entry(0,route_g.data(),route_u.data(),route_d.data(),nh,batch.input_rows.p,input_rows.data(),batch.rows.p);
                 }
-                const long hit_elements = (long) nh * n;
-                f16_to_f32_rows_kernel<<<(unsigned) ((hit_elements + 255) / 256), 256, 0, st>>>(
-                    batch.rows.p, batch.output.p, hit_elements);
                 if (timing && impl_->ov_ev[1] != nullptr) (void) cudaEventRecord(impl_->ov_ev[1], st);
             }
             {
@@ -3514,18 +3526,24 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     indexed_entry(1,route_g.data()+nh,route_u.data()+nh,route_d.data()+nh,nm,
                                   batch.input_rows.p+nh,input_rows.data()+nh,batch.rows.p+(size_t)nh*n);
                 }
-                const long miss_elements = (long) nm * n;
-                f16_to_f32_rows_kernel<<<(unsigned) ((miss_elements + 255) / 256), 256, 0, st>>>(
-                    batch.rows.p + (size_t) nh * n, batch.output.p + (size_t) nh * n, miss_elements);
                 if (timing) (void) cudaEventRecord(impl_->profile[3], st);
-                // One D2H of the whole permuted output and one barrier: the original per-tile
-                // cadence.  The scatter walks the permutation, so each destination is written
-                // exactly once (the hit and miss passes hold disjoint route sets).
+                // Download compact FP16 rows (half the PCIe D2H bytes, zero GPU widen kernels),
+                // non-sleeping spin-poll on `st` (matching Exl3Peer::finish), and widen via F16C/AVX2.
                 const long total_elements = (long) total_routes * n;
+                auto* host_rows16 = reinterpret_cast<uint16_t*>(batch.host_output);
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace overlap-flush begin\n");
-                if (cudaMemcpyAsync(batch.host_output, batch.output.p, (size_t) total_elements * sizeof(float),
-                                    cudaMemcpyDeviceToHost, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess)
-                    throw std::runtime_error("exl3: multi FFN execution failed");
+                if (cudaMemcpyAsync(host_rows16, batch.rows.p, (size_t) total_elements * sizeof(uint16_t),
+                                    cudaMemcpyDeviceToHost, st) != cudaSuccess)
+                    throw std::runtime_error("exl3: multi FFN D2H enqueue failed");
+                {
+                    cudaError_t qe;
+                    while ((qe = cudaStreamQuery(st)) == cudaErrorNotReady) {
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__HIP_DEVICE_COMPILE__)
+                        _mm_pause();
+#endif
+                    }
+                    if (qe != cudaSuccess) throw std::runtime_error("exl3: multi FFN execution failed");
+                }
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace overlap-flush done\n");
                 if (timing) {   // after the barrier, like the original arm: the events are complete
                     float ms = 0;
@@ -3533,8 +3551,8 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         impl_->ffn_ms += ms;
                 }
                 for (int i = 0; i < total_routes; ++i)
-                    std::memcpy(out + (size_t) bank.ov_dest[(size_t) i] * n,
-                                batch.host_output + (size_t) i * n, (size_t) n * sizeof(float));
+                    cpu::f16_to_f32_exact(host_rows16 + (size_t) i * n,
+                                          out + (size_t) bank.ov_dest[(size_t) i] * n, (size_t) n);
                 ++impl_->ov_splits;
                 // Event-measured overlap evidence (STRATA_EXL3_TIME only; never inferred from the
                 // env): the hit pass' span on the compute stream against this wave's staging span
@@ -3797,18 +3815,13 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         if (prof) impl_->prof_arm_routes[0] += count;
                         indexed_entry(0,tile_g,tile_u,tile_d,count,tile_rows,input_rows.data()+tile_off,batch.rows.p);
                     }
-                    f16_to_f32_rows_kernel<<<(unsigned) ((elements + 255) / 256), 256, 0, st>>>(batch.rows.p, batch.output.p, elements);
+                    if (device_io)
+                        f16_to_f32_rows_kernel<<<(unsigned) ((elements + 255) / 256), 256, 0, st>>>(batch.rows.p, batch.output.p, elements);
                 }
                 if (timing && !wave_arm) (void) cudaEventRecord(impl_->profile[3], st);
                 if (device_io) {
                     const int* scatter_dest = batch.destinations.p + tile_off;
                     if (window_device) {
-                        // The device complement's destinations ride the SAME pinned slab the
-                        // packed plan used (its tail holds two spare int slots per route:
-                        // [3 mats + 3 ints, 3 mats + 4 ints) is untouched by both the indexed
-                        // pack [g|u|d|rows] and the grouped pack [g|u|d|first|rows]). One
-                        // small PINNED upload - never a pageable vector, the 2026-10-28
-                        // lesson the arm exists to fix.
                         auto& p = impl_->host_plan[0];
                         const size_t cap = (size_t) impl_->pinned_plan_capacity;
                         const size_t dest_off = cap * (3 * sizeof(Exl3Mat) + 3 * sizeof(int));
@@ -3828,14 +3841,24 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     if (!wave_arm && sync_compute() != cudaSuccess)
                         throw std::runtime_error("exl3: device FFN failed");
                 } else {
+                auto* host_rows16 = reinterpret_cast<uint16_t*>(batch.host_output);
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace tile-flush begin\n");
-                if (cudaMemcpyAsync(batch.host_output, batch.output.p, (size_t) elements * sizeof(float),
-                                    cudaMemcpyDeviceToHost, st) != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess)
-                    throw std::runtime_error("exl3: multi FFN execution failed");
+                if (cudaMemcpyAsync(host_rows16, batch.rows.p, (size_t) elements * sizeof(uint16_t),
+                                    cudaMemcpyDeviceToHost, st) != cudaSuccess)
+                    throw std::runtime_error("exl3: multi FFN D2H enqueue failed");
+                {
+                    cudaError_t qe;
+                    while ((qe = cudaStreamQuery(st)) == cudaErrorNotReady) {
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(__HIP_DEVICE_COMPILE__)
+                        _mm_pause();
+#endif
+                    }
+                    if (qe != cudaSuccess) throw std::runtime_error("exl3: multi FFN execution failed");
+                }
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace tile-flush done\n");
                 for (int r = 0; r < count; ++r)
-                    std::memcpy(out + (size_t) plan.destinations[(size_t) route + r] * n,
-                                batch.host_output + (size_t) r * n, (size_t) n * sizeof(float));
+                    cpu::f16_to_f32_exact(host_rows16 + (size_t) r * n,
+                                          out + (size_t) plan.destinations[(size_t) route + r] * n, (size_t) n);
                 }
                 if (timing && !wave_arm) {
                     float ms = 0;

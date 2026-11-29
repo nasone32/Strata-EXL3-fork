@@ -29,6 +29,11 @@ inline bool gfx_arch_is_gfx11_wmma(const char* gcn) {
 /// defined(__gfx1201__)`): the R9700 / 9070 (XT) are gfx1201, the 9060 (XT) gfx1200.
 inline bool gfx_arch_is_gfx12_wmma(const char* gcn) { return gfx_arch_is(gcn, "gfx1200") || gfx_arch_is(gcn, "gfx1201"); }
 
+/// Wave32 RDNA3 / RDNA3.5 / RDNA4 targets supporting 16x16x16 WMMA and native fdot2 EXL3 kernels.
+inline bool gfx_arch_is_rdna34_wmma(const char* gcn) {
+    return gfx_arch_is_gfx11_wmma(gcn) || gfx_arch_is_gfx12_wmma(gcn);
+}
+
 /// Strix Halo (Ryzen AI Max, RDNA3.5): the part the gfx1151 defaults (docs/STRIX_HALO.md) are measured on.
 inline bool gfx_arch_is_gfx1151(const char* gcn) { return gfx_arch_is(gcn, "gfx1151"); }
 

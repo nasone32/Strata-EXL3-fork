@@ -238,6 +238,7 @@ struct PleTable::Impl {
     std::vector<int64_t> head_offsets;     // [n_heads], the running sums of the head vocab sizes
     const uint8_t* map_base = nullptr;     // EXL3 Mmap mode only
     size_t map_size = 0;
+    std::vector<uint8_t> batch_raw;        // reusable Direct gather_batch buffer
     void decode(const uint8_t* row, uint32_t row_index, float* out160) const {
         if (exl3) {
             int head = 0;
@@ -695,10 +696,13 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             }
         }
         wait_prefetches();
-        std::vector<uint8_t> raw(n * impl_->rb);
-        const auto ticket = impl_->reader.issue(rows, n, raw.data());
+        if (impl_->batch_raw.size() < n * impl_->rb) impl_->batch_raw.resize(n * impl_->rb);
+        uint8_t* raw_ptr = impl_->batch_raw.data();
+        const auto ticket = impl_->reader.issue(rows, n, raw_ptr);
         if (!impl_->reader.collect(ticket, err)) return false;
-        for (size_t i = 0; i < n; ++i) impl_->decode(raw.data() + i * impl_->rb, rows[i], out + i * PLE_HEAD_DIM);
+#pragma omp parallel for schedule(static) if (n >= 256)
+        for (int64_t i = 0; i < (int64_t) n; ++i)
+            impl_->decode(raw_ptr + (size_t) i * impl_->rb, rows[(size_t) i], out + (size_t) i * PLE_HEAD_DIM);
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }

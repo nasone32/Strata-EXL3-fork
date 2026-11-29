@@ -103,6 +103,19 @@ public:
     /// joining as worker 0).  Optional; the pool otherwise starts on first use.
     void set_threads(int threads);
 
+    /// A registered layer's SwiGLU clamp (the Hy4 runner's routed experts: swiglu_limit).  With a
+    /// positive `limit` every selection of that layer computes
+    /// silu(min(limit, g)) * clamp(u, -limit, limit); 0 or a negative value (the state every layer
+    /// is registered in) keeps silu(g) * u, bit for bit the arithmetic of every engine caller.
+    /// Throws on an unregistered layer or a NaN.  Setting it later than the first job of a layer
+    /// is allowed and takes effect from the next job.
+    void set_activation_limit(int layer, float limit);
+
+    /// Byte budget of the repack cache, the second (banded) copy of recently used experts.  The
+    /// default is STRATA_EXL3_CPU_CACHE_MIB, else 16 GiB; 0 reads every expert from its native
+    /// bytes.  Lowering it evicts on the next fill, never under a job that pins an entry.
+    void set_cache_budget(size_t bytes);
+
     /// `count` routed selections of ONE layer.  Token t[i] reads its fp32 activation at
     /// x + t[i] * x_stride; selection i's expert ids[i] has its UNWEIGHTED fp32 output row
     /// written to out + r[i] * out_stride.  Router weights are NOT applied - the caller's

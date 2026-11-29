@@ -63,6 +63,7 @@
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/dflash2.hpp"
 #include "strata/prefill/prefill.hpp"
 #if defined(STRATA_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
@@ -715,6 +716,16 @@ struct Options {
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
     std::string mtp_draft_vocab;
+    /// --draft dflash2 (opt-in): the DFlash2 block drafter (a compressed EXL3 checkpoint, docs/EXL3.md)
+    /// drafts instead of the MTP layer, which is NOT loaded - o.mtp is cleared before any MTP cost site
+    /// runs, so an inherited --mtp or --batch-mtp is inert (and refused where it would matter).  The
+    /// drafter shares the target's already-resident embedding and output head (the Q8_0 native head, or
+    /// the trellis head under STRATA_EXL3_DENSE=exl3).  Needs --draft-model DIR and --spec 2+; this first
+    /// cut runs on one GPU without batch slots, a layer split, or the lookup chain (refused, not silently
+    /// degraded).  Default (unset / "mtp"): the MTP path exactly as before.
+    std::string draft;
+    /// --draft-model DIR: the DFlash2 drafter's HF model directory (config.json + model.safetensors)
+    std::string draft_model;
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
@@ -833,6 +844,12 @@ void usage() {
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
                  "                       window (STRATA_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
+                 "  --draft dflash2      opt-in: the DFlash2 block drafter (a compressed EXL3 checkpoint) drafts instead of\n"
+                 "                       the MTP layer, which is NOT loaded (an inherited --mtp is inert).  Needs --draft-model\n"
+                 "                       DIR, --spec 2..8, no batch/layer-split/lookup-chain (refused otherwise); the Qwen\n"
+                 "                       expert-peer tier works (--peer-device; the drafter stays on the primary GPU);\n"
+                 "                       shares the target's own embedding and output head; docs/EXL3.md\n"
+                 "  --draft-model DIR    the DFlash2 drafter's model directory (config.json + model.safetensors)\n"
                  "  --batch-groups G     --batch with a layer split: the slots in G groups pipelined through the GPUs\n"
                  "  --pipeline-windows N --serve with a layer split on two GPUs (on by default for 2+ stages on AMD gfx12;\n"
                  "                       STRATA_PIPELINE_AUTO=0 or N=0 turns it off): one conversation's verify windows\n"
@@ -2702,6 +2719,8 @@ int main(int argc, char** argv) {
         else if (a == "--spec-follow") o.spec_follow = next("--spec-follow");
         else if (a == "--window-hashes") o.window_hashes = next("--window-hashes");
         else if (a == "--mtp") o.mtp = next("--mtp");
+        else if (a == "--draft") o.draft = next("--draft");
+        else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--mtp-window") o.mtp_window = std::atoll(next("--mtp-window"));
         else if (a == "--pcie-frac") o.pcie_frac = std::atof(next("--pcie-frac"));
         else if (a == "--adapt-every") o.adapt_every = std::atoi(next("--adapt-every"));
@@ -2862,6 +2881,53 @@ int main(int argc, char** argv) {
         }
         }
     }
+    // --draft dflash2's own argument gate, BEFORE any weights load, GPU allocation or the flag
+    // normalization below: the checks that need no other flag's state live here, and the flag
+    // interactions that must not leak into DFlash2's window (the suffix drafter's +2 spec bump, the
+    // lookup chain's window growth) are turned off HERE so the normalizations at their sites cannot
+    // apply.  A raw engine invocation must not reach an unvalidated arm (a non-EXL3 target) that
+    // the launcher and docs/EXL3.md say is refused; the Qwen expert-peer tier IS supported.
+    const bool use_df2 = o.draft == "dflash2";
+    if (o.draft != "dflash2" && !o.draft.empty() && o.draft != "mtp") {
+        std::fprintf(stderr, "strata generate: --draft takes dflash2 or mtp (got '%s')\n", o.draft.c_str());
+        return 2;
+    }
+    if (use_df2) {
+        if (o.draft_model.empty() || o.spec < 2 || o.spec > 8) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 needs --draft-model DIR (the compressed EXL3 "
+                                 "drafter, docs/EXL3.md) and --spec T with 2 <= T <= 8 (the verify window's rows)\n");
+            return 2;
+        }
+        if (o.exl3_dir.empty()) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 is a Qwen3.8-Flash-Next EXL3 feature in this "
+                                 "first cut; it needs --exl3 DIR (the target this drafter taps)\n");
+            return 2;
+        }
+        // The Qwen EXPERT-PEER tier (--peer-device) is supported: the drafter, the shared embedding
+        // and head, the tap capture and the verify window all live on the primary GPU; the peer
+        // holds expert rows only (the drafter's weights load before the peer's budget is queried,
+        // and its public calls pin device 0 - see on_device.hpp).  Layer split and --batch stay
+        // refused below.
+        if (o.lookup_chain > 0) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 does not run with --lookup-chain (the chain "
+                                 "extends an MTP window; a DFlash2 window has no counterpart)\n");
+            return 2;
+        }
+        // the MTP-layer and MTP-window mechanics are off for good: no --spec bump for a suffix drafter
+        // (its window policy is MTP-specific; --suffix-draft 3 is the default, so this silence matters),
+        // no lookup chain, no MTP flags past this point
+        o.suffix_draft = 0;
+        o.mtp_max_t = 0;
+        if (!o.mtp.empty())
+            std::fprintf(stderr, "strata generate: --draft dflash2: --mtp is ignored (the MTP layer is not loaded; "
+                                 "DFlash2 is the only drafter)\n");
+        o.mtp.clear();
+        o.mtp_draft_vocab.clear();
+        o.batch_mtp = false;
+        if (o.spec_min_p > 0.0)
+            std::fprintf(stderr, "strata generate: --draft dflash2: --spec-min-p is an MTP-drafter mechanism and is "
+                                 "ignored here (the window is --spec as given)\n");
+    }
     if (!o.exl3_dir.empty()) {
         strata::core::apply_exl3_defaults();
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
@@ -2872,12 +2938,13 @@ int main(int argc, char** argv) {
         for (int d = 0; measured && d < devices; ++d) {
             cudaDeviceProp p{};
             measured = cudaGetDeviceProperties(&p, d) == cudaSuccess &&
-                       std::string(p.gcnArchName).substr(0, 7) == "gfx1100";
+                       strata::kernels::gfx_arch_is_rdna34_wmma(p.gcnArchName);
         }
         if (!measured) (void) cudaGetLastError();
-        const auto defaults = strata::core::apply_exl3_fast_defaults(measured);
+        const bool native_serial = o.batch <= 0 && o.layer_split.empty();
+        const auto defaults = strata::core::apply_exl3_fast_defaults(measured, native_serial);
         if (!defaults.empty())
-            std::fprintf(stderr, "strata: Qwen EXL3 gfx1100 fast defaults enabled (%zu settings; explicit environment overrides win)\n",
+            std::fprintf(stderr, "strata: Qwen EXL3 RDNA3/RDNA4 fast defaults enabled (%zu settings; explicit environment overrides win)\n",
                          defaults.size());
 #endif
     }
@@ -4418,9 +4485,9 @@ int main(int argc, char** argv) {
         // STRATA_PEER_HOT_AT (default 8700, ~ the primary's slots) ranks, every pair with floor((r+1)f) > floor(rf)
         // moves to just after that point: the primary fills past them, the peer (which takes what the primary does
         // not hold, in order) gets them first.
-        if (o.peer_device >= 1) {   // default 0.45 (measured: 0.3-0.6 all better than 0; 0 = off, e.g. for the gate)
+        if (o.peer_device >= 1) {   // GGUF default 0.45; EXL3 defaults to 0.0 (keep hottest ranks on local primary VRAM)
             const char* ph = std::getenv("STRATA_PEER_HOT");
-            const double f = ph ? std::atof(ph) : 0.45;
+            const double f = ph ? std::atof(ph) : (o.exl3_dir.empty() ? 0.45 : 0.0);
             const char* pa = std::getenv("STRATA_PEER_HOT_AT");
             const size_t at = std::min(profile.size(), (size_t) (pa ? std::atoll(pa) : 8700));
             if (f > 0.0 && f < 1.0 && at > 0) {
@@ -5354,9 +5421,35 @@ int main(int argc, char** argv) {
         }
     }
 
+    // --draft dflash2 (opt-in): the DFlash2 block drafter drafts instead of the MTP layer.  The MTP layer is
+    // NOT loaded - o.mtp is cleared HERE, before any MTP cost site below runs (the load, the bind, the VRAM
+    // reserves, --batch-mtp's slots), so an inherited --mtp or --batch-mtp argument or environment is inert
+    // even when a launcher passed it.  The MTP's draft-vocabulary file is not read either: this drafter runs
+    // the target's whole head.  Unsupported combinations are REFUSED, never silently degraded.
+    // the late half of the --draft dflash2 gate: everything the early gate (right after argument
+    // parsing) could not know yet - the layer-split decision, --batch, --pipeline-windows.  The flag
+    // clearings and the --mtp/--spec/--suffix decisions already happened there.
+    if (use_df2) {
+        if (multi_gpu || !stages.empty()) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 does not run a layer split in this first cut; "
+                                 "the Qwen EXPERT-PEER tier is supported (--peer-device: the drafter stays on the "
+                                 "primary) - run it without --layer-split\n");
+            return 2;
+        }
+        if (o.batch > 0) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 does not run with --batch in this first cut\n");
+            return 2;
+        }
+        if (o.pipeline_windows > 0) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 does not run with --pipeline-windows\n");
+            return 2;
+        }
+    }
+
     // Secure MTP's CUDA0 allocations before the large host arena is registered with both CUDA contexts.
     // In particular WDDM can refuse the draft weights after mapping tens of GiB of host pages.
     strata::core::MtpDrafter mtp;
+    strata::core::Dflash2Drafter df2;   // --draft dflash2 (empty unless asked for)
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
     static const strata::core::ModelGeometry draft_geometry{};
@@ -5380,6 +5473,9 @@ int main(int argc, char** argv) {
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
+        // --draft dflash2: the drafter's weights and ring, secured here like the MTP's (before the expert
+        // cache is sized around them).  The bind follows the native head below: the head this drafter shares
+        // must already exist.
         if (batch_mtp) {
             // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
             // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
@@ -5405,6 +5501,13 @@ int main(int argc, char** argv) {
                              (double) fb / 1073741824.0);
             }
         }
+    }
+    // --draft dflash2: the drafter's weights and ring, secured here like the MTP's (before the expert cache is
+    // sized around them; WDDM can refuse a late cudaMalloc after the host arena maps tens of GiB).  The bind
+    // follows the native head below: the head this drafter shares must already exist.
+    if (use_df2 && !df2.load(o.draft_model, 0, err)) {
+        std::fprintf(stderr, "strata generate: %s%s\n", err.c_str(), vram_free_note().c_str());
+        return 1;
     }
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
     // everything allocated after it comes out of the reserve.  The native head (~0.5 GB with IQ3_S) was loaded after
@@ -6655,10 +6758,9 @@ int main(int argc, char** argv) {
                 cudaDeviceProp band8_prop{};
                 if (cudaGetDevice(&band8_dev) != cudaSuccess ||
                         cudaGetDeviceProperties(&band8_prop, band8_dev) != cudaSuccess ||
-                        std::strncmp(band8_prop.gcnArchName, "gfx11", 5) != 0) {
-                    std::fprintf(stderr, "strata generate: STRATA_QWEN_BAND8=1 is validated on "
-                                         "gfx11 (RDNA3, gfx1100/gfx110x) HIP builds only - this "
-                                         "GPU/build is not one (no silent untested feature)\n");
+                        !strata::kernels::gfx_arch_is_rdna34_wmma(band8_prop.gcnArchName)) {
+                    std::fprintf(stderr, "strata generate: STRATA_QWEN_BAND8=1 requires wave32 RDNA3/RDNA4 "
+                                         "(gfx11*/gfx12*) HIP builds - this GPU/build is not one\n");
                     return 2;
                 }
                 if (o.peer_device >= 1) {
@@ -6670,8 +6772,8 @@ int main(int argc, char** argv) {
                     else if (o.peer_device == band8_dev)
                         band8_why = "is the primary GPU";
                     else if (cudaGetDeviceProperties(&band8_pprop, o.peer_device) != cudaSuccess ||
-                             std::strncmp(band8_pprop.gcnArchName, "gfx11", 5) != 0)
-                        band8_why = "is not a gfx11 part (the band-8 pair is validated on gfx1100/gfx110x only)";
+                             !strata::kernels::gfx_arch_is_rdna34_wmma(band8_pprop.gcnArchName))
+                        band8_why = "is not a wave32 RDNA3/RDNA4 (gfx11*/gfx12*) part";
                     if (band8_why != nullptr) {
                         std::fprintf(stderr, "strata generate: STRATA_QWEN_BAND8=1 with --peer-device "
                                              "%d: the peer %s - refusing before any cache write\n",
@@ -6922,6 +7024,10 @@ int main(int argc, char** argv) {
     std::unique_ptr<strata::kernels::Exl3PeerOutput> peer_exl3_output;
     std::vector<uint8_t> peer_owned;
     std::unique_ptr<strata::kernels::Exl3PeerAdapt> peer_exl3_adapt;
+    // The EXL3 model reader the peer tier filled from, kept for the session: the peer-loan
+    // restore (STRATA_EXL3_PEER_PREFILL_BORROW) re-sources every lent expert's planes from the
+    // same mmap at each prompt boundary, exactly the way the GGUF lend refills its slots.
+    std::unique_ptr<strata::Exl3Model> exl3_peer_model;
     if (!o.exl3_dir.empty() && o.peer_device >= 1) {
         if (!strata::core::exl3_flag("STRATA_EXL3_PEER", nullptr, true)) {
             std::fprintf(stderr, "strata generate: --peer-device conflicts with STRATA_EXL3_PEER=0\n");
@@ -6932,7 +7038,8 @@ int main(int argc, char** argv) {
                          "split (untested modes are refused, not broadened)\n");
             return 2;
         }
-        strata::Exl3Model pmodel(o.exl3_dir,exl3_resident);
+        exl3_peer_model = std::make_unique<strata::Exl3Model>(o.exl3_dir, exl3_resident);
+        strata::Exl3Model& pmodel = *exl3_peer_model;
         // the primary's own device (whatever --gpu selected) must differ from the peer's
         int primary_dev = 0;
         (void) cudaGetDevice(&primary_dev);
@@ -8850,7 +8957,8 @@ int main(int argc, char** argv) {
         if (!o.exl3_dir.empty() && o.prefill_explicit && o.prefill_chunk > 0 && !o.no_prefill_borrow &&
             !o.prefill_head_alias && stages.empty() && !multi_gpu && o.batch <= 0 &&
             exl3_stream != nullptr && exl3_stream->loan_available()) {
-            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, false);
+            const int n_taps = use_df2 ? (int) df2.tap_layers().size() : 0;
+            const uint64_t need = strata::prefill::Prefill::bytes_needed(g, ss, o.prefill_chunk, false, n_taps);
             const uint64_t rb = exl3_stream->loan_rank_bytes();
             const int64_t ranks = rb > 0 ? (int64_t) ((need + rb - 1) / rb) : 0;   // exact ceil
             if (ranks >= 1 && ranks <= exl3_stream->loan_max_ranks()) {
@@ -8915,8 +9023,24 @@ int main(int argc, char** argv) {
         // the prompt path's own buffers (no loan) are not priced into them: with the whole arena pinned (#253) a
         // `--prefill auto` split could stop at start with "device buffers for a chunk of 2048 tokens do not fit".  A
         // chunk that does not fit is tried again one size smaller, down to 512 tokens (a smaller chunk only reads slower).
+        int64_t df2_prompt_end = 0;   // --draft dflash2: the request's prompt length (the tap window filter)
         auto init_prompt_paths = [&]() -> int {   // 0: ready; 1: failed (err set); 2: failed with "do not fit"
             sp.set_exl3_experts(exl3_stream.get());
+            // --draft dflash2: this prompt path taps the drafter's layers and feeds its context per chunk.
+            // Only the last window's rows matter to the drafter's ring (2048 positions), so the callback
+            // skips the older part of each chunk; a request that resumes on a prefix the ring does not
+            // cover started cold at df2.begin_request (never wrong: the verify decides).
+            if (use_df2) {
+                sp.set_taps(df2.tap_layers());
+                sp.on_taps = [&](const float* taps, int64_t rows, int64_t p0, std::string& e) -> bool {
+                    constexpr int64_t kWindow = strata::core::Dflash2Drafter::kRing2048;
+                    const int64_t first = std::max<int64_t>(p0, df2_prompt_end - (kWindow - 1));
+                    if (first >= p0 + rows) return true;
+                    const int64_t off = first - p0;
+                    return df2.context(taps + (size_t) off * (int64_t) df2.tap_layers().size() * (int64_t) df2.n_embd(),
+                                       rows - off, first, e);
+                };
+            }
             for (size_t i = 0; i < stages.size(); ++i) {
                 GpuStage& st = *stages[i];
                 st.sp.set_exl3_experts(st.exl3_stream.get());
@@ -9036,6 +9160,111 @@ int main(int argc, char** argv) {
                 err.clear();
             }
         }
+        // ---- STRATA_EXL3_PEER_PREFILL_BORROW (opt-in): the peer tier's prompt-time plane loan ----
+        // The GGUF PfPart lifecycle and the EXL3 arena loan above, on the PEER tier.  A prompt
+        // LENDS the tail of the peer's resident experts (their device planes are freed, the
+        // identities saved) so the peer prefill's chunk-sized workspace fits next to the full
+        // resident set - no permanent --peer-slots cut; every prompt boundary RESTORES them
+        // (re-allocated planes, bytes re-uploaded from the model mmap) before any window or
+        // decode reads.  While lent, the experts are simply not resident: the prompt path
+        // re-reads residency per chunk and routes their rows to the primary (the existing
+        // ownership-scratch path computes them without admission), decode's live has() likewise.
+        // Unset/0 never runs the loan code (the model reader now lives for the session so the
+        // restore can re-source planes - the same object, held longer); "auto" sizes the loan for the chunk's
+        // worst-case lazily-grown workspace with 2.5x margin (the measured 6800-at-16K headroom
+        // reproduced at 7200); a plain number N>=2 lends up to N experts (the quarter and
+        // per-layer caps still apply).
+        // DECIDED BEFORE the peer prefill enables below: with the loan on, enable_prefill runs
+        // in its DEFERRED-device-buffer mode, so startup never holds the full resident set AND
+        // the ~1.8 GiB prompt buffers at once - the first lend() allocates them into plane
+        // bytes the loan just freed (pf_alloc_device), which is what makes more than ~7270
+        // resident experts possible at all.
+        struct Exl3PeerLoanCtl {
+            strata::kernels::Exl3Peer* peer = nullptr;
+            int target = 0;
+        } exl3_peer_loan;
+        bool exl3_pf_defer = false;
+        {
+            const char* v = std::getenv("STRATA_EXL3_PEER_PREFILL_BORROW");
+            bool on = v != nullptr && v[0] != '\0' && v[0] != '0';
+            int want = 0;   // <=0: auto
+            if (on && !(v[0] == '1' && v[1] == '\0') && std::strcmp(v, "auto") != 0) {
+                char* endp = nullptr;
+                const long n = std::strtol(v, &endp, 10);
+                if (endp == v || *endp != '\0' || n < 2 ||
+                    n > (long) std::numeric_limits<int>::max()) {
+                    std::fprintf(stderr, "strata serve: STRATA_EXL3_PEER_PREFILL_BORROW=%s is not 0, 1/auto or an "
+                                         "expert count >= 2 - the peer loan stays off\n", v);
+                    on = false;
+                } else {
+                    want = (int) n;
+                }
+            }
+            // the same eligibility the peer prefill's enable below applies (minus its own
+            // enable, which follows); a drifted pair degrades safely: the enable block disarms
+            // the loan when its own conditions refuse
+            if (on && (!peer_exl3 || !peer_exl3->valid() || multi_gpu ||
+                       !stages.empty() || o.batch != 0 || exl3_peer_model == nullptr)) {
+                std::fprintf(stderr, "strata serve: STRATA_EXL3_PEER_PREFILL_BORROW needs the EXL3 peer tier with "
+                                     "its prompt path, one serial stage and no batch - the peer loan stays off\n");
+                on = false;
+            }
+            // the loan only re-sources NATIVE whole-integer-K experts: a restore rebuilds its
+            // descriptors from the model reader's own frac/layout tags, and packed (Band8) or
+            // fractional-K restores are refused here rather than half-supported.  One expert's
+            // three projections are the format sample - the writer emits one physical format
+            // per file, the same uniformity the tier's open() relies on.
+            if (on) {
+                const std::string b = "model.language_model.layers.0.mlp.experts.0.";
+                const strata::Exl3Linear probe[3] = {
+                    exl3_peer_model->linear(b + "gate_proj"),
+                    exl3_peer_model->linear(b + "up_proj"),
+                    exl3_peer_model->linear(b + "down_proj")};
+                bool plain = true;
+                for (const strata::Exl3Linear& l : probe)
+                    if (l.layout != strata::Exl3TrellisLayout::Native || l.frac != 0) plain = false;
+                if (!plain) {
+                    std::fprintf(stderr, "strata serve: STRATA_EXL3_PEER_PREFILL_BORROW: the model's experts are "
+                                         "not native whole-integer-K (packed layout or fractional K) - the peer "
+                                         "loan stays off\n");
+                    on = false;
+                }
+            }
+            if (on) {
+                const int64_t resident = peer_exl3->resident();
+                const int64_t per = resident > 0 ? (int64_t) (peer_exl3->bytes() / (size_t) resident) : 0;
+                if (per <= 0) {
+                    std::fprintf(stderr, "strata serve: STRATA_EXL3_PEER_PREFILL_BORROW: the tier reports no "
+                                         "resident bytes - the peer loan stays off\n");
+                    on = false;
+                } else if (want <= 0) {
+                    // the lazily-grown base workspace of one whole-chunk group, worst case
+                    // (g/u/h at ff, d/xh at n_embd, z at wide - the group scratch is pre-reserved
+                    // by enable_prefill), with the 2.5x margin.  The expert width comes from the
+                    // TIER (the EXL3 geometry's ff field is not populated on this path).
+                    const int64_t n = g.n_embd, ff = peer_exl3->hidden_width();
+                    const int64_t wide = std::max(n, ff);
+                    const int64_t worst = ff > 0 ? o.prefill_chunk * (3 * ff * 2 + n * 2 + wide * 2 + wide * 4)
+                                                 : o.prefill_chunk * 6 * n;   // ff unknown: the wide terms only
+                    const int64_t target_bytes = 2 * worst + worst / 2;   // 2.5x, rounded up
+                    want = (int) std::min<int64_t>((target_bytes + per - 1) / per, resident / 4);
+                    if (want < 1) {
+                        std::fprintf(stderr, "strata serve: STRATA_EXL3_PEER_PREFILL_BORROW: nothing to lend "
+                                             "(%lld resident) - the peer loan stays off\n", (long long) resident);
+                        on = false;
+                    }
+                }
+                if (on) {
+                    exl3_peer_loan.peer = peer_exl3.get();
+                    exl3_peer_loan.target = want;
+                    exl3_pf_defer = true;
+                    std::fprintf(stderr, "strata serve: STRATA_EXL3_PEER_PREFILL_BORROW: prompts lend up to %d of "
+                                         "%lld peer experts and every prompt boundary restores them before decode; "
+                                         "the prefill device buffers wait for the first lend\n",
+                                 exl3_peer_loan.target, (long long) resident);
+                }
+            }
+        }
         // STRATA_EXL3_PEER_PREFILL=1: the EXL3 peer tier's prompt share (the same shape as the
         // GGUF --peer-device prompt path above, on the EXL3 stack; see Prefill::set_exl3_peer).
         // One serial stage, no batch, top-10 routing; the peer tier must be open.  A refusal
@@ -9043,7 +9272,7 @@ int main(int argc, char** argv) {
         if (strata::core::exl3_flag("STRATA_EXL3_PEER_PREFILL", nullptr, true)) {
             if (peer_exl3 && peer_exl3->valid() && !multi_gpu && stages.empty() && o.batch == 0 && K == 10) {
                 bool ok = peer_exl3->enable_prefill(o.prefill_chunk, (int) K, g.n_expert,
-                                                    o.prefill_chunk * K, err);
+                                                    o.prefill_chunk * K, err, exl3_pf_defer);
                 if (ok) {
                     std::vector<int32_t> res;
                     peer_exl3->residency((int) g.n_layers, (int) g.n_expert, res);
@@ -9053,14 +9282,29 @@ int main(int argc, char** argv) {
                                           o.prefill_chunk, err);
                 }
                 if (!ok) {
+                    // a refused prefill must not leave the loan armed: its lends would evict
+                    // experts for a prompt path that is not there (and allocate its buffers
+                    // into the freed planes for nothing)
+                    if (exl3_peer_loan.peer != nullptr) {
+                        exl3_peer_loan.peer = nullptr;
+                        exl3_peer_loan.target = 0;
+                        std::fprintf(stderr, "strata serve: the peer loan stays off with it\n");
+                    }
                     std::fprintf(stderr, "strata serve: %s - the EXL3 prompt path stays on the primary GPU\n",
                                  err.c_str());
                     err.clear();
                 }
             } else {
+                if (exl3_peer_loan.peer != nullptr) {   // the same drift guard, this side of the pair
+                    exl3_peer_loan.peer = nullptr;
+                    exl3_peer_loan.target = 0;
+                }
                 std::fprintf(stderr, "strata serve: STRATA_EXL3_PEER_PREFILL needs the EXL3 peer tier, one serial "
                                      "stage, no batch and top-10 routing - the prompt path stays on the primary GPU\n");
             }
+        } else if (exl3_peer_loan.peer != nullptr) {
+            exl3_peer_loan.peer = nullptr;   // STRATA_EXL3_PEER_PREFILL=0: no prompt path, no loan
+            exl3_peer_loan.target = 0;
         }
         // a layer split: a one-chunk prompt runs the stages one after the other, so each stage's prompt path gets the
         // next stage's GPU (the last one the first's) to stream and compute a share of its experts meanwhile
@@ -9310,12 +9554,22 @@ int main(int argc, char** argv) {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+        if (use_df2) ver.set_taps(df2.tap_layers());   // --draft dflash2: the window captures the drafter's taps (nothing when off)
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
+        }
+        // --draft dflash2: bind the target's resident embedding/head, then capture the round graphs on the
+        // verifier's taps buffer (the pointer every draft of this session will use)
+        if (use_df2) {
+            df2.set_max_drafts(std::min(o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec, o.spec) - 1);
+            if (!df2.bind(wt, native_head.loaded() ? &native_head : nullptr, err) || !df2.prepare(ver.tap_dev(), err)) {
+                std::fprintf(stderr, "strata serve: %s\n", err.c_str());
+                return 1;
+            }
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
@@ -12581,6 +12835,20 @@ int main(int argc, char** argv) {
             if (use_mtp && resume > 0 && reread_to <= 0) mtp.kv_restore(resume);
             tr("request", n, geni ? 1 : 0);
             if (use_mtp) mtp.set_prompt_len(n);
+            // --draft dflash2: this request's lineage.  begin_request keeps the ring only when the history still
+            // covers the resumed prefix (the pre-log rule; a cold ring costs draft QUALITY until the window
+            // refills, never correctness - the verify window decides every token).  note_rows then records the
+            // prompt tokens this request commits by reading.
+            if (use_df2) {
+                bool df2_cold = false;
+                df2.begin_request(ids.data(), n, resume, &df2_cold);
+                const int64_t df2_from = reread_to > 0 ? 0 : resume;
+                df2.note_rows(ids.data() + df2_from, n - df2_from, df2_from);
+                df2_prompt_end = n;
+                if (df2_cold)
+                    std::fprintf(stderr, "strata serve: dflash2: the ring starts over for this request (a cold ring: "
+                                         "the first rounds' drafts are poor, never wrong)\n");
+            }
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             conversations.limit_reuse(read_from);
             pp_total = n;
@@ -12852,6 +13120,39 @@ int main(int argc, char** argv) {
                                      exl3_loan.ranks,
                                      std::chrono::duration<double, std::milli>(Clock::now() - t_ex).count());
                 }
+                // the PEER tier participant: the same contract as the arena loan above - the lent
+                // experts come back (planes re-allocated, bytes re-uploaded from the model mmap)
+                // BEFORE any window or decode reads, and a failed restore ends the request rather
+                // than decoding on a half-open loan (the still-lent experts are non-resident, so
+                // decode would compute them on the primary - slower, never wrong, never silent).
+                if (exl3_peer_loan.peer != nullptr && exl3_peer_loan.peer->lent_experts() > 0) {
+                    const auto t_po = Clock::now();
+                    const auto lent_now = exl3_peer_loan.peer->lent_list();
+                    std::vector<strata::kernels::Exl3Peer::Entry> sources;
+                    sources.reserve(lent_now.size());
+                    for (const auto& le : lent_now) {
+                        const std::string b = "model.language_model.layers." + std::to_string(le.first) +
+                                              ".mlp.experts." + std::to_string(le.second) + ".";
+                        strata::kernels::Exl3Peer::Entry en;
+                        en.layer = le.first;
+                        en.expert = le.second;
+                        auto set = [](strata::kernels::Exl3Mat& m, const strata::Exl3Linear& l) {
+                            // the reader's OWN tags travel with the planes (the same conversion
+                            // the adapt refill uses) - a restore never invents metadata
+                            m.trellis = l.trellis; m.suh = l.suh; m.svh = l.svh;
+                            m.ki = l.ki; m.nj = l.nj; m.bits = l.bits; m.cb = l.cb;
+                            m.frac = l.frac; m.layout = l.layout;
+                        };
+                        set(en.g, exl3_peer_model->linear(b + "gate_proj"));
+                        set(en.u, exl3_peer_model->linear(b + "up_proj"));
+                        set(en.d, exl3_peer_model->linear(b + "down_proj"));
+                        sources.push_back(en);
+                    }
+                    if (!exl3_peer_loan.peer->restore_lent(sources, e)) return false;
+                    if (trace)
+                        std::fprintf(stderr, "strata trace: peer loan restored in %.1f ms\n",
+                                     std::chrono::duration<double, std::milli>(Clock::now() - t_po).count());
+                }
                 for (PfPart& p : pf_parts)
                     if (!p.lent.empty()) { n_lent += (int64_t) p.lent.size(); ++n_parts; }
                 if (n_parts > 1 && !refill_serial) {
@@ -12887,6 +13188,33 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     if (!exl3_loan.pf->relayout(exl3_loan.chunk, re.address, re.bytes, e)) return false;
+                }
+                // the PEER tier participant: open the plane loan for this prompt (idempotent up
+                // to the startup target), then make sure the peer prefill's device buffers exist
+                // again - a tight restore released them, and the freed planes are exactly the
+                // room the re-allocation needs.  Both before the first chunk launches.  The loan
+                // scales with the request's own chunk like the PfPart loan above: a short prompt
+                // reads in short chunks, grows a small workspace and lends (restores) less.
+                if (exl3_peer_loan.peer != nullptr) {
+                    int64_t want = exl3_peer_loan.target;
+                    if (o.prefill_chunk > 0) {
+                        const int64_t eff = std::min<int64_t>(tokens, o.prefill_chunk);
+                        want = std::max<int64_t>(1, (exl3_peer_loan.target * eff +
+                                                      o.prefill_chunk - 1) / o.prefill_chunk);
+                    }
+                    const int64_t already = exl3_peer_loan.peer->lent_experts();
+                    if (want > already && !exl3_peer_loan.peer->lend_experts((int) (want - already), e))
+                        return false;
+                    if (!exl3_peer_loan.peer->prefill_ensure_device(e)) {
+                        // a short request lent little, and the restore released the prefill
+                        // buffers: opening the FULL loan frees enough for them (the request
+                        // pays the bigger restore instead of failing)
+                        const int64_t now = exl3_peer_loan.peer->lent_experts();
+                        if (want >= exl3_peer_loan.target || exl3_peer_loan.target <= now ||
+                            !exl3_peer_loan.peer->lend_experts((int) (exl3_peer_loan.target - now), e))
+                            return false;
+                        if (!exl3_peer_loan.peer->prefill_ensure_device(e)) return false;
+                    }
                 }
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
@@ -13978,10 +14306,24 @@ int main(int argc, char** argv) {
                 }
             }
             while (!pl_ran && !cancelled && produced_n < max_new) {
-                int T = use_mtp ? S_mtp : 1;   // no --mtp: one token a round unless a lookup draft fires
+                int T = (use_mtp || use_df2) ? S_mtp : 1;   // a drafter (MTP or DFlash2) widens the window; no drafter: one token a round unless a lookup draft fires
                 if (use_mtp && req_spec_min_p > 0.0) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
+                }
+                if (use_df2 && !first_window && S_mtp > 2) {
+                    static const float df2_min_p = [] {
+                        const char* e = std::getenv("STRATA_DF2_MIN_P");
+                        return (e && e[0] != '\0') ? (float) std::atof(e) : 0.0f;
+                    }();
+                    if (df2_min_p > 0.0f) {
+                        T = 2; // always evaluate at least 1 draft when DFlash2 ran
+                        float pcum = dprob[0];
+                        while (T < S_mtp && (pcum * dprob[(size_t) T - 1]) >= df2_min_p) {
+                            pcum *= dprob[(size_t) T - 1];
+                            ++T;
+                        }
+                    }
                 }
                 if (first_window) T = 1;
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -14124,6 +14466,7 @@ int main(int argc, char** argv) {
                 }
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
+                if (use_df2) df2.note_rows(window.data(), a + 1, p);   // the committed rows, for the next request's lineage
                 draft_offered += T - 1;
                 draft_accepted += a;
                 first_window = false;
@@ -14144,8 +14487,15 @@ int main(int argc, char** argv) {
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
-                const bool drafted = !use_mtp || eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                const bool drafted = eos || produced_n >= max_new ||
+                                     (use_df2 ? df2.draft(ver.tap_dev(), a + 1, p, (int32_t) outv[(size_t) a], drafts.data(),
+                                                          dprob.data(), err)
+                                              : !use_mtp ||
+                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p));
+                if (!drafted) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -14630,6 +14980,19 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: prompt path allocates its own buffers (no cache slots to borrow)\n");
         if (!multi_gpu && !o.no_pool && o.exl3_dir.empty()) prefill.set_cpu_pool(&pool);
         prefill.set_exl3_experts(exl3_stream.get());
+        // --draft dflash2: the prompt path taps the drafter's layers; only the last 2048 rows of the prompt
+        // are the drafter's window, so the callback skips the older part of each chunk
+        if (use_df2) {
+            prefill.set_taps(df2.tap_layers());
+            prefill.on_taps = [&](const float* taps, int64_t rows, int64_t p0, std::string& e) -> bool {
+                constexpr int64_t kWindow = strata::core::Dflash2Drafter::kRing2048;
+                const int64_t first = std::max<int64_t>(p0, (int64_t) o.tokens.size() - (kWindow - 1));
+                if (first >= p0 + rows) return true;
+                const int64_t off = first - p0;
+                return df2.context(taps + (size_t) off * (int64_t) df2.tap_layers().size() * (int64_t) df2.n_embd(),
+                                   rows - off, first, e);
+            };
+        }
         if (!prefill.init(wt, g, ss, srcp, o.expert_cache > 0 ? &xcache : nullptr,
                           host_res.empty() ? nullptr : host_res.data(), o.prefill_chunk, main_cs, err, borrow,
                           borrow_bytes)) {
@@ -14655,6 +15018,13 @@ int main(int argc, char** argv) {
             if (!kvg_ensure(n_prompt + o.max_new + 64, [] { cudaDeviceSynchronize(); })) return 1;
         }
         const Clock::time_point tp0 = Clock::now();
+        if (use_df2) {
+            // the CLI's one conversation: the lineage starts EMPTY BEFORE the prompt's taps populate the
+            // ring (on_taps runs inside prefill.run); a reset after it would bump the epoch and invalidate
+            // every slot the prompt just wrote
+            df2.reset();
+            df2.note_rows(o.tokens.data(), n_batched, 0);
+        }
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -14971,9 +15341,17 @@ int main(int argc, char** argv) {
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
+        if (use_df2) ver.set_taps(df2.tap_layers());   // --draft dflash2: the window captures the drafter's taps
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
+        }
+        if (use_df2) {   // bind the target's resident embedding/head and capture the round graphs on the taps
+            df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);
+            if (!df2.bind(wt, native_head.loaded() ? &native_head : nullptr, err) || !df2.prepare(ver.tap_dev(), err)) {
+                std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                return 1;
+            }
         }
         const bool use_mtp = !o.mtp.empty();
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
@@ -15225,7 +15603,7 @@ int main(int argc, char** argv) {
             window[0] = x;
             for (int i = 1; i < T; ++i) {
                 const size_t at = produced.size() - 1 + (size_t) i;
-                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : use_mtp ? drafts[(size_t) i - 1]
+                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : (use_mtp || use_df2) ? drafts[(size_t) i - 1]
                                                     : at < oracle.size() ? (int32_t) oracle[at] : 0;
                 if (i >= T_mtp) d = cbuf[(size_t) (i - T_mtp)];
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
@@ -15299,6 +15677,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: %s\n", err.c_str());
                 return 1;
             }
+            if (use_df2) df2.note_rows(window.data(), a + 1, p);   // the committed rows, for the next request's lineage
             ++rounds;
             drafts_total += T - 1;
             drafts_ok += a;
@@ -15318,8 +15697,10 @@ int main(int argc, char** argv) {
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
-            const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new ||
-                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
+            const bool drafted = (int64_t) produced.size() >= max_new ||
+                                 (use_df2 ? df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], drafts.data(), dprob.data(), err)
+                                          : !use_mtp ||
+                                            mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) o.spec_min_p));
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {

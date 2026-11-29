@@ -325,6 +325,14 @@ public:
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
 
+    /// DFlash2 (--draft dflash2, opt-in): ask this verifier to capture the completed output of each layer in
+    /// `layers` (zero-based) into a device buffer each window: [max_t][layers][n_embd] floats, valid until the
+    /// next window - `tap_dev()` is what the drafter's context reads.  Before init; empty (the default) keeps
+    /// every tap allocation and kernel out of the window, so the default path is untouched.
+    void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
+    const float* tap_dev() const { return tap_dev_; }
+    bool taps_on() const { return tap_dev_ != nullptr; }
+
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
     GpuPlanSink* plan_sink() { return &sink_; }
@@ -530,6 +538,11 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    // DFlash2 taps (set_taps; empty = off, nothing allocated, no kernel launched)
+    std::vector<int> tap_req_;                    ///< set_taps
+    std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based, completed outputs)
+    std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1
+    float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* xil_ = nullptr;                                  // fork F4: the interleaved copy of xq_'s 2-4 columns

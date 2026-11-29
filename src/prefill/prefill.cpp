@@ -27,6 +27,7 @@
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/cvec.hpp"
+#include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/native_dense.hpp"
@@ -340,6 +341,10 @@ static int64_t pf_switch_min_t() {   // S23: STRATA_PF_SWITCH_MIN_T=N - the roun
 }
 inline bool hc_upmix() {
     static const bool v = [] { const char* e = std::getenv("STRATA_HC_UPMIX"); return e != nullptr && e[0] == '1'; }();
+    return v;
+}
+inline bool hc_no_float_attn() {
+    static const bool v = [] { const char* e = std::getenv("STRATA_HC_NO_FLOAT_ATTN"); return e && e[0] == '1' && !e[1]; }();
     return v;
 }
 inline bool bf16x2_hc(bool f16_io) { return bf16x2_mode(f16_io) == 1; }
@@ -801,6 +806,7 @@ struct Prefill::Impl {
     std::vector<void*> owned;
     // chunk buffers
     float *emb = nullptr, *R = nullptr, *xn = nullptr, *lo = nullptr, *gated = nullptr, *inj = nullptr;
+    float* tap = nullptr;                    // DFlash2 taps (set_taps): [T][n_taps][n_embd], null = off
     float* grs = nullptr;                    // F-1: the hyper-connection read's row scales (T x 4)
     uint16_t *xn16 = nullptr, *lo16 = nullptr;
     float* mixed = nullptr;
@@ -1300,6 +1306,8 @@ bool Prefill::carve(size_t T, void* alloc) {
     core::SessionState& ss = *m.ss;
     bool ok = true;
     m.emb = o.take<float>(T * N, ok); m.R = o.take<float>(T * D, ok);
+    // DFlash2 sliding window is 2048 positions: cap chunk tap staging to min(T, 2048).
+    if (!tap_layers_.empty()) m.tap = o.take<float>(std::min<size_t>(T, 2048) * tap_layers_.size() * (size_t) N, ok);
     m.xn = gr_unfused() ? o.take<float>(T * D, ok) : nullptr;   // F-1: not needed (gr_mix_r reads R)
     m.grs = o.take<float>(T * HC, ok);
     m.xn16 = o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); m.lo = o.take<float>(T * LR, ok); m.lo16 = o.take<uint16_t>(T * LR, ok);
@@ -1969,19 +1977,20 @@ void Prefill::set_ring_budget(int slots, int64_t small_max) {
 double Prefill::pinned_share() { return g_pinned_share; }
 int64_t Prefill::stream_all_min_tokens() { return stream_all_min(); }
 
-uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src) {
-    return bytes_needed_impl(g, ss, chunk, false, src);
+uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src,
+                               int n_taps) {
+    return bytes_needed_impl(g, ss, chunk, false, src, n_taps);
 }
 
 // What `init` really allocates when the prompt path owns its buffers (no loan): every cudaMalloc rounds up to a 2 MiB
 // page, and the ring is one allocation (carve).  `bytes_needed` stays the borrowed region's sum.
 uint64_t Prefill::bytes_needed_owned(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                      bool src) {
-    return bytes_needed_impl(g, ss, chunk, true, src);
+                                      bool src, int n_taps) {
+    return bytes_needed_impl(g, ss, chunk, true, src, n_taps);
 }
 
 uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                    bool owned_pages, bool src) {
+                                    bool owned_pages, bool src, int n_taps) {
     // the same allocation sequence as `init` (`carve`), counted - with the MoE layout `carve` picks for the same source
     const size_t T = (size_t) chunk;
     bool ok = true;
@@ -1991,17 +2000,20 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     auto f = [&](size_t n) { o.take<float>(n, ok); };
-    // `carve`'s order, buffer for buffer: emb, R, xn, grs, xn16, lo, lo16, gated, inj, mixed, mixed_bf, mixed_h,
+    // `carve`'s order, buffer for buffer: emb, R, [tap], xn, grs, xn16, lo, lo16, gated, inj, mixed, mixed_bf, mixed_h,
     // bo aliases emb. This counted `xn` unconditionally (carve takes it only under STRATA_GR_UNFUSED) and never counted
     // `grs`.  Net over-count T*(D-HC)*4 bytes: 42 MB at a 1024-token chunk, 252 MB (48 Q8_0 slots) at 6144 - the
     // prompt path was told it had less room than it did.  Safe - the direction is over-estimating, and `take`
     // still bounds-checks - but it under-sizes every loan, so every chunk the scan picks is one step smaller.
     if (ring_bytes_on()) {
         f(T * N); f(T * D);
+        if (n_taps > 0) f(std::min<size_t>(T, 2048) * (size_t) n_taps * N);
         if (gr_unfused()) f(T * D);
         f(T * HC);
     } else {   // STRATA_RING_BYTES=0: 0.1.39's count
-        f(T * N); f(T * D); f(T * D);
+        f(T * N); f(T * D);
+        if (n_taps > 0) f(std::min<size_t>(T, 2048) * (size_t) n_taps * N);
+        f(T * D);
     }
     o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok);
     f(T * D); f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
@@ -2036,8 +2048,8 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
 }
 
 uint64_t Prefill::bytes_needed_no_ring(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
-                                        bool src) {
-    return bytes_needed(g, ss, chunk, src) - (uint64_t) ring_slots((size_t) chunk) * (uint64_t) MAXBLOB();
+                                        bool src, int n_taps) {
+    return bytes_needed(g, ss, chunk, src, n_taps) - (uint64_t) ring_slots((size_t) chunk) * (uint64_t) MAXBLOB();
 }
 
 int64_t Prefill::ring_default_slots() {
@@ -2779,7 +2791,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 } else if (gr_unfused()) {
                     gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h, m.mixed_bf_lo);
                 } else {
-                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
+                    float* mixed = half == 0 && hc_no_float_attn() ? nullptr : m.mixed;
+                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, mixed, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
                 }
 
@@ -2891,8 +2904,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
                     }
                     if (staged) pf_step("reading the prompt (batched, step sync): the K/V append at layer", l);
-                    split_q(m.Qf, m.q, T, m.cs);
-                    rms_rows(m.q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
+                    static const bool fused_q_norm = [] {
+                        const char* e = std::getenv("STRATA_PF_QSA_SPLIT_NORM"); return e && e[0] == '1' && !e[1];
+                    }();
+                    if (fused_q_norm) split_q_norm(m.Qf, (const float*) wqn->data, m.q, T, EPS, m.cs);
+                    else {
+                        split_q(m.Qf, m.q, T, m.cs);
+                        rms_rows(m.q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
+                    }
                     rope(m.q, T, 24, 256, 6144, p0, strata::kernels::rope_scaling(), m.cs);
                     if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
                     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
@@ -3200,8 +3219,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                       " (" + err + ")"; return false;
                             }
                             // rows_local = T*K: every local slot passes, the peer sentinel does not
-                            moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, epf->peer->prefill_sums_host(),
-                                             (int64_t) T * K, m.bo, T, m.cs);
+                            if (epf->peer->prefill_sums_f16())
+                                moe_combine_peer16(m.Dm, m.slot_dev, m.w, m.shared, m.sg, epf->peer->prefill_sums16_host(),
+                                                   (int64_t) T * K, m.bo, T, m.cs);
+                            else
+                                moe_combine_peer(m.Dm, m.slot_dev, m.w, m.shared, m.sg, epf->peer->prefill_sums_host(),
+                                                 (int64_t) T * K, m.bo, T, m.cs);
                             ++epf->layers;
                             epf->rows_total += epf->rows_peer;
                         } else {
@@ -4342,6 +4365,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
             }
+            if (m.tap != nullptr && l < (int64_t) tap_slot_.size() && tap_slot_[(size_t) l] >= 0) {
+                // DFlash2: only the last min(T, 2048) rows of a chunk can lie inside the 2048-token window.
+                const int64_t nt = (int64_t) tap_layers_.size();
+                const int64_t tap_rows = std::min<int64_t>(T, 2048);
+                const int64_t tap_off = T - tap_rows;
+                strata::kernels::df2_tap_rows(m.R + (size_t) tap_off * D,
+                                              m.tap + (size_t) tap_slot_[(size_t) l] * N,
+                                              nt * N, N, HC, (int) tap_rows, m.cs);
+            }
         }
         if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
         if (issuer.joinable()) {
@@ -4410,7 +4442,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 std::fclose(f);
             }
         }
-        if (on_chunk || on_stage_chunk) {
+        if (on_chunk || on_stage_chunk || on_taps) {
             const auto toc = Clock::now();
             if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
@@ -4418,6 +4450,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             }
             const auto toc2 = Clock::now();
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
+            if (on_taps && m.tap != nullptr) {
+                const int64_t tap_rows = std::min<int64_t>(T, 2048);
+                const int64_t tap_off = T - tap_rows;
+                if (!on_taps(m.tap, tap_rows, p0 + tap_off, err)) return false;
+            }
             if (on_chunk && !on_chunk(m.R, T, p0, err)) return false;
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);

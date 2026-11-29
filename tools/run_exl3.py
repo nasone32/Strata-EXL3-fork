@@ -12,6 +12,28 @@ import strata_experts as experts
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _default_engine_bin() -> str:
+    env = os.environ.get("STRATA_EXL3_ENGINE")
+    if env:
+        return env
+    for rel in ("build-hip-exl3/strata", "build-qwen-exl3-hip/strata", "build/strata"):
+        cand = ROOT / rel
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return str(cand)
+    return str(ROOT / "build-hip-exl3/strata")
+
+
+def _default_rocm_lib_dirs() -> list[str]:
+    explicit = os.environ.get("STRATA_ROCM_LIB")
+    if explicit:
+        return [d for d in explicit.split(":") if d and os.path.isdir(d)]
+    out = []
+    for d in ("/opt/rocm/lib", "/opt/rocm/lib/llvm/lib"):
+        if os.path.isdir(d):
+            out.append(d)
+    return out
+
+
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--family", choices=("qwen", "mimo"), default="qwen")
@@ -19,8 +41,7 @@ def parser():
                    help="local EXL3 directory (or STRATA_EXL3_MODEL)")
     p.add_argument("--tokenizer", default=os.environ.get("STRATA_EXL3_TOKENIZER"),
                    help="converted tokenizer directory; otherwise detected in the model")
-    p.add_argument("--engine-bin", default=os.environ.get("STRATA_EXL3_ENGINE",
-                   str(ROOT / "build-hip-exl3/strata")))
+    p.add_argument("--engine-bin", default=_default_engine_bin())
     p.add_argument("--gpu", default=os.environ.get("STRATA_EXL3_GPUS"),
                    help="physical GPU list, default 0 (0,1 when a peer is requested)")
     p.add_argument("--peer-device", type=int, default=os.environ.get("STRATA_EXL3_PEER_DEVICE"),
@@ -44,6 +65,12 @@ def parser():
     p.add_argument("--no-expert-profile", action="store_true")
     p.add_argument("--ple-file", default=os.environ.get("STRATA_EXL3_PLE_FILE"))
     p.add_argument("--mtp-dir", default=os.environ.get("STRATA_EXL3_MTP_DIR"))
+    p.add_argument("--draft", choices=("mtp", "dflash2"), default="mtp",
+                   help="drafter for the Qwen target: mtp (needs --mtp-dir; the default) or dflash2 "
+                        "(the compressed-EXL3 DFlash2 drafter, needs --dflash2-dir; the MTP layer is "
+                        "then NOT loaded, even when --mtp-dir is also given - docs/EXL3.md)")
+    p.add_argument("--dflash2-dir", default=os.environ.get("STRATA_EXL3_DFLASH2_DIR"),
+                   help="the DFlash2 drafter's model directory (config.json + model.safetensors)")
     p.add_argument("--spec", type=int, default=4)
     p.add_argument("--spec-min-p", type=float, default=0.5)
     p.add_argument("--drafter", help="MiMo DFlash directory (optional)")
@@ -58,9 +85,36 @@ def parser():
     return p
 
 
+def validate_dflash2(a):
+    """The launcher's DFlash2 gate (also the tested contract): the Qwen family only (MiMo DFlash is a
+    different, unported drafter), a real drafter directory, 2 <= spec <= 8.  The Qwen expert-peer
+    tier (--peer-device, a SECOND GPU of expert rows) is supported: the drafter stays on the
+    primary with the shared embedding/head and the verify window."""
+    if a.family != "qwen":
+        raise experts.Refused(f"--draft dflash2 is the Qwen3.8-Flash-Next drafter; --family {a.family} "
+                              "keeps its own drafters (MiMo: --drafter)")
+    if not a.dflash2_dir:
+        raise experts.Refused("--draft dflash2 needs --dflash2-dir (the drafter's model directory)")
+    drafter = Path(a.dflash2_dir).expanduser()
+    if not (drafter / "config.json").is_file() or not (drafter / "model.safetensors").is_file():
+        raise experts.Refused(f"--dflash2-dir is not a DFlash2 drafter directory (needs config.json and "
+                              f"model.safetensors): {drafter}")
+    if not 2 <= a.spec <= 8:
+        raise experts.Refused("--spec must be 2..8 with --draft dflash2 (the verify window's rows)")
+
+
+def draft_args(a):
+    """The engine's DFlash2 arguments (also the tested contract): --draft dflash2, the model directory,
+    the window - and NOTHING else: no --mtp (the engine clears it anyway), no --spec-min-p (an MTP
+    mechanism the DFlash2 window does not use), no draft-vocabulary file (the whole head)."""
+    return ["--draft", "dflash2", "--draft-model", str(Path(a.dflash2_dir).expanduser()), "--spec", str(a.spec)]
+
+
 def make_config(a):
     a.max_context = a.max_context or (16384 if a.family == "mimo" else 65536)
     a.prefill = a.prefill or (512 if a.family == "mimo" else 8192)
+    if a.draft == "dflash2":
+        validate_dflash2(a)   # refuses --family mimo up front: the MiMo branch below never sees it
     if not a.model_dir:
         raise experts.Refused("--model-dir (or STRATA_EXL3_MODEL) is required")
     model = Path(a.model_dir).expanduser().resolve()
@@ -131,7 +185,12 @@ def make_config(a):
                     env[k] = os.environ.get(k, v)
             if a.peer_device is not None:
                 env["STRATA_EXL3_CPU_HYBRID_PEER"] = os.environ.get("STRATA_EXL3_CPU_HYBRID_PEER", "1")
-        if a.mtp_dir:
+        if a.draft == "dflash2":
+            # the compressed-EXL3 DFlash2 drafter (docs/EXL3.md): the MTP layer is NOT loaded - the
+            # engine clears an inherited --mtp itself, and no draft-vocabulary subset is read
+            validate_dflash2(a)
+            args += draft_args(a)
+        elif a.mtp_dir:
             args += ["--mtp", str(Path(a.mtp_dir).expanduser()), "--spec", str(a.spec),
                      "--spec-min-p", str(a.spec_min_p)]
     else:
@@ -168,7 +227,8 @@ def make_config(a):
                 raise experts.Refused("MiMo uses --expert-vram and STRATA_MIMO_PEER_RESERVE_MIB, not --peer-slots")
             env["STRATA_MIMO_PEER_RESERVE_MIB"] = str(a.peer_reserve)
     return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),
-            "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer), "lib_dirs": [],
+            "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer),
+            "lib_dirs": _default_rocm_lib_dirs(),
             **({"arch": "mimo_v2"} if a.family == "mimo" else {}), "env": env, "args": args}
 
 

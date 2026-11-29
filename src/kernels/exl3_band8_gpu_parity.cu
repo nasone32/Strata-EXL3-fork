@@ -625,7 +625,7 @@ void normal_api_suite(const char* mode, bool fuse_forms) {
     ck(cudaSetDevice(0));
     hipDeviceProp_t prop{};
     ck(hipGetDeviceProperties(&prop, 0));
-    if (!gfx_arch_is_gfx11_wmma(prop.gcnArchName)) { std::puts("NORMAL SUITE unsupported arch SKIP"); return; }
+    if (!gfx_arch_is_rdna34_wmma(prop.gcnArchName)) { std::puts("NORMAL SUITE unsupported arch SKIP"); return; }
     std::mt19937 rng(20261107);
     for (int rate = 0; rate < 4; ++rate) {
         const int b = rate < 2 ? 2 : rate + 1, f = rate == 1;
@@ -849,7 +849,7 @@ static int bench_main(int argc, char** argv) {
     require(warmup_ms >= 0 && warmup_ms <= 1000, "warmup must be within [0,1000] ms");
     ck(cudaSetDevice(0));
     hipDeviceProp_t prop{}; ck(hipGetDeviceProperties(&prop, 0));
-    require(gfx_arch_is_gfx11_wmma(prop.gcnArchName), "bench needs gfx11 wmma");
+    require(gfx_arch_is_rdna34_wmma(prop.gcnArchName), "bench needs gfx11 wmma");
     std::printf("BENCH device=%s arch=%s wgps=%d (multiProcessorCount; RX 7900 XTX has 96 CUs / 48 WGPs) "
                 "l2CacheSize=%u totalMem=%.1fGiB rounds=%d iters=%d warmup_ms=%d first_arm=%s\n",
                 prop.name, prop.gcnArchName, prop.multiProcessorCount,
@@ -1217,7 +1217,7 @@ static int bench_wmma_main(int argc, char** argv) {
     ck(cudaSetDevice(0));
     hipDeviceProp_t prop{};
     ck(hipGetDeviceProperties(&prop, 0));
-    require(gfx_arch_is_gfx11_wmma(prop.gcnArchName), "bench needs gfx11 wmma");
+    require(gfx_arch_is_rdna34_wmma(prop.gcnArchName), "bench needs gfx11 wmma");
     std::printf("BENCHW device=%s arch=%s wgps=%d l2CacheSize=%u rounds=%d iters=%d warmup_ms=%d first_arm=%s\n",
                 prop.name, prop.gcnArchName, prop.multiProcessorCount, (unsigned) prop.l2CacheSize,
                 rounds, iters, warmup_ms, first_arm ? "band8" : "native");
@@ -1444,7 +1444,7 @@ int main(int argc, char** argv) {
         }
         std::puts("NORMAL API dispatch passes (scalar, rdna1, fuse3, native-grouped) PASS");
         ck(cudaSetDevice(0));hipDeviceProp_t prop{};ck(hipGetDeviceProperties(&prop,0));
-        if(!gfx_arch_is_gfx11_wmma(prop.gcnArchName))return 77;
+        if(!gfx_arch_is_rdna34_wmma(prop.gcnArchName))return 77;
         std::printf("GPU0 %s %s\n",prop.name,prop.gcnArchName);
         std::mt19937 rng(20261106);
         for(int rate=0;rate<4;++rate) {

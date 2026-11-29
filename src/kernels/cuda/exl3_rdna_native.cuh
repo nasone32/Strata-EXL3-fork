@@ -39,8 +39,10 @@ __device__ __forceinline__ uint32_t hash16(uint32_t x) {
 }
 template <bool FastHash>
 __device__ __forceinline__ uint32_t raw_pair(uint32_t a, uint32_t b) {
-    const uint32_t ha = FastHash ? hash16(a) : a * 0x83DCD12Du;
-    const uint32_t hb = FastHash ? hash16(b) : b * 0x83DCD12Du;
+    // Full-rate RDNA3 16-bit hash (`v_pk_mul_lo_u16` + `v_mad_u32_u16`) is bit-identical to
+    // `(uint16_t(x) * 0x83DCD12Du) mod 2^32` for every 16-bit window, at 4x VALU throughput.
+    const uint32_t ha = hash16(a);
+    const uint32_t hb = hash16(b);
     const uint32_t s = __builtin_amdgcn_sad_u8(ha, 0u, 0x64006400u);
     return __builtin_amdgcn_sad_hi_u8(hb, 0u, s);
 }
@@ -199,17 +201,21 @@ __global__ __launch_bounds__(256) void gemv(const float* xh, const Exl3Mat* mats
 // and the raw_pair<FastHash=false> plain-multiply hash.  K5+ and the K>=3 half-integer
 // tiles stay OUT (the host plan refuses them; a K3.5 run's alternating spans would need
 // the per-window S() shifts the established frac twin uses only at K2.5).
-template <bool Frac, int MAX_ROWS, bool Fused = false, bool FusedSilu = false, int KBits = 2, bool Band8 = false>
+template <bool Frac, int MAX_ROWS, bool Fused = false, bool FusedSilu = false, int KBits = 2, bool Band8 = false, bool DualGU = false>
 __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh,
                                     const Exl3Mat* __restrict__ gmats,
                                     const int* __restrict__ gfirst, const int* __restrict__ grows,
                                     float* __restrict__ z, const uint16_t* __restrict__ x_raw = nullptr,
                                     long x_stride = 0, const int* __restrict__ input_rows = nullptr,
-                                    const uint16_t* __restrict__ x_up = nullptr) {
-    static_assert(KBits >= 2 && KBits <= 4, "the native grouped core decodes integer K2..K4 (plus K2.5 via Frac)");
+                                    const uint16_t* __restrict__ x_up = nullptr,
+                                    const Exl3Mat* __restrict__ gmats_up = nullptr,
+                                    int total_routes = 0) {
+    static_assert(KBits >= 2 && KBits <= 5, "the native grouped core decodes integer K2..K5 (plus K2.5 via Frac)");
     static_assert(!Frac || KBits == 2, "the half-integer arm exists only at K2.5");
-    const int g = blockIdx.z;
-    const Exl3Mat m = gmats[g];
+    static_assert(!DualGU || (Fused && !FusedSilu), "DualGU requires Fused=true and FusedSilu=false");
+    const int g = DualGU ? (int(blockIdx.z) >> 1) : int(blockIdx.z);
+    const bool is_up = DualGU && ((int(blockIdx.z) & 1) != 0);
+    const Exl3Mat m = is_up ? gmats_up[g] : gmats[g];
     if (!m.trellis || (m.frac != 0) != Frac || m.bits != KBits) return;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int first = gfirst[g];
@@ -221,41 +227,54 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
     const int elems = (kt1 - kt0) * 16;
     extern __shared__ __half2 slices[];
     if constexpr (Fused) {
-        // Same partition coverage and per-row Hadamard arithmetic as the fused grouped
-        // scalar/RDNA twin's prologue; only the slice store rounds to fp16 here (the pair()
-        // rounding the native core would apply on read anyway).
-        __shared__ float bfly[2][HAD];
-        const int half = threadIdx.x >> 7, t = threadIdx.x & (HAD - 1);
-        const int hb0 = kt0 * 16 / HAD, hb1 = (kt1 * 16 + HAD - 1) / HAD;
-        for (int mm = 0; mm < rows; ++mm) {
+        // Zero-LDS-barrier Wave32 shuffle H128 prologue: all 8 warps transform independent
+        // (row, H128-block) pairs in registers with exact step=1..64 IEEE-754 order.
+        const int hb0 = (kt0 * 16) / HAD, hb1 = (kt1 * 16 + HAD - 1) / HAD;
+        const int n_hb = hb1 - hb0;
+        const int total_jobs = rows * n_hb;
+        __half* dst = (__half*) slices;
+        for (int job = wave; job < total_jobs; job += 8) {
+            const int mm = job / n_hb;
+            const int hb = hb0 + (job % n_hb);
+            const int base = hb * HAD;
             const long row = input_rows ? input_rows[first + mm] : first + mm;
-            for (int p = 0; p < (hb1 - hb0 + 1) / 2; ++p) {
-                const int hb = hb0 + 2 * p + half, idx = hb * HAD + t;
-                float v = 0;
-                if (hb < hb1) {
-                    if constexpr (FusedSilu) {
-                        const float gv = dh2f(x_raw[row * x_stride + idx]);
-                        const float s = gv / (1.0f + expf(-gv));
-                        const uint16_t h = __half_as_ushort(__float2half_rn(s * dh2f(x_up[row * x_stride + idx])));
-                        v = dh2f(h) * dh2f(m.suh[idx]);
-                    } else v = dh2f(x_raw[row * x_stride + idx]) * dh2f(m.suh[idx]);
+            float r[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = base + lane + 32 * i;
+                float v;
+                if constexpr (FusedSilu) {
+                    const float gv = dh2f(x_raw[row * x_stride + idx]);
+                    const float s = gv / (1.0f + expf(-gv));
+                    const uint16_t h = __half_as_ushort(__float2half_rn(s * dh2f(x_up[row * x_stride + idx])));
+                    v = dh2f(h) * dh2f(m.suh[idx]);
+                } else {
+                    v = dh2f(x_raw[row * x_stride + idx]) * dh2f(m.suh[idx]);
                 }
-                for (int step = 1; step < HAD; step <<= 1) {
-                    __syncthreads();
-                    bfly[half][t] = v;
-                    __syncthreads();
-                    const float d = bfly[half][t ^ step];
-                    v = (t & step) ? d - v : v + d;
+#pragma unroll
+                for (int step = 1; step < 32; step <<= 1) {
+                    const float d = __shfl_xor_sync(0xffffffffu, v, step);
+                    v = (lane & step) ? d - v : v + d;
                 }
-                if (hb < hb1 && idx >= kt0 * 16 && idx < kt1 * 16)
-                    ((__half*) slices)[(size_t) mm * elems + idx - kt0 * 16] =
-                        __float2half_rn(v * 0.08838834764831845f);
+                r[i] = v;
+            }
+            const float a0 = r[0] + r[1], a1 = r[0] - r[1], a2 = r[2] + r[3], a3 = r[2] - r[3];
+            const float outv[4] = {
+                (a0 + a2) * 0.08838834764831845f,
+                (a1 + a3) * 0.08838834764831845f,
+                (a0 - a2) * 0.08838834764831845f,
+                (a1 - a3) * 0.08838834764831845f,
+            };
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int idx = base + lane + 32 * i;
+                if (idx >= kt0 * 16 && idx < kt1 * 16)
+                    dst[(size_t) mm * elems + idx - kt0 * 16] = __float2half_rn(outv[i]);
             }
         }
         __syncthreads();
     } else {
-        // Unfused: pack the prescaled fp32 route rows into the same fp16 slice layout (the
-        // pair() rounding applied once at load instead of once per dot2 operand).
+        // Unfused: pack the prescaled fp32 route rows into the same fp16 slice layout.
         __half* dst = (__half*) slices;
         for (int mm = 0; mm < rows; ++mm) {
             const float* src = xh + (size_t) (first + mm) * k + (size_t) kt0 * 16;
@@ -266,7 +285,7 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         }
         __syncthreads();
     }
-    constexpr int words = Frac ? 20 : (KBits == 4 ? 32 : KBits == 3 ? 24 : 16);
+    constexpr int words = Frac ? 20 : (8 * KBits);
     const auto* tr = reinterpret_cast<const uint32_t*>(m.trellis);
     uint32_t pf0[4], pf1[4], pf2[4], pf3[4];
     auto load = [&](int kt, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
@@ -386,10 +405,11 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         }
     }
     if ((lane & 3) == 0 && nt < m.nj) {
+        float* z_out = is_up ? (z + (size_t) total_routes * parts * n) : z;
 #pragma unroll
         for (int mm = 0; mm < MAX_ROWS; ++mm) {
             if (mm >= rows) break;
-            float* dst = z + ((size_t) (first + mm) * parts + part) * n + nt * 16 + lane / 4;
+            float* dst = z_out + ((size_t) (first + mm) * parts + part) * n + nt * 16 + lane / 4;
             dst[0] = acc0[mm]; dst[8] = acc1[mm];
         }
     }

@@ -602,3 +602,196 @@ brought EXL3 to Strata and Ryutaku added the batched prefill, verifier windows, 
 this path builds on; the matrix-core technique (trellis decoded into `v_wmma_f32_16x16x16_f16`
 fragments, LDS-staged A tiles, K=32 mma pairing) is nasone32's llama.cpp EXL3 fork (MIT), adapted
 here to Strata's per-(expert-group, tile) calls.
+
+## DFlash2 speculative drafting from a compressed EXL3 drafter
+
+Strata v0.2.13 upstream added a DFlash2 block drafter for Qwen3.8-Flash-Next that ran the drafter's
+36 linear layers from a Q8_0/Q4_0 pack. This fork runs the same drafter **directly compressed**:
+[`r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw`](https://huggingface.co/r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw)
+(REXL3's Apache-2.0 re-encode of incoai's drafter; 4.0 bits, mul1 trellis, integer K), an ordinary
+HF model directory on disk. The scope of "directly compressed" is the DRAFTER's own 36 quantized
+linears: they are never reconstructed to F16/BF16 and never requantized to Q8/Q4 - they run through
+the engine's own EXL3 trellis GEMV (`exl3_dense_gemv_multi`, m = 1..8 rows). The raw F16 tensors the
+drafter's checkpoint stores dense (the convs' dynamic-kernel projections, the selector's projection
+and codebooks; the norms widened exactly once at load) stay checkpoint-native. The TARGET's own
+staging is untouched and unchanged: its pre-existing dense-projection path still reconstructs and
+requantizes the target's EXL3 dense linears exactly as before (that is the fork's published default,
+not something this feature adds or removes). The drafter **borrows the target's already resident
+embedding and output head** - the Q8_0 native head of the default profile, or the trellis head under
+`STRATA_EXL3_DENSE=exl3`; neither is copied. Measured on one RX 7900 XTX (gfx1100, ROCm 7.14): the
+drafter holds 586 MiB of VRAM (494 MiB of weights, the rest its K/V ring and buffers; the shared
+head adds nothing), and accepted 95 of 105 offered drafts (3.71 output tokens per round) on one
+128-token greedy CODE run at `--spec 4`. That is a correctness smoke, not a benchmark.
+
+Measured beside MTP on the two-GPU Qwen expert-peer tier (two RX 7900 XTX, one binary, identical
+cache/context/window settings, cap-4 window, 2 runs per cell; `tools/bench_dflash2_peer.py`,
+2026-11-13). Decode output tok/s, both runs shown (no mean, no median):
+
+| quant | prompt | MTP r1 | MTP r2 | DFlash2 r1 | DFlash2 r2 |
+|-------|--------|--------|--------|------------|------------|
+| 3.05 bpw | CODE | 87.77 | 87.22 | 86.84 | 86.93 |
+| 3.05 bpw | PROSE | 76.45 | 76.62 | 69.78 | 69.46 |
+| 4.05 bpw | CODE | 76.75 | 76.92 | 73.49 | 73.98 |
+| 4.05 bpw | PROSE | 66.86 | 65.84 | 58.94 | 61.79 |
+
+The two drafters use different window policies at the same cap-4 setting: DFlash2 drafts at the
+fixed cap, MTP trims windows its `--spec-min-p 0.5` confidence rule distrusts. In the engine's
+telemetry DFlash2's runs show more draft TOKENS offered (540-576 vs 430-457 offered per 512-token
+request; these are offered-token counters, not window counts) while accepting a similar absolute
+count - one possible contributor to the PROSE decode gap, not an isolated or proven cause (no
+equal-offer experiment was run). The drafter holds 586 MiB (the MTP layer: 875 MiB), the peer tier
+17.69 GiB at 3.05 bpw / 16.61 GiB at 4.05 bpw; the native expert-cache budgets stay matched. With
+the drafter resident, the DFlash2 arms' prompt path shrank its chunk buffers 8192 -> 6144 tokens
+(the engine does this automatically); the MTP arms kept 8192. On coherence at this 512-token cap:
+every CODE answer's C program block is complete and correct (at 3.05 bpw the MTP and DFlash2 CODE
+texts were identical), but the cap cut trailing CODE commentary in some runs and every PROSE
+answer mid-explanation - these are 512-token samples, not completed answers.
+
+Usage (the engine refuses `--batch`, `--layer-split`, `--lookup-chain`, `--pipeline-windows`,
+a non-EXL3 target and `--spec` outside 2..8 with this drafter instead of silently degrading; the
+Qwen **expert-peer tier works**: `--peer-device 1` puts expert rows on a second GPU while the
+drafter, the shared embedding/head and the verify window stay on the primary - measured below on
+two RX 7900 XTX):
+
+```sh
+LD_LIBRARY_PATH=/opt/rocm/<your-rocm>/lib strata \
+    --exl3 <target-exl3-dir> --ple-exl3 <target>/ngram_embedding.safetensors \
+    --draft dflash2 --draft-model <drafter-dir> --spec 4 --max-new 128 \
+    --tokens "<prompt token ids>" --gpu 0
+```
+
+or through the launcher (the portable entry point; the same command works on any machine with the
+paths filled in):
+
+```sh
+python tools/run_exl3.py \
+    --family qwen \
+    --model-dir <target-exl3-dir> \
+    --tokenizer <pack-tokenizer-dir> \
+    --engine-bin <path-to-strata> \
+    --draft dflash2 --dflash2-dir <drafter-dir> \
+    --spec 4
+```
+
+(The launcher refuses `--draft dflash2` with `--family mimo`, `--spec` outside 2..8
+or a drafter directory without `config.json` + `model.safetensors`; `--peer-device` is allowed -
+the Qwen expert tier - and it passes exactly `--draft dflash2 --draft-model <dir> --spec N` and no
+MTP flag.) `--draft dflash2` **never loads the MTP layer**: `--mtp`, `--batch-mtp` and `--mtp-draft-vocab` are cleared before any MTP cost site runs,
+so an inherited launcher argument cannot bring it back - passing `--mtp <a nonexistent directory>`
+still starts (the path is never read); the target's own embedded `mtp.*` tensors stay unstaged as
+before (no loader role maps them). The draft-vocabulary subset of upstream v0.2.13 is deliberately
+absent in this first cut - the head runs whole-vocabulary. Conversation restore keeps upstream's
+pre-log rule: a request that resumes on a prefix the drafter's ring no longer covers starts the
+ring cold, which costs draft quality (never correctness) until the 2048-position window refills;
+the engine says so on stderr when it happens.
+
+What was checked on the RX 7900 XTX build: `dflash2_parity <drafter-dir>` (the 36 trellis linears
+against the CPU EXL3 oracle at rows 1/4/8, the raw-F16 projections, the top-k with an exact-size
+scratch canary at 1/3/7 rows, the selector walk against CPU-computed bilinear scores where an
+F16/BF16 mixup flips the winner, the checkpoint's dtypes and shapes) and
+`tools/dflash2_smoke.py` (greedy token-for-token identity at `--spec 4` and `--spec 8` on the CODE
+prompt - 128 tokens - and on a fresh 2943-token prefill - 48 tokens - with a two-run
+reproducibility probe of the reference and INCONCLUSIVE reported rather than passed when it does
+not reproduce), plus `tools/dflash2_serve_smoke.py` (serve: fresh and restored requests match a
+target-only reference token for token, 24 + 16 tokens; reuse 0 / read 46 on the fresh request,
+reused 69 / read 51 on the continuation; an unrelated third conversation starts the ring cold; no
+MTP loaded with a sentinel `--mtp` directory; `--batch-mtp` refused).
+
+Two honest limits of that validation. First, the reference: the engine's verify-window arithmetic
+and its plain single-token arithmetic round differently at near-tied logits - measured on the
+pre-change binary itself, whose own `--spec 4` output and plain decode diverge deterministically at
+one near-tie token (3/3 runs) - so the smoke compares against the pre-change binary's own
+verify-window path (`--spec N --suffix-draft 0`), the matched arithmetic. Second, residual
+run-to-run nondeterminism: the pre-change target-only window path itself occasionally flips a
+single near-tie token between identical runs (observed at `--spec 4` and at `--spec 8` on different
+prompts), and one DFlash2 `--spec 8` prose run flipped one token (102 of 128) where another run and
+all references matched exactly. Every comparison that ran against a reproducible reference matched
+in full; the arms whose reference (or candidate) hit one of those unexplained flips are reported
+INCONCLUSIVE by the smoke, and the cause of the residual flipping is not established (no
+logits-level evidence was collected). CUDA and SYCL builds of this port were not possible here (no
+nvcc/icpx/dpcpp on the host); the feature refuses to start where the gfx11 trellis GEMV is absent
+instead of taking an unvalidated fallback.
+
+## The peer tier's prompt-time plane loan (STRATA_EXL3_PEER_PREFILL_BORROW, opt-in)
+
+The GGUF prompt path and the primary arena already lend for a prompt and refill before decode
+(the `PfPart` slots and `Exl3ExpertStream::lend_tail`/`restore_tail`; the arena loan's
+measurements are above). `STRATA_EXL3_PEER_PREFILL_BORROW=1` gives the EXL3 **peer** tier the
+same lifecycle, so a big `--prefill` chunk no longer forces a permanent `--peer-slots` cut:
+
+- **Lend, at each prompt part that reads tokens:** the tail of the peer's resident subset is
+  withdrawn - the experts' device planes are freed and their identities saved - up to a target
+  sized for the chunk (see below). A lent expert is simply not resident: the prompt path
+  re-reads the peer's residency before every chunk and routes those rows to the primary, which
+  computes them through its ownership-scratch path (streamed from the model file, never
+  admitted to the arena, never silently dropped). A short prompt lends proportionally less -
+  the loan scales with the request's own chunk, like the `PfPart` loan, and a request whose
+  small loan cannot hold the prompt buffers escalates to the full loan rather than failing.
+- **Deferred prompt buffers:** with the loan on, `enable_prefill` prepares everything EXCEPT
+  its four device buffers (~1.8 GiB at a 16384 chunk) - they are allocated at the FIRST lend,
+  into plane bytes the loan just freed, so startup never holds the full resident set and the
+  prompt buffers at once. This is what lifts the old startup ceiling of ~7270 resident experts
+  (the measured wall of the 2026-11-16 config-only round); the remaining bound is the restore
+  arithmetic below. `launch_prefill` refuses until the buffers exist, so a missing buffer is a
+  refused layer, never a null dereference.
+- **Restore, at every prompt boundary before any window or decode reads:** the saved planes are
+  re-allocated and the bytes re-uploaded from the model's mmap (the same sources `open()`
+  copied). Plane addresses change, which is safe because every peer launch rebuilds its
+  descriptors from the tier's own tables and no captured graph holds peer planes. When the peer
+  card is too full to restore (the workspace grew during the prompt), the prefill device
+  buffers are released first and the next lend re-allocates them; if the bytes still do not
+  fit, the restore fails and the request errors - the still-lent experts stay non-resident and
+  decode would compute them on the primary (slower, never wrong). Measured bounds on the
+  RX 7900 XTX peer card at a 16384 chunk (the loan's freed bytes are exactly consumed by
+  restoring them, so the loan size cancels): the restore margin shrinks by ~2.36 MiB per
+  resident expert - about 1450 MiB at 7200 experts, ~980 at 7400, ~500 at 7600, and negative
+  by ~7800. Those are bounds of THIS implementation (persistent planes + prompt buffers), not
+  of the hardware.
+- **Sizing:** `1`/`auto` lends `2.5x` the worst-case lazily-grown base workspace of one
+  whole-chunk group (`chunk * (3*ff*2 + n*2 + wide*2 + wide*4)` bytes, the group scratch being
+  pre-reserved by `enable_prefill`), capped at a quarter of the subset and 32 experts per layer
+  (the primary's one-wave scratch bound); a plain number `N >= 2` lends up to `N` experts (the
+  same caps still apply). The 2.5x margin reproduces, at 7200 resident experts, the measured
+  headroom of the 6800 configuration that a 16384 chunk needed on the RX 7900 XTX peer card.
+- **Refusals:** the loan needs the peer tier with its prompt path, one serial stage, no batch,
+  and NATIVE whole-integer-K experts (a packed or fractional-K model refuses the loan at
+  startup - the restore would have to rebuild packed descriptors this path never widens to
+  cover); the plane-arena mode (`STRATA_EXL3_PEER_ARENA=1`) is refused at lend (one allocation
+  has no tail to free - that request errors); lend and restore need the tier idle (the request
+  boundary drains the adapt refill). Unset or `0` never runs the loan code; the only structural
+  difference on that path is the model reader living for the session instead of the setup block
+  (the same object, held longer, so the restore can re-source planes).
+
+The lend/restore adds one bounded cost per prompt: the lent experts' bytes are re-uploaded over
+the peer's PCIe link at the boundary (the measured restore span is in the engine log), and their
+rows stream over the primary's link during the prompt. What it buys is the full resident subset
+at decode without lowering `--peer-slots` for the chunk.
+
+## RDNA3 & RDNA4 Default Fast Stack (2026-11-29)
+
+On wave32 RDNA3 / RDNA3.5 (`gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1150`, `gfx1151`) and
+RDNA4 (`gfx1200`, `gfx1201`), `apply_exl3_fast_defaults` (`include/strata/core/exl3_flags.hpp`)
+automatically enables the full fast kernel and prefill stack at startup (any explicit `STRATA_*`
+environment variable, including `0`, still overrides a default):
+
+- **Single-funnel `fdot2` `K=2..5` dense & paired (`grid.z = 2`) trellis GEMVs** with zero-barrier
+  Wave32 shuffle `H128` and dynamic `[-32, 32]` slice scaling, plus `16x16x16` WMMA dense batching
+  at `rows >= 16` (`routed_wmma_kernel`, using `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12`
+  on `gfx12`).
+- **4-launch `DualGU` (`grid.z = 2 * groups`) + fused `SwiGLU + 1x down H128` grouped MoE** with
+  `STRATA_EXL3_PRIMARY_MULTIROW=4`, `STRATA_EXL3_PEER_MULTIROW=4`, and `STRATA_EXL3_SINGLETON_GROUPED=1`.
+- **Rank-ordered peer placement (`STRATA_PEER_HOT=0`)**, contiguous Peer arena (`STRATA_EXL3_PEER_ARENA=1`
+  when `STRATA_EXL3_PEER_PREFILL_BORROW` is off), lock-free inline `fd == -3` Direct-DMA staging,
+  Primary FP16 D2H + F16C/AVX2 widening, and `STRATA_DF2_MIN_P=0.25` confidence windowing for DFlash2.
+- **Long-context serial prefill defaults:** `min(T, 2048)` DFlash2 tap cap, 64-row async WMMA
+  `Dflash2Drafter::context` aliasing idle `logits_`, half-size FP16 Peer prefill sums
+  (`STRATA_EXL3_PEER_PF_F16=1`), `STRATA_GDN_CONVL2=1`, `STRATA_GDN_HEAD=1`, `STRATA_GDN_PP=2`,
+  `STRATA_HC_NO_FLOAT_ATTN=1`, `STRATA_PF_QSA_SPLIT_NORM=1`, and OpenMP `PleTable::gather_batch`.
+
+Measured on 1x and 2x RX 7900 XTX (`gfx1100`) + Ryzen 9 7950X (64K INT8 KV, 8K chunks, `RESIDENT=all`):
+- **3.05 bpw (MTP `--spec 4`):** `94.3 / 95.1 tok/s` CODE, `81.7 / 78.9 tok/s` PROSE, `1,501 tok/s`
+  PP8K on 2 GPUs; `77.8 / 77.4 tok/s` CODE, `68.3 / 64.8 tok/s` PROSE, `1,305 tok/s` PP8K on 1 GPU.
+- **4.05 bpw (2 GPUs):** `90.5 / 91.2 tok/s` CODE, `77.6 / 76.4 tok/s` PROSE, `1,539 tok/s` PP8K with
+  MTP; `88.0 / 91.7 tok/s` CODE, `71.8 / 76.1 tok/s` PROSE, `1,530 tok/s` PP8K with compressed EXL3 DFlash2.
+- **4.05 bpw (1 GPU, Band-8 + `CPU_HYBRID=3`):** `70.9 / 70.6 tok/s` CODE, `60.5 / 62.7 tok/s` PROSE,
+  `1,288 tok/s` PP8K (`+11.9%` CODE / `+11.8%` PROSE vs 1-GPU Band-8 without CPU help).

@@ -95,6 +95,8 @@ struct Exl3Peer::Impl {
     bool profile_finish = false;
     bool vector_convert = false;
     int multirow = 0;
+    bool singleton_grouped = false;
+    bool pf_f16 = false;
     // STRATA_EXL3_PEER_MULTIROW_FRAC=1 (default off): admit half-integer-K (frac) experts into
     // the grouped arm.  The grouped RDNA twin decodes the TESTED frac configurations (K2/K2.5
     // mul1, K <= 4.5 ceiling host-validated in moe_rows_grouped_impl exactly like the indexed
@@ -184,6 +186,14 @@ struct Exl3Peer::Impl {
     std::vector<size_t> refill_slots;
     std::unique_ptr<Exl3MoeWorkspace> ws;   // created under the peer device guard (it binds to
                                             // the device current at construction)
+    // STRATA_EXL3_PEER_PREFILL_BORROW's deferred mode: the prefill path's OWN workspace, so its
+    // chunk-sized reserves (group scratch, the batch slabs, the lazily-grown base arrays) live
+    // only between a lend and the next restore - never next to the full resident set at startup
+    // and never through decode.  Null unless enable_prefill ran deferred; the decode workspace
+    // `ws` and every buffer open() reserved for it are untouched.
+    std::unique_ptr<Exl3MoeWorkspace> ws_pf;
+    bool pf_own_ws = false;      // enable_prefill's deferred marker: launch_prefill uses ws_pf
+    int pf_in = 0, pf_ff = 0;    // the prefill geometry (for ws_pf's reserves at each lend)
 
     // ---- STRATA_EXL3_PEER_PREFILL: the prompt chunks' peer-owned experts (enable_prefill) ----
     // Every buffer is allocated once by enable_prefill() at setup; a layer's work is enqueued by
@@ -210,6 +220,20 @@ struct Exl3Peer::Impl {
     int pf_k = 0;
     int64_t pf_n_expert = 0;
     int64_t pf_tokens_cap = 0, pf_rows_cap = 0;
+    // ---- STRATA_EXL3_PEER_PREFILL_BORROW: the saved side of an open plane loan ----
+    // A lent expert's DevEntry keeps its slot and per-plane capacities but its planes are
+    // FREED and its identity withdrawn from `where` (not resident: every router re-asks).
+    // restore_lent() re-allocates at the SAVED capacities and re-uploads the caller's bytes.
+    struct LentEntry {
+        int64_t layer = -1;
+        int32_t expert = -1;
+        size_t slot = 0;
+        std::array<size_t, 9> capacity{};
+        size_t bytes = 0;
+    };
+    std::vector<LentEntry> lent;
+    size_t lent_bytes_total = 0;
+    int64_t lent_restored_total = 0;
     int64_t pf_last_rows = 0, pf_layers = 0, pf_rows_total = 0, pf_groups_total = 0, pf_batches = 0;
     uint16_t* pf_d_x16 = nullptr;       // tokens x n_embd FP16 activations
     float* pf_d_rows = nullptr;         // rows_peer x n_embd unweighted FFN rows
@@ -243,6 +267,46 @@ struct Exl3Peer::Impl {
         if (pf_done) { (void) cudaEventDestroy(pf_done); pf_done = nullptr; }
         pf_on = pf_pending = false;
         pf_slab_bytes = 0;
+        ws_pf.reset();      // the deferred mode's prefill workspace, if a lend built one
+        pf_own_ws = false;
+    }
+
+    // The prefill path's DEVICE buffers again after a tight loan-restore released them: the same
+    // four allocations and the same free-card check enable_prefill applied at setup (the card's
+    // state at a re-allocation is not the startup state).  A partially-present set is fine: every
+    // allocation is skipped when its pointer is set, and prefill_device_ready()/launch_prefill's
+    // guard refuse to run on a partial set, so a later call heals it.  Runs on the tier device.
+    bool pf_alloc_device(std::string& err) {
+        size_t free_b = 0, total_b = 0;
+        const bool have_free = cudaMemGetInfo(&free_b, &total_b) == cudaSuccess;
+        const size_t need = (size_t) pf_tokens_cap * n_embd * 2 +          // x16
+                            (size_t) pf_rows_cap * n_embd * 4 +            // rows
+                            (size_t) pf_tokens_cap * n_embd * 4 +          // sum
+                            (size_t) pf_tokens_cap * pf_k * 4 * 3 + pf_slab_bytes * 2 + ((size_t) 1 << 20);
+        if (have_free && free_b < need) {
+            err = "exl3 peer: prefill buffers need " + std::to_string(need >> 20) + " MiB, the peer card has " +
+                  std::to_string(free_b >> 20) + " MiB free";
+            return false;
+        }
+        auto alloc_d = [](void** p, size_t bytes, const char* what, std::string& e) {
+            if (*p) return true;
+            if (cudaMalloc(p, bytes) != cudaSuccess) { e = std::string("exl3 peer: prefill ") + what; return false; }
+            return true;
+        };
+        if (!alloc_d((void**) &pf_d_x16, (size_t) pf_tokens_cap * n_embd * 2, "x16", err) ||
+            !alloc_d((void**) &pf_d_rows, (size_t) pf_rows_cap * n_embd * 4, "rows", err) ||
+            !alloc_d((void**) &pf_d_sum, (size_t) pf_tokens_cap * n_embd * 4, "sum", err) ||
+            !alloc_d((void**) &pf_d_slab, pf_slab_bytes, "plan slab", err))
+            return false;
+        // the slab views move with the new slab; the host slab (and its dest iota) never left
+        pf_d_ires  = (int32_t*)  (pf_d_slab + pf_off[0]);
+        pf_d_pair  = (int32_t*)  (pf_d_slab + pf_off[1]);
+        pf_d_wk    = (float*)    (pf_d_slab + pf_off[2]);
+        pf_d_dest  = (int32_t*)  (pf_d_slab + pf_off[3]);
+        pf_d_rire  = (int32_t*)  (pf_d_slab + pf_off[4]);
+        pf_d_rdest = (int32_t*)  (pf_d_slab + pf_off[5]);
+        pf_d_grp   = (Exl3Group*) (pf_d_slab + pf_off[6]);
+        return true;
     }
 
     void free_all() {
@@ -252,6 +316,8 @@ struct Exl3Peer::Impl {
         dev.clear();
         where.clear();
         row_of.clear();
+        lent.clear();   // lent planes were freed at lend time; only the bookkeeping remains
+        lent_bytes_total = 0;
         for (void** p : {(void**) &d_x32, (void**) &d_x16, (void**) &d_rows_idx, (void**) &d_rows16, (void**) &d_plan})
             if (*p) { (void) cudaFree(*p); *p = nullptr; }
         for (void** p : {(void**) &h_x32, (void**) &h_rows_idx, (void**) &h_rows16,
@@ -291,6 +357,7 @@ struct Exl3Peer::Impl {
         pf_d_dest = nullptr; pf_d_grp = nullptr;
         pf_done = nullptr; pf_on = pf_pending = false; pf_slab_bytes = 0;
         ws.release();
+        ws_pf.release();   // the loan's prefill workspace: same cross-context rule as ws
         stream = nullptr;
         refill = nullptr; refill_done = refill_start = nullptr; h_refill = nullptr;
         replacing.clear(); refill_slots.clear(); refill_capacity = 0; refill_max = 0;
@@ -316,6 +383,10 @@ bool Exl3Peer::has(int64_t layer, int32_t expert) const {
 
 int64_t Exl3Peer::resident() const {
     return valid() ? (int64_t) (impl_->where.size() - impl_->replacing.size()) : 0;
+}
+
+int64_t Exl3Peer::hidden_width() const {
+    return impl_ != nullptr && impl_->device >= 0 ? (int64_t) impl_->hidden : 0;
 }
 
 Exl3TrellisLayout Exl3Peer::slot_layout(int64_t layer, int32_t expert) const {
@@ -798,6 +869,8 @@ bool Exl3Peer::open(int device, int n_embd, const std::vector<Entry>& subset,
             }
         }
         if (m.multirow) {
+            const char* sg = std::getenv("STRATA_EXL3_SINGLETON_GROUPED");
+            m.singleton_grouped = sg && sg[0] == '1';
             const char* mf = std::getenv("STRATA_EXL3_PEER_MULTIROW_FRAC");
             m.multirow_frac = mf && mf[0] != '\0' && mf[0] != '0';
             if (m.multirow_frac)
@@ -936,6 +1009,11 @@ void Exl3Peer::close() {
                              (long long) m.pf_layers, (long long) m.pf_rows_total,
                              (long long) m.pf_groups_total, batches.c_str(), recon.c_str());
             }
+            if (!m.lent.empty())
+                std::fprintf(stderr, "exl3 peer loan: %lld experts (%.2f GiB, %lld restored earlier) "
+                                     "were still lent at close\n",
+                             (long long) m.lent.size(), (double) m.lent_bytes_total / 1073741824.0,
+                             (long long) m.lent_restored_total);
             m.free_all();
             m.pf_free();
         } else {
@@ -1024,7 +1102,7 @@ bool Exl3Peer::launch(int64_t layer, const float* x, const int32_t* ids, int tok
             ++m.h_group_rows[groups - 1];
         }
     }
-    grouped = grouped && groups < m_rows;
+    grouped = grouped && (groups < m_rows || (m.singleton_grouped && groups <= m_rows));
     if (grouped) {
         // Compact the mats per group (the grouped entry and the plan below read one trio per
         // group).  ONE pass is safe: group g's first route is >= g (every group holds >= 1
@@ -1236,7 +1314,8 @@ bool Exl3Peer::finish_deferred(std::string& err) {
 
 // ---- STRATA_EXL3_PEER_PREFILL: the prompt chunks' peer-owned experts (see exl3_peer.hpp) ----
 
-bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64_t max_rows, std::string& err) {
+bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64_t max_rows, std::string& err,
+                              bool defer_device) {
     if (!valid()) { err = "exl3 peer: prefill needs an open tier"; return false; }
     Impl& m = *impl_;
     if (m.pf_on) return true;
@@ -1278,8 +1357,14 @@ bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64
     m.pf_off[4] = o_rire; m.pf_off[5] = o_rdest; m.pf_off[6] = o_grp;
     // The workspace's group buffers (wmma_x, group_y, the f16 slabs) for a whole-chunk group,
     // grown once here: no allocation under queued work.  `ws` binds to the device current at
-    // each call, so this must run under the peer-device guard below.
+    // each call, so this must run under the peer-device guard below.  DEFERRED mode (the peer
+    // loan): these are PREFILL-ONLY buffers, so they move to the loan's own workspace
+    // (ws_pf, built at each lend by prefill_ensure_device and dropped at each restore) instead
+    // of sitting next to the full resident set through startup and decode; the flag-off and
+    // non-deferred path keeps this exact reserve, byte for byte.
     const int in = m.dev[0].g.ki * 16, ff = m.dev[0].g.nj * 16;
+    m.pf_in = in;
+    m.pf_ff = ff;
     const char* pb_env = std::getenv("STRATA_EXL3_PEER_BATCH");
     m.pf_batch = pb_env && pb_env[0] && pb_env[0] != '0';
 
@@ -1287,8 +1372,11 @@ bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64
     (void) cudaGetDevice(&caller);
     if (!switch_to(m.device)) { err = "exl3 peer: cannot switch to the tier device"; return false; }
     struct Restore { int prev; ~Restore() { (void) cudaSetDevice(prev); } } restore{caller};
-    m.ws->reserve_group_scratch((int) max_tokens, in, ff, in, true);
-    if (m.pf_batch) m.ws->reserve_expert_batch(8, (int) std::min<int64_t>(4096, max_rows), in, ff, in);
+    m.pf_own_ws = defer_device;
+    if (!defer_device)
+        m.ws->reserve_group_scratch((int) max_tokens, in, ff, in, true);
+    if (m.pf_batch && !defer_device)
+        m.ws->reserve_expert_batch(8, (int) std::min<int64_t>(4096, max_rows), in, ff, in);
     {   // surface and clear any sticky error the setup left (the retry loop's freed attempts, a
         // refused batch reserve), so the first prefill layer's kernel checks see only their own
         // launches - the engine already does this at setup_peer; embeded callers get it here
@@ -1297,7 +1385,7 @@ bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64
             std::fprintf(stderr, "exl3 peer prefill: setup left a cuda error state: %s (cleared)\n",
                          cudaGetErrorString(de));
     }
-    if (m.pf_recon) {   // C2's slab (2 x cap F16 matrices + padded activations): a growth failure
+    if (m.pf_recon && !defer_device) {   // C2's slab (2 x cap F16 matrices + padded activations): a growth failure
         try {           // is a soft refusal - the peer's prefill keeps the standalone group chain
             m.ws->reserve_recon_batch(m.pf_recon_max, (int) std::min<int64_t>(4096, max_rows), in, ff, in);
         } catch (const std::exception&) {
@@ -1311,7 +1399,12 @@ bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64
                         (size_t) max_rows * n * 4 +            // rows
                         (size_t) max_tokens * n * 4 +          // sum
                         (size_t) routes * 4 * 3 + slab * 2 + ((size_t) 1 << 20);
-    if (have_free && free_b < need) {
+    // STRATA_EXL3_PEER_PREFILL_BORROW's deferred mode: with the loan on, the four DEVICE buffers
+    // (x16/rows/sum/slab, ~the whole `need` above) are NOT taken next to the full resident set
+    // at startup - the first lend() allocates them through pf_alloc_device, into plane bytes
+    // the loan just freed.  prefill_enabled() is still true and launch_prefill's existing guard
+    // refuses any launch until the buffers exist, so a bug cannot compute on missing buffers.
+    if (!defer_device && have_free && free_b < need) {
         err = "exl3 peer: prefill buffers need " + std::to_string(need >> 20) + " MiB, the peer card has " +
               std::to_string(free_b >> 20) + " MiB free";
         return false;
@@ -1321,10 +1414,11 @@ bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64
         if (cudaMalloc(p, bytes) != cudaSuccess) { err = std::string("exl3 peer: prefill ") + what; return false; }
         return true;
     };
-    if (!alloc_d((void**) &m.pf_d_x16, (size_t) max_tokens * n * 2, "x16") ||
-        !alloc_d((void**) &m.pf_d_rows, (size_t) max_rows * n * 4, "rows") ||
-        !alloc_d((void**) &m.pf_d_sum, (size_t) max_tokens * n * 4, "sum") ||
-        !alloc_d((void**) &m.pf_d_slab, slab, "plan slab") ||
+    if ((!defer_device &&
+         (!alloc_d((void**) &m.pf_d_x16, (size_t) max_tokens * n * 2, "x16") ||
+          !alloc_d((void**) &m.pf_d_rows, (size_t) max_rows * n * 4, "rows") ||
+          !alloc_d((void**) &m.pf_d_sum, (size_t) max_tokens * n * 4, "sum") ||
+          !alloc_d((void**) &m.pf_d_slab, slab, "plan slab"))) ||
         cudaHostAlloc((void**) &m.pf_h_slab, slab, cudaHostAllocDefault) != cudaSuccess ||
         cudaHostAlloc((void**) &m.pf_host_sum, (size_t) max_tokens * n * 4,
                       cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
@@ -1338,18 +1432,24 @@ bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64
         auto* dest = (int32_t*) ((unsigned char*) m.pf_h_slab + o_dest);
         for (int64_t i = 0; i < max_rows; ++i) dest[i] = (int32_t) i;
     }
-    m.pf_d_ires = (int32_t*)  (m.pf_d_slab + o_ires);
-    m.pf_d_pair = (int32_t*)  (m.pf_d_slab + o_pair);
-    m.pf_d_wk   = (float*)    (m.pf_d_slab + o_wk);
-    m.pf_d_dest = (int32_t*)  (m.pf_d_slab + o_dest);
-    m.pf_d_rire = (int32_t*)  (m.pf_d_slab + o_rire);
-    m.pf_d_rdest = (int32_t*) (m.pf_d_slab + o_rdest);
-    m.pf_d_grp  = (Exl3Group*) (m.pf_d_slab + o_grp);
+    if (m.pf_d_slab != nullptr) {   // deferred mode leaves the views null until the first lend
+        m.pf_d_ires = (int32_t*)  (m.pf_d_slab + o_ires);
+        m.pf_d_pair = (int32_t*)  (m.pf_d_slab + o_pair);
+        m.pf_d_wk   = (float*)    (m.pf_d_slab + o_wk);
+        m.pf_d_dest = (int32_t*)  (m.pf_d_slab + o_dest);
+        m.pf_d_rire = (int32_t*)  (m.pf_d_slab + o_rire);
+        m.pf_d_rdest = (int32_t*) (m.pf_d_slab + o_rdest);
+        m.pf_d_grp  = (Exl3Group*) (m.pf_d_slab + o_grp);
+    }
     m.pf_k = (int) k;
     m.pf_n_expert = n_expert;
     m.pf_tokens_cap = max_tokens;
     m.pf_rows_cap = max_rows;
     m.pf_slab_bytes = slab;
+    {
+        const char* p16 = std::getenv("STRATA_EXL3_PEER_PF_F16");
+        m.pf_f16 = p16 && p16[0] == '1';
+    }
     m.pf_on = true;
     return true;
 }
@@ -1357,9 +1457,304 @@ bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64
 bool Exl3Peer::prefill_enabled() const { return impl_ && impl_->pf_on; }
 int64_t Exl3Peer::prefill_rows_cap() const { return impl_ ? impl_->pf_rows_cap : 0; }
 const float* Exl3Peer::prefill_sums_host() const { return impl_ ? impl_->pf_host_sum : nullptr; }
+bool Exl3Peer::prefill_sums_f16() const { return impl_ && impl_->pf_f16; }
+const uint16_t* Exl3Peer::prefill_sums16_host() const { return impl_ ? reinterpret_cast<const uint16_t*>(impl_->pf_host_sum) : nullptr; }
 int64_t Exl3Peer::prefill_last_rows() const { return impl_ ? impl_->pf_last_rows : 0; }
 int64_t Exl3Peer::prefill_layers() const { return impl_ ? impl_->pf_layers : 0; }
 int64_t Exl3Peer::prefill_rows_total() const { return impl_ ? impl_->pf_rows_total : 0; }
+
+// ---- STRATA_EXL3_PEER_PREFILL_BORROW ----
+bool Exl3Peer::prefill_device_ready() const {
+    return impl_ != nullptr && impl_->pf_d_x16 != nullptr && impl_->pf_d_rows != nullptr &&
+           impl_->pf_d_sum != nullptr && impl_->pf_d_slab != nullptr;
+}
+
+bool Exl3Peer::prefill_release_device(std::string& err) {
+    if (!impl_ || impl_->device < 0) { err = "exl3 peer: prefill release needs an open tier"; return false; }
+    Impl& m = *impl_;
+    if (m.pf_pending) { err = "exl3 peer: prefill release needs an idle prefill layer"; return false; }
+    int caller = -1;
+    (void) cudaGetDevice(&caller);
+    if (!switch_to(m.device)) { err = "exl3 peer: prefill release device switch failed"; return false; }
+    struct Restore { int prev; ~Restore() { (void) cudaSetDevice(prev); } } restore{caller};
+    if (m.stream && cudaStreamSynchronize(m.stream) != cudaSuccess) {
+        err = "exl3 peer: prefill release drain failed";
+        return false;
+    }
+    // only the DEVICE buffers; the pinned slab, the mapped sums and the event stay allocated
+    for (void** p : {(void**) &m.pf_d_x16, (void**) &m.pf_d_rows, (void**) &m.pf_d_sum, (void**) &m.pf_d_slab})
+        if (*p) { (void) cudaFree(*p); *p = nullptr; }
+    for (void** p : {(void**) &m.pf_d_ires, (void**) &m.pf_d_pair, (void**) &m.pf_d_wk, (void**) &m.pf_d_dest,
+                     (void**) &m.pf_d_rire, (void**) &m.pf_d_rdest, (void**) &m.pf_d_grp})
+        *p = nullptr;
+    // the deferred mode's own prefill workspace goes with them (the decode workspace stays):
+    // the destructor drains nothing itself, and the caller is between prompts with the tier idle
+    m.ws_pf.reset();
+    return true;
+}
+
+bool Exl3Peer::prefill_ensure_device(std::string& err) {
+    if (!impl_ || !impl_->pf_on) { err = "exl3 peer: prefill buffers need prefill enabled"; return false; }
+    if (prefill_device_ready()) return true;
+    Impl& m = *impl_;
+    int caller = -1;
+    (void) cudaGetDevice(&caller);
+    if (!switch_to(m.device)) { err = "exl3 peer: prefill re-allocation device switch failed"; return false; }
+    struct Restore { int prev; ~Restore() { (void) cudaSetDevice(prev); } } restore{caller};
+    if (m.pf_own_ws && !m.ws_pf) {
+        // the deferred mode's prefill workspace: the reserves enable_prefill skipped, built here
+        // into the lend's freed bytes (the same sizes, the same order, its own buffers).  A
+        // failure destroys it and leaves the loan untouched - the next boundary retries.
+        try {
+            m.ws_pf = std::make_unique<Exl3MoeWorkspace>();   // binds to the peer device
+            m.ws_pf->set_trellis_layout(m.trellis_layout);
+            m.ws_pf->reserve_group_scratch((int) m.pf_tokens_cap, m.pf_in, m.pf_ff, m.pf_in, true);
+            if (m.pf_batch)
+                m.ws_pf->reserve_expert_batch(8, (int) std::min<int64_t>(4096, m.pf_rows_cap),
+                                              m.pf_in, m.pf_ff, m.pf_in);
+            if (m.pf_recon)
+                m.ws_pf->reserve_recon_batch(m.pf_recon_max, (int) std::min<int64_t>(4096, m.pf_rows_cap),
+                                             m.pf_in, m.pf_ff, m.pf_in);
+        } catch (const std::exception& e) {
+            m.ws_pf.reset();
+            err = std::string("exl3 peer: prefill workspace re-allocation failed: ") + e.what();
+            return false;
+        }
+    }
+    return m.pf_alloc_device(err);
+}
+
+int64_t Exl3Peer::lent_experts() const { return impl_ ? (int64_t) impl_->lent.size() : 0; }
+size_t Exl3Peer::lent_expert_bytes() const { return impl_ ? impl_->lent_bytes_total : 0; }
+std::vector<std::pair<int32_t, int32_t>> Exl3Peer::lent_list() const {
+    std::vector<std::pair<int32_t, int32_t>> out;
+    if (impl_ == nullptr) return out;
+    out.reserve(impl_->lent.size());
+    for (const Impl::LentEntry& l : impl_->lent) out.emplace_back((int32_t) l.layer, l.expert);
+    return out;
+}
+
+bool Exl3Peer::lend_experts(int count, std::string& err) {
+    if (count <= 0) return true;
+    if (!valid()) { err = failed() ? "exl3 peer: lend on a failed tier" : "exl3 peer: lend needs an open tier"; return false; }
+    Impl& m = *impl_;
+    if (m.plane_arena) { err = "exl3 peer: lend refuses the plane-arena mode (one allocation, no tail)"; return false; }
+    if (m.pending || m.pf_pending) { err = "exl3 peer: lend needs an idle tier"; return false; }
+    if (!m.replacing.empty()) { err = "exl3 peer: lend needs the refill stream landed"; return false; }
+    const int64_t resident_now = (int64_t) (m.where.size() - m.replacing.size());
+    // a quarter of the ORIGINAL subset, enforced across every lend/escalation call: computing
+    // the cap from the CURRENT resident count would let successive calls creep past it
+    const int64_t total_cap = (int64_t) (m.dev.size() / 4);
+    const int64_t want_total = std::min<int64_t>((int64_t) m.lent.size() + count, total_cap);
+    if (want_total <= (int64_t) m.lent.size()) return true;
+    int caller = -1;
+    (void) cudaGetDevice(&caller);
+    if (!switch_to(m.device)) { err = "exl3 peer: lend device switch failed"; return false; }
+    struct Restore { int prev; ~Restore() { (void) cudaSetDevice(prev); } } restore{caller};
+    if (cudaStreamSynchronize(m.stream) != cudaSuccess || cudaStreamSynchronize(m.refill) != cudaSuccess) {
+        err = "exl3 peer: lend stream drain failed";
+        return false;
+    }
+    // the primary computes a lent expert's rows through its bounded one-wave scratch; keep any
+    // one layer's lent share far inside it.  The subset's fill interleaves layers, so the tail
+    // spreads roughly evenly and this cap only bites a drifted distribution.
+    constexpr int64_t kMaxPerLayer = 32;
+    std::map<int64_t, int64_t> per_layer;
+    for (const Impl::LentEntry& l : m.lent) ++per_layer[l.layer];
+    const auto t0 = std::chrono::steady_clock::now();
+    size_t freed = 0;
+    int64_t lent_before = (int64_t) m.lent.size();
+    for (size_t i = m.dev.size(); i-- > 0 && (int64_t) m.lent.size() < want_total; ) {
+        Impl::DevEntry& d = m.dev[i];
+        const auto it = m.where.find({d.layer, d.expert});
+        if (it == m.where.end() || it->second != i) continue;   // already lent (or not resident)
+        if (per_layer[d.layer] >= kMaxPerLayer) continue;
+        size_t bytes = 0;
+        for (int p = 0; p < 9; ++p) {
+            if (d.plane[p]) { (void) cudaFree(d.plane[p]); d.plane[p] = nullptr; }
+            bytes += d.capacity[(size_t) p];
+        }
+        m.where.erase(it);
+        d.g = {}; d.u = {}; d.d = {};
+        d.bytes = 0;
+        m.lent.push_back({d.layer, d.expert, i, d.capacity, bytes});
+        m.lent_bytes_total += bytes;
+        freed += bytes;
+        ++per_layer[d.layer];
+    }
+    const int64_t n_lent = (int64_t) m.lent.size() - lent_before;
+    if (n_lent > 0) {
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "exl3 peer loan: lent %lld tail experts (%.2f GiB freed, %lld of %lld slots) "
+                             "for the prompt; %lld resident while lent, in %.1f ms\n",
+                     (long long) n_lent, (double) freed / 1073741824.0, (long long) m.lent.size(),
+                     (long long) m.dev.size(), (long long) resident_now - n_lent, ms);
+    }
+    return true;
+}
+
+bool Exl3Peer::restore_lent(const std::vector<Entry>& sources, std::string& err) {
+    const auto t0 = std::chrono::steady_clock::now();
+    if (impl_ == nullptr || impl_->lent.empty()) return true;   // nothing out: a no-op, not an error
+    if (!valid()) { err = failed() ? "exl3 peer: restore on a failed tier" : "exl3 peer: restore needs an open tier"; return false; }
+    Impl& m = *impl_;
+    if (m.pending || m.pf_pending) { err = "exl3 peer: restore needs an idle tier"; return false; }
+    if (!m.replacing.empty()) { err = "exl3 peer: restore needs the refill stream landed"; return false; }
+    // plan first (nothing mutated): match caller sources to lent records.  A source whose expert
+    // is not lent is skipped exactly once, and one the adapt path re-admitted meanwhile (it was
+    // hot in decode) is only DROPPED from the loan - restoring it would leave two slots for one
+    // identity and leak the adapt's planes.
+    std::vector<size_t> take;
+    std::vector<const Entry*> src_of(m.lent.size(), nullptr);
+    for (const Entry& s : sources) {
+        for (size_t i = 0; i < m.lent.size(); ++i) {
+            if (src_of[i] != nullptr || m.lent[i].layer != s.layer || m.lent[i].expert != s.expert) continue;
+            if (has(s.layer, s.expert)) {   // re-admitted by adapt: the loan's record ends here
+                src_of[i] = &s;
+                break;
+            }
+            std::array<size_t, 9> sizes{};
+            if (!layout(s, m.n_embd, m.hidden, sizes)) {
+                err = "exl3 peer: restore source layer " + std::to_string(s.layer) + " expert " +
+                      std::to_string(s.expert) + " has the wrong geometry";
+                return false;
+            }
+            for (int p = 0; p < 9; ++p)
+                if (sizes[(size_t) p] != m.lent[i].capacity[(size_t) p]) {
+                    err = "exl3 peer: restore source layer " + std::to_string(s.layer) + " expert " +
+                          std::to_string(s.expert) + " plane sizes changed since the lend";
+                    return false;
+                }
+            src_of[i] = &s;
+            take.push_back(i);
+            break;
+        }
+    }
+    if (take.empty()) return true;
+    size_t total = 0;
+    for (const size_t i : take) total += m.lent[i].bytes;
+    int caller = -1;
+    (void) cudaGetDevice(&caller);
+    if (!switch_to(m.device)) { err = "exl3 peer: restore device switch failed"; return false; }
+    struct Restore { int prev; ~Restore() { (void) cudaSetDevice(prev); } } restore{caller};
+    if (cudaStreamSynchronize(m.stream) != cudaSuccess || cudaStreamSynchronize(m.refill) != cudaSuccess) {
+        err = "exl3 peer: restore stream drain failed";
+        return false;
+    }
+    // a full peer card is the NORMAL state after a prompt (the workspace grew), and the raw
+    // byte check under-counts allocator rounding across thousands of plane allocations (a
+    // 220-of-242 partial restore was observed that way) - so the prefill device buffers are
+    // released FIRST, unconditionally, and only a still-short card is an error.  The next lend
+    // re-allocates them before its first chunk launches.
+    if (prefill_device_ready()) {
+        std::string rel;
+        if (!prefill_release_device(rel)) { err = rel; return false; }
+        std::fprintf(stderr, "exl3 peer loan: released the prefill device buffers for the restore "
+                             "(the next prompt re-allocates them)\n");
+    }
+    {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b < total + ((size_t) 64 << 20)) {
+            err = "exl3 peer: restore needs " + std::to_string(total >> 20) + " MiB, the peer card has " +
+                  std::to_string(free_b >> 20) + " MiB free even with the prefill buffers released";
+            return false;
+        }
+    }
+    // allocate every plane first (a failure frees exactly this call's planes - the loan stays
+    // exactly as it was, and the next boundary retries), then upload, then publish
+    struct Restored { size_t lent_at; uint8_t* plane[9]; };
+    std::vector<Restored> done;
+    auto unwind = [&]() {
+        for (Restored& r : done)
+            for (int p = 0; p < 9; ++p)
+                if (r.plane[p]) { (void) cudaFree(r.plane[p]); r.plane[p] = nullptr; }
+    };
+    for (const size_t i : take) {
+        Restored r{};
+        r.lent_at = i;
+        bool ok = true;
+        for (int p = 0; p < 9 && ok; ++p) {
+            const size_t b = m.lent[i].capacity[(size_t) p];
+            if (cudaMalloc((void**) &r.plane[p], b) != cudaSuccess) {
+                err = "exl3 peer: restore plane allocation failed (" + std::to_string(done.size()) + " of " +
+                      std::to_string(take.size()) + " experts back)";
+                ok = false;
+            }
+        }
+        if (!ok) { for (int p = 0; p < 9; ++p) if (r.plane[p]) (void) cudaFree(r.plane[p]); unwind(); return false; }
+        done.push_back(r);
+    }
+    for (const Restored& r : done) {
+        const Entry& s = *src_of[r.lent_at];
+        const Exl3Mat mats[3] = {s.g, s.u, s.d};
+        bool ok = true;
+        for (int p = 0; p < 3 && ok; ++p) {
+            const void* from[] = {mats[p].trellis, mats[p].suh, mats[p].svh};
+            for (int q = 0; q < 3 && ok; ++q)
+                ok = cudaMemcpyAsync(r.plane[(size_t) p * 3 + q], from[q],
+                                     m.lent[r.lent_at].capacity[(size_t) (p * 3 + q)],
+                                     cudaMemcpyHostToDevice, m.refill) == cudaSuccess;
+        }
+        if (!ok) {
+            (void) cudaStreamSynchronize(m.refill);
+            unwind();
+            m.failed = true;   // the stream state is suspect: refuse everything until close()
+            err = "exl3 peer: restore upload failed";
+            return false;
+        }
+    }
+    if (cudaStreamSynchronize(m.refill) != cudaSuccess) {
+        unwind();
+        m.failed = true;
+        err = "exl3 peer: restore upload completion failed";
+        return false;
+    }
+    // publish (noexcept from here): the open() descriptor rules, plane pointers redirected
+    size_t bytes = 0;
+    for (const Restored& r : done) {
+        const Entry& s = *src_of[r.lent_at];
+        Impl::DevEntry& d = m.dev[m.lent[r.lent_at].slot];
+        const Exl3Mat host[3] = {s.g, s.u, s.d};
+        Exl3Mat* devm[3] = {&d.g, &d.u, &d.d};
+        for (int p = 0; p < 3; ++p) {
+            devm[p]->trellis = (const uint16_t*) r.plane[(size_t) p * 3 + 0];
+            devm[p]->suh = (const uint16_t*) r.plane[(size_t) p * 3 + 1];
+            devm[p]->svh = (const uint16_t*) r.plane[(size_t) p * 3 + 2];
+            devm[p]->ki = host[p].ki;
+            devm[p]->nj = host[p].nj;
+            devm[p]->bits = host[p].bits;
+            devm[p]->frac = host[p].frac;
+            devm[p]->cb = host[p].cb;
+            devm[p]->layout = host[p].layout;
+            for (int q = 0; q < 3; ++q) d.plane[(size_t) p * 3 + q] = r.plane[(size_t) p * 3 + q];
+        }
+        d.bytes = m.lent[r.lent_at].bytes;
+        m.where[{m.lent[r.lent_at].layer, m.lent[r.lent_at].expert}] = m.lent[r.lent_at].slot;
+        bytes += d.bytes;
+    }
+    // drop the loan's ended records: every restored one and every one the adapt path
+    // re-admitted (matched but skipped above); unmatched records stay for the next boundary
+    std::vector<bool> keep(m.lent.size(), true);
+    size_t ended_bytes = 0;
+    for (const Restored& r : done) { keep[r.lent_at] = false; ended_bytes += m.lent[r.lent_at].bytes; }
+    for (size_t i = 0; i < m.lent.size(); ++i)
+        if (src_of[i] != nullptr) {
+            if (keep[i]) ended_bytes += m.lent[i].bytes;
+            keep[i] = false;
+        }
+    std::vector<Impl::LentEntry> next;
+    next.reserve(m.lent.size() - done.size());
+    for (size_t i = 0; i < m.lent.size(); ++i)
+        if (keep[i]) next.push_back(std::move(m.lent[i]));
+    m.lent = std::move(next);
+    m.lent_bytes_total -= std::min(m.lent_bytes_total, ended_bytes);
+    m.lent_restored_total += (int64_t) done.size();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "exl3 peer loan: restored %lld experts (%.2f GiB) before decode in %.1f ms; "
+                         "%lld still lent\n",
+                 (long long) done.size(), (double) bytes / 1073741824.0, ms, (long long) m.lent.size());
+    return true;
+}
 
 bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens,
                               const int32_t* ids, const uint8_t* peer_mask, const float* weights,
@@ -1367,6 +1762,11 @@ bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens
     if (!valid()) { err = failed() ? "exl3 peer: tier failed earlier" : "exl3 peer: not open"; return false; }
     Impl& m = *impl_;
     if (!m.pf_on) { err = "exl3 peer: prefill not enabled"; return false; }
+    if (m.pf_d_x16 == nullptr || m.pf_d_rows == nullptr || m.pf_d_sum == nullptr || m.pf_d_slab == nullptr) {
+        err = "exl3 peer: prefill device buffers are released (a loan restore freed them; the next "
+              "lend re-allocates them before its first chunk)";
+        return false;
+    }
     if (m.pending || m.pf_pending) { err = "exl3 peer: a launch is already pending"; return false; }
     if (tokens <= 0 || tokens > m.pf_tokens_cap) { err = "exl3 peer: prefill tokens out of the enabled cap"; return false; }
     if (!x16 || !ids || !peer_mask || !weights) { err = "exl3 peer: prefill null x16/ids/mask/weights"; return false; }
@@ -1514,6 +1914,9 @@ bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens
     (void) cudaGetDevice(&caller);
     if (!switch_to(m.device)) { err = "exl3 peer: cannot switch to the tier device"; return false; }
     struct Restore { int prev; ~Restore() { (void) cudaSetDevice(prev); } } restore{caller};
+    // the deferred mode's prefill workspace when the loan built one, the shared tier workspace
+    // otherwise (the flag-off and non-deferred path sees exactly its previous workspace)
+    Exl3MoeWorkspace& ws = m.ws_pf ? *m.ws_pf : *m.ws;
     bool enq = true;
     try {
         // the recon batches' descriptor count (their slab region follows grp); the mbegin/mend
@@ -1545,9 +1948,9 @@ bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens
             const int h_first = m.pf_first[(size_t) g];
             float* dst = m.pf_d_rows + (size_t) h_first * m.n_embd;
             if (!exl3_moe_group_wmma(out_grp[g].gate, out_grp[g].up, out_grp[g].down, rowsn,
-                                     m.pf_d_x16, m.pf_d_ires + h_first, dst, m.stream, *m.ws))
+                                     m.pf_d_x16, m.pf_d_ires + h_first, dst, m.stream, ws))
                 exl3_moe_group_gemm(out_grp[g].gate, out_grp[g].up, out_grp[g].down, rowsn,
-                                    m.pf_d_x16, m.pf_d_ires + h_first, dst, m.stream, *m.ws);
+                                    m.pf_d_x16, m.pf_d_ires + h_first, dst, m.stream, ws);
             exl3_pf_scatter_add(m.pf_d_sum, dst, m.pf_d_wk, m.pf_d_pair + h_first,
                                 rowsn, m.pf_k, m.n_embd, m.stream);
         };
@@ -1564,7 +1967,7 @@ bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens
                     if (exl3_moe_recon_batch(rgrp + m.pf_recon_desc[(size_t) g], me - mb, m.pf_d_x16,
                                              m.pf_d_rire + m.pf_recon_base[(size_t) g],
                                              m.pf_d_rdest + m.pf_recon_base[(size_t) g],
-                                             m.pf_d_rows, m.stream, *m.ws)) {
+                                             m.pf_d_rows, m.stream, ws)) {
                         for (int q = mb; q < me; ++q) {
                             const int member = m.pf_recon_m[(size_t) q];
                             const int first = m.pf_first[(size_t) member];
@@ -1589,7 +1992,7 @@ bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens
             if (j >= g + 2 &&
                 exl3_moe_expert_batch((const Exl3Group*) ((unsigned char*) m.pf_h_slab + m.pf_off[6]) + g,
                                       j - g, m.pf_d_x16, m.pf_d_ires + m.pf_first[(size_t) g],
-                                      m.pf_d_dest + m.pf_first[(size_t) g], m.pf_d_rows, m.stream, *m.ws)) {
+                                      m.pf_d_dest + m.pf_first[(size_t) g], m.pf_d_rows, m.stream, ws)) {
                 const int rows = (int) ((j < groups ? (int64_t) m.pf_first[(size_t) j] : total) -
                                         (int64_t) m.pf_first[(size_t) g]);
                 exl3_pf_scatter_add(m.pf_d_sum, m.pf_d_rows + (size_t) m.pf_first[(size_t) g] * m.n_embd,
@@ -1602,10 +2005,18 @@ bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens
             standalone(g);   // a batch start that the entry refused (unexpected) or a lone group
             ++g;
         }
-        enq = enq && ck(cudaGetLastError(), "prefill FFN chain", err) &&
-              ck(cudaMemcpyAsync(m.pf_host_sum, m.pf_d_sum, (size_t) tokens * m.n_embd * sizeof(float),
-                                 cudaMemcpyDeviceToHost, m.stream), "prefill sums D2H", err) &&
-              ck(cudaEventRecord(m.pf_done, m.stream), "prefill done event", err);
+        if (enq && m.pf_f16) {
+            f32_to_f16_bulk(m.pf_d_sum, m.pf_d_x16, tokens * m.n_embd, m.stream);
+            enq = ck(cudaGetLastError(), "prefill sums f16 convert", err) &&
+                  ck(cudaMemcpyAsync(m.pf_host_sum, m.pf_d_x16, (size_t) tokens * m.n_embd * sizeof(uint16_t),
+                                     cudaMemcpyDeviceToHost, m.stream), "prefill sums16 D2H", err) &&
+                  ck(cudaEventRecord(m.pf_done, m.stream), "prefill done event", err);
+        } else {
+            enq = enq && ck(cudaGetLastError(), "prefill FFN chain", err) &&
+                  ck(cudaMemcpyAsync(m.pf_host_sum, m.pf_d_sum, (size_t) tokens * m.n_embd * sizeof(float),
+                                     cudaMemcpyDeviceToHost, m.stream), "prefill sums D2H", err) &&
+                  ck(cudaEventRecord(m.pf_done, m.stream), "prefill done event", err);
+        }
     } catch (const std::exception& e) {
         err = std::string("exl3 peer: prefill enqueue: ") + e.what();
         enq = false;
@@ -1630,7 +2041,8 @@ bool Exl3Peer::finish_prefill(std::string& err) {
     (void) cudaGetDevice(&caller);
     if (!switch_to(m.device)) { err = "exl3 peer: cannot switch to the tier device"; return false; }
     struct Restore { int prev; ~Restore() { (void) cudaSetDevice(prev); } } restore{caller};
-    const cudaError_t e = cudaEventSynchronize(m.pf_done);
+    cudaError_t e;
+    while ((e = cudaEventQuery(m.pf_done)) == cudaErrorNotReady) { }
     if (e != cudaSuccess) {
         err = std::string("exl3 peer: prefill layer failed: ") + cudaGetErrorString(e);
         m.failed = true;

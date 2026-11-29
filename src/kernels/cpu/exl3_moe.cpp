@@ -2731,6 +2731,8 @@ struct ForwardCtx
     int units[2] = { 0, 0 };
     PaddedCounter* cursor = nullptr;
 
+    float act_limit = 0.f;   // the layer's SwiGLU clamp (0: none)
+
     int phase = 0;
     int decode_kind = 0;   // 1 = the two-dispatch decode schedule (set by prepare)
     int num_phases = 0;    // total phases of the chosen schedule (set by prepare)
@@ -2794,13 +2796,28 @@ void transform_out(const MoeCpuMatrix& mat, float* tout, int m)
 // callers vectorize the same way and agree bitwise. The exponent is bounded: past 88.7 exp()
 // overflows, and the division by infinity that follows does not survive the reciprocal the
 // compiler makes of it (NaN out of a pre-activation that should give zero)
-M1_NOINLINE void apply_activation(float* g, float* u, size_t count)
+//
+// `limit` > 0 is a layer's registered SwiGLU clamp (Hy4's routed experts, swiglu_limit):
+// silu(min(limit, g)) * clamp(u, -limit, limit), the same clamp Strata's GGUF kernels apply.
+// limit <= 0 (every engine caller) is the loop above, unchanged and on its own path so its
+// results stay bitwise what they were.
+M1_NOINLINE void apply_activation(float* g, float* u, size_t count, float limit)
 {
     const float exp_max = 80.0f;
+    if (!(limit > 0.0f)) {
+        for (size_t i = 0; i < count; ++i) {
+            const float gv = g[i];
+            const float av = gv / (1.0f + std::exp(std::min(-gv, exp_max)));
+            g[i] = av * u[i];
+        }
+        return;
+    }
+    const float neg_limit = -limit;
     for (size_t i = 0; i < count; ++i) {
-        const float gv = g[i];
+        const float gv = std::min(limit, g[i]);
+        const float uv = std::min(limit, std::max(neg_limit, u[i]));
         const float av = gv / (1.0f + std::exp(std::min(-gv, exp_max)));
-        g[i] = av * u[i];
+        g[i] = av * uv;
     }
 }
 
@@ -2905,7 +2922,7 @@ void decode_gu_block(ForwardCtx& c, int j, int block)
     float* u = c.tout_u + static_cast<size_t>(j) * MAX_SLOTS * I;
     transform_out_block(ch.g, g, block);
     transform_out_block(ch.u, u, block);
-    apply_activation(g + block, u + block, 128);
+    apply_activation(g + block, u + block, 128, c.act_limit);
     prepare_block_avx2(g + block, false, ch.d.suh + block, c.prep_d[j].tin + block, 128);
 }
 
@@ -2982,7 +2999,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
                 fold_rows(u, c.prep_u[j], ch.m, I, 0, I);
                 transform_out(ch.u, u, ch.m);
                 const size_t count = static_cast<size_t>(ch.m) * I;
-                apply_activation(g, u, count);
+                apply_activation(g, u, count, c.act_limit);
                 static const int idx4[MAX_M] = {0, 1, 2, 3};   // (token rows, after the fold)
                 prepare_rows(ch.d, nullptr, g, I, idx4, ch.m, c.prep_d[j]);
             }
@@ -3246,6 +3263,7 @@ struct Exl3CpuMoe::Impl
         int hidden = 0;
         int interm = 0;
         int num_experts = 0;
+        float act_limit = 0.f;                          // registered SwiGLU clamp (0: none)
         std::vector<Exl3CpuMatrix> gates, ups, downs;   // native pointers (mmap), index = expert
     };
     std::unordered_map<int, LayerInfo> layers;
@@ -3559,6 +3577,23 @@ void Exl3CpuMoe::set_threads(int threads)
     impl_->threads_wanted = threads;
 }
 
+void Exl3CpuMoe::set_activation_limit(int layer, float limit)
+{
+    const std::lock_guard<std::mutex> lock(impl_->mu);
+    auto it = impl_->layers.find(layer);
+    if (it == impl_->layers.end())
+        throw std::runtime_error("exl3 cpu: layer " + std::to_string(layer) + " not registered");
+    if (!(limit == limit))   // NaN never reaches the kernels; a non-positive limit means none
+        throw std::runtime_error("exl3 cpu: activation limit is not a number");
+    it->second.act_limit = limit > 0.0f ? limit : 0.0f;
+}
+
+void Exl3CpuMoe::set_cache_budget(size_t bytes)
+{
+    const std::lock_guard<std::mutex> lock(impl_->mu);
+    impl_->cache_budget = bytes;
+}
+
 // -------------------------------------------------------------------------------------------
 //   Job preparation shared by the blocking and overlapping entry points, and the background
 //   phase driver (see Pool::run_bg)
@@ -3695,6 +3730,7 @@ bool Exl3CpuMoe::Impl::prepare(int layer, const float* x, int64_t x_stride, cons
     ctx.out = out;
     ctx.out_stride = static_cast<int>(out_stride);
     ctx.m_total = m_total;
+    ctx.act_limit = L.act_limit;
     ctx.chunks = chunks;   // copy from the reused buffer: a move would drain it for the next call
 
     const int H = ctx.hidden;
@@ -3897,6 +3933,8 @@ void Exl3CpuMoe::add_layer(int, const Exl3CpuMatrix*, const Exl3CpuMatrix*, cons
 bool Exl3CpuMoe::ready() const { return false; }
 bool Exl3CpuMoe::band8_supported() { return false; }
 void Exl3CpuMoe::set_threads(int) {}
+void Exl3CpuMoe::set_activation_limit(int, float) {}
+void Exl3CpuMoe::set_cache_budget(size_t) {}
 void Exl3CpuMoe::run_rows(int, const float*, int64_t, const int*, const int*, const int*, int, float*, int64_t)
 {
     throw std::runtime_error("exl3 cpu: not built on this architecture");

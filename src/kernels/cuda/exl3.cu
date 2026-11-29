@@ -1119,7 +1119,7 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
                                    const uint16_t* __restrict__ trellis, const uint16_t* __restrict__ svh,
                                    const int* __restrict__ pinv, int ki, int nj, int bits, int cb,
                                    float* __restrict__ z, float* __restrict__ y, long y_stride,
-                                   int rows_valid, int* __restrict__ counters) {
+                                   int rows_valid, int* __restrict__ counters, int n_out = 0) {
     const int c = threadIdx.x & 15, sub = threadIdx.x >> 4;
     const int ns = gridDim.y * 16;
     const int cid = blockIdx.y * 16 + sub;
@@ -1267,7 +1267,8 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
             }
             __syncthreads();
         }
-        if (threadIdx.x < HAD)
+        const int out_lim = n_out > 0 ? n_out : n;
+        if (threadIdx.x < HAD && seg0 + (int) threadIdx.x < out_lim)
             y[(long) r2 * y_stride + seg0 + threadIdx.x] =
                 b2[threadIdx.x] * 0.08838834764831845f * dh2f(svh[seg0 + threadIdx.x]);
         __syncthreads();
@@ -1635,6 +1636,40 @@ __global__ void __launch_bounds__(256, 4) gemv_grouped_rdna_kernel(const float* 
 __global__ void postscale_grouped_kernel(const float* __restrict__ z, const Exl3Mat* __restrict__ gmats,
                                          const int* __restrict__ gfirst, const int* __restrict__ grows,
                                          uint16_t* __restrict__ y, int n, int parts) {
+#if defined(STRATA_WMMA_GFX11)
+    // Wave32 zero-LDS, zero-barrier grouped postscale: 4 warps process up to 4 rows in parallel.
+    const int g = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int base = blockIdx.x * HAD;
+    const int first = gfirst[g], rows = grows[g];
+    float svh[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) svh[i] = dh2f(gmats[g].svh[base + lane + 32 * i]);
+    for (int m = wave; m < rows; m += 4) {
+        const long r = first + m;
+        float rv[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int p = 0; p < parts; ++p) {
+            const float* zp = z + (r * parts + p) * n + base;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) rv[i] += zp[lane + 32 * i];
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float v = rv[i];
+#pragma unroll
+            for (int step = 1; step < 32; step <<= 1) {
+                const float d = __shfl_xor_sync(0xffffffffu, v, step);
+                v = (lane & step) ? d - v : v + d;
+            }
+            rv[i] = v;
+        }
+        const float a0 = rv[0] + rv[1], a1 = rv[0] - rv[1], a2 = rv[2] + rv[3], a3 = rv[2] - rv[3];
+        uint16_t* dst = y + r * n + base;
+        dst[lane] = __half_as_ushort(__float2half_rn((a0 + a2) * 0.08838834764831845f * svh[0]));
+        dst[lane + 32] = __half_as_ushort(__float2half_rn((a1 + a3) * 0.08838834764831845f * svh[1]));
+        dst[lane + 64] = __half_as_ushort(__float2half_rn((a0 - a2) * 0.08838834764831845f * svh[2]));
+        dst[lane + 96] = __half_as_ushort(__float2half_rn((a1 - a3) * 0.08838834764831845f * svh[3]));
+    }
+#else
     __shared__ float b[HAD];
     int g = blockIdx.y, t = threadIdx.x, idx = blockIdx.x * HAD + t;
     const int first = gfirst[g], rows = grows[g];
@@ -1650,11 +1685,87 @@ __global__ void postscale_grouped_kernel(const float* __restrict__ z, const Exl3
         }
         y[(long) (first + m) * n + idx] =
             __half_as_ushort(__float2half_rn(b[t] * 0.08838834764831845f * svh));
-        // End-of-row barrier: same contract as prescale_grouped_kernel's - the trailing
-        // own-element read is ordered against the next row's shared reuse.
         __syncthreads();
     }
+#endif
 }
+
+#if defined(STRATA_WMMA_GFX11)
+// Fused gate+up postscale + exact FP16-rounded SwiGLU + 1x down prescale H128 -> d_xh (FP32).
+// Eliminates two global round-trips (d_g, d_u) AND 19/20ths of down_proj's redundant SwiGLU+H128 work.
+__global__ __launch_bounds__(128) void postscale_swiglu_had_grouped_kernel(
+        const float* __restrict__ z_gu, int total_routes,
+        const Exl3Mat* __restrict__ gmats_gate, const Exl3Mat* __restrict__ gmats_up,
+        const Exl3Mat* __restrict__ gmats_down,
+        const int* __restrict__ gfirst, const int* __restrict__ grows,
+        float* __restrict__ d_xh, int ff, int parts) {
+    const int g = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int base = blockIdx.x * HAD;
+    const int first = gfirst[g], rows = grows[g];
+    const float* z_gate = z_gu;
+    const float* z_up = z_gu + (size_t) total_routes * parts * ff;
+    float svh_g[4], svh_u[4], suh_d[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = base + lane + 32 * i;
+        svh_g[i] = dh2f(gmats_gate[g].svh[idx]);
+        svh_u[i] = dh2f(gmats_up[g].svh[idx]);
+        suh_d[i] = dh2f(gmats_down[g].suh[idx]);
+    }
+    auto had_sum = [&](const float* z_plane, const float (&svh)[4], long r, float (&out16_f32)[4]) {
+        float rv[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int p = 0; p < parts; ++p) {
+            const float* zp = z_plane + (r * parts + p) * ff + base;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) rv[i] += zp[lane + 32 * i];
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float v = rv[i];
+#pragma unroll
+            for (int step = 1; step < 32; step <<= 1) {
+                const float d = __shfl_xor_sync(0xffffffffu, v, step);
+                v = (lane & step) ? d - v : v + d;
+            }
+            rv[i] = v;
+        }
+        const float a0 = rv[0] + rv[1], a1 = rv[0] - rv[1], a2 = rv[2] + rv[3], a3 = rv[2] - rv[3];
+        const float raw[4] = {
+            (a0 + a2) * 0.08838834764831845f * svh[0],
+            (a1 + a3) * 0.08838834764831845f * svh[1],
+            (a0 - a2) * 0.08838834764831845f * svh[2],
+            (a1 - a3) * 0.08838834764831845f * svh[3],
+        };
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            out16_f32[i] = dh2f(__half_as_ushort(__float2half_rn(raw[i])));
+    };
+    for (int m = wave; m < rows; m += 4) {
+        const long r = first + m;
+        float gv[4], uv[4], dv[4];
+        had_sum(z_gate, svh_g, r, gv);
+        had_sum(z_up, svh_u, r, uv);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float s = gv[i] / (1.0f + expf(-gv[i]));
+            const uint16_t h = __half_as_ushort(__float2half_rn(s * uv[i]));
+            float v = dh2f(h) * suh_d[i];
+#pragma unroll
+            for (int step = 1; step < 32; step <<= 1) {
+                const float d = __shfl_xor_sync(0xffffffffu, v, step);
+                v = (lane & step) ? d - v : v + d;
+            }
+            dv[i] = v;
+        }
+        const float a0 = dv[0] + dv[1], a1 = dv[0] - dv[1], a2 = dv[2] + dv[3], a3 = dv[2] - dv[3];
+        float* dst = d_xh + r * ff + base;
+        dst[lane] = (a0 + a2) * 0.08838834764831845f;
+        dst[lane + 32] = (a1 + a3) * 0.08838834764831845f;
+        dst[lane + 64] = (a0 - a2) * 0.08838834764831845f;
+        dst[lane + 96] = (a1 - a3) * 0.08838834764831845f;
+    }
+}
+#endif
 
 }  // namespace
 
@@ -1822,6 +1933,9 @@ void Exl3MoeWorkspace::reserve_small_m(int routes, int groups, int n_in, int n_f
         throw std::invalid_argument("exl3: invalid small-M reserve geometry");
     reserve(routes, n_in, n_ff, n_out, true);
     auto& w = *impl_;
+    const size_t gate_parts = ((size_t) n_in + 255) / 256;
+    const size_t down_parts = ((size_t) n_ff + 255) / 256;
+    w.partials.reserve((size_t) routes * std::max(2 * gate_parts * (size_t) n_ff, down_parts * (size_t) n_out));
     w.smallm_gate.reserve((size_t) groups); w.smallm_up.reserve((size_t) groups);
     w.smallm_down.reserve((size_t) groups);
     w.smallm_first.reserve((size_t) groups); w.smallm_rows.reserve((size_t) groups);
@@ -2388,6 +2502,68 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
         // below are feasible by construction - the smem value recomputed here is the same
         // native_grouped_widest the plan validated.
         if (fused) {
+            static const bool dual_gu_on = [] {
+                const char* e = std::getenv("STRATA_EXL3_DUAL_GU");
+                return !(e && e[0] == '0');
+            }();
+            const size_t gu_part_need = 2 * (size_t) routes * (size_t) ps_g * (size_t) ff;
+            if (dual_gu_on && ps_g == ps_u && w.partials.capacity >= gu_part_need &&
+                w.xh.capacity >= (size_t) routes * (size_t) ff) {
+                // 4-launch dual (gate|up) chain:
+                //   1. gemv_grouped<DualGU=true> over 2*groups (2x CU occupancy on narrow ff=640)
+                //   2. postscale_swiglu_had_grouped_kernel (gate+up H128 + SwiGLU + 1x down H128 -> d_xh)
+                //   3. gemv_grouped<Fused=false> on down reading pre-Hadamarded d_xh
+                //   4. postscale_grouped_kernel -> d_d
+                const int rate_gu = rate_g | rate_u;
+                const size_t smem_gu = (size_t) native_grouped_widest(k / 16, ps_g) * width * 2;
+                const dim3 grid_gu(ff / 128, ps_g, 2 * groups);
+                auto launch_gu = [&](auto r_tag, auto f_tag, auto kb_tag) {
+                    constexpr int R = decltype(r_tag)::value;
+                    constexpr bool F = decltype(f_tag)::value;
+                    constexpr int KB = decltype(kb_tag)::value;
+                    rdna_native::gemv_grouped<F, R, true, false, KB, Band8, true><<<grid_gu, 256, smem_gu, st>>>(
+                        nullptr, d_gate, d_gfirst, d_grows, w.partials.p, x, x_stride, input_rows,
+                        nullptr, d_up, routes);
+                };
+                auto by_rate_gu = [&](auto r_tag) {
+                    if (rate_gu & 1) launch_gu(r_tag, std::false_type{}, std::integral_constant<int, 2>{});
+                    if (rate_gu & 2) launch_gu(r_tag, std::true_type{}, std::integral_constant<int, 2>{});
+                    if (rate_gu & 4) launch_gu(r_tag, std::false_type{}, std::integral_constant<int, 3>{});
+                    if (rate_gu & 8) launch_gu(r_tag, std::false_type{}, std::integral_constant<int, 4>{});
+                    if (rate_gu & 16) launch_gu(r_tag, std::false_type{}, std::integral_constant<int, 5>{});
+                };
+                if (width == 1) by_rate_gu(std::integral_constant<int, 1>{});
+                else if (width == 2) by_rate_gu(std::integral_constant<int, 2>{});
+                else by_rate_gu(std::integral_constant<int, 4>{});
+
+                postscale_swiglu_had_grouped_kernel<<<dim3(ff / HAD, groups), HAD, 0, st>>>(
+                    w.partials.p, routes, d_gate, d_up, d_down, d_gfirst, d_grows, d_xh, ff, ps_g);
+
+                const size_t smem_d = (size_t) native_grouped_widest(ff / 16, ps_d) * width * 2;
+                const dim3 grid_d(n / 128, ps_d, groups);
+                auto launch_d = [&](auto r_tag, auto f_tag, auto kb_tag) {
+                    constexpr int R = decltype(r_tag)::value;
+                    constexpr bool F = decltype(f_tag)::value;
+                    constexpr int KB = decltype(kb_tag)::value;
+                    rdna_native::gemv_grouped<F, R, false, false, KB, Band8><<<grid_d, 256, smem_d, st>>>(
+                        d_xh, d_down, d_gfirst, d_grows, w.partials.p);
+                };
+                auto by_rate_d = [&](auto r_tag) {
+                    if (rate_d & 1) launch_d(r_tag, std::false_type{}, std::integral_constant<int, 2>{});
+                    if (rate_d & 2) launch_d(r_tag, std::true_type{}, std::integral_constant<int, 2>{});
+                    if (rate_d & 4) launch_d(r_tag, std::false_type{}, std::integral_constant<int, 3>{});
+                    if (rate_d & 8) launch_d(r_tag, std::false_type{}, std::integral_constant<int, 4>{});
+                    if (rate_d & 16) launch_d(r_tag, std::false_type{}, std::integral_constant<int, 5>{});
+                };
+                if (width == 1) by_rate_d(std::integral_constant<int, 1>{});
+                else if (width == 2) by_rate_d(std::integral_constant<int, 2>{});
+                else by_rate_d(std::integral_constant<int, 4>{});
+
+                postscale_grouped_kernel<<<dim3(n / HAD, groups), HAD, 0, st>>>(
+                    w.partials.p, d_down, d_gfirst, d_grows, d_d, n, ps_d);
+                return d_d;
+            }
+
             auto project = [&](const Exl3Mat* mats, int outputs, int ps, int rate, int ki,
                                const uint16_t* xin, long xin_stride, const int* xrows,
                                uint16_t* out16, const uint16_t* silu_mul) {
@@ -2410,6 +2586,7 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
                     if (rate & 2) by_silu(r_tag, std::true_type{}, std::integral_constant<int, 2>{});
                     if (rate & 4) by_silu(r_tag, std::false_type{}, std::integral_constant<int, 3>{});
                     if (rate & 8) by_silu(r_tag, std::false_type{}, std::integral_constant<int, 4>{});
+                    if (rate & 16) by_silu(r_tag, std::false_type{}, std::integral_constant<int, 5>{});
                 };
                 if (width == 1) by_rate(std::integral_constant<int, 1>{});
                 else if (width == 2) by_rate(std::integral_constant<int, 2>{});
@@ -2452,6 +2629,11 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
                 if (width == 1) launch(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 4>{});
                 else if (width == 2) launch(std::integral_constant<int, 2>{}, std::false_type{}, std::integral_constant<int, 4>{});
                 else launch(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 4>{});
+            }
+            if (rate & 16) {
+                if (width == 1) launch(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 5>{});
+                else if (width == 2) launch(std::integral_constant<int, 2>{}, std::false_type{}, std::integral_constant<int, 5>{});
+                else launch(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 5>{});
             }
             postscale_grouped_kernel<<<dim3(outputs / HAD, groups), HAD, 0, st>>>(
                 w.partials.p, mats, d_gfirst, d_grows, out16, outputs, ps);
@@ -2624,18 +2806,17 @@ bool exl3_native_grouped_plan(const Exl3Mat* gate, const Exl3Mat* up, const Exl3
     // widened, which the generic geometry validation does NOT reject) keeps the
     // established arms.  No pointer is dereferenced here, so an inadmissible descriptor
     // costs nothing and touches nothing.
+    const char* k5_env = std::getenv("STRATA_EXL3_NATIVE_GROUPED_K5");
+    const int max_kbits = (k5_env && k5_env[0] == '1') ? 5 : 4;
     for (int g = 0; g < groups; ++g) {
         const Exl3Mat* trio[3] = {&gate[g], &up[g], &down[g]};
         for (int b = 0; b < 3; ++b) {
             const Exl3Mat& m = *trio[b];
             if (m.cb != 2 || (m.frac != 0 && m.frac != 1) ||
-                (m.frac ? m.bits != 2 : (m.bits < 2 || m.bits > 4)))
+                (m.frac ? m.bits != 2 : (m.bits < 2 || m.bits > max_kbits)))
                 return commit(false);
-            // rate bits: 1 = K2 integer, 2 = K2.5, 4 = K3, 8 = K4 (per projection; a
-            // window may mix them per GROUP and per projection - the dispatch launches
-            // each armed rate's instantiation and every instantiation returns before any
-            // shared state for the groups that are not its rate)
-            local_rates[b] |= m.frac ? 2 : (m.bits == 2 ? 1 : m.bits == 3 ? 4 : 8);
+            // rate bits: 1 = K2 integer, 2 = K2.5, 4 = K3, 8 = K4, 16 = K5 (opt-in)
+            local_rates[b] |= m.frac ? 2 : (m.bits == 2 ? 1 : m.bits == 3 ? 4 : m.bits == 4 ? 8 : 16);
         }
     }
     // Shared-memory feasibility, per projection, BEFORE anything launches: the fp16
@@ -2669,7 +2850,7 @@ bool exl3_experimental_band8_indexed_dot(const Exl3Mat* packed, const Exl3Mat* d
 #else
     int dev = -1; hipDeviceProp_t prop{};
     if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess ||
-        !gfx_arch_is_gfx11_wmma(prop.gcnArchName) || !packed || !device_packed || !xh || !partials ||
+        !gfx_arch_is_rdna34_wmma(prop.gcnArchName) || !packed || !device_packed || !xh || !partials ||
         routes < 1 || routes > 65535 || parts < 1 || parts > 16) return false;
     int rates = 0;
     for (int r = 0; r < routes; ++r) {
@@ -2700,7 +2881,7 @@ bool exl3_experimental_band8_rows(Exl3Band8Matrices packed,
     int current = -1;
     hipDeviceProp_t prop{};
     if (hipGetDevice(&current) != hipSuccess || hipGetDeviceProperties(&prop, current) != hipSuccess ||
-        !gfx_arch_is_gfx11_wmma(prop.gcnArchName)) return false;
+        !gfx_arch_is_rdna34_wmma(prop.gcnArchName)) return false;
     if (groups < 1 || groups > routes || routes > 65535 || !x || !input_rows ||
         !out || !first || !rows || !packed.gate || !packed.up || !packed.down ||
         forced_parts < 0 || forced_parts > 16) return false;
@@ -3749,15 +3930,26 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
                         }
                         #pragma unroll
                         for (int rt = 0; rt < row_tiles; ++rt) {
+                            const int m = rt * 16 + lo;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+                            using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
+                            uint32_t ap4[4], bp4[4];
+                            #pragma unroll
+                            for (int pair = 0; pair < 4; ++pair) {
+                                ap4[pair] = __builtin_bit_cast(uint32_t, sh_a[k + step][m][4 * hi + pair]);
+                                bp4[pair] = bp[4 * hi + pair];
+                            }
+                            acc[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                                __builtin_bit_cast(v8f16, ap4), __builtin_bit_cast(v8f16, bp4), acc[rt]);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
                             v16f16 a;
                             uint32_t* ap = reinterpret_cast<uint32_t*>(&a);
-                            const int m = rt * 16 + lo;
                             #pragma unroll
                             for (int pair = 0; pair < 8; ++pair)
                                 ap[pair] = __builtin_bit_cast(uint32_t, sh_a[k + step][m][pair]);
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
                             acc[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[rt]);
 #else
+                            (void) m;
                             __builtin_trap();   // the runtime gate never launches this on another arch
 #endif
                         }
@@ -3796,14 +3988,25 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
                     }
                     #pragma unroll
                     for (int rt = 0; rt < row_tiles; ++rt) {
+                        const int m = rt * 16 + lo;
+#if defined(__gfx1200__) || defined(__gfx1201__)
+                        using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
+                        uint32_t ap4[4], bp4[4];
+                        #pragma unroll
+                        for (int pair = 0; pair < 4; ++pair) {
+                            ap4[pair] = __builtin_bit_cast(uint32_t, sh_a[k][m][4 * hi + pair]);
+                            bp4[pair] = bp[4 * hi + pair];
+                        }
+                        acc[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+                            __builtin_bit_cast(v8f16, ap4), __builtin_bit_cast(v8f16, bp4), acc[rt]);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
                         v16f16 a;
                         uint32_t* ap = reinterpret_cast<uint32_t*>(&a);
-                        const int m = rt * 16 + lo;
                         #pragma unroll
                         for (int pair = 0; pair < 8; ++pair) ap[pair] = __builtin_bit_cast(uint32_t, sh_a[k][m][pair]);
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
                         acc[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[rt]);
 #else
+                        (void) m;
                         __builtin_trap();   // the runtime gate never launches this on another arch
 #endif
                     }
@@ -3814,7 +4017,11 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
             for (int rt = 0; rt < row_tiles; ++rt) {
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+                    const int rel = rt * 16 + 8 * hi + e;
+#else
                     const int rel = rt * 16 + 2 * e + hi;
+#endif
                     if (active && rel < match_count)
                         output[(size_t)(base_m + rel) * out_features + subtile * 16 + lo] = acc[rt][e];
                 }
@@ -3868,11 +4075,12 @@ __global__ void gather_h128_f16_kernel(const uint16_t* __restrict__ x, const int
 // The output-side Hadamard + svh for the group's rows: the f16 form the silu consumes, and the f32
 // form the down projection writes (the same math as postscale_batched_kernel, without the per-expert
 // mat descriptor: this path is one expert).
-template <bool batched = false>
-__global__ void postscale_rows_f16_kernel(const float* __restrict__ z, const uint16_t* __restrict__ svh,
-                                          uint16_t* __restrict__ y, int n,
-                                          const Exl3Group* groups = nullptr, int projection = 0) {
-    __shared__ float b[HAD];
+template <bool batched = false, bool fuse_silu = false>
+__global__ void __launch_bounds__(32) postscale_rows_f16_kernel(
+        const float* __restrict__ z, const uint16_t* __restrict__ svh,
+        uint16_t* __restrict__ y, int n,
+        const Exl3Group* groups = nullptr, int projection = 0,
+        const uint16_t* __restrict__ gate = nullptr) {
     int r = blockIdx.y;
     if constexpr (batched) {
         const Exl3Group group = groups[blockIdx.z];
@@ -3880,21 +4088,40 @@ __global__ void postscale_rows_f16_kernel(const float* __restrict__ z, const uin
         r += group.first;
         svh = (projection == 0 ? group.gate : group.up).svh;
     }
-    const int t = threadIdx.x, idx = blockIdx.x * HAD + t;
-    b[t] = z[(size_t) r * n + idx];
-    __syncthreads();
-    for (int step = 1; step < HAD; step <<= 1) {
-        if ((t & step) == 0) { float a = b[t], d = b[t | step]; b[t] = a + d; b[t | step] = a - d; }
-        __syncthreads();
+    const int lane = threadIdx.x, base = blockIdx.x * HAD;
+    float rv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float v = z[(size_t) r * n + base + lane + 32 * i];
+#pragma unroll
+        for (int step = 1; step < 32; step <<= 1) {
+            const float d = __shfl_xor_sync(0xffffffffu, v, step);
+            v = (lane & step) ? d - v : v + d;
+        }
+        rv[i] = v;
     }
-    y[(size_t) r * n + idx] = __half_as_ushort(__float2half_rn(b[t] * 0.08838834764831845f * dh2f(svh[idx])));
+    const float a0 = rv[0] + rv[1], a1 = rv[0] - rv[1], a2 = rv[2] + rv[3], a3 = rv[2] - rv[3];
+    const float h[4] = {a0 + a2, a1 + a3, a0 - a2, a1 - a3};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = base + lane + 32 * i;
+        const size_t at = (size_t) r * n + idx;
+        const uint16_t sc = __half_as_ushort(__float2half_rn(h[i] * 0.08838834764831845f * dh2f(svh[idx])));
+        if constexpr (fuse_silu) {
+            const float gv = dh2f(gate[at]);
+            const float s = gv / (1.0f + expf(-gv));
+            y[at] = __half_as_ushort(__float2half_rn(s * dh2f(sc)));
+        } else {
+            y[at] = sc;
+        }
+    }
 }
 
 template <bool batched = false>
-__global__ void postscale_rows_f32_kernel(const float* __restrict__ z, const uint16_t* __restrict__ svh,
-                                          float* __restrict__ y, int n,
-                                          const Exl3Group* groups = nullptr, const int* destinations = nullptr) {
-    __shared__ float b[HAD];
+__global__ void __launch_bounds__(32) postscale_rows_f32_kernel(
+        const float* __restrict__ z, const uint16_t* __restrict__ svh,
+        float* __restrict__ y, int n,
+        const Exl3Group* groups = nullptr, const int* destinations = nullptr) {
     int r = blockIdx.y;
     if constexpr (batched) {
         const Exl3Group group = groups[blockIdx.z];
@@ -3902,15 +4129,26 @@ __global__ void postscale_rows_f32_kernel(const float* __restrict__ z, const uin
         r += group.first;
         svh = group.down.svh;
     }
-    const int t = threadIdx.x, idx = blockIdx.x * HAD + t;
-    b[t] = z[(size_t) r * n + idx];
-    __syncthreads();
-    for (int step = 1; step < HAD; step <<= 1) {
-        if ((t & step) == 0) { float a = b[t], d = b[t | step]; b[t] = a + d; b[t | step] = a - d; }
-        __syncthreads();
+    const int lane = threadIdx.x, base = blockIdx.x * HAD;
+    float rv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float v = z[(size_t) r * n + base + lane + 32 * i];
+#pragma unroll
+        for (int step = 1; step < 32; step <<= 1) {
+            const float d = __shfl_xor_sync(0xffffffffu, v, step);
+            v = (lane & step) ? d - v : v + d;
+        }
+        rv[i] = v;
     }
+    const float a0 = rv[0] + rv[1], a1 = rv[0] - rv[1], a2 = rv[2] + rv[3], a3 = rv[2] - rv[3];
+    const float h[4] = {a0 + a2, a1 + a3, a0 - a2, a1 - a3};
     const int dst = batched ? destinations[r] : r;
-    y[(size_t) dst * n + idx] = b[t] * 0.08838834764831845f * dh2f(svh[idx]);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = base + lane + 32 * i;
+        y[(size_t) dst * n + idx] = h[i] * 0.08838834764831845f * dh2f(svh[idx]);
+    }
 }
 
 // The answer is per device (a mixed-gfx machine must not run gfx11 fragments elsewhere) and must not
@@ -3927,7 +4165,7 @@ bool exl3_wmma_device() {
     }
     cudaDeviceProp prop{};
     if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return false;
-    const bool ok = strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
+    const bool ok = strata::kernels::gfx_arch_is_rdna34_wmma(prop.gcnArchName);
     std::lock_guard<std::mutex> lock(mu);
     cache.emplace(dev, ok);
     return ok;
@@ -3992,7 +4230,8 @@ bool moe_group_wmma_impl(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
     float* y = w.group_y.p;
     const int row_tiles = rows >= 24 ? 2 : 1;
     const int m_blocks = std::min((rows + 16 * row_tiles - 1) / (16 * row_tiles), 32);
-    auto project = [&](const Exl3Mat& m, const uint16_t* input, const int* rows_of, uint16_t* f16_out, float* f32_out) {
+    auto project = [&](const Exl3Mat& m, const uint16_t* input, const int* rows_of,
+                       uint16_t* f16_out, float* f32_out, const uint16_t* silu_gate = nullptr) {
         const int in = m.ki * 16, outputs = m.nj * 16;
         gather_h128_f16_kernel<<<dim3(in / 128, rows), 32, 0, st>>>(input, rows_of, m.suh, slab, in);
         const int bands = (outputs + 255) / 256;
@@ -4019,15 +4258,16 @@ bool moe_group_wmma_impl(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
             case 5: launch(std::integral_constant<int, 5>{}); break;
             default: launch(std::integral_constant<int, 6>{}); break;
         }
-        if (f16_out)
-            postscale_rows_f16_kernel<<<dim3(outputs / HAD, rows), HAD, 0, st>>>(y, m.svh, f16_out, outputs);
+        if (silu_gate)
+            postscale_rows_f16_kernel<false, true><<<dim3(outputs / HAD, rows), 32, 0, st>>>(
+                y, m.svh, f16_out, outputs, nullptr, 0, silu_gate);
+        else if (f16_out)
+            postscale_rows_f16_kernel<<<dim3(outputs / HAD, rows), 32, 0, st>>>(y, m.svh, f16_out, outputs);
         else
-            postscale_rows_f32_kernel<<<dim3(outputs / HAD, rows), HAD, 0, st>>>(y, m.svh, f32_out, outputs);
+            postscale_rows_f32_kernel<<<dim3(outputs / HAD, rows), 32, 0, st>>>(y, m.svh, f32_out, outputs);
     };
     project(gate, x, input_rows, w.g.p, nullptr);
-    project(up, x, input_rows, w.u.p, nullptr);
-    const long hidden = (long) rows * ff;
-    silu_batched_kernel<<<(unsigned) ((hidden + 255) / 256), 256, 0, st>>>(w.g.p, w.u.p, w.h.p, hidden);
+    project(up, x, input_rows, w.h.p, nullptr, w.g.p);
     project(down, w.h.p, nullptr, nullptr, out);   // the silu slab is route-major: no row table
     return true;
 }
@@ -4104,9 +4344,12 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
     const auto st = (cudaStream_t) stream;
     if (cudaMemcpyAsync(w.expert_groups.p, groups, count * sizeof(Exl3Group), cudaMemcpyHostToDevice, st) != cudaSuccess)
         throw std::runtime_error("exl3: expert batch descriptor upload failed");
-    const int rt = groups[0].rows >= 24 ? 2 : 1;
+    int min_rows = groups[0].rows;
+    for (int i = 1; i < count; ++i) min_rows = std::min(min_rows, groups[i].rows);
+    const int rt = (count >= 6 && min_rows >= 96) ? 4 : (groups[0].rows >= 24 ? 2 : 1);
     const int mb = std::min((max_rows + 16 * rt - 1) / (16 * rt), 32);
-    auto project = [&](int p, const uint16_t* input, const int* ids, uint16_t* h, float* f) {
+    auto project = [&](int p, const uint16_t* input, const int* ids, uint16_t* h, float* f,
+                       const uint16_t* silu_gate = nullptr) {
         const Exl3Mat& m = p == 0 ? groups[0].gate : p == 1 ? groups[0].up : groups[0].down;
         const int in = m.ki * 16, outputs = m.nj * 16;
         gather_h128_f16_kernel<true><<<dim3(in / 128, max_rows, count), 32, 0, st>>>(
@@ -4123,12 +4366,19 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
                     else
                         routed_wmma_kernel<bits, 1, true, 8, B8><<<grid, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, w.expert_groups.p, p, m.frac);
-                } else {
+                } else if (rt == 2) {
                     if (stg_pad)
                         routed_wmma_kernel<bits, 2, true, 9, B8><<<grid, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, w.expert_groups.p, p, m.frac);
                     else
                         routed_wmma_kernel<bits, 2, true, 8, B8><<<grid, 512, 0, st>>>(
+                            w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, w.expert_groups.p, p, m.frac);
+                } else {
+                    if (stg_pad)
+                        routed_wmma_kernel<bits, 4, true, 9, B8><<<grid, 512, 0, st>>>(
+                            w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, w.expert_groups.p, p, m.frac);
+                    else
+                        routed_wmma_kernel<bits, 4, true, 8, B8><<<grid, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, w.expert_groups.p, p, m.frac);
                 }
             });
@@ -4140,15 +4390,18 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
             case 5: launch.template operator()<5>(); break;
             case 6: launch.template operator()<6>(); break;
         }
-        if (h) postscale_rows_f16_kernel<true><<<dim3(outputs / HAD, max_rows, count), HAD, 0, st>>>(
-            w.group_y.p, nullptr, h, outputs, w.expert_groups.p, p);
-        else postscale_rows_f32_kernel<true><<<dim3(outputs / HAD, max_rows, count), HAD, 0, st>>>(
-            w.group_y.p, nullptr, f, outputs, w.expert_groups.p, destinations);
+        if (silu_gate)
+            postscale_rows_f16_kernel<true, true><<<dim3(outputs / HAD, max_rows, count), 32, 0, st>>>(
+                w.group_y.p, nullptr, h, outputs, w.expert_groups.p, p, silu_gate);
+        else if (h)
+            postscale_rows_f16_kernel<true><<<dim3(outputs / HAD, max_rows, count), 32, 0, st>>>(
+                w.group_y.p, nullptr, h, outputs, w.expert_groups.p, p);
+        else
+            postscale_rows_f32_kernel<true><<<dim3(outputs / HAD, max_rows, count), 32, 0, st>>>(
+                w.group_y.p, nullptr, f, outputs, w.expert_groups.p, destinations);
     };
     project(0, x, input_rows, w.g.p, nullptr);
-    project(1, x, input_rows, w.u.p, nullptr);
-    const long hidden = (long) rows * ff;
-    silu_batched_kernel<<<(unsigned) ((hidden + 255) / 256), 256, 0, st>>>(w.g.p, w.u.p, w.h.p, hidden);
+    project(1, x, input_rows, w.h.p, nullptr, w.g.p);
     project(2, w.h.p, nullptr, nullptr, out);
     return true;
 }
@@ -4367,9 +4620,317 @@ void exl3_gemv_f32(const float* x, const uint16_t* suh, const uint16_t* svh, con
 // ---- the dense multirow GEMV's host side: workspace, split heuristic, row-tile dispatch ----
 namespace {
 // One workspace per stream that runs the kernel concurrently: slot 0 is the main/decode stream (the
-// window's projections and the head), slot 1 the verifier's forked shared-expert stream.
+// window's projections and the head), slot 1 the verifier's forked shared-expert stream, slot 2 the
+// DFlash2 drafter's own stream (its round overlaps the verifier's async commit, which uses 0 and 1).
+// Four slots, not two, so a new consumer never has to grow the array again; the mask below follows.
+constexpr int kDenseMrSlots = 4;
 struct DenseMrWs { float* xh = nullptr; float* z = nullptr; int* cnt = nullptr; long cxh = 0, cz = 0, ccnt = 0; };
-DenseMrWs g_dense_mr[2];
+DenseMrWs g_dense_mr[kDenseMrSlots];
+
+#if defined(STRATA_WMMA_GFX11)
+constexpr int kDenseMaxTilesPerPart = 32; // 512 input elems = 4 H128 blocks per partition
+constexpr float kDenseH128Unit = 0.08838834764831845f;
+constexpr float kDenseMul1Inv = 0.00676727294921875f;
+constexpr float kDenseMul1Bias = -10.3828125f;
+
+struct RdnaDenseLin {
+    const uint16_t* trellis = nullptr;
+    const uint16_t* suh = nullptr;
+    const uint16_t* svh = nullptr;
+    int ki = 0, nj = 0, n_out = 0, parts = 1, tiles_per_part = 8;
+};
+
+inline void plan_rdna_dense(int ki, int nj, bool dual, int& tiles_per_part, int& parts) {
+    const int gx = ((nj + 7) / 8) * (dual ? 2 : 1);
+    const int occ = std::max(1, (192 + gx - 1) / gx);
+    const int wanted = std::max((ki + 63) / 64, occ);
+    tiles_per_part = std::max(8, std::min(kDenseMaxTilesPerPart, (((ki + wanted - 1) / wanted) + 7) / 8 * 8));
+    parts = (ki + tiles_per_part - 1) / tiles_per_part;
+}
+
+__device__ __forceinline__ float dense_warp_max(float v) {
+    for (int s = 16; s > 0; s >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, s));
+    return v;
+}
+__device__ __forceinline__ float dense_warp_sum(float v) {
+    for (int s = 16; s > 0; s >>= 1) v += __shfl_xor_sync(0xffffffffu, v, s);
+    return v;
+}
+__device__ __forceinline__ uint32_t dense_mul1_pair(uint32_t first, uint32_t second) {
+    const uint32_t s = __builtin_amdgcn_sad_u8(first, 0u, 0x64006400u);
+    return __builtin_amdgcn_sad_hi_u8(second, 0u, s);
+}
+
+// Wave32 in-register H128 input transform (zero LDS, zero barriers): used for wide-output projections
+// (PRE=false, e.g. lm_head) and for converting FP32 activations into FP16 WMMA slabs (TO_F16=true).
+template <bool TO_F16>
+__global__ __launch_bounds__(128) void dense_had_in_wave32_kernel(
+        const float* __restrict__ x, long x_stride, const uint16_t* __restrict__ suh,
+        void* __restrict__ out, int k, int total_hb) {
+    const int hb = (int) blockIdx.x * 4 + ((int) threadIdx.x >> 5);
+    if (hb >= total_hb) return;
+    const int lane = (int) threadIdx.x & 31, row = (int) blockIdx.y;
+    const float* xrow = x + (long) row * x_stride + hb * 128;
+    const uint16_t* srow = suh + hb * 128;
+    float r[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        float v = xrow[lane + 32 * i] * dh2f(srow[lane + 32 * i]);
+#pragma unroll
+        for (int s = 1; s < 32; s <<= 1) {
+            const float d = __shfl_xor_sync(0xffffffffu, v, s);
+            v = (lane & s) ? d - v : v + d;
+        }
+        r[i] = v;
+    }
+    const float a0 = r[0] + r[1], a1 = r[0] - r[1], a2 = r[2] + r[3], a3 = r[2] - r[3];
+    const float y0 = (a0 + a2) * kDenseH128Unit, y1 = (a1 + a3) * kDenseH128Unit;
+    const float y2 = (a0 - a2) * kDenseH128Unit, y3 = (a1 - a3) * kDenseH128Unit;
+    if constexpr (TO_F16) {
+        uint16_t* dst = static_cast<uint16_t*>(out) + (long) row * k + hb * 128;
+        dst[lane] = __half_as_ushort(__float2half_rn(y0));
+        dst[lane + 32] = __half_as_ushort(__float2half_rn(y1));
+        dst[lane + 64] = __half_as_ushort(__float2half_rn(y2));
+        dst[lane + 96] = __half_as_ushort(__float2half_rn(y3));
+    } else {
+        float* dst = static_cast<float*>(out) + (long) row * k + hb * 128;
+        dst[lane] = y0; dst[lane + 32] = y1; dst[lane + 64] = y2; dst[lane + 96] = y3;
+    }
+}
+
+// Single-funnel RDNA3 fdot2 dense/paired GEMV for integer K = 2..5 (3*KB + 16 <= 31 <= 32 bits):
+// in-register wave32 H128 prologue + dynamic [-32, 32] per-slice FP16 scaling + 4-tile prefetch.
+template <int KB, int MAX_ROWS, bool PRE>
+__global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
+        const float* __restrict__ xa, long xa_stride, RdnaDenseLin a,
+        const float* __restrict__ xb, long xb_stride, RdnaDenseLin b,
+        float* __restrict__ za, float* __restrict__ zb, int rows) {
+    static_assert(KB >= 2 && KB <= 5, "single-funnel RDNA3 dense kernel supports K = 2..5");
+    constexpr int kWords = 8 * KB;
+    __shared__ uint32_t slices[MAX_ROWS][kDenseMaxTilesPerPart * 8];
+    __shared__ float sh_scale[MAX_ROWS], sh_inv[MAX_ROWS], sh_xsum[MAX_ROWS];
+    const int tid = (int) threadIdx.x, lane = tid & 31, r = tid >> 5, sel = (int) blockIdx.z;
+    const RdnaDenseLin L = sel ? b : a;
+    if ((int) blockIdx.x * 8 >= L.nj) return;
+    const float* x = sel ? xb : xa;
+    const long xs = sel ? xb_stride : xa_stride;
+    float* zout = sel ? zb : za;
+    const int part = (int) blockIdx.y, kt0 = part * L.tiles_per_part;
+    const int kt1 = min(kt0 + L.tiles_per_part, L.ki);
+    const int rounds = ((kt1 - kt0) * 16) >> 7;
+
+    float raw[4][4];
+    float amax = 0.f;
+    if (r < rows) {
+        const float* xrow = x + (long) r * xs + kt0 * 16;
+        const uint16_t* suh = L.suh + kt0 * 16;
+#pragma unroll
+        for (int rd = 0; rd < 4; ++rd) {
+            if (rd >= rounds) break;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int pos = rd * 128 + lane + 32 * i;
+                float v = xrow[pos];
+                if constexpr (PRE) {
+                    v *= dh2f(suh[pos]);
+#pragma unroll
+                    for (int s = 1; s < 32; s <<= 1) {
+                        const float d = __shfl_xor_sync(0xffffffffu, v, s);
+                        v = (lane & s) ? d - v : v + d;
+                    }
+                }
+                raw[rd][i] = v;
+            }
+            if constexpr (PRE) {
+                const float a0 = raw[rd][0] + raw[rd][1], a1 = raw[rd][0] - raw[rd][1];
+                const float a2 = raw[rd][2] + raw[rd][3], a3 = raw[rd][2] - raw[rd][3];
+                raw[rd][0] = (a0 + a2) * kDenseH128Unit;
+                raw[rd][1] = (a1 + a3) * kDenseH128Unit;
+                raw[rd][2] = (a0 - a2) * kDenseH128Unit;
+                raw[rd][3] = (a1 - a3) * kDenseH128Unit;
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) amax = fmaxf(amax, fabsf(raw[rd][i]));
+        }
+    }
+    amax = dense_warp_max(amax);
+    if (lane == 0 && r < rows) {
+        sh_scale[r] = amax > 0.f ? amax * (1.f / 32.f) : 1.f;
+        sh_inv[r] = amax > 0.f ? 32.f / amax : 0.f;
+    }
+    __syncthreads();
+
+    float xsum = 0.f;
+    if (r < rows) {
+        const float inv = sh_inv[r];
+#pragma unroll
+        for (int rd = 0; rd < 4; ++rd) {
+            if (rd >= rounds) break;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float v = raw[rd][i] * inv;
+                const float nx = __shfl_down_sync(0xffffffffu, v, 1);
+                if ((lane & 1) == 0) {
+                    const uint16_t h0 = __half_as_ushort(__float2half_rn(v));
+                    const uint16_t h1 = __half_as_ushort(__float2half_rn(nx));
+                    slices[r][rd * 64 + (lane >> 1) + 16 * i] = (uint32_t) h0 | ((uint32_t) h1 << 16);
+                    xsum += dh2f(h0) + dh2f(h1);
+                }
+            }
+        }
+        xsum = dense_warp_sum(xsum);
+        if (lane == 0) sh_xsum[r] = xsum;
+    }
+    __syncthreads();
+
+    const int wave = tid >> 5, nt = (int) blockIdx.x * 8 + wave;
+    const bool active = nt < L.nj;
+    const uint32_t* tr = reinterpret_cast<const uint32_t*>(L.trellis);
+    const int bf0 = KB * (8 * lane + 1) - 16 + kWords * 32, bf1 = bf0 + 4 * KB;
+    const int w0a = (bf0 >> 5) % kWords, w0b = ((bf0 + 3 * KB + 15) >> 5) % kWords;
+    const int w1a = (bf1 >> 5) % kWords, w1b = ((bf1 + 3 * KB + 15) >> 5) % kWords;
+    const uint32_t sh0 = (uint32_t) (32 * ((bf0 + 3 * KB + 15) >> 5) + 16 - (bf0 + 3 * KB));
+    const uint32_t sh1 = (uint32_t) (32 * ((bf1 + 3 * KB + 15) >> 5) + 16 - (bf1 + 3 * KB));
+    uint32_t pf[4][4]{};
+    auto load = [&](int kt, int at) {
+        pf[at][0] = pf[at][1] = pf[at][2] = pf[at][3] = 0u;
+        if (kt >= kt1 || !active) return;
+        const uint32_t* tw = tr + ((size_t) kt * L.nj + nt) * kWords;
+        pf[at][0] = tw[w0a]; pf[at][1] = tw[w0b]; pf[at][2] = tw[w1a]; pf[at][3] = tw[w1b];
+    };
+#pragma unroll
+    for (int p = 0; p < 4; ++p) load(kt0 + p, p);
+
+    float acc0[MAX_ROWS], acc1[MAX_ROWS];
+#pragma unroll
+    for (int mm = 0; mm < MAX_ROWS; ++mm) acc0[mm] = acc1[mm] = 0.f;
+
+    for (int kt = kt0; kt < kt1; ++kt) {
+        const int at = (kt - kt0) & 3;
+        const uint32_t run0 = __builtin_amdgcn_alignbit(pf[at][0], pf[at][1], sh0);
+        const uint32_t run1 = __builtin_amdgcn_alignbit(pf[at][2], pf[at][3], sh1);
+        load(kt + 4, at);
+        __builtin_amdgcn_sched_barrier(0);
+        const uint32_t w01 = dense_mul1_pair(rdna_native::hash16(run0 >> (3 * KB)), rdna_native::hash16(run0 >> (2 * KB)));
+        const uint32_t w89 = dense_mul1_pair(rdna_native::hash16(run0 >> KB), rdna_native::hash16(run0));
+        const uint32_t w01b = dense_mul1_pair(rdna_native::hash16(run1 >> (3 * KB)), rdna_native::hash16(run1 >> (2 * KB)));
+        const uint32_t w89b = dense_mul1_pair(rdna_native::hash16(run1 >> KB), rdna_native::hash16(run1));
+        const int p0 = (kt - kt0) * 8 + (lane & 3), p1 = p0 + 4;
+#pragma unroll
+        for (int mm = 0; mm < MAX_ROWS; ++mm) {
+            if (mm >= rows) break;
+            const uint32_t x01 = slices[mm][p0], x89 = slices[mm][p1];
+            acc0[mm] = rdna_native::dot2(w01, x01, acc0[mm]);
+            acc0[mm] = rdna_native::dot2(w89, x89, acc0[mm]);
+            acc1[mm] = rdna_native::dot2(w01b, x01, acc1[mm]);
+            acc1[mm] = rdna_native::dot2(w89b, x89, acc1[mm]);
+        }
+    }
+#pragma unroll
+    for (int delta = 1; delta <= 2; delta <<= 1) {
+#pragma unroll
+        for (int mm = 0; mm < MAX_ROWS; ++mm) {
+            if (mm >= rows) break;
+            acc0[mm] += __shfl_xor_sync(0xffffffffu, acc0[mm], delta);
+            acc1[mm] += __shfl_xor_sync(0xffffffffu, acc1[mm], delta);
+        }
+    }
+    if (active && (lane & 3) == 0) {
+        const int col = nt * 16 + (lane >> 2), n = L.nj * 16;
+#pragma unroll
+        for (int mm = 0; mm < MAX_ROWS; ++mm) {
+            if (mm >= rows) break;
+            const float common = sh_xsum[mm] * kDenseMul1Bias, sc = sh_scale[mm];
+            zout[((size_t) mm * L.parts + part) * n + col] = fmaf(acc0[mm], kDenseMul1Inv, common) * sc;
+            zout[((size_t) mm * L.parts + part) * n + col + 8] = fmaf(acc1[mm], kDenseMul1Inv, common) * sc;
+        }
+    }
+}
+
+// Zero-LDS, zero-barrier Wave32 output Hadamard + svh postscale (4 waves = 4 H128 blocks per CTA).
+template <bool FUSED_SWIGLU>
+__global__ __launch_bounds__(128) void rdna_dense_postscale_kernel(
+        const float* __restrict__ za, const float* __restrict__ zb,
+        RdnaDenseLin a, RdnaDenseLin b,
+        float* __restrict__ ya, long ya_stride, float* __restrict__ yb, long yb_stride) {
+    const int tid = (int) threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int hb = (int) blockIdx.x * 4 + w, row = (int) blockIdx.y, sel = (int) blockIdx.z;
+    const RdnaDenseLin L = FUSED_SWIGLU ? a : (sel ? b : a);
+    const int n = L.nj * 16;
+    if (hb * 128 >= n) return;
+    const int base = hb * 128;
+
+    auto had_row = [&](const float* z, const RdnaDenseLin& M, float (&out)[4]) {
+        float r[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int p = 0; p < M.parts; ++p) {
+            const float* zp = z + ((size_t) row * M.parts + p) * n + base;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) r[i] += zp[lane + 32 * i];
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float v = r[i];
+#pragma unroll
+            for (int s = 1; s < 32; s <<= 1) {
+                const float d = __shfl_xor_sync(0xffffffffu, v, s);
+                v = (lane & s) ? d - v : v + d;
+            }
+            r[i] = v;
+        }
+        const float a0 = r[0] + r[1], a1 = r[0] - r[1], a2 = r[2] + r[3], a3 = r[2] - r[3];
+        out[0] = (a0 + a2) * kDenseH128Unit * dh2f(M.svh[base + lane]);
+        out[1] = (a1 + a3) * kDenseH128Unit * dh2f(M.svh[base + lane + 32]);
+        out[2] = (a0 - a2) * kDenseH128Unit * dh2f(M.svh[base + lane + 64]);
+        out[3] = (a1 - a3) * kDenseH128Unit * dh2f(M.svh[base + lane + 96]);
+    };
+
+    float va[4];
+    if constexpr (FUSED_SWIGLU) {
+        float vb[4];
+        had_row(za, a, va);
+        had_row(zb, b, vb);
+        float* dst = ya + (long) row * ya_stride;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = base + lane + 32 * i;
+            if (idx < a.n_out) dst[idx] = (va[i] / (1.0f + __expf(-va[i]))) * vb[i];
+        }
+    } else {
+        const float* z = sel ? zb : za;
+        float* dst = (sel ? yb : ya) + (long) row * (sel ? yb_stride : ya_stride);
+        had_row(z, L, va);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int idx = base + lane + 32 * i;
+            if (idx < L.n_out) dst[idx] = va[i];
+        }
+    }
+}
+
+template <bool PRE>
+inline void launch_rdna_dense_step(const float* xa, long xa_stride, const RdnaDenseLin& A,
+                                   const float* xb, long xb_stride, const RdnaDenseLin& B,
+                                   float* za, float* zb, int bits, int rows, bool dual, cudaStream_t st) {
+    const int max_nj = dual ? std::max(A.nj, B.nj) : A.nj;
+    const dim3 grid((unsigned) ((max_nj + 7) / 8), (unsigned) A.parts, dual ? 2u : 1u);
+    auto go = [&](auto kb_tag, auto mr_tag) {
+        rdna_dense_gemv_kernel<decltype(kb_tag)::value, decltype(mr_tag)::value, PRE>
+            <<<grid, 256, 0, st>>>(xa, xa_stride, A, xb, xb_stride, B, za, zb, rows);
+    };
+    auto by_rows = [&](auto kb_tag) {
+        if (rows <= 1) go(kb_tag, std::integral_constant<int, 1>{});
+        else if (rows == 2) go(kb_tag, std::integral_constant<int, 2>{});
+        else if (rows <= 4) go(kb_tag, std::integral_constant<int, 4>{});
+        else go(kb_tag, std::integral_constant<int, 8>{});
+    };
+    switch (bits) {
+        case 2: by_rows(std::integral_constant<int, 2>{}); break;
+        case 3: by_rows(std::integral_constant<int, 3>{}); break;
+        case 4: by_rows(std::integral_constant<int, 4>{}); break;
+        default: by_rows(std::integral_constant<int, 5>{}); break;
+    }
+}
+#endif
 }  // namespace
 
 bool exl3_dense_mr_available() {
@@ -4392,18 +4953,25 @@ bool exl3_dense_rdna_enabled() {
     return on;
 }
 
-void exl3_dense_mr_reserve_shape(int slot, int ki, int nj) {
+void exl3_dense_mr_reserve_pair_shape(int slot, int ki, int nj, int max_rows) {
 #if defined(STRATA_WMMA_GFX11)
-    DenseMrWs& w = g_dense_mr[slot & 1];
+    DenseMrWs& w = g_dense_mr[slot % kDenseMrSlots];
     const int k = ki * 16, n = nj * 16;
-    int parts = 1;
-    while (parts < 16 && ((nj + GEMV_T - 1) / GEMV_T) * parts < 256 && ki >= (parts + 1) * 16) ++parts;
-    if (8L * k > w.cxh) {
+    int parts_leg = 1;
+    while (parts_leg < 16 && ((nj + GEMV_T - 1) / GEMV_T) * parts_leg < 256 && ki >= (parts_leg + 1) * 16) ++parts_leg;
+    int per_s = 8, parts_s = 1, per_d = 8, parts_d = 1;
+    plan_rdna_dense(ki, nj, false, per_s, parts_s);
+    plan_rdna_dense(ki, nj, true, per_d, parts_d);
+    const long xh_need = std::max<long>(8L * k, (long) ((std::max(8, max_rows) * (long) k + 1) / 2));
+    if (xh_need > w.cxh) {
         (void) cudaFree(w.xh); w.xh = nullptr;
-        if (cudaMalloc(&w.xh, (size_t) 8 * k * 4) != cudaSuccess) std::abort();
-        w.cxh = 8L * k;
+        if (cudaMalloc(&w.xh, (size_t) xh_need * 4) != cudaSuccess) std::abort();
+        w.cxh = xh_need;
     }
-    const long z_need = (long) parts * 8 * n;   // [partition][M row][column], the worst M = 8
+    const long z_single = (long) std::max(parts_leg, parts_s) * 8 * n;
+    const long z_dual = (long) parts_d * 8 * n * 2;
+    const long z_wmma = (long) std::max(8, max_rows) * n;
+    const long z_need = std::max({z_single, z_dual, z_wmma});
     if (z_need > w.cz) {
         (void) cudaFree(w.z); w.z = nullptr;
         if (cudaMalloc(&w.z, (size_t) z_need * 4) != cudaSuccess) std::abort();
@@ -4416,36 +4984,104 @@ void exl3_dense_mr_reserve_shape(int slot, int ki, int nj) {
         w.ccnt = n / HAD;
     }
 #else
-    (void) slot; (void) ki; (void) nj;
+    (void) slot; (void) ki; (void) nj; (void) max_rows;
 #endif
+}
+
+void exl3_dense_mr_reserve_shape(int slot, int ki, int nj) {
+    exl3_dense_mr_reserve_pair_shape(slot, ki, nj, 8);
 }
 
 void exl3_dense_gemv_multi(int slot, const float* x, long x_stride, const uint16_t* trellis,
                            const uint16_t* suh, const uint16_t* svh, int ki, int nj, int bits, int cb,
-                           int rows, float* y, long y_stride, void* stream, int frac) {
+                           int rows, float* y, long y_stride, void* stream, int frac, int n_out) {
 #if defined(STRATA_WMMA_GFX11)
     const int k = ki * 16, n = nj * 16;
+    const int out_lim = (n_out > 0 && n_out <= n) ? n_out : n;
     if (ki <= 0 || nj <= 0 || rows < 1 || k % HAD || n % HAD) {
         std::fprintf(stderr, "exl3_dense_gemv_multi: dims must be multiples of %d (ki=%d nj=%d rows=%d)\n",
                      HAD, ki, nj, rows);
         std::abort();
     }
-    // The multirow kernel's decode core is the RDNA run-funnel one (uniformly spaced windows); the
-    // alternating steps of a half-integer bitrate have no expression in it. Fail loudly here rather
-    // than decode garbage - dense trellis weights are integer-K today, and a caller that ever needs
-    // a half-integer dense GEMV has exl3_gemv_f32's established scalar kernel.
     if (frac != 0) {
         std::fprintf(stderr, "exl3_dense_gemv_multi: half-integer bitrates are not implemented\n");
         std::abort();
     }
+    cudaStream_t st = (cudaStream_t) stream;
+    DenseMrWs& w = g_dense_mr[slot % kDenseMrSlots];
+
+    // Fast WMMA matrix-core path for large batches (rows >= 16, e.g. DFlash2 prompt context updates)
+    static const bool rdna_fast = [] {
+        const char* e = std::getenv("STRATA_EXL3_DENSE_LEGACY");
+        return !(e && e[0] == '1');
+    }();
+    if (rdna_fast && cb == 2 && bits >= 2 && bits <= 6 && rows >= 16 && exl3_wmma_device()) {
+        const int max_tile = std::min(rows, 64);
+        if (((long) max_tile * k + 1) / 2 > w.cxh || (long) max_tile * n > w.cz)
+            exl3_dense_mr_reserve_pair_shape(slot, ki, nj, max_tile);
+        uint16_t* slab = reinterpret_cast<uint16_t*>(w.xh);
+        for (int r0 = 0; r0 < rows; r0 += 64) {
+            const int rv = std::min(64, rows - r0);
+            const int total_hb = k / 128;
+            dense_had_in_wave32_kernel<true><<<dim3((unsigned) ((total_hb + 3) / 4), (unsigned) rv), 128, 0, st>>>(
+                x + (long) r0 * x_stride, x_stride, suh, slab, k, total_hb);
+            const int rt = rv >= 24 ? 2 : 1;
+            const int m_blocks = std::min((rv + 16 * rt - 1) / (16 * rt), 32);
+            const int bands = (n + 255) / 256;
+            auto launch_wmma = [&]<int B>() {
+                if (rt == 1)
+                    routed_wmma_kernel<B, 1, false, 9, false><<<dim3((unsigned) m_blocks, (unsigned) bands), 512, 0, st>>>(
+                        slab, trellis, w.z, rv, k, n, nullptr, 0, 0);
+                else
+                    routed_wmma_kernel<B, 2, false, 9, false><<<dim3((unsigned) m_blocks, (unsigned) bands), 512, 0, st>>>(
+                        slab, trellis, w.z, rv, k, n, nullptr, 0, 0);
+            };
+            switch (bits) {
+                case 2: launch_wmma.template operator()<2>(); break;
+                case 3: launch_wmma.template operator()<3>(); break;
+                case 4: launch_wmma.template operator()<4>(); break;
+                case 5: launch_wmma.template operator()<5>(); break;
+                default: launch_wmma.template operator()<6>(); break;
+            }
+            RdnaDenseLin L{trellis, suh, svh, ki, nj, out_lim, 1, ki};
+            const unsigned post_bx = (unsigned) (((n / 128) + 3) / 4);
+            rdna_dense_postscale_kernel<false><<<dim3(post_bx, (unsigned) rv, 1u), 128, 0, st>>>(
+                w.z, nullptr, L, L, y + (long) r0 * y_stride, y_stride, nullptr, 0);
+        }
+        return;
+    }
+
+    // Native single-funnel RDNA3 fdot2 + wave32 H128 + [-32, 32] slice-scaled path for K = 2..5 mul1
+    if (rdna_fast && cb == 2 && bits >= 2 && bits <= 5) {
+        RdnaDenseLin L{trellis, suh, svh, ki, nj, out_lim, 1, 8};
+        plan_rdna_dense(ki, nj, false, L.tiles_per_part, L.parts);
+        const bool pre_had = nj >= 512; // e.g. wide vocabulary head: transform input once
+        if ((pre_had && 8L * k > w.cxh) || (long) L.parts * 8 * n > w.cz)
+            exl3_dense_mr_reserve_shape(slot, ki, nj);
+        const unsigned post_bx = (unsigned) (((n / 128) + 3) / 4);
+        for (int r0 = 0; r0 < rows; r0 += 8) {
+            const int rv = std::min(8, rows - r0);
+            const float* xin = x + (long) r0 * x_stride;
+            float* yv = y + (long) r0 * y_stride;
+            if (pre_had) {
+                const int total_hb = k / 128;
+                dense_had_in_wave32_kernel<false><<<dim3((unsigned) ((total_hb + 3) / 4), (unsigned) rv), 128, 0, st>>>(
+                    xin, x_stride, suh, w.xh, k, total_hb);
+                launch_rdna_dense_step<false>(w.xh, k, L, w.xh, k, L, w.z, nullptr, bits, rv, false, st);
+            } else {
+                launch_rdna_dense_step<true>(xin, x_stride, L, xin, x_stride, L, w.z, nullptr, bits, rv, false, st);
+            }
+            rdna_dense_postscale_kernel<false><<<dim3(post_bx, (unsigned) rv, 1u), 128, 0, st>>>(
+                w.z, nullptr, L, L, yv, y_stride, nullptr, 0);
+        }
+        return;
+    }
+
     exl3_gemv_reserve(k, n);   // the pinv table (and the old path's scratch), allocated outside capture
-    // gemv_launch's split rule: enough blocks to fill the machine, never a row-per-sub overkill
     int parts = 1;
     while (parts < 16 && ((nj + GEMV_T - 1) / GEMV_T) * parts < 256 && ki >= (parts + 1) * 16) ++parts;
-    DenseMrWs& w = g_dense_mr[slot & 1];
     if (8L * k > w.cxh || (long) parts * 8 * n > w.cz || n / HAD > w.ccnt)
         exl3_dense_mr_reserve_shape(slot, ki, nj);   // an unreserved shape: grow now (never inside a capture)
-    cudaStream_t st = (cudaStream_t) stream;
     const dim3 grid((nj + GEMV_T - 1) / GEMV_T, parts);
     for (int r0 = 0; r0 < rows; ) {
         const int tile = rows - r0 <= 1 ? 1 : (rows - r0 <= 2 ? 2 : (rows - r0 <= 4 ? 4 : 8));
@@ -4453,17 +5089,66 @@ void exl3_dense_gemv_multi(int slot, const float* x, long x_stride, const uint16
         dense_had_in_kernel<<<dim3(k / HAD, rv), HAD, 0, st>>>(x + (long) r0 * x_stride, x_stride, suh, w.xh, k);
         float* yv = y + (long) r0 * y_stride;
         switch (tile) {
-            case 1: gemv_dense_mr_kernel<GEMV_T, 1><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt); break;
-            case 2: gemv_dense_mr_kernel<GEMV_T, 2><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt); break;
-            case 4: gemv_dense_mr_kernel<GEMV_T, 4><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt); break;
-            default: gemv_dense_mr_kernel<GEMV_T, 8><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt); break;
+            case 1: gemv_dense_mr_kernel<GEMV_T, 1><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim); break;
+            case 2: gemv_dense_mr_kernel<GEMV_T, 2><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim); break;
+            case 4: gemv_dense_mr_kernel<GEMV_T, 4><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim); break;
+            default: gemv_dense_mr_kernel<GEMV_T, 8><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim); break;
         }
         r0 += rv;
     }
 #else
     (void) slot; (void) x; (void) x_stride; (void) trellis; (void) suh; (void) svh; (void) ki; (void) nj;
-    (void) bits; (void) cb; (void) rows; (void) y; (void) y_stride; (void) stream; (void) frac;
+    (void) bits; (void) cb; (void) rows; (void) y; (void) y_stride; (void) stream; (void) frac; (void) n_out;
     std::fprintf(stderr, "exl3_dense_gemv_multi: this build has no gfx11 kernels\n");
+    std::abort();
+#endif
+}
+
+void exl3_dense_gemv_pair_multi(int slot, const float* x, long x_stride,
+                                const uint16_t* tr_a, const uint16_t* suh_a, const uint16_t* svh_a,
+                                const uint16_t* tr_b, const uint16_t* suh_b, const uint16_t* svh_b,
+                                int ki, int nj, int bits, int cb, int rows,
+                                float* ya, long ya_stride, float* yb, long yb_stride,
+                                void* stream, bool fuse_swiglu, int frac) {
+#if defined(STRATA_WMMA_GFX11)
+    const int k = ki * 16, n = nj * 16;
+    static const bool rdna_fast = [] {
+        const char* e = std::getenv("STRATA_EXL3_DENSE_LEGACY");
+        return !(e && e[0] == '1');
+    }();
+    if (rdna_fast && frac == 0 && cb == 2 && bits >= 2 && bits <= 5 && rows >= 1 && rows <= 8 &&
+        ki > 0 && nj > 0 && k % HAD == 0 && n % HAD == 0) {
+        RdnaDenseLin A{tr_a, suh_a, svh_a, ki, nj, n, 1, 8};
+        RdnaDenseLin B{tr_b, suh_b, svh_b, ki, nj, n, 1, 8};
+        plan_rdna_dense(ki, nj, true, A.tiles_per_part, A.parts);
+        B.tiles_per_part = A.tiles_per_part;
+        B.parts = A.parts;
+        DenseMrWs& w = g_dense_mr[slot % kDenseMrSlots];
+        const long z_one = (long) A.parts * 8 * n;
+        if (z_one * 2 > w.cz) exl3_dense_mr_reserve_pair_shape(slot, ki, nj, 8);
+        float* za = w.z;
+        float* zb = w.z + z_one;
+        cudaStream_t st = (cudaStream_t) stream;
+        launch_rdna_dense_step<true>(x, x_stride, A, x, x_stride, B, za, zb, bits, rows, true, st);
+        const unsigned post_bx = (unsigned) (((n / 128) + 3) / 4);
+        if (fuse_swiglu) {
+            rdna_dense_postscale_kernel<true><<<dim3(post_bx, (unsigned) rows, 1u), 128, 0, st>>>(
+                za, zb, A, B, ya, ya_stride, nullptr, 0);
+        } else {
+            rdna_dense_postscale_kernel<false><<<dim3(post_bx, (unsigned) rows, 2u), 128, 0, st>>>(
+                za, zb, A, B, ya, ya_stride, yb, yb_stride);
+        }
+        return;
+    }
+    exl3_dense_gemv_multi(slot, x, x_stride, tr_a, suh_a, svh_a, ki, nj, bits, cb, rows, ya, ya_stride, stream, frac);
+    exl3_dense_gemv_multi(slot, x, x_stride, tr_b, suh_b, svh_b, ki, nj, bits, cb, rows, yb, yb_stride, stream, frac);
+    if (fuse_swiglu) exl3_silu_mul_f32(ya, yb, ya, (long) rows * n, stream);
+#else
+    (void) slot; (void) x; (void) x_stride; (void) tr_a; (void) suh_a; (void) svh_a;
+    (void) tr_b; (void) suh_b; (void) svh_b; (void) ki; (void) nj; (void) bits; (void) cb;
+    (void) rows; (void) ya; (void) ya_stride; (void) yb; (void) yb_stride; (void) stream;
+    (void) fuse_swiglu; (void) frac;
+    std::fprintf(stderr, "exl3_dense_gemv_pair_multi: this build has no gfx11 kernels\n");
     std::abort();
 #endif
 }

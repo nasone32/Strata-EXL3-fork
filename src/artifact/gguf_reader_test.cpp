@@ -43,12 +43,20 @@ void put_str(std::vector<uint8_t>& b, const std::string& s) {
 
 // A GGUF v3 file of F32[8] tensors named `names`, laid out 32 bytes apart from a 32-byte-aligned data start.
 // `header_only`: the file ends right after the tensor directory - no alignment padding, no data.
-std::filesystem::path write_gguf(const std::vector<std::string>& names, bool header_only = false) {
+std::filesystem::path write_gguf(const std::vector<std::string>& names, bool header_only = false,
+                                 bool with_array = false) {
     std::vector<uint8_t> b;
     put<uint32_t>(b, 0x46554747u);   // "GGUF"
     put<uint32_t>(b, 3);
     put<uint64_t>(b, names.size());  // n_tensors
-    put<uint64_t>(b, 0);             // n_kv
+    put<uint64_t>(b, with_array ? 1 : 0);
+    if (with_array) {
+        put_str(b, "test.large_array");
+        put<uint32_t>(b, 9);         // array
+        put<uint32_t>(b, 10);        // uint64
+        put<uint64_t>(b, 80);
+        for (uint64_t i = 0; i < 80; ++i) put<uint64_t>(b, (uint64_t{1} << 54) + i);
+    }
     for (size_t i = 0; i < names.size(); ++i) {
         put_str(b, names[i]);
         put<uint32_t>(b, 1);         // n_dims
@@ -111,6 +119,18 @@ int main() {
         check(err.empty() && n == 0, "no tensors, ends before the aligned data start: the file opens");
         check(err.empty() && start == size, "  data_start() is the file size (nothing to read past it)");
         if (!err.empty()) std::printf("  (%s)\n", err.c_str());
+    }
+    {
+        const auto path = write_gguf({}, true, true);
+        {
+            const strata::GgufFile sampled(path.string()), full(path.string(), {"test.large_array"});
+            const auto* s = sampled.get("test.large_array");
+            const auto* f = full.get("test.large_array");
+            check(s && s->count == 80 && s->items.size() == 64, "array metadata stays sampled by default");
+            check(f && f->items.size() == f->count && f->items.back().u == (uint64_t{1} << 54) + 79,
+                  "explicit full array retention preserves 64-bit payloads");
+        }
+        std::filesystem::remove(path);
     }
     {
         const auto path = write_gguf({"blk.0.attn_q.weight"}, true);

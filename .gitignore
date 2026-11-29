@@ -40,6 +40,8 @@ td.log
 !/run-peer.sh
 !/run-peer-4bpw.sh
 !/run-mimo-mopd.sh
+!/run-hy4.sh
+!/run-hy4-peer.sh
 /strata-*.json
 /strata-*.log
 /build-strata.bat

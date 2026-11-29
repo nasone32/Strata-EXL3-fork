@@ -274,6 +274,76 @@ target_link_libraries(exl3_band8_build PRIVATE strata_exl3_band8_store strata_wa
 add_executable(strata-gguf src/artifact/gguf_reader.cpp)
 target_link_libraries(strata-gguf PRIVATE strata_artifact)
 
+option(STRATA_ENABLE_HY4 "Build the experimental native Hy4 Flash text runner (Linux x86-64 AVX2)" OFF)
+option(STRATA_HY4_ONLY "Build only the experimental Hy4 runner and its GGUF reader, without ggml" OFF)
+if(STRATA_ENABLE_HY4 OR STRATA_HY4_ONLY)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$"
+     OR STRATA_ISA_FLOOR)
+    message(FATAL_ERROR "The experimental Hy4 runner requires Linux x86-64 with AVX2/FMA/F16C")
+  endif()
+  find_package(OpenMP REQUIRED COMPONENTS CXX)
+  # The runner also opens an EXL3 checkpoint DIRECTORY (config.json + safetensors, the same architecture as the
+  # GGUF): the GGUF shard path is what a FILE selects and is unchanged.  OFF leaves the runner GGUF-only.
+  option(STRATA_HY4_EXL3 "Let the Hy4 runner load the hy_v4_flash EXL3 checkpoint directory" ON)
+  add_executable(strata-hy4 src/program/hy4.cpp src/program/hy4_dfly.cpp src/kernels/cpu/kq_avx2.cpp)
+  if(STRATA_HY4_EXL3)
+    # The EXL3 CPU code (the scalar reference decode and the CPU expert tier) keeps Strata's per-function ISA
+    # attributes, so it is compiled WITHOUT the runner's -mavx2 flags, in its own library.
+    find_package(Threads REQUIRED)
+    target_sources(strata-hy4 PRIVATE src/program/hy4_exl3.cpp)
+    target_compile_definitions(strata-hy4 PRIVATE STRATA_HY4_EXL3=1)
+    if(STRATA_HY4_ONLY)
+      add_library(strata_hy4_exl3cpu STATIC src/kernels/cpu/exl3.cpp src/kernels/cpu/exl3_moe.cpp)
+      target_include_directories(strata_hy4_exl3cpu PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+      target_link_libraries(strata_hy4_exl3cpu PUBLIC Threads::Threads)
+      target_link_libraries(strata-hy4 PRIVATE strata_hy4_exl3cpu)
+    else()
+      target_link_libraries(strata-hy4 PRIVATE strata_kernels_cpu)
+    endif()
+  endif()
+  target_include_directories(strata-hy4 PRIVATE third_party/ggml)
+  target_compile_options(strata-hy4 PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-mavx2;-mfma;-mf16c>)
+  target_link_libraries(strata-hy4 PRIVATE strata_artifact OpenMP::OpenMP_CXX)
+  if(STRATA_ENABLE_HIP)
+    target_sources(strata-hy4 PRIVATE src/program/hy4_hip.hip)
+    if(STRATA_HY4_EXL3)
+      # The dense EXL3 projections ride Strata's EXL3 HIP kernels (src/kernels/cuda/exl3.cu); the
+      # GPU-resident forward (every layer in VRAM, hy4_gpu.hpp) and Stage 5 WMMA batched prefill
+      # (hy4_prefill.hpp) have their kernels here.
+      target_sources(strata-hy4 PRIVATE src/program/hy4_exl3_hip.hip src/program/hy4_gpu.hip src/program/hy4_prefill.hip)
+    endif()
+    target_compile_definitions(strata-hy4 PRIVATE STRATA_HY4_HIP=1)
+    target_link_libraries(strata-hy4 PRIVATE hip::host)
+    if(STRATA_HY4_ONLY)
+      if(STRATA_HY4_EXL3)
+        add_library(strata_hy4_grouped STATIC src/kernels/cuda/iq_kernels.cu src/kernels/cuda/exl3.cu)
+        target_link_libraries(strata_hy4_grouped PRIVATE strata_hip_runtime ${STRATA_HIP_BLAS_TARGETS})
+      else()
+        add_library(strata_hy4_grouped STATIC src/kernels/cuda/iq_kernels.cu)
+        target_link_libraries(strata_hy4_grouped PRIVATE strata_hip_runtime)
+      endif()
+      target_include_directories(strata_hy4_grouped PRIVATE third_party/ggml)
+      target_link_libraries(strata-hy4 PRIVATE strata_hy4_grouped)
+    else()
+      target_link_libraries(strata-hy4 PRIVATE strata_kernels)
+    endif()
+  endif()
+  if(STRATA_BUILD_TESTS)
+    enable_testing()
+    add_test(NAME hy4_self_test COMMAND strata-hy4 --self-test)
+    add_executable(hy4_verify_test tests/core/hy4_verify_test.cpp)
+    target_link_libraries(hy4_verify_test PRIVATE strata_warnings)
+    add_test(NAME hy4_verify_test COMMAND hy4_verify_test)
+    # Which routed rows of a --draft verify window reach the --expert-adapt placement (src/program/hy4_adapt.hpp).
+    add_executable(hy4_adapt_test tests/core/hy4_adapt_test.cpp)
+    target_link_libraries(hy4_adapt_test PRIVATE strata_warnings)
+    add_test(NAME hy4_adapt_test COMMAND hy4_adapt_test)
+  endif()
+endif()
+if(STRATA_HY4_ONLY)
+  return()
+endif()
+
 add_executable(strata-dequant src/artifact/dequant.cpp)
 target_link_libraries(strata-dequant PRIVATE strata_artifact)
 # this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
@@ -383,6 +453,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_kernels STATIC src/kernels/cuda/dequant_s2.cu src/kernels/cuda/s2_gemv.cu
                           src/kernels/cuda/exl3.cu
                           src/kernels/cuda/exl3_experts.cu
+                          src/kernels/cuda/dflash2.cu
                           src/kernels/exl3_peer.cpp
                           src/kernels/exl3_peer_output.cpp
                           src/kernels/exl3_peer_adapt.cpp
@@ -530,7 +601,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp
+    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/vmm.cpp src/core/conversation_file.cpp)
   target_include_directories(strata_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -1380,6 +1451,18 @@ if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   add_executable(strata-exl3-moe src/kernels/exl3_moe_layer_check.cpp)
   target_include_directories(strata-exl3-moe PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(strata-exl3-moe PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+  # --draft dflash2 (docs/EXL3.md): the compressed-EXL3 drafter's GPU arithmetic against the same EXL3 CPU
+  # oracle on the real checkpoint's shapes and rows, plus the checkpoint-side dtype/flatten checks.  The
+  # test runs only when STRATA_DFLASH2_TEST_DIR names the downloaded drafter directory (a bare ctest on a
+  # machine without the 518 MB checkpoint stays green; the target always builds).
+  add_executable(dflash2_parity src/kernels/dflash2_parity.cpp)
+  target_include_directories(dflash2_parity PRIVATE ${_strata_gpu_include_directories} include)
+  target_link_libraries(dflash2_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+  set(STRATA_DFLASH2_TEST_DIR "" CACHE PATH "The DFlash2 EXL3 drafter directory for the dflash2_parity test (empty: skip)")
+  if(STRATA_DFLASH2_TEST_DIR)
+    add_test(NAME dflash2_parity COMMAND dflash2_parity ${STRATA_DFLASH2_TEST_DIR})
+    set_tests_properties(dflash2_parity PROPERTIES TIMEOUT 300)
+  endif()
   # The real expert-stream prefill path (run_device) with STRATA_EXL3_WAVESYNC=1 against the per-tile
   # barrier, on the synthetic model directory tools/test_exl3_loader.py writes (multi-wave, both
   # dispatch arms, slot eviction, bit-for-bit output comparison).

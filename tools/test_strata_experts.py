@@ -34,7 +34,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import strata_experts as se  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER = ROOT / "build-hip-exl3" / "exl3_band8_build"
+HELPER = next((c for c in se.helper_candidates(ROOT) if c.is_file() and os.access(c, os.X_OK)),
+              ROOT / "build-hip-exl3" / "exl3_band8_build")
 REAL_HELPER = HELPER.is_file() and os.access(HELPER, os.X_OK)
 
 QWEN_PREFIX = "model.language_model.layers.{l}.mlp.experts.{e}.{proj}_proj"
@@ -383,8 +384,13 @@ class CliLogic(Fixtures):
         # the discovery path (no --helper, no default candidate) prints the build command
         empty_root = self.tmp / "empty-root"
         empty_root.mkdir(exist_ok=True)
-        with self.assertRaises(se.Refused) as ctx:
-            se.find_helper(empty_root, None)
+        prev = os.environ.pop("STRATA_EXPERTS_HELPER", None)
+        try:
+            with self.assertRaises(se.Refused) as ctx:
+                se.find_helper(empty_root, None)
+        finally:
+            if prev is not None:
+                os.environ["STRATA_EXPERTS_HELPER"] = prev
         self.assertIn("cmake --build", str(ctx.exception))
 
     def test_family_flag_mismatch_refused_before_helper(self):

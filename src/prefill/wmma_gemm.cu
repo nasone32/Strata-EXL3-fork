@@ -49,11 +49,19 @@ static bool strata_wmma_gfx11_device() {
     int c = cache[dev].load(std::memory_order_acquire);
     if (c == 0) {
         hipDeviceProp_t prop{};
-        const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess && strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName);
+        const bool ok = hipGetDeviceProperties(&prop, dev) == hipSuccess && strata::kernels::gfx_arch_is_rdna34_wmma(prop.gcnArchName);
         c = ok ? 1 : 2;
         cache[dev].store(c, std::memory_order_release);
     }
     return c == 1;
+}
+
+__device__ __forceinline__ int wmma_row(int e, int hi) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    return 8 * hi + e;
+#else
+    return 2 * e + hi;
+#endif
 }
 
 template <typename ElemT>
@@ -62,12 +70,22 @@ struct WmmaTraits;
 template <>
 struct WmmaTraits<_Float16> {
     using vec_t = _Float16 __attribute__((ext_vector_type(16)));
+    using vec8_t = _Float16 __attribute__((ext_vector_type(8)));
     __device__ static inline v8fp32 mma(vec_t a, vec_t b, v8fp32 c) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        const int hi = (threadIdx.x >> 4) & 1;
+        uint32_t au[8], bu[8];
+        __builtin_memcpy(au, &a, sizeof(au));
+        __builtin_memcpy(bu, &b, sizeof(bu));
+        const uint32_t a4[4] = {hi ? au[4] : au[0], hi ? au[5] : au[1], hi ? au[6] : au[2], hi ? au[7] : au[3]};
+        const uint32_t b4[4] = {hi ? bu[4] : bu[0], hi ? bu[5] : bu[1], hi ? bu[6] : bu[2], hi ? bu[7] : bu[3]};
+        return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
+            __builtin_bit_cast(vec8_t, a4), __builtin_bit_cast(vec8_t, b4), c);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
         return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
         (void) a; (void) b; (void) c;
-        __builtin_trap();   // a device pass without the gfx11 intrinsic: the runtime gate never launches it, and a stray launch must not return zeros
+        __builtin_trap();   // a device pass without the WMMA intrinsic: the runtime gate never launches it
 #endif
     }
 };
@@ -75,8 +93,18 @@ struct WmmaTraits<_Float16> {
 template <>
 struct WmmaTraits<__bf16> {
     using vec_t = __bf16 __attribute__((ext_vector_type(16)));
+    using vec8_t = __bf16 __attribute__((ext_vector_type(8)));
     __device__ static inline v8fp32 mma(vec_t a, vec_t b, v8fp32 c) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        const int hi = (threadIdx.x >> 4) & 1;
+        uint32_t au[8], bu[8];
+        __builtin_memcpy(au, &a, sizeof(au));
+        __builtin_memcpy(bu, &b, sizeof(bu));
+        const uint32_t a4[4] = {hi ? au[4] : au[0], hi ? au[5] : au[1], hi ? au[6] : au[2], hi ? au[7] : au[3]};
+        const uint32_t b4[4] = {hi ? bu[4] : bu[0], hi ? bu[5] : bu[1], hi ? bu[6] : bu[2], hi ? bu[7] : bu[3]};
+        return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+            __builtin_bit_cast(vec8_t, a4), __builtin_bit_cast(vec8_t, b4), c);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
         return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #else
         (void) a; (void) b; (void) c;
@@ -134,7 +162,7 @@ __global__ void gemm_wmma_16x16_1w(
     if (out_n < N) {
         #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const int out_m = m_tile + 2 * i + lane_hi;
+            const int out_m = m_tile + wmma_row(i, lane_hi);
             if (out_m < T) {
                 float* dst = Y + (int64_t)out_m * ldy + out_n;
                 if (beta == 0.0f) {
@@ -242,7 +270,7 @@ __global__ void gemm_wmma_64x64_4w(
         if (out_n < N) {
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int out_m = m_tile_wave + 2 * i + lane_hi;
+                const int out_m = m_tile_wave + wmma_row(i, lane_hi);
                 if (out_m < T) {
                     float* dst = Y + (int64_t)out_m * ldy + out_n;
                     if (beta == 0.0f) {
@@ -321,7 +349,7 @@ template <int BN, int WN>
 __global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
                                               float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
                                               int ldx, int ldw) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
     constexpr int TN = WN / 16, NB = BN / 64;
     __shared__ __align__(16) _Float16 sA[2][BM][LDK];
     __shared__ __align__(16) _Float16 sB[2][BN][LDK];
@@ -362,7 +390,7 @@ __global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, co
 #pragma unroll
             for (int i = 0; i < 4; ++i)
 #pragma unroll
-                for (int j = 0; j < TN; ++j) acc[i][j] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a[i], bb[j], acc[i][j]);
+                for (int j = 0; j < TN; ++j) acc[i][j] = WmmaTraits<_Float16>::mma(a[i], bb[j], acc[i][j]);
         }
         if (more) {
             const int nb = buf ^ 1;
@@ -381,7 +409,7 @@ __global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, co
             if (n >= N) continue;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+                const int m = m0 + 64 * wm + 16 * i + wmma_row(e, hi);
                 if (m < M) {
                     float* y = Y + (size_t) m * ldy + n;
                     *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
@@ -398,7 +426,7 @@ __global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, co
 __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
                                                    float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
                                                    int ldx, int ldw) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
     constexpr int BN = 256, WN = 64, BK64 = 64, LDK64 = BK64 + 8;
     __shared__ __align__(16) _Float16 sA[BM][LDK64];
     __shared__ __align__(16) _Float16 sB[BN][LDK64];
@@ -447,10 +475,10 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
             const h16 b0 = frag(&sB[br][ks]), b1 = frag(&sB[br + 16][ks]), b2 = frag(&sB[br + 32][ks]),
                       b3 = frag(&sB[br + 48][ks]);
 #define PFG_ROW(i, a)                                                                                                 \
-    acc[i][0] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b0, acc[i][0]);                                         \
-    acc[i][1] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b1, acc[i][1]);                                         \
-    acc[i][2] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b2, acc[i][2]);                                         \
-    acc[i][3] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b3, acc[i][3]);
+    acc[i][0] = WmmaTraits<_Float16>::mma(a, b0, acc[i][0]);                                                          \
+    acc[i][1] = WmmaTraits<_Float16>::mma(a, b1, acc[i][1]);                                                          \
+    acc[i][2] = WmmaTraits<_Float16>::mma(a, b2, acc[i][2]);                                                          \
+    acc[i][3] = WmmaTraits<_Float16>::mma(a, b3, acc[i][3]);
             PFG_ROW(0, a0) PFG_ROW(1, a1) PFG_ROW(2, a2) PFG_ROW(3, a3)
 #undef PFG_ROW
         }
@@ -468,7 +496,7 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
             if (n >= N) continue;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+                const int m = m0 + 64 * wm + 16 * i + wmma_row(e, hi);
                 if (m < M) {
                     float* y = Y + (size_t) m * ldy + n;
                     *y = accumulate ? *y + acc[i][j][e] : acc[i][j][e];
@@ -493,7 +521,7 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
                                                      const uint16_t* __restrict__ Wd, const uint16_t* __restrict__ Wi,
                                                      int nd, int ni, float* __restrict__ lo, float* __restrict__ inj,
                                                      int M, int K) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
     constexpr int BN = 128, WN = 32, TN = 2, BK64 = 64, LDK64 = BK64 + 8;
     __shared__ __align__(16) uint16_t sA[BM][LDK64];
     __shared__ __align__(16) uint16_t sB[BN][LDK64];
@@ -540,14 +568,14 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
             const hb16 a0 = bfrag(&sA[ar][ks]), a1 = bfrag(&sA[ar + 16][ks]), a2 = bfrag(&sA[ar + 32][ks]),
                        a3 = bfrag(&sA[ar + 48][ks]);
             const hb16 b0 = bfrag(&sB[br][ks]), b1 = bfrag(&sB[br + 16][ks]);
-            acc[0][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b0, acc[0][0]);
-            acc[1][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b0, acc[1][0]);
-            acc[2][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a2, b0, acc[2][0]);
-            acc[3][0] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a3, b0, acc[3][0]);
-            acc[0][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, b1, acc[0][1]);
-            acc[1][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, b1, acc[1][1]);
-            acc[2][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a2, b1, acc[2][1]);
-            acc[3][1] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a3, b1, acc[3][1]);
+            acc[0][0] = WmmaTraits<__bf16>::mma(a0, b0, acc[0][0]);
+            acc[1][0] = WmmaTraits<__bf16>::mma(a1, b0, acc[1][0]);
+            acc[2][0] = WmmaTraits<__bf16>::mma(a2, b0, acc[2][0]);
+            acc[3][0] = WmmaTraits<__bf16>::mma(a3, b0, acc[3][0]);
+            acc[0][1] = WmmaTraits<__bf16>::mma(a0, b1, acc[0][1]);
+            acc[1][1] = WmmaTraits<__bf16>::mma(a1, b1, acc[1][1]);
+            acc[2][1] = WmmaTraits<__bf16>::mma(a2, b1, acc[2][1]);
+            acc[3][1] = WmmaTraits<__bf16>::mma(a3, b1, acc[3][1]);
         }
         if (more) {
             __syncthreads();
@@ -563,7 +591,7 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
             if (n >= N) continue;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int m = m0 + 64 * wm + 16 * i + 2 * e + hi;
+                const int m = m0 + 64 * wm + 16 * i + wmma_row(e, hi);
                 if (m < M) {
                     if (n < nd) lo[(size_t) m * nd + n] = acc[i][j][e];
                     else inj[(size_t) m * ni + (n - nd)] = acc[i][j][e];
@@ -586,7 +614,7 @@ __device__ __forceinline__ hb16 hx_frag(const uint16_t* p) {
 }
 __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __restrict__ X, int ldx,
                                                           const uint16_t* __restrict__ W, float* __restrict__ Y, int M) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__)
     constexpr int K = HX_K, BN = HX_BN, BMT = HX_BM, BK = HX_BK, NT = HX_NT;
     __shared__ __align__(16) uint16_t sA[BMT][HX_LDK];
     __shared__ __align__(16) uint16_t sB[BN][HX_LDK];
@@ -619,7 +647,7 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
             const hb16 a0 = hx_frag(&sA[ar][ks]), a1 = hx_frag(&sA[ar + 16][ks]);
             const hb16 b0 = hx_frag(&sB[br][ks]), b1 = hx_frag(&sB[br + 16][ks]), b2 = hx_frag(&sB[br + 32][ks]),
                        b3 = hx_frag(&sB[br + 48][ks]), b4 = hx_frag(&sB[br + 64][ks]);
-#define HX_W2(j, bj) acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, bj, acc[0][j]); acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, bj, acc[1][j]);
+#define HX_W2(j, bj) acc[0][j] = WmmaTraits<__bf16>::mma(a0, bj, acc[0][j]); acc[1][j] = WmmaTraits<__bf16>::mma(a1, bj, acc[1][j]);
             HX_W2(0, b0) HX_W2(1, b1) HX_W2(2, b2) HX_W2(3, b3) HX_W2(4, b4)
 #undef HX_W2
         }
@@ -642,7 +670,7 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
             const int n = nbase + 80 * wn + 16 * j + l16;
 #pragma unroll
             for (int e = 0; e < 8; ++e) {
-                const int m = m0 + 32 * wm + 16 * i + 2 * e + hi;
+                const int m = m0 + 32 * wm + 16 * i + wmma_row(e, hi);
                 if (m < M) Y[(size_t) m * HX_N + n] = acc[i][j][e];
             }
         }

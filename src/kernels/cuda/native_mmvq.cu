@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q8_0_pack.hpp"
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -2020,14 +2021,7 @@ bool native_q8_0_packed_eligible(int n_in, int n_out) {
 }
 
 void native_q8_0_pack_host(const void* gguf_blocks, void* out, int n_in, int n_out) {
-    const auto* blocks = static_cast<const Q80Block*>(gguf_blocks);
-    auto* qs = static_cast<int8_t*>(out);
-    auto* d = reinterpret_cast<half*>(qs + std::size_t(n_in) * n_out);
-    const std::size_t count = std::size_t(n_in / 32) * n_out;
-    for (std::size_t b = 0; b < count; ++b) {
-        std::memcpy(qs + b * 32, blocks[b].qs, 32);
-        std::memcpy(d + b, &blocks[b].d, sizeof(half));
-    }
+    pack_q8_0_planes(gguf_blocks, out, n_in, n_out);
 }
 
 void native_q8_0_packed_register(const void* gguf_weights, const void* packed, int n_in, int n_out) {

@@ -1,269 +1,264 @@
 # Strata EXL3
 
-Run **Qwen3.8-Flash-Next in EXL3 format** on a PC, using GPU memory and system RAM.
-There is a browser chat and an OpenAI- and Anthropic-compatible API.
+Run **Qwen3.8-Flash-Next EXL3** and **Tencent Hy4-Flash EXL3** on a PC using one or
+two AMD graphics cards plus system RAM. Includes a browser chat UI and an OpenAI-
+and Anthropic-compatible HTTP API on port `8085`.
 
 This is [nasone32's fork](https://github.com/nasone32/Strata-EXL3-fork) of
-[Strata](https://github.com/Niko1221/Strata), through
-[Ryutaku's EXL3 integration](https://github.com/Ryutaku/Strata). Qwen is the main model
-here. MiMo support is a separate experiment, described near the end of this page.
-The original Strata introduction is in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
+[Strata](https://github.com/Niko1221/Strata), building on
+[Ryutaku's EXL3 integration](https://github.com/Ryutaku/Strata).
+The original upstream introduction is in [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
 
-**Tested here:** Linux, ROCm/HIP, Ryzen 9 7950X, 96 GB installed RAM and two
-RX 7900 XTX cards (gfx1100). One-GPU Qwen with CPU assistance has also been tested.
-CUDA, Windows, Metal, SYCL and other Radeon generations are not validated by this
-fork. Upstream support for them is not a test of these EXL3 changes.
+**Hardware support & validation:**
+- **Measured here:** Linux, ROCm/HIP (`core-7.14`), Ryzen 9 7950X (AVX-512), 96 GB DDR5 RAM,
+  on **1× and 2× Radeon RX 7900 XTX (`gfx1100`)**.
+- **Compile & ISA support:** All wave32 **RDNA3 / RDNA3.5** (`gfx1100`, `gfx1101`, `gfx1102`,
+  `gfx1103`, `gfx1150`, `gfx1151`) and **RDNA4** (`gfx1200` RX 9060 XT, `gfx1201` RX 9070 /
+  9070 XT / AI PRO R9700) GPUs, including 8–16 GB cards. RDNA4 and smaller-VRAM cards use the
+  same wave32 `fdot2` and `16x16x16` WMMA paths (`__builtin_amdgcn_wmma_f32_16x16x16_*_gfx12`
+  on `gfx12`); community benchmark reports on RDNA4 hardware are welcome.
+- CUDA, Windows, Metal, and SYCL are not validated for this fork's EXL3 additions.
 
-## Models
+---
 
-Download a complete quant into its own directory. Do not mix shards, n-gram tables
-or configuration files from different downloads.
+## Supported Models & Drafters
 
-| Model | Quant tested here |
-| --- | --- |
-| Qwen3.8-Flash-Next | [EXL3 3.05 bpw](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/3.05bpw_h5_ng5) |
-| Qwen3.8-Flash-Next | [EXL3 4.05 bpw](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/4.05bpw_h6_ng6) |
-| MiMo-V2.6-Flash-MOPD | [EXL3 2.20 bpw only](https://huggingface.co/vcruz305/MiMo-V2.6-Flash-MOPD-EXL3/tree/main/2.20bpw) |
+Download each checkpoint into its own directory. Do not mix shards, n-gram tables,
+or `config.json` files from different downloads.
 
-**Mixed Qwen quants are untested.** The loader accepting a file is not a correctness
-or performance result. MiMo results do not apply to other MiMo quants.
+| Model / Drafter | Tested EXL3 Checkpoint | Notes |
+| --- | --- | --- |
+| **Qwen3.8-Flash-Next** | [EXL3 3.05 bpw (`3.05bpw_h5_ng5`)](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/3.05bpw_h5_ng5) | ~42.7 GiB routed experts + n-gram table |
+| **Qwen3.8-Flash-Next** | [EXL3 4.05 bpw (`4.05bpw_h6_ng6`)](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/4.05bpw_h6_ng6) | ~56.7 GiB routed experts + n-gram table |
+| **Qwen DFlash2 Drafter** *(optional)* | [`Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw`](https://huggingface.co/r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw) | Direct compressed EXL3 block drafter (586 MiB VRAM); alternative to [Qwen MTP](docs/QWEN_MTP.md) |
+| **Tencent Hy4-Flash** | [`TandemLLM-Hy4-flash-EXL3-3.0`](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0) | 3.08 bpw (~51.9 GiB routed experts + 40.9 GB Engram tables); **includes the EXL3 DFly2 drafter & tokenizer** |
+| **MiMo-V2.6-Flash-MOPD** *(experimental)* | [EXL3 2.20 bpw only](https://huggingface.co/vcruz305/MiMo-V2.6-Flash-MOPD-EXL3/tree/main/2.20bpw) | Separate experimental engine path |
 
-Allow room for the original model, the OS, and your applications. Full RAM residency
-locks the expert pool in memory; the engine checks whether it fits and refuses if
-it cannot leave its safety headroom. A disk repack needs another expert-pool-sized
-allocation on disk. It does not replace the original model directory.
+---
 
-## Build once
+## Build Once
 
-An AI assistant can follow [docs/AI_SETUP_EXL3_AMD.md](docs/AI_SETUP_EXL3_AMD.md).
-For EXL3, **do not use the upstream GGUF setup wizard or its downloaded binaries**.
-Build this checkout with a working ROCm 7 installation, hipBLAS, CMake, Ninja and a
-C++ compiler. See [the AMD build notes](docs/AMD_HIP.md) for driver/toolkit details.
+Pointing an AI coding agent at this repo? Tell it to follow
+**[docs/AI_SETUP_EXL3_AMD.md](docs/AI_SETUP_EXL3_AMD.md)**.
+For EXL3, **do not use the upstream GGUF setup wizard or prebuilt GGUF binaries**.
+
+### 1. Python environment & GPU architecture check
 
 ```sh
-git clone --branch amd-exl3-community https://github.com/nasone32/Strata-EXL3-fork.git
-cd Strata-EXL3-fork
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt -r tools/exl3/requirements.txt
-cmake -S . -B build-hip-exl3 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=ON \
-  -DCMAKE_HIP_ARCHITECTURES=gfx1100
-cmake --build build-hip-exl3 --target strata exl3_band8_build -j2
+
+# Check your exact ROCm GPU architecture (e.g. gfx1100, gfx1101, gfx1151, gfx1200, gfx1201):
+rocminfo | grep -E '^\s*Name:\s*gfx'
 ```
 
-CMake fetches the pinned llama.cpp source dependency. To use an existing checkout,
-add `-DSTRATA_GGML_DIR=/path/to/llama.cpp`. Do not use `-j$(nproc)` on a low-RAM PC;
-HIP compilation uses quite a bit of memory.
+Common values for `-DCMAKE_HIP_ARCHITECTURES`:
+- **RDNA3 / RDNA3.5:** `gfx1100` (RX 7900 XTX / XT / GRE / W7900), `gfx1101` (RX 7800 XT / 7700 XT), `gfx1102` (RX 7600), `gfx1151` (Ryzen AI Max / Radeon 8060S)
+- **RDNA4:** `gfx1201` (RX 9070 XT / RX 9070 / Radeon AI PRO R9700), `gfx1200` (RX 9060 XT / RX 9060)
+- **Multi-arch binary:** `-DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1201"`
 
-Convert the downloaded model's tokenizer once:
+### 2. Build Qwen3.8-Flash-Next EXL3 (`strata` + `exl3_band8_build`)
+
+```sh
+cmake -S . -B build-hip-exl3 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100   # replace with your gfx11* or gfx12* target
+cmake --build build-hip-exl3 --target strata exl3_band8_build -j4
+```
+
+*(CMake fetches the pinned llama.cpp source dependency automatically, or pass
+`-DSTRATA_GGML_DIR=/path/to/llama.cpp`. Use `-j2` or `-j4` if RAM is tight.)*
+
+Convert the Qwen model's tokenizer once:
 
 ```sh
 python tools/exl3/tokenizer_to_pack.py --hf /path/to/qwen-exl3 --out /path/to/qwen-exl3/tokenizer
 ```
 
-## Start Qwen
+### 3. Build Tencent Hy4-Flash EXL3 (`strata-hy4`)
+
+`strata-hy4` is a standalone runner (no llama.cpp dependency needed) and uses the
+tokenizer and EXL3 DFly2 drafter already inside the Hy4 checkpoint directory:
 
 ```sh
-# One GPU. CPU help is enabled by default.
-./run-peer.sh --model-dir /path/to/qwen-3.05bpw
-
-# The 4.05 bpw model uses the same launcher settings.
-./run-peer-4bpw.sh --model-dir /path/to/qwen-4.05bpw
-
-# Two GPUs: the first runs the main model, the second holds more experts.
-./run-peer.sh --model-dir /path/to/qwen-3.05bpw --gpu 0,1 --peer-device 1
+cmake -S . -B build-hy4-exl3-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DSTRATA_HY4_ONLY=ON -DSTRATA_HY4_EXL3=ON -DSTRATA_ENABLE_HIP=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100   # replace with your gfx11* or gfx12* target
+cmake --build build-hy4-exl3-hip --target strata-hy4 -j4
 ```
 
-Open **http://127.0.0.1:8085**. For an app, use **http://127.0.0.1:8085/v1** as the
-OpenAI-compatible base URL. Add `--open` to open the browser automatically, or
-`--port 8086` to run a second server. Ctrl+C stops it.
+---
 
-The launcher detects `tokenizer/` and the n-gram table inside the model directory.
-Use `--tokenizer DIR` or `--ple-file FILE` if you keep them elsewhere.
-`--engine-bin FILE` selects a different build. `--dry-run` prints the configuration
-without starting the model.
+## Start the Server (Port `8085`)
 
-There is no long speed-flag recipe to paste. The engine selects the tested fast
-kernel defaults on gfx1100. Other architectures keep their existing dispatch.
-An explicit environment value, including `0`, still overrides a kernel default.
-Repacking is **off** unless you select it yourself.
+**No long environment-variable recipes are needed.** All RDNA3/RDNA4 kernel,
+speculative-window, DMA, and prefill optimizations are enabled by default inside
+the engines. Ready-made scripts are in the root directory and in [`examples/`](examples/README.md).
 
-## Settings worth changing
-
-These depend on your PC or workload. Start with the defaults, not someone else's
-CPU affinity list or a cache sized for a different GPU.
-
-| Setting | Default / when to change it |
-| --- | --- |
-| `--resident all` | Full pinned expert pool in RAM. Use `--resident 0` for native Qwen if RAM is too tight; this uses file-backed expert staging and can be slower. |
-| `--resident peer` | **MiMo with a peer GPU only.** Keeps the peer-owned experts out of the RAM complement. Qwen rejects this mode. RAM-only repacking needs `all`. |
-| `--gpu 0,1 --peer-device 1` | A peer is optional; default is GPU 0 alone. Peer index 1 means the second card in the visible list. This is expert offload, not a layer split. |
-| `--cpu auto\|on\|off` | Auto enables CPU help for one-GPU Qwen and for MiMo; it leaves it off for Qwen with a peer. Try `--cpu on` with one Qwen GPU. MiMo is normally run with it on. |
-| `--cpu-threads N` | At most 8 workers by default, based on available CPU count. More is not always faster. |
-| `--aux-cpus LIST` | Unpinned by default. `off`, `auto`, or a list such as `4-7`; numbering is machine-specific. This is separate from the expert worker count. |
-| `--expert-cache N` | Qwen: `auto` sizes the primary GPU cache. Smaller caches leave room for context or the desktop. |
-| `--peer-slots N` | Qwen: limit peer expert slots. By default the launcher asks the engine to fill its available-VRAM budget, keeping the reserve. |
-| `--reserve MiB`, `--peer-reserve MiB` | Qwen: 2048 / 4096 MiB kept free. Leave a reserve on a card driving a display. MiMo's peer reserve uses the same launcher option; primary experts use `--expert-vram GiB`. |
-| `--max-context N` | Qwen 65536, MiMo 16384. This is capacity, not a guarantee that a long prompt fits your VRAM. |
-| `--prefill N` | Qwen 8192, MiMo 512. Smaller prompt chunks can reduce peak memory. |
-| `--expert-profile FILE` | Optional initial expert placement; the bundled Qwen profile is used when available. `--no-expert-profile` starts without it. |
-| `--mtp-dir DIR --spec N` | Optional Qwen draft model; default window 4 when a drafter is supplied. No drafter is downloaded or silently selected. |
-
-For Qwen adaptation, the engine arguments `--adapt-every`, `--adapt-swaps`,
-`--adapt-decay`, `--peer-adapt-swaps`, `--peer-adapt-mib` and `--peer-adapt-min-gain`
-control how quickly the GPU caches change. Use a server JSON's `args` list for
-these advanced engine options. `STRATA_EXL3_PEER_ADAPT=1` enables adaptive peer
-selection; it is not forced on because its value depends on the workload and link.
-Auxiliary affinity is `STRATA_AUX_CPUS`; Qwen CPU workers are
-`STRATA_EXL3_CPU_THREADS`. CPU hybrid quota is `STRATA_EXL3_CPU_HYBRID` (default
-launcher suggestion 2), with `STRATA_EXL3_CPU_HYBRID_MIN_MISSES` (1).
-
-For a saved server JSON, the portable interface is:
-`python tools/strata_experts.py launch --config my-qwen.json -- --port 8085`.
-Its `config` subcommand can create a starting file; see `--help`.
-
-The benchmark's optional MTP runtime is not included in an EXL3 download. See
-[Qwen draft setup](docs/QWEN_MTP.md) to reuse or build one. Without a drafter, the
-model still runs, but the benchmark's decode rates are not the expected baseline.
-
-## Optional: repack the experts
-
-A repack rearranges compressed expert data for shared CPU/GPU use. It does not
-re-quantize the model. Dense weights, the n-gram table and draft model are not
-repacked, so **keep the original download**.
-
-### Build once, load from disk later
+### Qwen3.8-Flash-Next EXL3
 
 ```sh
-# Check space first. Then repeat without --dry-run to build it.
-python tools/strata_experts.py repack --model /path/to/qwen-4.05bpw \
-  --output /path/to/cache/qwen-4.05.strata-experts.json --dry-run
-python tools/strata_experts.py repack --model /path/to/qwen-4.05bpw \
-  --output /path/to/cache/qwen-4.05.strata-experts.json
+# 1 GPU (auto VRAM cache + bounded CPU singleton-miss help):
+./run-peer.sh --model-dir /path/to/qwen-3.05bpw --mtp-dir /path/to/mtp/rt
 
+# 1 GPU with the compressed EXL3 DFlash2 drafter instead of MTP:
+./run-peer.sh --model-dir /path/to/qwen-4.05bpw \
+  --draft dflash2 --dflash2-dir /path/to/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw
+
+# 2 GPUs (primary GPU 0 + peer expert cache on GPU 1):
+./run-peer.sh --model-dir /path/to/qwen-3.05bpw --gpu 0,1 --peer-device 1 --mtp-dir /path/to/mtp/rt
+./run-peer-4bpw.sh --model-dir /path/to/qwen-4.05bpw --gpu 0,1 --peer-device 1 --mtp-dir /path/to/mtp/rt
+```
+
+### Tencent Hy4-Flash EXL3
+
+```sh
+# 1 GPU (auto VRAM cache + 52 GiB Band-8 RAM arena + CPU Band-8 overlap + bundled GPU DFly2):
+./run-hy4.sh --model-dir /path/to/hy4-flash-exl3
+
+# 2 GPUs (primary GPU 0 + peer GPU 1 + Band-8 RAM arena + bundled GPU DFly2):
+./run-hy4-peer.sh --model-dir /path/to/hy4-flash-exl3
+```
+
+Open **http://127.0.0.1:8085** in your browser, or connect OpenAI/Anthropic clients
+to **http://127.0.0.1:8085/v1** (and **http://127.0.0.1:8085/v1/messages**).
+Append `--dry-run` to any launcher to print the resolved JSON configuration without
+starting the server, or `--open` to launch the browser when ready.
+
+---
+
+## Smaller GPUs (8–16 GB VRAM) & Lower-RAM PCs
+
+Both engines dynamically size their GPU expert caches to whatever free VRAM remains
+above `--reserve` (`--vram-reserve-mib`):
+
+- **8–12 GB GPUs (e.g. RX 7600, RX 7700 XT, RX 9060 XT):**
+  - Qwen: pass `--max-context 16384 --prefill 2048 --reserve 1024`
+  - Hy4: pass `--max-context 16384 --prefill-batch 1024` (if 0 routed expert slots fit
+    in VRAM above the reserve, `strata-hy4` still runs all 42 dense/MLA layers and the
+    GPU DFly2 drafter in VRAM while serving routed experts from RAM on the CPU).
+- **16 GB GPUs (e.g. RX 7800 XT, RX 9070, RX 9070 XT):**
+  - Default `32K`–`64K` context works directly; `--expert-cache auto` fills the remaining VRAM.
+- **Display GPU headroom:** Keep `--reserve 2048` (or `--peer-reserve 2048`) on whichever
+  card drives your desktop monitor; headless cards can use `--reserve 640` or `768`.
+- **Under 64 GB system RAM:**
+  - Qwen (unrepacked): add `--resident 0` for file-backed expert staging.
+  - Hy4: `run-hy4.sh` automatically skips `--expert-arena` when under 60 GiB of RAM is
+    available (or pass `--no-expert-arena` explicitly).
+
+---
+
+## Optional: Band-8 Expert Packing (Shared CPU + GPU Layout)
+
+Band-8 packing is a lossless, size-preserving tile permutation of only the routed
+experts' trellis planes so AVX-512BW CPU workers and RDNA3/RDNA4 GPUs read the
+exact same physical memory copy with zero runtime repacking.
+
+### Hy4-Flash EXL3: Automatic (No Disk Pack Needed)
+
+Hy4's `--expert-arena` (enabled automatically on `>= 60 GiB` free RAM) permutes the
+20,992 routed experts into Band-8 order directly in RAM during startup. Nothing needs
+to be written to disk.
+
+### Qwen3.8-Flash-Next EXL3: Build Once on Disk (Recommended for 1 GPU + CPU Help)
+
+Make sure `exl3_band8_build` is compiled (`cmake --build build-hip-exl3 --target exl3_band8_build`),
+then run the CPU-only repack tool:
+
+```sh
+# 1. Preview exact payload size and check free disk space (~56.69 GiB for Qwen 4bpw, ~42.6 GiB for 3bpw):
+python tools/strata_experts.py repack \
+  --model /path/to/qwen-4.05bpw \
+  --output /path/to/fast-ssd/qwen-4.05.strata-experts.json \
+  --dry-run
+
+# 2. Build the packed store once (writes descriptor JSON + adjacent fingerprint directory):
+python tools/strata_experts.py repack \
+  --model /path/to/qwen-4.05bpw \
+  --output /path/to/fast-ssd/qwen-4.05.strata-experts.json
+
+# 3. Optional integrity check against the source model:
+python tools/strata_experts.py validate \
+  /path/to/fast-ssd/qwen-4.05.strata-experts.json \
+  --model /path/to/qwen-4.05bpw
+
+# 4. Launch 1-GPU Qwen with Band-8 + bounded CPU help:
 ./run-peer-4bpw.sh --model-dir /path/to/qwen-4.05bpw --cpu on \
-  --experts /path/to/cache/qwen-4.05.strata-experts.json
+  --experts /path/to/fast-ssd/qwen-4.05.strata-experts.json \
+  --mtp-dir /path/to/mtp/rt
 ```
 
-Pass the **descriptor `.strata-experts.json`**, not its data file or generation
-directory. Launch validates it against the source model and opens the existing
-generation. Building is a separate action. Moving or changing the original model
-can invalidate a descriptor; use `validate ... --model DIR` before launching.
+- **Keep the original model directory:** dense weights, norms, the n-gram table, and
+  drafters are still read from `--model-dir`.
+- **No-disk alternative (`--repack-in-memory`):** if you have >= 64–96 GB RAM but do not
+  want a second copy on disk, pass `--repack-in-memory` instead of `--experts FILE`:
+  ```sh
+  ./run-peer-4bpw.sh --model-dir /path/to/qwen-4.05bpw --cpu on --repack-in-memory
+  ```
+- **When to use Band-8 on Qwen:** Band-8 + `--cpu on` (`STRATA_EXL3_CPU_HYBRID=3`, AVX-512BW)
+  is designed for **1 GPU + CPU assistance** (`+11.9%` CODE / `+11.8%` PROSE measured at 4.05 bpw).
+  For **2-GPU Qwen**, keep native unrepacked weights (`--cpu off`).
 
-### Or repack directly into RAM at each start
+---
 
-```sh
-./run-peer-4bpw.sh --model-dir /path/to/qwen-4.05bpw --cpu on --repack-in-memory
-```
-
-No packed disk copy is created. The model is read and rearranged into the pinned
-RAM arena on **every launch**, so startup takes longer. Both modes need RAM for
-the full expert pool plus the rest of the engine and safety headroom. The measured
-4 bpw Qwen arena was about **56.7 GiB** on the development machine.
-
-**Limits:** packed CPU experts need AVX-512BW. The validated Qwen packed setup is
-**one GPU plus CPU assistance** on Linux/HIP gfx11. Packed Qwen with a peer GPU has
-an unresolved output-divergence issue and is deliberately refused unless explicitly
-marked experimental. Stay with native experts for normal two-GPU Qwen use.
-`--cpu off` keeps a GPU-only packed run. Native and CPU-assisted arithmetic can
-produce different token choices; a storage repack is not a promise of identical
-answers between CPU and GPU policies.
-
-## MiMo: experimental
+## MiMo-V2.6-Flash-MOPD (Experimental)
 
 Only [vcruz305's MOPD 2.20bpw quant](https://huggingface.co/vcruz305/MiMo-V2.6-Flash-MOPD-EXL3/tree/main/2.20bpw)
-was tested for this release. Prepare its tokenizer with the same conversion tool,
-then use:
+was tested. Convert its tokenizer with `tools/exl3/tokenizer_to_pack.py`, then run:
 
 ```sh
 ./run-mimo-mopd.sh --model-dir /path/to/mimo-2.20bpw --cpu on
-# Add --gpu 0,1 --peer-device 1 for a peer, --drafter DIR for DFlash,
-# or --experts DESCRIPTOR / --repack-in-memory for an explicitly selected repack.
+# Optional: --gpu 0,1 --peer-device 1, --drafter DIR, --experts DESCRIPTOR, or --repack-in-memory
 ```
 
-CPU assistance is recommended, including with two GPUs. The tested MOPD repack
-held **77.44 GiB** of pinned expert data, before other memory use. Leave plenty of
-headroom. MiMo's device-result paths are experimental: the launcher enables device
-verification misses and, when a peer is selected, peer device results. Set
-`STRATA_MIMO_WINDOW_DEVICE_MISSES=0` or `STRATA_MIMO_PEER_DEVICE_RESULTS=0` to compare
-with the host transport. A silent GPU fault can still hang a request; this is not
-an automatic-recovery guarantee. These flags do not enable anything in Qwen.
+---
 
-## Benchmarks
+## Measured Benchmarks (`gfx1100`, 2026-11-29)
 
-Short release check on **Ryzen 9 7950X, 96 GB RAM, two RX 7900 XTX, Linux,
-ROCm core-7.14**. These are individual runs, not averages or medians.
-The published baseline is `3be44426`; both builds use the same compiler and
-dependency checkout. Native experts, CPU help off, MTP window 4, 64K context,
-8192-token prompt chunks. Primary/peer cache sizes are matched between builds:
-165/10200 slots at 3.05 bpw, 104/7200 at 4.05 bpw.
+Measured on **Linux, ROCm `core-7.14`, AMD Ryzen 9 7950X (16C/32T, AVX-512), 96 GB DDR5**,
+with **1× or 2× AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)** (GPU 0 headless PCIe 4.0 x16,
+GPU 1 desktop display chipset PCIe 4.0 x4, P2P off). Greedy (`temperature=0, seed=1234`),
+`512` generated tokens on `CODE` and `PROSE` (two warm passes `r1 / r2` shown, startup
+excluded, no prompt/prefix cache reuse), plus an `8,192`-token 3-needle fresh prefill (`PP8K`).
 
-### Two GPUs: published build vs this update
+### Qwen3.8-Flash-Next EXL3 (64K INT8 KV, 8K prefill chunks, `RESIDENT=all`)
 
-Decode, tokens/s; **512 generated tokens** per CODE/PROSE run:
+| Setup | Drafter | CODE (`r1 / r2` tok/s) | PROSE (`r1 / r2` tok/s) | PP8K Prefill (tok/s) |
+| --- | --- | ---: | ---: | ---: |
+| **3.05 bpw — 2 GPUs** (`165` main + `11,200` peer) | MTP (`--spec 4`) | **94.3 / 95.1** | **81.7 / 78.9** | **1,501** |
+| **3.05 bpw — 1 GPU** (`165` main, peer off) | MTP (`--spec 4`) | **77.8 / 77.4** | **68.3 / 64.8** | **1,305** |
+| **4.05 bpw — 2 GPUs** (`124` main + `8,400` peer) | MTP (`--spec 4`) | **90.5 / 91.2** | **77.6 / 76.4** | **1,539** |
+| **4.05 bpw — 2 GPUs** (`124` main + `8,400` peer) | EXL3 DFlash2 (`--spec 4`) | **88.0 / 91.7** | **71.8 / 76.1** | **1,530** |
+| **4.05 bpw — 1 GPU Band-8 + CPU help** (`HYBRID=3`) | MTP (`--spec 4`) | **70.9 / 70.6** | **60.5 / 62.7** | **1,288** |
+| **4.05 bpw — 1 GPU Band-8, GPU only** (`CPU_TIER=0`) | MTP (`--spec 4`) | 63.3 / 63.6 | 56.1 / 56.1 | 1,291 |
 
-| Quant / prompt | Published, run 1 | Published, run 2 | Update, run 1 | Update, run 2 |
-| --- | ---: | ---: | ---: | ---: |
-| 3.05 bpw CODE | 49.7 | 78.3 | 85.3 | 87.3 |
-| 3.05 bpw PROSE | 59.0 | 66.0 | 71.5 | 70.4 |
-| 4.05 bpw CODE | 25.5 | 61.9 | 76.1 | 76.7 |
-| 4.05 bpw PROSE | 43.0 | 57.8 | 68.1 | 67.6 |
+### Tencent Hy4-Flash EXL3 (`3.08 bpw`, 32K context, 52 GiB Band-8 RAM arena)
 
-**32,768-token prefill**, tokens/s; each run reads the full prompt, no prefix reuse:
+| Setup | Drafter | Decode (`tok/s`) | PP8K–PP16K Prefill (`tok/s`) |
+| --- | --- | ---: | ---: |
+| **Hy4-Flash — 2 GPUs** (`175` main + `215` peer/layer) | Bundled GPU DFly2 (`auto 2..6`) | **58.6 – 62.9** | **1,277 – 1,316** |
+| **Hy4-Flash — 2 GPUs** (`180` main + `215` peer/layer) | Serial (`--no-draft`) | 30.6 – 32.9 | 1,277 – 1,316 |
+| **Hy4-Flash — 1 GPU + CPU Band-8 help** (`171` main/layer) | Bundled GPU DFly2 (`block=3`) | **31.5 – 31.9** CODE / **27.0 – 27.5** PROSE | **945** |
 
-| Quant | Published, run 1 | Published, run 2 | Update, run 1 | Update, run 2 |
-| --- | ---: | ---: | ---: | ---: |
-| 3.05 bpw | 1528 | 1538 | 1507 | 1514 |
-| 4.05 bpw | 1372 | 1512 | 1516 | 1523 |
+---
 
-CODE asks for a bubble sort in C; PROSE asks for a PID controller explained simply.
-Greedy, seed 1234; generation is capped at 512, not a complete-answer quality test.
-The long synthetic prompt has a 16-token answer limit because that test measures
-prefill. The second run of each prompt follows the first in the same process;
-expert caches stay warm, but conversation/checkpoint reuse is disabled. No OS
-cache flushing was done, so "run 1" does **not** mean a controlled cold-disk test.
+## Security & Troubleshooting
 
-This compares the **release profiles**, including the update's full pinned-RAM
-residency and fast kernel defaults, against the old file-backed profile. Startup
-is excluded; full residency pays its expert reads up front. Some continuations
-differ between builds (all PROSE pairs and the second 4.05 bpw CODE pair), so
-these are not byte-identical speedup measurements. The full counts, token IDs,
-settings and reproduction command accompany the release benchmark record.
-There is no clear 32K prefill improvement at 3.05 bpw in this small test.
-
-### One GPU: 4.05 bpw
-
-Same candidate binary, 104 primary slots, full RAM residency and MTP settings.
-The CPU-assisted arm uses **8 workers plus runtime RAM repacking**. CPU work was
-confirmed in the log (60,466 routed rows). This tests the combination, not
-repacking alone; conversion time at startup is excluded.
-
-| Test | GPU only, run 1 | GPU only, run 2 | CPU + repack, run 1 | CPU + repack, run 2 |
-| --- | ---: | ---: | ---: | ---: |
-| CODE decode, tok/s | 54.3 | 54.8 | 58.4 | 59.3 |
-| PROSE decode, tok/s | 48.7 | 44.8 | 48.0 | 51.6 |
-| 32K prefill, tok/s | 1369 | 1365 | 1360 | 1357 |
-
-All decode rows generated 512 tokens. The CPU-assisted run was not faster in
-every individual case; prefill was essentially unchanged. See the
-[benchmark record and reproduction command](bench/release-2026-11-12/README.md)
-for both comparisons, exact counts and output IDs.
-
-## Problems
-
-If a run fails, keep the config and engine log. Report the exact quant, CPU, RAM,
-GPU(s), ROCm version, context size and launch command in
-[this fork's issues](https://github.com/nasone32/Strata-EXL3-fork/issues).
-Do not include API keys or private prompts in a public log.
-
-The server is local-only by default. Listening on another interface requires
-`--host ADDRESS --api-key SECRET`; do not expose it without a key.
+- The server binds to **`127.0.0.1:8085`** by default. Listening on a LAN/non-local
+  interface requires `--host ADDRESS --api-key SECRET`; never expose it without an API key.
+- Run `--dry-run` first to verify paths without loading weights.
+- When reporting an issue in [nasone32/Strata-EXL3-fork/issues](https://github.com/nasone32/Strata-EXL3-fork/issues),
+  include the quant name, CPU, RAM, GPU(s) (`rocminfo`), ROCm version, `--max-context`,
+  launch command, and engine log (without API keys or private prompts).
 
 ## Credits
 
 Strata and its original backends: [Niko1221/Strata](https://github.com/Niko1221/Strata).
-EXL3 integration: [Ryutaku/Strata](https://github.com/Ryutaku/Strata).
-EXL3 format and Qwen quants: [turboderp](https://huggingface.co/turboderp).
-Models: the Qwen and Xiaomi teams; MiMo quant: vcruz305.
-See [LICENSE](LICENSE) and the models' own licenses.
+EXL3 integration & batched prefill/windows: [Ryutaku/Strata](https://github.com/Ryutaku/Strata).
+EXL3 format & Qwen quants: [turboderp](https://huggingface.co/turboderp);
+compressed EXL3 DFlash2 re-encode: [r0b0tlab](https://huggingface.co/r0b0tlab);
+Hy4-Flash EXL3 quant: [0xBakeer](https://huggingface.co/0xBakeer); MiMo quant: vcruz305.
+See [LICENSE](LICENSE) and each model's license.

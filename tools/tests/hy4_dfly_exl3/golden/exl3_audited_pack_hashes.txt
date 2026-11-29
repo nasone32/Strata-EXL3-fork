@@ -1,0 +1,56 @@
+# FNV-1a over the fp16 bytes ([in][out], little-endian) of every DFly2 trellis linear of the audited
+# 3.08 bpw Hy4 Flash EXL3 pack, reconstructed by src/program/hy4_dfly_exl3.hpp: bit-identical to the scalar
+# reference kernel (kernels::cpu::exl3_reconstruct_weight) and to the numpy specification
+# (tools/exl3/reconstruct.py).  The convention is what tools/exl3/check_real.py prints.
+# shard model-00009-of-00009.safetensors sha256 (the pack's quality/sha256.txt):
+# 5a6c44627df1538b416ec18c5ed493f433f2d23eced449326fe58be8ce71c1cc
+# <name> <canonical FNV-1a> K=<K> out=<out> in=<in> stored=<stored>
+model.dfly_layers.0.self_attn.q_a_proj a1497ca7f53628e3 K=5 out=1024 in=3072 stored=1024
+model.dfly_layers.1.self_attn.q_a_proj beb65622d69bf4f7 K=5 out=1024 in=3072 stored=1024
+model.dfly_layers.2.self_attn.q_a_proj d70659c3b89e1369 K=5 out=1024 in=3072 stored=1024
+model.dfly_layers.3.self_attn.q_a_proj fd8dccdb699057e7 K=5 out=1024 in=3072 stored=1024
+model.dfly_layers.4.self_attn.q_a_proj 4d049355ba559dc6 K=5 out=1024 in=3072 stored=1024
+model.dfly_layers.0.self_attn.q_b_proj babedb0f4a75fdac K=5 out=8192 in=1024 stored=8192
+model.dfly_layers.1.self_attn.q_b_proj 04261f86be4257c9 K=5 out=8192 in=1024 stored=8192
+model.dfly_layers.2.self_attn.q_b_proj 6a613b5934df352e K=5 out=8192 in=1024 stored=8192
+model.dfly_layers.3.self_attn.q_b_proj 45dc31639ea44be2 K=5 out=8192 in=1024 stored=8192
+model.dfly_layers.4.self_attn.q_b_proj eb8e06b8d9ffad48 K=5 out=8192 in=1024 stored=8192
+model.dfly_layers.0.self_attn.kv_a_proj_with_mqa ea48cdf2e200c27f K=5 out=576 in=3072 stored=640
+model.dfly_layers.1.self_attn.kv_a_proj_with_mqa 1398e8626fa8d320 K=5 out=576 in=3072 stored=640
+model.dfly_layers.2.self_attn.kv_a_proj_with_mqa 56c6477bb1b57681 K=5 out=576 in=3072 stored=640
+model.dfly_layers.3.self_attn.kv_a_proj_with_mqa c9ba9218346e4d08 K=5 out=576 in=3072 stored=640
+model.dfly_layers.4.self_attn.kv_a_proj_with_mqa 426677354eff0d86 K=5 out=576 in=3072 stored=640
+model.dfly_layers.0.self_attn.kv_b_proj 9e94573abebaa9e5 K=5 out=14336 in=512 stored=14336
+model.dfly_layers.1.self_attn.kv_b_proj e43ed871858fb09e K=5 out=14336 in=512 stored=14336
+model.dfly_layers.2.self_attn.kv_b_proj abe895b79196b4d7 K=5 out=14336 in=512 stored=14336
+model.dfly_layers.3.self_attn.kv_b_proj 68c906646336e40a K=5 out=14336 in=512 stored=14336
+model.dfly_layers.4.self_attn.kv_b_proj 035475272600c421 K=5 out=14336 in=512 stored=14336
+model.dfly_layers.0.self_attn.o_proj 1601da707e8fc7bc K=5 out=3072 in=8192 stored=3072
+model.dfly_layers.1.self_attn.o_proj 663a96d23aefc37a K=5 out=3072 in=8192 stored=3072
+model.dfly_layers.2.self_attn.o_proj 619a783c880f9278 K=5 out=3072 in=8192 stored=3072
+model.dfly_layers.3.self_attn.o_proj 3f54ebb4bc62cc25 K=5 out=3072 in=8192 stored=3072
+model.dfly_layers.4.self_attn.o_proj a4800dd1838e5a42 K=5 out=3072 in=8192 stored=3072
+model.dfly_layers.0.self_attn.linear_gate ef4e0976e92030c1 K=5 out=8192 in=3072 stored=8192
+model.dfly_layers.1.self_attn.linear_gate d2434e75b3e9d712 K=5 out=8192 in=3072 stored=8192
+model.dfly_layers.2.self_attn.linear_gate bfe1f846fff9f801 K=5 out=8192 in=3072 stored=8192
+model.dfly_layers.3.self_attn.linear_gate 95837c5e6dd73256 K=5 out=8192 in=3072 stored=8192
+model.dfly_layers.4.self_attn.linear_gate 1710f5a095852b69 K=5 out=8192 in=3072 stored=8192
+model.dfly_layers.0.mlp.gate_proj e4e9d4cec0922143 K=3 out=9216 in=3072 stored=9216
+model.dfly_layers.1.mlp.gate_proj b81f3656b4f0c90c K=3 out=9216 in=3072 stored=9216
+model.dfly_layers.2.mlp.gate_proj eadc0be471007121 K=3 out=9216 in=3072 stored=9216
+model.dfly_layers.3.mlp.gate_proj 1ba33ac40d106b47 K=3 out=9216 in=3072 stored=9216
+model.dfly_layers.4.mlp.gate_proj 8c7a6add76058661 K=3 out=9216 in=3072 stored=9216
+model.dfly_layers.0.mlp.up_proj 5f435f3f50bdaef3 K=3 out=9216 in=3072 stored=9216
+model.dfly_layers.1.mlp.up_proj dccb54d3d42c31bf K=3 out=9216 in=3072 stored=9216
+model.dfly_layers.2.mlp.up_proj 2d4ae879ba073e13 K=3 out=9216 in=3072 stored=9216
+model.dfly_layers.3.mlp.up_proj 2c10e720b1a1f227 K=3 out=9216 in=3072 stored=9216
+model.dfly_layers.4.mlp.up_proj 8c0f36ebfb1dc209 K=3 out=9216 in=3072 stored=9216
+model.dfly_layers.0.mlp.down_proj 97d352c7065df47c K=3 out=3072 in=9216 stored=3072
+model.dfly_layers.1.mlp.down_proj e4c2b4cbc8de9170 K=3 out=3072 in=9216 stored=3072
+model.dfly_layers.2.mlp.down_proj 341260b05426f7f7 K=3 out=3072 in=9216 stored=3072
+model.dfly_layers.3.mlp.down_proj bd69e1d7ecdc7eba K=3 out=3072 in=9216 stored=3072
+model.dfly_layers.4.mlp.down_proj f939a025c6ccab10 K=3 out=3072 in=9216 stored=3072
+model.dfly_layers.mtp_fusion.eh_proj fd8f256275e7523e K=3 out=3072 in=6144 stored=3072
+model.dfly_layers.hidden_correction.gate_proj 3093dbcd49d7bfeb K=3 out=3072 in=6144 stored=3072
+model.dfly_layers.hidden_correction.up_proj 85178aa51f01ba98 K=3 out=3072 in=6144 stored=3072
+model.dfly_layers.hidden_correction.down_proj ff6cc62ab35ff295 K=3 out=3072 in=3072 stored=3072

@@ -594,6 +594,7 @@ def helper_candidates(root: Path) -> list[Path]:
     if env:
         out.append(Path(env))
     out.append(root / "build-hip-exl3" / "exl3_band8_build")
+    out.append(root / "build-qwen-exl3-hip" / "exl3_band8_build")
     out.append(root / "build" / "exl3_band8_build")
     return out
 
@@ -911,7 +912,8 @@ PERFORMANCE_PROFILES = ("auto", "baseline")
 #   STRATA_EXPERTS_AVX512BW=1|0  force the AVX-512BW verdict
 RDNA3_PRODUCT_MARKS = ("7900 xtx", "7900 xt", "7900 gre", "7800 xt", "7700 xt",
                        "rx 7600", "7600 xt", "7600m xt", "7600s", "7700s",
-                       "w7900", "w7800", "w7700", "w7600")
+                       "w7900", "w7800", "w7700", "w7600", "8060s", "8050s",
+                       "9070 xt", "rx 9070", "9060 xt", "rx 9060", "r9700")
 
 
 def _rocminfo_gfx_names(rocminfo: str) -> list[str]:
@@ -978,7 +980,7 @@ def probe_gfx11() -> bool | None:
         try:
             names = _rocminfo_gfx_names(rocminfo)
             if names:
-                return all(n.startswith("gfx11") for n in names)
+                return all(n.startswith("gfx11") or n.startswith("gfx12") for n in names)
         except (OSError, subprocess.SubprocessError):
             pass
     products = _sysfs_gpu_evidence()
@@ -1152,22 +1154,23 @@ MIMO_AUTO_WINDOW_FLAGS = (  # needs the CPU block armed + the mapped handoff
     ("STRATA_MIMO_WINDOW_CPU", "1"),
     ("STRATA_MIMO_WINDOW_CPU_MAX_GROUPS", "2"), ("STRATA_MIMO_WINDOW_CPU_MIN_GROUPS", "1"),
 )
-QWEN_AUTO_FLAGS = (  # primary stream, measured on gfx1100 (run-peer.sh preset set)
+QWEN_AUTO_FLAGS = (  # primary stream, RDNA3/RDNA4 fast defaults
     ("STRATA_EXL3_RDNA_NATIVE", "1"), ("STRATA_EXL3_NATIVE_GROUPED", "1"),
     ("STRATA_EXL3_WMMA_STG_PAD", "1"), ("STRATA_EXL3_EXPERT_BATCH", "1"),
-    ("STRATA_EXL3_PRIMARY_PACK_PLAN", "1"), ("STRATA_EXL3_PRIMARY_MULTIROW", "2"),
+    ("STRATA_EXL3_PRIMARY_PACK_PLAN", "1"), ("STRATA_EXL3_PRIMARY_MULTIROW", "4"),
+    ("STRATA_EXL3_SINGLETON_GROUPED", "1"), ("STRATA_EXL3_SKIP_EMPTY_STAGE", "1"),
     ("STRATA_EXL3_STAGE_INLINE", "2"),
 )
 QWEN_AUTO_PEER_FLAGS = (  # only when the config arms a peer tier
     ("STRATA_EXL3_PEER_PREFILL", "1"), ("STRATA_EXL3_PEER_BATCH", "1"),
     ("STRATA_EXL3_PEER_PACK_PLAN", "1"), ("STRATA_EXL3_PEER_MULTIROW", "4"),
 )
-QWEN_AUTO_CPU_FLAGS = (  # needs AVX-512BW; the measured bounded native-CPU policy.
+QWEN_AUTO_CPU_FLAGS = (  # needs AVX-512BW; the measured bounded CPU policy.
     # Qwen's CPU participation is the HYBRID singleton-miss quota (generate.cpp's
-    # cpu_hybrid_*), NOT the MiMo pool's STRATA_EXL3_CPU_MAX_PER_CALL: quota 2 groups,
+    # cpu_hybrid_*), NOT the MiMo pool's STRATA_EXL3_CPU_MAX_PER_CALL: quota 3 groups,
     # participating from the first miss (default 4), repack cache off, swizzle off.
     ("STRATA_EXL3_CPU_TIER", "1"),
-    ("STRATA_EXL3_CPU_HYBRID", "2"),
+    ("STRATA_EXL3_CPU_HYBRID", "3"),
     ("STRATA_EXL3_CPU_HYBRID_MIN_MISSES", "1"),
     ("STRATA_EXL3_CPU_CACHE_MIB", "0"),
     ("STRATA_EXL3_CPU_SWIZZLE", "0"),
