@@ -48,6 +48,8 @@ public:
         // STRATA_EXL3_RESIDENT_DIRECT_DMA).
         bool gpu_registered = false;
         bool direct_io = true;
+        int load_threads = 1;
+        bool fast_coalesced_load = false;
         std::function<void(size_t, size_t)> progress;
     };
     static std::shared_ptr<Exl3ResidentBacking> create(

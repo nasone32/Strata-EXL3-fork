@@ -2793,7 +2793,8 @@ void Engine::commit_draft_source(int pos0, int source_row) {
 }
 
 void Engine::propose_dfly(int anchor_token, int pos0, int width, int64_t* out_drafts,
-                          float* debug_step0_hidden) {
+                          float* debug_step0_hidden,
+                          void (*on_launched)(void*), void* on_launched_ctx) {
     auto& d = *impl;
     if (!d.dfly_ready) throw std::runtime_error("Hy4 GPU: propose_dfly() before set_dfly()");
     if (width < 2 || width > MaxTokens || anchor_token < 0 || anchor_token >= Vocab)
@@ -2951,6 +2952,10 @@ void Engine::propose_dfly(int anchor_token, int pos0, int width, int64_t* out_dr
         check(hipMemcpyAsync(d.hidden_h, d.dfly_h0_d, H * sizeof(float), hipMemcpyDeviceToHost, st),
               "download DFly2 step0 hidden");
     check(hipEventRecord(d.dfly_ev, st), "record DFly2 completion");
+    if (on_launched) {
+        on_launched(on_launched_ctx);
+        check(hipSetDevice(d.dev), "select device after DFly2 callback");
+    }
     while (hipEventQuery(d.dfly_ev) == hipErrorNotReady) _mm_pause();
     check(hipEventQuery(d.dfly_ev), "complete DFly2 round");
 

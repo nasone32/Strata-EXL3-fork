@@ -928,7 +928,7 @@ def _rocminfo_gfx_names(rocminfo: str) -> list[str]:
             current = {}
         elif line.startswith("Device Type:"):
             current["gpu"] = line.endswith("GPU")
-        elif line.startswith("Name:"):
+        elif line.startswith("Name:") and "name" not in current:
             current["name"] = line.split(":", 1)[1].strip()
     if current.get("gpu") and current.get("name"):
         agents.append(current["name"])
@@ -1431,9 +1431,9 @@ def cmd_launch(args, root: Path) -> int:
                      f"page-rounded per expert ({summary['moe_layers']} MoE layer(s) x "
                      f"{summary['experts_per_layer']} experts x 3 projections = "
                      f"{len(prefixes):,} triples), plus the engine's own guard budgets "
-                     f"(4 GiB lock headroom, a 256 MiB exchange reserve, a leave-4-GiB floor "
-                     f"during paced registration); the engine refuses a machine that cannot "
-                     f"pin it - no packed expert files are written to disk")
+                     f"(1.5 GiB lock headroom, a 256 MiB exchange reserve); the engine "
+                     f"refuses a machine that cannot pin it - no packed expert files are "
+                     f"written to disk")
         resident = explicit_env_value(cfg_env, "STRATA_EXL3_RESIDENT")
         if resident is not None and resident[1] != "all":
             raise Refused(f"the runtime repack needs STRATA_EXL3_RESIDENT=all but the "

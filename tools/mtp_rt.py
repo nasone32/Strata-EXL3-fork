@@ -14,6 +14,7 @@ Writes
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 from pathlib import Path
 
@@ -101,6 +102,9 @@ def main() -> int:
             lines.append(f"{short} {kind} {rows} {cols} {off} {len(raw)}")
             off += len(raw)
     (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    default_vocab = Path(__file__).resolve().parents[1] / "data" / "draft_vocab.bin"
+    if default_vocab.is_file() and not (out / "draft_vocab.bin").exists():
+        shutil.copyfile(default_vocab, out / "draft_vocab.bin")
     print(f"experts.bin {NE * BLOB} B, dense.bin {off} B, {len(lines)} tensors -> {out}")
     for l in lines:
         print("  " + l)

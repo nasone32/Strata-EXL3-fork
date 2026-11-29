@@ -225,16 +225,18 @@ def main() -> int:
                     help="experts per MoE layer on peer GPU, or 'auto'")
     ap.add_argument("--vram-reserve-mib", "--reserve", dest="vram_reserve_mib", type=int, default=512,
                     help="free VRAM reserve on main GPU in MiB (default: 512)")
-    ap.add_argument("--peer-reserve-mib", "--peer-reserve", dest="peer_reserve_mib", type=int, default=1792,
-                    help="free VRAM reserve on peer GPU in MiB (default: 1792)")
+    ap.add_argument("--peer-reserve-mib", "--peer-reserve", dest="peer_reserve_mib", type=int, default=1700,
+                    help="free VRAM reserve on peer GPU in MiB (default: 1700 for display GPU, use 512 if headless)")
     ap.add_argument("--expert-arena", action="store_true", default=None,
-                    help="stage all 20,992 routed experts (52 GiB) into Band-8 system RAM (auto when >=60 GiB RAM free)")
+                    help="stage all 20,992 routed experts (52 GiB) into Band-8 system RAM (default: on)")
     ap.add_argument("--no-expert-arena", dest="expert_arena", action="store_false",
-                    help="keep routed experts file-backed instead of allocating the 52 GiB RAM arena")
+                    help="keep routed experts file-backed on SSD instead of allocating the 52 GiB RAM arena")
     ap.add_argument("--expert-arena-keep-pages", action="store_true",
                     help="retain OS file page cache alongside the 52 GiB RAM arena")
-    ap.add_argument("--expert-adapt", action="store_true",
-                    help="enable dynamic online expert cache replacement from the RAM arena (serial decode only)")
+    ap.add_argument("--expert-adapt", action="store_true", default=None,
+                    help="enable dynamic online expert cache replacement from the RAM arena (default: auto on with --expert-arena)")
+    ap.add_argument("--no-expert-adapt", dest="expert_adapt", action="store_false",
+                    help="keep the initial GPU expert cache placement static without runtime adaptation")
     ap.add_argument("--expert-profile", type=Path, default=None,
                     help="calibration route profile file for initial GPU cache placement (auto-uses data/hy4-expert-profile.txt)")
     ap.add_argument("--no-expert-profile", action="store_true",
@@ -266,11 +268,11 @@ def main() -> int:
     if a.host not in ("127.0.0.1", "localhost", "::1") and not a.api_key.strip():
         ap.error("refusing to expose server beyond 127.0.0.1 without --api-key (or STRATA_API_KEY)")
 
-    # Auto-resolve Band-8 RAM arena, bundled route profile, and bundled EXL3 DFly2 drafter
+    # Resolve Band-8 RAM arena (enabled by default; user opts out explicitly via --no-expert-arena),
+    # bundled route profile, online --expert-adapt, and bundled EXL3 DFly2 drafter
     use_arena = a.expert_arena
-    if use_arena is None and a.model.is_dir():
-        avail_mib = _host_mem_available_mib()
-        use_arena = (avail_mib is None) or (avail_mib >= 60 * 1024)
+    if use_arena is None:
+        use_arena = bool(a.model.is_dir())
 
     profile_path = a.expert_profile
     if profile_path is None and not a.no_expert_profile and a.model.is_dir():
@@ -278,8 +280,13 @@ def main() -> int:
         if bundled.is_file():
             profile_path = bundled
 
+    has_gpu_cache = (a.gpu is not None and a.expert_cache != "0") or (a.peer is not None and a.peer_cache != "0")
+    use_adapt = a.expert_adapt
+    if use_adapt is None:
+        use_adapt = bool(use_arena and has_gpu_cache and a.model.is_dir())
+
     draft_path = None if a.no_draft else a.draft
-    if draft_path is None and not a.no_draft and a.model.is_dir() and not a.expert_adapt:
+    if draft_path is None and not a.no_draft and a.model.is_dir():
         if _has_bundled_dfly2(a.model):
             draft_path = a.model
 
@@ -323,10 +330,14 @@ def main() -> int:
         eng_args += ["--peer-cache", str(pc), "--peer-reserve-mib", str(a.peer_reserve_mib)]
     if use_arena:
         eng_args.append("--expert-arena")
+    elif a.expert_arena is False:
+        eng_args.append("--no-expert-arena")
     if a.expert_arena_keep_pages:
         eng_args.append("--expert-arena-keep-pages")
-    if a.expert_adapt:
+    if use_adapt:
         eng_args.append("--expert-adapt")
+    elif a.expert_adapt is False:
+        eng_args.append("--no-expert-adapt")
     if profile_path is not None:
         eng_args += ["--expert-profile", str(profile_path.expanduser().resolve())]
     if draft_path is not None:
@@ -361,7 +372,8 @@ def main() -> int:
     tail_thread.start()
 
     print(f"[hy4-serve] starting {a.engine_bin.name} (context={a.max_context}, prefill_batch={a.prefill_batch}, "
-          f"draft={'on (' + str(a.spec_block) + ')' if draft_path else 'off'}) ...", flush=True)
+          f"draft={'on (' + str(a.spec_block) + ')' if draft_path else 'off'}, "
+          f"expert_adapt={'on' if use_adapt else 'off'}) ...", flush=True)
     srv.ENGINE_READY_S = 300.0
     engine = srv.StrataEngine(str(a.engine_bin.resolve()), eng_args, cwd=str(ROOT), log=str(log_path), env=env)
     engine.silence_s = 300.0

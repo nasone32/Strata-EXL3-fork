@@ -135,7 +135,7 @@ public:
     // A machine whose MemAvailable cannot hold the arena with kArenaHeadroom to spare is refused
     // before a byte is allocated, instead of being driven into swap.  Every record is compared
     // with the mapped file bytes before the tier is redirected to it.
-    static constexpr size_t kArenaHeadroom = size_t(4) << 30;
+    static constexpr size_t kArenaHeadroom = size_t(1) << 30;
     void stage_arena(bool release_file_pages, bool enable_band8 = true);
     bool arena_staged() const;
     bool arena_band8() const;

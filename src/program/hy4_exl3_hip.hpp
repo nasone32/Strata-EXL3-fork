@@ -168,6 +168,11 @@ public:
     int free_slot(int layer, int limit) const;
     // Staging slots free for submit_fill() right now (0..kFillRing).
     int fill_room() const;
+    // Link-aware in-flight fill room so background H2D fills finish inside the draft window
+    // without saturating narrow (e.g. chipset PCIe x4) links during verify/decode.
+    int adapt_room() const;
+    double pcie_gbps() const;
+    int pcie_lanes() const;
     // Begin filling empty `slot` of `layer` with `expert`'s record.  Never waits.  submit_fill(),
     // withdraw(), poll_fills() and a second begin() are refused while a chain is in flight: a fill
     // writes the block a chain may be reading.  finish() is the only thing that ends a chain.

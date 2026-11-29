@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -78,8 +79,11 @@ def parser():
     p.add_argument("--spec-min-p", type=float, default=0.5)
     p.add_argument("--drafter", help="MiMo DFlash directory (optional)")
     p.add_argument("--experts", default=os.environ.get("STRATA_EXPERTS") or None,
-                   help="existing .strata-experts.json descriptor; repacking is off otherwise")
-    p.add_argument("--repack-in-memory", action="store_true")
+                   help="(deprecated) legacy .strata-experts.json disk pack; prefer default in-RAM Band-8")
+    p.add_argument("--repack-in-memory", dest="repack_in_memory", action="store_true", default=None,
+                   help="permute routed experts into Band-8 in RAM at startup (auto on 1-GPU Qwen with AVX-512BW)")
+    p.add_argument("--no-repack-in-memory", dest="repack_in_memory", action="store_false",
+                   help="keep native tile layout in RAM instead of permuting into Band-8 at startup")
     p.add_argument("--port", type=int, default=8085)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--api-key", help="required when listening beyond localhost")
@@ -114,7 +118,8 @@ def draft_args(a):
 
 
 def make_config(a):
-    if a.qwen_16k_peer:
+    qwen_16k_peer = getattr(a, "qwen_16k_peer", False)
+    if qwen_16k_peer:
         if (a.family != "qwen" or a.peer_device is None or a.experts or a.repack_in_memory
                 or os.environ.get("STRATA_QWEN_BAND8", "0") not in ("", "0")):
             raise experts.Refused("--qwen-16k-peer requires native Qwen with --peer-device")
@@ -163,11 +168,29 @@ def make_config(a):
         raise experts.Refused("--peer-device must name a non-primary index in the visible --gpu list")
     if a.peer_device is None and len(gpus) != 1:
         raise experts.Refused("multiple GPUs need --peer-device; these launchers do not split layers")
-    tokenizer = Path(a.tokenizer).expanduser().resolve() if a.tokenizer else next(
-        (t for t in (model / "tokenizer", model) if (t / "vocab.json").is_file()), None)
-    if tokenizer is None or not (tokenizer / "vocab.json").is_file():
+    if a.tokenizer:
+        tokenizer = Path(a.tokenizer).expanduser().resolve()
+    else:
+        tokenizer = next(
+            (t for t in (model / "tokenizer", model)
+             if (t / "vocab.json").is_file() and (
+                 (t / "token_type.json").is_file() or not (model / "tokenizer.json").is_file())),
+            None,
+        )
+        if tokenizer is None and (model / "tokenizer.json").is_file() and (model / "merges.txt").is_file():
+            if a.dry_run:
+                tokenizer = model / "tokenizer"
+            else:
+                print(f"[run-exl3] converting HuggingFace tokenizer -> {model / 'tokenizer'} ...", flush=True)
+                subprocess.run(
+                    [sys.executable, str(ROOT / "tools/exl3/tokenizer_to_pack.py"),
+                     "--hf", str(model), "--out", str(model)],
+                    check=True,
+                )
+                tokenizer = model / "tokenizer"
+    if tokenizer is None or (not a.dry_run and not (tokenizer / "vocab.json").is_file()):
         raise experts.Refused("no pack-layout tokenizer found; run tools/exl3/tokenizer_to_pack.py "
-                              "--hf MODEL --out TOKENIZER, then pass --tokenizer TOKENIZER")
+                              "--hf MODEL --out MODEL, then pass --tokenizer MODEL/tokenizer")
     cpu_key = "STRATA_MIMO_CPU_TIER" if a.family == "mimo" else "STRATA_EXL3_CPU_TIER"
     cpu = a.cpu == "on" or (a.cpu == "auto" and (a.family == "mimo" or a.peer_device is None))
     if a.cpu == "auto" and cpu_key in os.environ:
@@ -185,7 +208,7 @@ def make_config(a):
     if a.family == "qwen":
         if a.resident == "peer":
             env["STRATA_EXL3_PEER_PREFILL_BORROW"] = "0"
-        elif a.qwen_16k_peer:
+        elif qwen_16k_peer:
             env["STRATA_EXL3_PEER_PREFILL_BORROW"] = os.environ.get("STRATA_EXL3_PEER_PREFILL_BORROW", "400")
         ple = Path(a.ple_file).expanduser().resolve() if a.ple_file else next(
             (model / n for n in ("ngram_embedding.safetensors", "gram_embedding.safetensors")
@@ -248,10 +271,11 @@ def make_config(a):
             if a.peer_slots is not None:
                 raise experts.Refused("MiMo uses --expert-vram and STRATA_MIMO_PEER_RESERVE_MIB, not --peer-slots")
             env["STRATA_MIMO_PEER_RESERVE_MIB"] = str(a.peer_reserve)
+    engine_log = getattr(a, "engine_log", None)
     return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),
             "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer),
             "lib_dirs": _default_rocm_lib_dirs(),
-            **({"log": str(a.engine_log.expanduser().resolve())} if a.engine_log else {}),
+            **({"log": str(engine_log.expanduser().resolve())} if engine_log else {}),
             **({"arch": "mimo_v2"} if a.family == "mimo" else {}), "env": env, "args": args}
 
 
@@ -259,6 +283,14 @@ def main(argv=None):
     p = parser()
     a, server_args = p.parse_known_args(argv)
     try:
+        if not a.dry_run:
+            try:
+                import regex as _regex  # noqa: F401
+            except ModuleNotFoundError:
+                raise experts.Refused(
+                    f"Python interpreter ({sys.executable}) is missing 'regex'; create/activate .venv first:\n"
+                    "  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt -r tools/exl3/requirements.txt"
+                ) from None
         cfg = make_config(a)
         if not a.dry_run and not os.access(cfg["exe"], os.X_OK):
             raise experts.Refused(f"engine missing: {cfg['exe']}; build the strata target first")
@@ -275,8 +307,22 @@ def main(argv=None):
                    for x in server_args):
                 raise experts.Refused("pass host/port/key before '--'; server config/engine overrides are not accepted here")
             extra += server_args
+            repack_mem = a.repack_in_memory
+            if repack_mem is None:
+                repack_mem = False
+                if (a.family == "qwen" and a.peer_device is None and not a.experts
+                        and cfg["env"].get("STRATA_EXL3_RESIDENT") == "all"
+                        and cfg["env"].get("STRATA_EXL3_CPU_TIER") == "1"
+                        and "STRATA_QWEN_BAND8" not in os.environ
+                        and "STRATA_EXL3_BAND8_CACHE" not in os.environ
+                        and experts.probe_gfx11() is True
+                        and experts.probe_avx512bw() is True):
+                    mdir = Path(a.model_dir).expanduser().resolve()
+                    wm = experts.read_weight_map(str(mdir))
+                    if wm and all((mdir / s).is_file() for s in set(wm.values())):
+                        repack_mem = True
             return experts.cmd_launch(argparse.Namespace(
-                config=str(path), experts=a.experts, repack_in_memory=a.repack_in_memory,
+                config=str(path), experts=a.experts, repack_in_memory=bool(repack_mem),
                 single_gpu=False, performance="baseline", server=None, python=sys.executable,
                 dry_run=a.dry_run, server_args=extra), ROOT)
     except (experts.Refused, ValueError) as e:

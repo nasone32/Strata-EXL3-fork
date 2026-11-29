@@ -7,4 +7,4 @@
 #   ./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-exl3 --draft dflash2 --dflash2-dir /path/to/dflash2-exl3
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
-exec "$ROOT/run-peer.sh" --gpu 0,1 --peer-device 1 --cpu off --reserve 768 --peer-reserve 2048 "$@"
+exec "$ROOT/run-peer.sh" --gpu 0,1 --peer-device 1 --cpu off --reserve 512 --peer-reserve 1700 "$@"

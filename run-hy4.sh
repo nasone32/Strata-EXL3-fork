@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tencent Hy4-Flash EXL3 on one GPU (auto VRAM cache + Band-8 RAM arena + GPU DFly2).
+# Tencent Hy4-Flash EXL3 on one GPU (profile-seeded VRAM cache + online --expert-adapt + Band-8 RAM arena + GPU DFly2).
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="${STRATA_HY4_PYTHON:-${STRATA_EXL3_PYTHON:-$ROOT/.venv/bin/python}}"

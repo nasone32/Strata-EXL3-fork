@@ -554,8 +554,10 @@ class WrapperTest(unittest.TestCase):
         for model in (str(self.ckpt.directory), str(self.ckpt.gguf)):
             for given, engine_args in (([], defaults),
                                        (["--expert-arena"], [*defaults, "--expert-arena"]),
+                                       (["--no-expert-arena"], [*defaults, "--no-expert-arena"]),
                                        (["--expert-arena-keep-pages"], [*defaults, "--expert-arena-keep-pages"]),
                                        (["--expert-adapt"], [*defaults, "--expert-adapt"]),
+                                       (["--no-expert-adapt"], [*defaults, "--no-expert-adapt"]),
                                        (["--adapt-log", "adapt.log"], [*defaults, "--adapt-log", "adapt.log"]),
                                        (["--adapt-log=adapt.log"], [*defaults, "--adapt-log", "adapt.log"]),
                                        (["--adapt-log", "/log dir/adapt.log"],       # one entry, spaces and all
@@ -655,8 +657,9 @@ class WrapperTest(unittest.TestCase):
             "--vram-reserve-mib", "--peer-reserve-mib", "--warm-experts",
             "--require-warm-experts", "--expert-profile", "--record-routes", "--verify-experts", "--fast-experts",
             "--fast-prefill", "--split-host", "--bundle-attn", "--bundle-moe", "--fused-ffn", "--profile-buckets",
-            "--exl3-cpu", "--expert-ram-mib", "--expert-arena", "--expert-arena-keep-pages", "--expert-adapt",
-            "--adapt-log", "--draft", "--spec-block", "--spec-threads", "--threads",
+            "--exl3-cpu", "--expert-ram-mib", "--expert-arena", "--no-expert-arena",
+            "--expert-arena-keep-pages", "--expert-adapt",
+            "--no-expert-adapt", "--adapt-log", "--draft", "--spec-block", "--spec-threads", "--threads",
             "--prefill-batch", "--generate", "--raw", "--reasoning-effort", "--show-ids"])
         help_text = " ".join(out.getvalue().split())                  # one line, however the terminal wraps it
         self.assertIn("first Hy4 Flash GGUF shard, or its EXL3 model directory", help_text)
@@ -709,6 +712,53 @@ class WrapperTest(unittest.TestCase):
                                 "--prefill-batch", "2048"])
         self.assertEqual([int(i) for i in ids], self.CHAT)
         self.assertEqual((out, err, code), ("<|start|>hi</think><\uff5cend\uff5c>done\n", "", 0))
+
+
+class ServeHy4DryRunTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.ckpt = Checkpoint(self.root)
+        # Add a safetensors index declaring bundled DFly2 layers
+        (self.ckpt.directory / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"model.dfly_layers.0.self_attn.q_a_proj.trellis": "model-00001.safetensors"}}),
+            encoding="utf-8",
+        )
+
+    def dry_run(self, *argv):
+        import serve_hy4
+        out = io.StringIO()
+        with patch.object(sys, "argv", ["serve_hy4.py", "--model-dir", str(self.ckpt.directory), "--dry-run", *argv]), \
+                contextlib.redirect_stdout(out):
+            code = serve_hy4.main()
+        self.assertEqual(code, 0)
+        return json.loads(out.getvalue())["args"]
+
+    def test_default_enables_expert_arena_and_adapt_with_draft_and_profile(self):
+        args = self.dry_run("--gpu", "0", "--peer", "1")
+        self.assertIn("--expert-arena", args)
+        self.assertNotIn("--no-expert-arena", args)
+        self.assertIn("--expert-adapt", args)
+        self.assertNotIn("--no-expert-adapt", args)
+        self.assertIn("--expert-profile", args)
+        self.assertIn("--draft", args)
+
+    def test_no_expert_adapt_keeps_draft_and_profile(self):
+        args = self.dry_run("--gpu", "0", "--no-expert-adapt")
+        self.assertIn("--expert-arena", args)
+        self.assertIn("--no-expert-adapt", args)
+        self.assertNotIn("--expert-adapt", args)
+        self.assertIn("--expert-profile", args)
+        self.assertIn("--draft", args)
+
+    def test_no_expert_arena_passes_flag_and_skips_auto_adapt(self):
+        args = self.dry_run("--gpu", "0", "--no-expert-arena")
+        self.assertIn("--no-expert-arena", args)
+        self.assertNotIn("--expert-arena", args)
+        self.assertNotIn("--expert-adapt", args)
+        self.assertIn("--expert-profile", args)
+        self.assertIn("--draft", args)
 
 
 if __name__ == "__main__":

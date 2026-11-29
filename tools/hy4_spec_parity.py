@@ -148,10 +148,14 @@ def compare_adapt_logs(serial: Path, spec: Path) -> tuple[str, bool]:
             f"serial: {end(a)}; speculative: {end(b)}"), False
 
 
-def adaptive(extra: list[str]) -> bool:
-    """--expert-adapt among the engine arguments: the runtime placement, for which parity with serial
-    decode is not a property (see the module docstring)."""
-    return any("--expert-adapt" in shlex.split(value) for value in extra)
+def adaptive(extra: list[str], serial_report: dict | None = None) -> bool:
+    """Whether runtime expert placement (--expert-adapt) is active in these runs."""
+    tokens = [part for value in extra for part in shlex.split(value)]
+    if "--no-expert-adapt" in tokens:
+        return False
+    if "--expert-adapt" in tokens:
+        return True
+    return bool(serial_report and serial_report.get("placement") is not None)
 
 
 def sha(ids: list[int]) -> str:
@@ -198,7 +202,7 @@ def main() -> int:
     serial = run(args.engine, args.model, ids, args.generate, args.threads, args.outdir, "serial",
                  journal("serial"), args.arg + adapt("serial"), None)
     failed = serial["exit"] != 0
-    placed = adaptive(args.arg + args.spec_arg)
+    placed = adaptive(args.arg + args.spec_arg, serial)
     # HY4_ADAPT_SYNC: the runner lands every fill at each safe point, so no decision depends on when
     # a copy landed; under forced rejection the speculative run must then equal the serial one whole.
     sync = os.environ.get("HY4_ADAPT_SYNC") not in (None, "", "0")

@@ -1,12 +1,16 @@
 #include "strata/artifact/exl3_resident.hpp"
 #include "strata/core/exl3_band8_permute.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 #if !defined(_WIN32)
 #include <fcntl.h>
@@ -68,6 +72,7 @@ struct Exl3ResidentBacking::Impl {
     bool gpu_registered = false;
     bool immutable_all = false;
     std::vector<std::pair<uint64_t,uint64_t>> spans;   // (offset, bytes) of the committed experts
+    std::vector<std::pair<size_t,size_t>> bulk_locks;  // batched registration chunks when fast_coalesced_load is used
 
     void lock(Expert& e) {
         std::string error;
@@ -76,6 +81,8 @@ struct Exl3ResidentBacking::Impl {
         e.locked = true;
     }
     void drop(Expert& e) {
+        if (!bulk_locks.empty())
+            throw std::runtime_error("resident EXL3: per-expert drop unsupported on bulk-locked full arena");
         immutable_all = false;   // an exchange mutation: direct DMA is disarmed from here on
         if (e.locked) { options.unlock(base + e.offset, e.span); e.locked = false; }
 #if !defined(_WIN32)
@@ -92,7 +99,11 @@ Exl3ResidentBacking::Exl3ResidentBacking() : impl_(new Impl) {}
 Exl3ResidentBacking::~Exl3ResidentBacking() {
     auto& m = *impl_;
     if (m.base) {
-        for (auto& [key, e] : m.experts) if (e.locked) m.options.unlock(m.base + e.offset, e.span);
+        if (!m.bulk_locks.empty()) {
+            for (const auto& [off, len] : m.bulk_locks) m.options.unlock(m.base + off, len);
+        } else {
+            for (auto& [key, e] : m.experts) if (e.locked) m.options.unlock(m.base + e.offset, e.span);
+        }
 #if !defined(_WIN32)
         munmap(m.base, m.bytes);
 #endif
@@ -252,6 +263,191 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
     size_t max_span = 0;
     for (const auto& [key,e] : m.experts) max_span = std::max(max_span,e.span);
     if (max_span > (256u << 20)) throw std::runtime_error("resident EXL3: expert exceeds 256 MiB load bound");
+    const bool repack = m.repack == Exl3ResidentRepack::ToBand8;
+
+    // Fast parallel pipelined loader for full-arena production startups (both Native and in-RAM ToBand8):
+    // - Retires the source mmap first,
+    // - Registers ~512-expert (~1 GiB) contiguous chunks on the main thread (48 calls instead of 24,576),
+    // - Overlaps `load_threads` worker threads performing 1 coalesced pread + L2 Band-8 permutation per expert.
+    if (m.options.fast_coalesced_load && m.options.load_threads > 1 && gpu.empty()) {
+        m.source.reset();
+        std::vector<Expert*> exp_list;
+        exp_list.reserve(m.experts.size());
+        std::map<std::string, int> path_to_id;
+        std::vector<std::string> shard_paths;
+        for (auto& [key, e] : m.experts) {
+            exp_list.push_back(&e);
+            for (const auto& p : e.planes) {
+                if (path_to_id.emplace(p.path, static_cast<int>(shard_paths.size())).second)
+                    shard_paths.push_back(p.path);
+            }
+        }
+        struct MultiFiles {
+            std::vector<int> fds;
+            ~MultiFiles() { for (int f : fds) if (f >= 0) ::close(f); }
+        } mfiles;
+        mfiles.fds.resize(shard_paths.size(), -1);
+        for (size_t fi = 0; fi < shard_paths.size(); ++fi) {
+            int flags = O_RDONLY;
+#if defined(O_DIRECT)
+            if (m.options.direct_io) flags |= O_DIRECT;
+#endif
+            int fd = ::open(shard_paths[fi].c_str(), flags);
+#if defined(O_DIRECT)
+            if (fd < 0 && errno == EINVAL && (flags & O_DIRECT))
+                fd = ::open(shard_paths[fi].c_str(), O_RDONLY);
+#endif
+            if (fd < 0)
+                throw std::runtime_error("resident EXL3: load open " + shard_paths[fi] + ": " + std::strerror(errno));
+            mfiles.fds[fi] = fd;
+        }
+        std::vector<std::array<int, 9>> plane_fds(exp_list.size());
+        for (size_t i = 0; i < exp_list.size(); ++i) {
+            for (int k = 0; k < 9; ++k)
+                plane_fds[i][size_t(k)] = mfiles.fds[size_t(path_to_id.at(exp_list[i]->planes[size_t(k)].path))];
+        }
+
+        const size_t total_exp = exp_list.size();
+        const int n_workers = std::min<int>(m.options.load_threads, static_cast<int>(std::max<size_t>(1, total_exp)));
+        const size_t scratch_bytes = add(max_span, 8192);
+        std::vector<std::unique_ptr<void, decltype(&std::free)>> scratches;
+        scratches.reserve(size_t(n_workers));
+        for (int w = 0; w < n_workers; ++w) {
+            void* buf = nullptr;
+            if (posix_memalign(&buf, 4096, scratch_bytes) != 0) throw std::bad_alloc();
+            scratches.emplace_back(buf, &std::free);
+        }
+
+        std::mutex cv_mu;
+        std::condition_variable cv;
+        std::atomic<size_t> allowed_end{0};
+        std::atomic<size_t> next_idx{0};
+        std::atomic<size_t> completed{0};
+        std::atomic<bool> all_registered{false};
+        std::atomic<bool> stop_flag{false};
+        std::atomic<uint64_t> tot_reads{0}, tot_read_bytes{0};
+        std::vector<std::exception_ptr> worker_err(static_cast<size_t>(n_workers));
+
+        auto worker_fn = [&](int wid) {
+            uint8_t* raw_buf = static_cast<uint8_t*>(scratches[size_t(wid)].get());
+            uint64_t local_reads = 0, local_bytes = 0;
+            auto pread_aligned = [&](int fd, const std::string& path, size_t offset, size_t n) -> const uint8_t* {
+                const size_t start = offset & ~size_t(4095), prefix = offset - start;
+                const size_t want = round_page(add(prefix, n));
+                if (want > scratch_bytes)
+                    throw std::runtime_error("resident EXL3: coalesced expert read exceeds scratch");
+                ssize_t got;
+                do { got = ::pread(fd, raw_buf, want, static_cast<off_t>(start)); } while (got < 0 && errno == EINTR);
+                if (got < 0 || static_cast<size_t>(got) < prefix + n)
+                    throw std::runtime_error("resident EXL3: short/error load " + path + ": " + std::strerror(errno));
+                ++local_reads;
+                local_bytes += static_cast<uint64_t>(got);
+                return raw_buf + prefix;
+            };
+            try {
+                for (;;) {
+                    if (stop_flag.load(std::memory_order_relaxed)) break;
+                    const size_t cur = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (cur >= total_exp) break;
+                    while (cur >= allowed_end.load(std::memory_order_acquire)) {
+                        if (stop_flag.load(std::memory_order_relaxed)) return;
+                        std::unique_lock<std::mutex> lk(cv_mu);
+                        cv.wait(lk, [&] {
+                            return stop_flag.load(std::memory_order_relaxed) ||
+                                   cur < allowed_end.load(std::memory_order_acquire);
+                        });
+                    }
+                    Expert& e = *exp_list[cur];
+                    const auto& fds_e = plane_fds[cur];
+                    size_t lo = SIZE_MAX, hi = 0;
+                    bool same_fd = true;
+                    for (int k = 0; k < 9; ++k) {
+                        same_fd &= (fds_e[size_t(k)] == fds_e[0]);
+                        lo = std::min(lo, e.planes[size_t(k)].source);
+                        hi = std::max(hi, e.planes[size_t(k)].source + e.planes[size_t(k)].bytes);
+                    }
+                    const bool coalesce = same_fd && (hi >= lo) && (hi - lo <= e.span);
+                    const uint8_t* span_src = coalesce
+                        ? pread_aligned(fds_e[0], e.planes[0].path, lo, hi - lo)
+                        : nullptr;
+                    for (int p = 0; p < 3; ++p) {
+                        for (int q = 0; q < 3; ++q) {
+                            const Plane& pl = e.planes[p * 3 + q];
+                            const uint8_t* src = coalesce
+                                ? (span_src + (pl.source - lo))
+                                : pread_aligned(fds_e[size_t(p * 3 + q)], pl.path, pl.source, pl.bytes);
+                            uint8_t* dst = m.base + e.offset + pl.target;
+                            if (repack && q == 0) {
+                                exl3_band8_permute(reinterpret_cast<const uint16_t*>(src),
+                                                   reinterpret_cast<uint16_t*>(dst),
+                                                   static_cast<uint32_t>(e.mats[p].ki),
+                                                   static_cast<uint32_t>(e.mats[p].nj),
+                                                   static_cast<size_t>(e.mats[p].words()));
+                            } else {
+                                std::memcpy(dst, src, pl.bytes);
+                            }
+                        }
+                    }
+                    e.state = Expert::RAM;
+                    e.locked = true;
+                    const size_t done_now = completed.fetch_add(1, std::memory_order_relaxed) + 1;
+                    if (m.options.progress && (done_now % 2048 == 0 || done_now == total_exp))
+                        m.options.progress(done_now, total_exp);
+                }
+            } catch (...) {
+                worker_err[size_t(wid)] = std::current_exception();
+                stop_flag.store(true, std::memory_order_release);
+                cv.notify_all();
+            }
+            tot_reads.fetch_add(local_reads, std::memory_order_relaxed);
+            tot_read_bytes.fetch_add(local_bytes, std::memory_order_relaxed);
+        };
+
+        std::vector<std::thread> pool;
+        pool.reserve(size_t(n_workers));
+        for (int w = 0; w < n_workers; ++w) pool.emplace_back(worker_fn, w);
+
+        constexpr size_t kChunkExperts = 512;
+        std::exception_ptr reg_err;
+        for (size_t b0 = 0; b0 < total_exp; b0 += kChunkExperts) {
+            if (stop_flag.load(std::memory_order_relaxed)) break;
+            const size_t b1 = std::min(total_exp, b0 + kChunkExperts);
+            const size_t chunk_off = exp_list[b0]->offset;
+            size_t chunk_bytes = 0;
+            for (size_t i = b0; i < b1; ++i) chunk_bytes = add(chunk_bytes, exp_list[i]->span);
+            std::string lerr;
+            if (!m.options.lock(m.base + chunk_off, chunk_bytes, lerr)) {
+                reg_err = std::make_exception_ptr(
+                    std::runtime_error("resident EXL3: cannot lock expert RAM: " + lerr));
+                stop_flag.store(true, std::memory_order_release);
+                cv.notify_all();
+                break;
+            }
+            m.bulk_locks.emplace_back(chunk_off, chunk_bytes);
+            {
+                std::lock_guard<std::mutex> lk(cv_mu);
+                allowed_end.store(b1, std::memory_order_release);
+            }
+            cv.notify_all();
+        }
+        all_registered.store(true, std::memory_order_release);
+        cv.notify_all();
+        for (auto& th : pool) th.join();
+
+        if (reg_err) std::rethrow_exception(reg_err);
+        for (auto& we : worker_err) if (we) std::rethrow_exception(we);
+
+        m.reads = tot_reads.load(std::memory_order_relaxed);
+        m.read_bytes = tot_read_bytes.load(std::memory_order_relaxed);
+        m.active = true;
+        for (const auto& [off, len] : m.bulk_locks)
+            m.spans.emplace_back(static_cast<uint64_t>(off), static_cast<uint64_t>(len));
+        std::sort(m.spans.begin(), m.spans.end());
+        m.gpu_registered = m.options.gpu_registered;
+        m.immutable_all = true;
+        return;
+    }
+
     void* raw = nullptr;
     if (posix_memalign(&raw,4096,add(max_span,8192)) != 0) throw std::bad_alloc();
     std::unique_ptr<void,decltype(&std::free)> scratch(raw,&std::free);
@@ -286,7 +482,6 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
         return (const uint8_t*)raw + prefix;
     };
     size_t done = 0;
-    const bool repack = m.repack == Exl3ResidentRepack::ToBand8;
     for (auto& [key,e] : m.experts) {
         if (!skip.count(key)) {
             m.lock(e); // commit/pin a bounded expert at a time, before writing

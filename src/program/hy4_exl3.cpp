@@ -1051,10 +1051,15 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
     const size_t suh_n = part_suh_bytes(probe), svh_n = part_svh_bytes(probe), trellis_n = part_trellis_bytes(probe);
     const size_t count = moe.size() * size_t(c.n_experts), total = count * layout.bytes;
     const uint64_t available = proc_number("/proc/meminfo", "MemAvailable:") << 10;
-    need(available >= total + kArenaHeadroom, "staging " + std::to_string(total >> 30) + " GiB of routed experts in " +
-                                                   "system RAM needs that and " + std::to_string(kArenaHeadroom >> 30) +
-                                                   " GiB of headroom; MemAvailable is " +
-                                                   std::to_string(available >> 20) + " MiB");
+    size_t headroom = kArenaHeadroom;
+    if (const char* env_hr = std::getenv("HY4_ARENA_HEADROOM_MIB"); env_hr && *env_hr) {
+        const long mib = std::strtol(env_hr, nullptr, 10);
+        if (mib >= 0) headroom = size_t(mib) << 20;
+    }
+    need(available >= total + headroom,
+         "staging " + std::to_string(total >> 30) + " GiB of routed experts in system RAM needs that plus " +
+             std::to_string(headroom >> 20) + " MiB of headroom (MemAvailable is " +
+             std::to_string(available >> 20) + " MiB); pass --no-expert-arena to keep routed experts file-backed");
     d.arena.reset(new uint8_t[total]);   // not zeroed: every byte is written below, then verified
     d.arena_bytes = total;
     d.arena_record = layout.bytes;

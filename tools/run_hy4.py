@@ -285,6 +285,8 @@ def main():
                         "(default 0: read as stored; must be >= 0)")
     p.add_argument("--expert-arena", action="store_true",
                    help="EXL3 directory: stage every routed expert in owned RAM (about 52 GiB)")
+    p.add_argument("--no-expert-arena", action="store_true",
+                   help="EXL3 directory: keep routed experts file-backed instead of staging the 52 GiB RAM arena")
     p.add_argument("--expert-arena-keep-pages", action="store_true",
                    help="with --expert-arena: keep the staged tensors' file pages cached as well")
     p.add_argument("--expert-adapt", action="store_true",
@@ -292,6 +294,8 @@ def main():
                         "--peer-cache M): let the caches fill and replace from the arena at run time; with "
                         "--draft, a verify window sees one placement and only its committed rows are fed "
                         "to it (not the placement serial decode would pass through)")
+    p.add_argument("--no-expert-adapt", action="store_true",
+                   help="keep the initial GPU expert cache placement static when --expert-arena is enabled")
     p.add_argument("--adapt-log", type=Path,
                    help="with --expert-adapt: journal every cache fill and replacement to FILE")
     p.add_argument("--draft", type=Path,
@@ -335,7 +339,7 @@ def main():
             command += ["--" + name.replace("_", "-"), str(value)]
     for name in ("warm_experts", "require_warm_experts", "verify_experts", "fast_experts", "fast_prefill",
                  "split_host", "bundle_attn", "bundle_moe", "fused_ffn", "profile_buckets", "exl3_cpu",
-                 "expert_arena", "expert_arena_keep_pages", "expert_adapt"):
+                 "expert_arena", "no_expert_arena", "expert_arena_keep_pages", "expert_adapt", "no_expert_adapt"):
         if getattr(args, name):
             command += ["--" + name.replace("_", "-")]
     env = os.environ.copy()

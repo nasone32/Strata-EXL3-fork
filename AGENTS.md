@@ -11,9 +11,9 @@ app (`serve/`, `tools/run_exl3.py`, `tools/serve_hy4.py`), and minimal launchers
 
 - **For EXL3 on AMD ROCm (Qwen3.8-Flash-Next, Hy4-Flash, MiMo):** follow
   **[docs/AI_SETUP_EXL3_AMD.md](docs/AI_SETUP_EXL3_AMD.md)** — inspect the PC (`rocminfo`, `free -h`, `lscpu`), build
-  `strata` / `exl3_band8_build` or `strata-hy4` for the user's exact `gfx11*` or `gfx12*` target, optionally build a
-  Band-8 pack (`tools/strata_experts.py repack`), and start on `127.0.0.1:8085` with the clean launchers (all kernel
-  and prefill optimizations are enabled by default in C++).
+  `strata` or `strata-hy4` for the user's exact `gfx11*` or `gfx12*` target, and start on `127.0.0.1:8085` with the
+  clean launchers (all kernel, prefill, online `--expert-adapt`, and fast in-RAM Band-8 optimizations are enabled by
+  default in C++ with zero disk repack files needed).
 - **For upstream GGUF installs:** see [docs/INSTALL.md](docs/INSTALL.md) and [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
 - Never expose the server beyond `127.0.0.1` without `--api-key`. As an alternative to shell commands, Strata's MCP
   server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers management tools.

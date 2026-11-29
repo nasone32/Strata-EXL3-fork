@@ -7,27 +7,37 @@ wizard or prebuilt upstream binaries.
 Supported models in this fork:
 1. **Qwen3.8-Flash-Next EXL3** (`3.05 bpw` and `4.05 bpw`), with either **MTP** or the
    direct-compressed **EXL3 DFlash2** drafter.
-2. **Tencent Hy4-Flash EXL3** (`3.08 bpw`), with its bundled **EXL3 DFly2** drafter and
-   embedded tokenizer (`strata-hy4` engine).
+2. **Tencent Hy4-Flash EXL3** (`3.08 bpw`), with its bundled **EXL3 DFly2** drafter,
+   embedded tokenizer, and default-on PCIe-aware **`--expert-adapt`** (`strata-hy4` engine).
 3. **MiMo-V2.6-Flash-MOPD EXL3** (`2.20 bpw`, experimental).
 
 All RDNA3/RDNA4 speed optimizations (`fdot2` trellis GEMVs, `DualGU` fused MoE chains,
 `16x16x16` WMMA prefill, `SINGLETON_GROUPED`, rank-ordered peer placement, Peer arena,
-FP16 prefill combine, and async prefill staging) are **active by default inside the C++
-engines**. Keep launch commands short and clean — **never** paste walls of `STRATA_*`
-or `HY4_*` environment variables into a user's startup script.
+FP16 prefill combine, async prefill staging, fast multi-threaded **in-RAM Band-8** packing,
+and Hy4 online **`--expert-adapt`**) are **active by default inside the engines**.
+Keep launch commands short and clean — **never** paste walls of `STRATA_*` or `HY4_*`
+environment variables into a user's startup script, and **never** create offline disk
+repack files.
 
 ---
 
 ## Step 1: Inspect the PC Before Changing Anything
 
-1. Run read-only checks first:
+1. Run read-only checks first (including PCIe link widths up the bridge chain):
    ```sh
    lscpu | grep -E 'Model name|Thread|Core|avx512bw|avx2'
    free -h
    df -h
    rocminfo | grep -E 'Marketing Name:|^\s*Name:\s*gfx'
    rocm-smi --showproductname --showmeminfo vram
+   for d in /sys/class/drm/card[0-9]*/device; do
+     cur="$(readlink -f "$d")"
+     echo "=== $(basename "$(dirname "$d")"): $(basename "$cur") ==="
+     while [[ "$cur" == /sys/devices/pci* && -f "$cur/current_link_width" ]]; do
+       echo "  $(basename "$cur"): x$(cat "$cur/current_link_width") @ $(cat "$cur/current_link_speed")"
+       cur="$(dirname "$cur")"
+     done
+   done
    ```
 2. Ask the user before installing system packages (`sudo`) or downloading large models
    (50–105 GB). Never delete or overwrite existing models.
@@ -63,33 +73,51 @@ If an integrated GPU (`gfx1036` on Ryzen 7000/9000 CPUs) appears as ROCm device 
 
 ---
 
-## Step 3: Pick Model, Residency & Topology by RAM and VRAM
+## Step 3: Expected System RAM Occupation, PCIe Slot Ordering & VRAM Reserves
 
-Use **available** RAM (`MemAvailable` in `/proc/meminfo`), not just installed RAM:
+### 1. System RAM occupation (inform the user and let the user decide!)
 
-| Available System RAM | Recommended Choice |
-| --- | --- |
-| **>= 72 GiB free** | Qwen `4.05 bpw` (`~56.7 GiB` arena), Qwen `3.05 bpw` (`~42.7 GiB` arena), or Hy4-Flash `3.08 bpw` (`~52 GiB` Band-8 arena). Full RAM residency works cleanly. |
-| **56 – 71 GiB free** | Qwen `3.05 bpw` (`--resident all`), Qwen `4.05 bpw` on 2 GPUs with `--resident peer` (~`40.1 GiB` peer-complement RAM), or Hy4-Flash with `--no-expert-arena`. |
-| **< 56 GiB free** | Qwen `3.05 bpw` with `--resident 0` (file-backed staging), or Hy4-Flash with `--no-expert-arena` (experts stay mmap'd on SSD). |
+Both engines keep their RAM expert arenas **enabled by default** (`--resident all` on Qwen,
+`--expert-arena` on Hy4) — nothing automatically forces file-backed mode behind the user's
+back. Explain the expected RAM usage below and **let the user decide** whether to keep the
+arena in RAM (for example, a 64 GB RAM machine with a slim Linux OS can often fit Hy4's
+arena + host copies in RAM!) or pass a lower-RAM opt-out flag:
 
-**GPU ordering on 2-GPU systems:**
-- Put the card with the **fastest PCIe link** (CPU-attached PCIe x16, ideally headless)
-  first in `--gpu`, and the display/chipset card second (`--peer-device 1` on Qwen,
-  `--peer 1` on Hy4). Do not trust `rocm-smi` PCIe width reports blindly — chipset slots
-  can report x16 capability while running at x4.
-- Keep `--reserve 2048` (or `--peer-reserve 2048`) on whichever GPU drives a desktop
-  display; headless GPUs only need `--reserve 640` or `768`.
+| Model & Quant | Mode / Flag | Expected System RAM Occupation | Guidance |
+| --- | --- | --- | --- |
+| **Qwen3.8 `3.05 bpw`** | `--resident all` *(default)* | **~42.7 GiB** pinned arena + ~2–3 GiB host (**~45–46 GiB**) | Fits comfortably on **64 GB+ RAM** (1 or 2 GPUs). |
+| **Qwen3.8 `3.05 bpw`** | `--resident peer` *(2 GPUs)* | **~25–30 GiB** pinned arena + ~2–3 GiB host | Peer-owned experts live only in peer VRAM. |
+| **Qwen3.8 `3.05 bpw`** | `--resident 0` *(opt-out)* | **~2–4 GiB** process RAM (+ OS page cache) | File-backed staging from SSD; works on **16–32 GB RAM**. |
+| **Qwen3.8 `4.05 bpw`** | `--resident all` *(default)* | **~56.7 GiB** pinned arena + ~2–3 GiB host (**~59–60 GiB**) | Best on **72–96 GB+ RAM** (1 or 2 GPUs). |
+| **Qwen3.8 `4.05 bpw`** | `--resident peer` *(2 GPUs)* | **~37–41 GiB** pinned arena + ~2–3 GiB host | ~40.1 GiB measured at 7,200 peer slots; fits **64 GB RAM** on 2 GPUs. |
+| **Qwen3.8 `4.05 bpw`** | `--resident 0` *(opt-out)* | **~2–4 GiB** process RAM (+ OS page cache) | File-backed staging from SSD (`--cpu off` or native CPU tier). |
+| **Hy4-Flash `3.08 bpw`** | `--expert-arena` *(default)* | **~52.3 GiB** Band-8 arena + **~1.4 GiB** host copies (**~54–56 GiB** + OS-paged reads from the 40.9 GB Engram files) | Comfortable on **72–96 GB+ RAM**; also feasible on **64 GB RAM** if the OS is slim — let the user choose! |
+| **Hy4-Flash `3.08 bpw`** | `--no-expert-arena` *(opt-out)* | **~1.5–3 GiB** anonymous RAM (+ OS page cache) | Keeps routed experts & Engram tables file-backed on SSD (`--expert-adapt` stays off). |
 
-**Smaller VRAM cards (8–16 GB, e.g. RX 7600, RX 7700 XT, RX 7800 XT, RX 9060 XT, RX 9070):**
-- Never copy 24 GB slot counts (`124`/`165` main slots or `8400`/`11200` peer slots) onto
-  8–16 GB cards. Leave `--expert-cache auto` (and `--peer-slots` unset) so the engine
-  sizes to actual free VRAM!
-- On **8–12 GB** cards: lower context & prefill chunk size:
-  - Qwen: `--max-context 16384 --prefill 2048 --reserve 1024`
-  - Hy4: `--max-context 16384 --prefill-batch 1024` (`strata-hy4` gracefully uses `0`
-    VRAM expert slots and runs routed experts on CPU if VRAM only fits the ~5.4 GiB
-    dense/MLA/DFly2 weights).
+### 2. Multi-GPU PCIe slot ordering (`x16` main, `x4` peer)
+
+- If different PCIe slot speeds are present, **always assign the GPU in the fastest slot
+  (e.g. CPU-attached `x16`) as the main/primary GPU** (first in `--gpu`), and **assign the
+  GPU in the slower slot (e.g. chipset `x4`) as the peer GPU** (`--peer-device 1` on Qwen,
+  `--peer 1` on Hy4).
+- Check the full upstream PCIe bridge path in Step 1 (`current_link_width` all the way to
+  the root port): `rocm-smi` often reports endpoint capability `x16` even when an upstream
+  chipset bridge restricts the slot to `x4`.
+
+### 3. VRAM reserves (`512 MiB` headless vs `1700 MiB` with screen) & 8–16 GB cards
+
+- **Headless GPU (no monitor attached):** use **`--reserve 512`** (or `--peer-reserve 512`).
+- **Display GPU (connected to a screen / desktop):** use **`--reserve 1700`** (or
+  `--peer-reserve 1700`) so the desktop compositor has plenty of free VRAM.
+- **Smaller VRAM cards (8–16 GB, e.g. RX 7600, RX 7700 XT, RX 7800 XT, RX 9060 XT, RX 9070):**
+  - Never copy 24 GB slot counts (`124`/`165` main slots or `8400`/`11200` peer slots) onto
+    8–16 GB cards. Leave `--expert-cache auto` (and `--peer-slots` unset) so the engine
+    sizes to actual free VRAM!
+  - On **8–12 GB** cards, lower context & prefill chunk size:
+    - Qwen: `--max-context 16384 --prefill 2048 --reserve 512` (`1700` if driving a screen)
+    - Hy4: `--max-context 16384 --prefill-batch 1024` (`strata-hy4` gracefully uses `0`
+      VRAM expert slots and runs routed experts on CPU if VRAM only fits the ~5.4 GiB
+      dense/MLA/DFly2 weights).
 
 ---
 
@@ -105,28 +133,25 @@ python -m pip install -r requirements.txt -r tools/exl3/requirements.txt
 
 ### Option A: Building for Qwen3.8-Flash-Next (or MiMo)
 
-Build **`strata`** (the main engine) and **`exl3_band8_build`** (the CPU-only offline
-repack helper). Use `-j2` or `-j4` so HIP compilation does not exhaust RAM:
+Build **`strata`** (use `-j2` or `-j4` so HIP compilation does not exhaust RAM):
 
 ```sh
 cmake -S . -B build-hip-exl3 -G Ninja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_PREFIX_PATH=/opt/rocm \
   -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=ON \
   -DCMAKE_HIP_ARCHITECTURES=<gfx_target>
-cmake --build build-hip-exl3 --target strata exl3_band8_build -j4
+cmake --build build-hip-exl3 --target strata -j4
 ```
 
-Convert the Qwen model's HuggingFace tokenizer once:
+*(The Qwen launchers automatically convert `<qwen-exl3>/tokenizer.json` into
+`<qwen-exl3>/tokenizer` on first launch, or you can run
+`python tools/exl3/tokenizer_to_pack.py --hf /path/to/qwen-exl3 --out /path/to/qwen-exl3`
+up front.)*
 
-```sh
-python tools/exl3/tokenizer_to_pack.py --hf /path/to/qwen-exl3 --out /path/to/qwen-exl3/tokenizer
-```
-
-Optional fast launcher self-tests (no GPU or model download needed):
+Optional fast launcher self-test (no GPU or model download needed):
 
 ```sh
 python tools/test_run_exl3.py
-python tools/test_strata_experts.py
 ```
 
 ### Option B: Building for Tencent Hy4-Flash EXL3
@@ -147,54 +172,85 @@ cmake --build build-hy4-exl3-hip --target strata-hy4 -j4
 
 ---
 
-## Step 5: Optional Band-8 Expert Packing Instructions
+## Step 5: Set Up Speculative Decoding (MTP, EXL3 DFlash2, or Bundled DFly2)
 
-Band-8 packing rearranges routed-expert trellis tiles so AVX-512BW CPU workers and
-RDNA3/RDNA4 GPUs share a single physical memory layout.
+Speculative decoding roughly doubles single-stream decode speed and is strongly recommended:
 
-- **Hy4-Flash:** Nothing to pack on disk! `--expert-arena` (automatic when >= 60 GiB RAM
-  is available) permutes into Band-8 in RAM at startup.
-- **Qwen on 2 GPUs:** Do **not** pack. Native unrepacked weights with `--cpu off` are
-  recommended and fastest on dual GPUs.
-- **Qwen on 1 GPU + AVX-512BW CPU:** Band-8 + `--cpu on` gives ~`+12%` higher decode
-  throughput by offloading up to 3 singleton cold misses per layer to the CPU.
+- **Tencent Hy4-Flash EXL3:** **Nothing extra to download or convert.** Its EXL3 DFly2 drafter
+  is already inside the Hy4 model directory and is loaded automatically by `run-hy4.sh` /
+  `run-hy4-peer.sh` alongside default-on `--expert-adapt`.
+- **Qwen3.8-Flash-Next EXL3:** Pick **either** **MTP** (`--mtp-dir`) **or** **EXL3 DFlash2**
+  (`--draft dflash2 --dflash2-dir`). Both work with both `3.05 bpw` and `4.05 bpw` Qwen on 1 or
+  2 GPUs (ask the user before downloading).
 
-To produce a persistent Band-8 packed artifact on disk for 1-GPU Qwen:
+### Qwen Drafter Option 1: Build (or Reuse) the Qwen MTP Runtime (`--mtp-dir`)
+
+This is the **exact same `mtp/rt` runtime folder** created by upstream GGUF Strata's `setup.py`:
+- **If the user already has a GGUF Strata install** (for example `~/Strata-data/mtp/rt` containing
+  `experts.bin`, `dense.bin`, `dense.txt`, and `draft_vocab.bin`), **reuse that `--mtp-dir`
+  directly** — nothing needs to be downloaded again!
+- **On a fresh install**, build `mtp/rt` using Strata's MTP tools (do **not** pass the EXL3
+  model's quantized `mtp.layers.0` weights to `--mtp-dir`). This downloads only the 31 BF16
+  `mtp.*` draft tensors (~4.9 GB) from the original Qwen3.8 checkpoint and packs them into an
+  ~0.8 GB `Q2_0` runtime (~6–7 GB temporary disk space during packing).
+
+With `.venv` active and after Step 4A (`cmake` fetches the pinned `llama.cpp/gguf-py` into
+`build-hip-exl3/_deps/strata_llamacpp-src/gguf-py`, which the scripts auto-detect; or set
+`export STRATA_GGUF_PY=/path/to/llama.cpp/gguf-py`):
 
 ```sh
-# 1. Check required disk space first (~56.7 GiB for 4.05 bpw, ~42.6 GiB for 3.05 bpw):
-python tools/strata_experts.py repack \
-  --model /path/to/qwen-4.05bpw \
-  --output /path/to/ssd/qwen-4.05.strata-experts.json \
-  --dry-run
+# 1. Fetch & checksum-verify only the 31 BF16 MTP draft tensors (~4.9 GB, resumable):
+python tools/mtp_fetch.py fetch --out /path/to/mtp
+python tools/mtp_fetch.py verify --out /path/to/mtp
 
-# 2. Run the offline CPU-only repack (reusable across launches by fingerprint):
-python tools/strata_experts.py repack \
-  --model /path/to/qwen-4.05bpw \
-  --output /path/to/ssd/qwen-4.05.strata-experts.json
+# 2. Pack into a Q2_0 MTP GGUF (~0.8 GB):
+python tools/mtp_pack.py --src /path/to/mtp --experts q2_0 --out /path/to/mtp/mtp-q2_0.gguf
 
-# 3. Validate the descriptor against the source model:
-python tools/strata_experts.py validate \
-  /path/to/ssd/qwen-4.05.strata-experts.json \
-  --model /path/to/qwen-4.05bpw
+# 3. Build the runtime directory (writes experts.bin, dense.bin, dense.txt, draft_vocab.bin):
+python tools/mtp_rt.py --gguf /path/to/mtp/mtp-q2_0.gguf --out /path/to/mtp/rt
+cp -n data/draft_vocab.bin /path/to/mtp/rt/draft_vocab.bin
 ```
 
-Always pass the **`.strata-experts.json` descriptor file** to `--experts` (never the raw
-`payload.bin` or hex directory), and **keep the original `--model-dir`** (dense weights,
-norms, n-gram embeddings, and drafters are still read from the original model directory).
-If disk space is tight but >= 72 GiB RAM is free, use `--repack-in-memory` instead of
-building a disk file (note that startup will take longer on every launch).
+Once `/path/to/mtp/rt/{experts.bin,dense.bin,dense.txt,draft_vocab.bin}` exist, pass
+`--mtp-dir /path/to/mtp/rt` at launch (intermediate `/path/to/mtp/tensors` and `mtp-q2_0.gguf`
+can be removed afterward if the user wants to reclaim disk space). See [docs/QWEN_MTP.md](QWEN_MTP.md).
+
+### Qwen Drafter Option 2: Download Compressed EXL3 DFlash2 (`--draft dflash2`)
+
+Download [`r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw`](https://huggingface.co/r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw)
+(~586 MiB, `config.json` + `model.safetensors`). No conversion step is required — pass
+`--draft dflash2 --dflash2-dir /path/to/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw` at launch.
 
 ---
 
-## Step 6: Start & Verify the Server
+## Step 6: Automatic In-RAM Band-8 Expert Packing (No Disk Pack Needed!)
+
+Band-8 packing permutes routed-expert trellis tiles in memory so AVX-512BW CPU workers and
+RDNA3/RDNA4 GPUs read the exact same physical RAM copy with zero runtime repacking and
+**zero extra files on disk**:
+
+- **Hy4-Flash (1 or 2 GPUs):** `--expert-arena` (enabled by default) stages and permutes all
+  20,992 routed experts into Band-8 in RAM at startup (~25 s cold SSD, ~4 s warm), and
+  `--expert-adapt` (enabled by default; `--no-expert-adapt` opts out) dynamically adapts the
+  profile-seeded VRAM caches during generation.
+- **Qwen3.8-Flash-Next on 1 GPU + AVX-512BW CPU:** `run-peer.sh` and
+  `examples/qwen-exl3-1gpu.sh` automatically enable fast 16-thread **in-RAM Band-8 packing**
+  (`--repack-in-memory`, ~15 s at ~3.8 GiB/s for 56.7 GiB Qwen 4.05 bpw) when `--resident all`
+  and `--cpu on` are active on RDNA3/RDNA4 + AVX-512BW, giving ~`+12%` higher decode speed
+  with no disk pack file (`--no-repack-in-memory` opts out).
+- **Qwen3.8-Flash-Next on 2 GPUs:** Keep native unrepacked weights with `--cpu off`
+  (`examples/qwen-exl3-2gpu-peer.sh` does this automatically).
+
+---
+
+## Step 7: Start & Verify the Server
 
 Always test with `--dry-run` first, then start the server cleanly:
 
 ### Qwen3.8-Flash-Next EXL3
 
 ```sh
-# 1 GPU (native or with Band-8 --experts):
+# 1 GPU (fast in-RAM Band-8 + CPU help enabled automatically; pass --reserve 1700 if GPU 0 has a screen):
 ./examples/qwen-exl3-1gpu.sh --model-dir /path/to/qwen-exl3 --mtp-dir /path/to/mtp/rt --dry-run
 ./examples/qwen-exl3-1gpu.sh --model-dir /path/to/qwen-exl3 --mtp-dir /path/to/mtp/rt
 
@@ -202,24 +258,24 @@ Always test with `--dry-run` first, then start the server cleanly:
 ./examples/qwen-exl3-1gpu.sh --model-dir /path/to/qwen-exl3 \
   --draft dflash2 --dflash2-dir /path/to/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw
 
-# 2 GPUs (primary + peer expert offload):
+# 2 GPUs (fastest PCIe slot first; defaults to --reserve 512 headless main / --peer-reserve 1700 display peer):
 ./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-exl3 --mtp-dir /path/to/mtp/rt
 ```
 
 ### Tencent Hy4-Flash EXL3
 
 ```sh
-# 1 GPU (auto VRAM cache + Band-8 RAM arena + CPU Band-8 overlap + bundled GPU DFly2):
+# 1 GPU (profile-seeded VRAM cache + default-on --expert-adapt + Band-8 RAM arena + bundled GPU DFly2):
 ./run-hy4.sh --model-dir /path/to/hy4-flash-exl3 --dry-run
 ./run-hy4.sh --model-dir /path/to/hy4-flash-exl3
 
-# 2 GPUs (primary GPU 0 + peer GPU 1 + Band-8 RAM arena + bundled GPU DFly2):
+# 2 GPUs (primary GPU 0 + peer GPU 1 + default-on --expert-adapt + Band-8 RAM arena + bundled GPU DFly2):
 ./run-hy4-peer.sh --model-dir /path/to/hy4-flash-exl3
 ```
 
 ### Verify HTTP readiness
 
-Wait for `READY` in the log (large RAM arenas take 30–90 seconds to stage — do not kill
+Wait for `READY` in the log (large RAM arenas take 15–50 seconds to stage — do not kill
 and restart prematurely), then test:
 
 ```sh

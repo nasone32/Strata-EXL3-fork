@@ -280,9 +280,9 @@ byte for byte, and the same token ids as the earlier one on two prompts of 34 an
 three builds made during the work. The GGUF path did too, without caches and with its own 48/80
 Q4_K caches.
 
-## The owned expert arena and the runtime placement (opt-in)
+## The owned expert arena and the runtime placement (default on; opt-out via `--no-expert-arena` / `--no-expert-adapt`)
 
-**`--expert-arena`** stages every routed expert in owned RAM before the first token: 20,992
+**`--expert-arena`** (enabled by default on EXL3 GPU runs; pass `--no-expert-arena` to stay file-backed) stages every routed expert in owned RAM before the first token: 20,992
 records, 52 GiB, read from the files one layer at a time and every byte compared with them. On
 AVX-512 CPUs, staging also permutes each expert's 16×16 tiles in L2 into Strata's canonical
 `Band-8` tile order (`include/strata/core/exl3_band8_permute.hpp`; `--no-band8` or `HY4_BAND8=0`
@@ -296,9 +296,7 @@ fetched nothing from disk after setup. Staging took 4.0 s while the file pages w
 cache and 24.8 to 25.1 s once they had been released (`build-hy4-exl3-peer/evidence/arena/02_arena_only.txt`,
 2026-11-27).
 
-**`--expert-adapt`** lets the GPU caches fill and replace at run time, from the arena. It needs
-`--expert-arena` and slots (`--expert-cache N` and/or `--peer P --peer-cache M`), and no profile:
-without one the caches start empty. Per MoE layer it keeps a usage count for every expert. A route
+**`--expert-adapt`** (enabled by default whenever `--expert-arena` and GPU expert caches are active; pass `--no-expert-adapt` for static placement) lets the GPU caches fill and replace at run time, from the arena, after `--expert-profile` populates the initial VRAM slots at startup (without `--expert-profile`, the caches start empty). Per MoE layer it keeps a usage count for every expert. A route
 adds one, and a layer's counts age by 0.7 once every four calls of that layer. A routed expert
 without a slot takes an empty one once it has been routed twice, the main GPU's before the peer's.
 Every fourth call of a layer the hottest experts without a slot replace the coldest residents, at

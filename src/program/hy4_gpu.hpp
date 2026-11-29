@@ -257,8 +257,11 @@ public:
     void commit_draft_source(int pos0, int source_row);
     // Propose `width - 1` greedy draft tokens on GPU0 from `anchor_token` at `pos0` (width = 2..8).
     // When `debug_step0_hidden` is non-null, copies step 0's corrected hidden [H] to host for checks.
+    // Optional `on_launched(on_launched_ctx)` runs on the host immediately after all DFly2 kernels
+    // are enqueued on GPU0, overlapping host bookkeeping/DMA submission with GPU drafting.
     void propose_dfly(int anchor_token, int pos0, int width, int64_t* out_drafts,
-                      float* debug_step0_hidden = nullptr);
+                      float* debug_step0_hidden = nullptr,
+                      void (*on_launched)(void*) = nullptr, void* on_launched_ctx = nullptr);
 
     size_t free_bytes() const;
     size_t device_bytes() const;      // what this engine allocated (weights and scratch)

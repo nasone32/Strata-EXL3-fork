@@ -5,8 +5,15 @@
 #include "strata/kernels/exl3.hpp"
 
 #include <chrono>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
+#endif
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -24,6 +31,43 @@ using Clock = std::chrono::steady_clock;
 void check(hipError_t code, const char* op) {
     if (code != hipSuccess)
         throw std::runtime_error(std::string("Hy4 EXL3 HIP: ") + op + ": " + hipGetErrorString(code));
+}
+
+// Walk `/sys/bus/pci/devices/DDDD:BB:DD.0` and all upstream PCIe bridge directories to find the
+// true bottleneck link width and effective DMA bandwidth (catches x16 endpoints behind x4 chipsets).
+void detect_pcie_bottleneck(int domain, int bus, int dev_id, int& out_lanes, double& out_gbps) {
+    out_lanes = 16;
+    out_gbps = 16.0;
+    char sys_link[128];
+    std::snprintf(sys_link, sizeof sys_link, "/sys/bus/pci/devices/%04x:%02x:%02x.0",
+                  domain & 0xffff, bus & 0xff, dev_id & 0x1f);
+    char resolved[PATH_MAX];
+    if (!::realpath(sys_link, resolved)) return;
+    std::string cur(resolved);
+    int min_lanes = 64;
+    double min_gbps = 1e9;
+    bool found = false;
+    while (cur.rfind("/sys/devices/", 0) == 0) {
+        std::ifstream fw(cur + "/current_link_width");
+        std::ifstream fs(cur + "/current_link_speed");
+        int w = 0;
+        double gt = 0.0;
+        if ((fw >> w) && (fs >> gt) && w > 0 && gt > 0.0) {
+            // Effective host<->device DMA payload per lane (128b/130b + TLP overhead):
+            // Gen3 (8 GT/s) ~0.79 GB/s, Gen4 (16 GT/s) ~1.58 GB/s, Gen5 (32 GT/s) ~3.15 GB/s
+            const double per_lane = (gt <= 5.5) ? (gt * 0.08) : (gt * 0.0985);
+            min_lanes = std::min(min_lanes, w);
+            min_gbps = std::min(min_gbps, double(w) * per_lane);
+            found = true;
+        }
+        const auto slash = cur.find_last_of('/');
+        if (slash == std::string::npos || slash == 0) break;
+        cur.resize(slash);
+    }
+    if (found) {
+        out_lanes = min_lanes;
+        out_gbps = min_gbps;
+    }
 }
 } // namespace
 
@@ -848,6 +892,9 @@ struct HipExl3Experts::Impl {
     uint64_t fills = 0;
     size_t fill_bytes = 0;
     size_t cached = 0;           // bytes in slots that hold or are receiving an expert
+    int pcie_lanes = 16;
+    double pcie_gbps = 16.0;
+    int max_adapt_inflight = 4;
     int parts = 1, chain_pending = 0;
     std::vector<void*> blocks;
     hy4::GemvStats* stats = nullptr;
@@ -921,12 +968,21 @@ HipExl3Experts::HipExl3Experts(int device, size_t reserve_bytes) : impl(std::mak
     check(hipGetDeviceProperties(&prop, device), "device properties");
     impl->is_gfx11 = std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
                      std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
+    detect_pcie_bottleneck(prop.pciDomainID, prop.pciBusID, prop.pciDeviceID,
+                           impl->pcie_lanes, impl->pcie_gbps);
+    // Size per-round in-flight fills (~2.55 MiB each) so background DMA finishes within ~0.5-0.8 ms
+    // (inside the ~3.6 ms DFly2 draft window) without stalling narrow chipset links during verify.
+    impl->max_adapt_inflight = (impl->pcie_gbps >= 20.0) ? 4 : (impl->pcie_gbps >= 10.0 ? 2 : 1);
+    if (const char* env_inf = std::getenv("HY4_ADAPT_MAX_INFLIGHT"); env_inf && *env_inf)
+        impl->max_adapt_inflight = std::clamp(std::atoi(env_inf), 1, int(kFillRing));
     if (const char* env_p = std::getenv("HY4_PEER_ZERO_SDMA"))
         impl->peer_zero_sdma = std::strcmp(env_p, "0") != 0;
     if (const char* env_m = std::getenv("HY4_MAPPED_META"))
         impl->mapped_meta_mode = std::atoi(env_m);
     std::cerr << "Hy4 EXL3 experts: device " << device << " (PCI " << std::hex << prop.pciBusID << std::dec
-              << ", " << prop.gcnArchName << (impl->is_gfx11 ? " RDNA3 grouped fdot2" : " scalar")
+              << ", effective PCIe x" << impl->pcie_lanes << " ~" << int(impl->pcie_gbps + 0.5) << " GB/s, adapt inflight<="
+              << impl->max_adapt_inflight << ", " << prop.gcnArchName
+              << (impl->is_gfx11 ? " RDNA3/4 grouped fdot2" : " scalar")
               << "), chain scratch " << (scratch >> 20) << " MiB, reserve " << (reserve_bytes >> 20) << " MiB\n";
     check(hipStreamCreateWithFlags(&impl->stream, hipStreamNonBlocking), "create expert stream");
     check(hipEventCreateWithFlags(&impl->done_ev, hipEventDisableTiming), "create expert completion event");
@@ -1077,6 +1133,14 @@ int HipExl3Experts::fill_room() const {
     return free;
 }
 
+int HipExl3Experts::adapt_room() const {
+    const int budget_left = impl->max_adapt_inflight - int(impl->fills_pending.size());
+    return budget_left > 0 ? std::min(fill_room(), budget_left) : 0;
+}
+
+double HipExl3Experts::pcie_gbps() const { return impl->pcie_gbps; }
+int HipExl3Experts::pcie_lanes() const { return impl->pcie_lanes; }
+
 void HipExl3Experts::submit_fill(int layer, int slot, int expert, const uint8_t* record) {
     auto& d = *impl;
     if (!d.slots) throw std::runtime_error("Hy4 EXL3 experts: submit_fill() before configure_slots()");
@@ -1094,8 +1158,30 @@ void HipExl3Experts::submit_fill(int layer, int slot, int expert, const uint8_t*
     for (int r = 0; r < kFillRing; ++r)
         if (!d.ring_busy[r]) { ring = r; break; }
     if (ring < 0) throw std::runtime_error("Hy4 EXL3 experts: the fill staging ring is full");
-    // The record is copied into pinned staging first, so the device copy is enqueued, not waited for.
-    std::memcpy(d.ring + size_t(ring) * d.record, record, d.record);
+    // Copy the record into pinned staging using non-temporal stores when aligned so 2.55 MiB cold
+    // expert trellises bypass CPU caches instead of evicting hot router/Engram state.
+    uint8_t* stage_dst = d.ring + size_t(ring) * d.record;
+#if defined(__x86_64__) || defined(_M_X64)
+    if (((reinterpret_cast<uintptr_t>(stage_dst) & 15u) == 0u) && ((d.record & 63u) == 0u)) {
+        const uint8_t* src_p = record;
+        uint8_t* dst_p = stage_dst;
+        for (size_t off = 0; off < d.record; off += 64) {
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 0));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 16));
+            const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 32));
+            const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 48));
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 0), v0);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 16), v1);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 32), v2);
+            _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 48), v3);
+        }
+        _mm_sfence();
+    } else {
+        std::memcpy(stage_dst, record, d.record);
+    }
+#else
+    std::memcpy(stage_dst, record, d.record);
+#endif
     d.ring_busy[ring] = true;
     d.owner[index] = expert;
     d.state[index] = 1;

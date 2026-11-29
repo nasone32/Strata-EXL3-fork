@@ -7,10 +7,10 @@ follow **[AI_SETUP_EXL3_AMD.md](AI_SETUP_EXL3_AMD.md)**.
 That guide covers:
 - Inspecting the user's Linux/ROCm hardware (RDNA3 `gfx11*` and RDNA4 `gfx12*`,
   8–24+ GB cards, single-GPU and dual-GPU topologies, AVX-512 CPU, and free RAM)
-- Compiling `strata` + `exl3_band8_build` (Qwen / MiMo) and `strata-hy4` (Hy4-Flash)
+- Compiling `strata` (Qwen / MiMo) and `strata-hy4` (Hy4-Flash)
 - Choosing between Qwen 3.05/4.05 bpw (with MTP or compressed EXL3 DFlash2) and
-  Hy4-Flash 3.08 bpw (with its bundled EXL3 DFly2 drafter)
-- Creating and validating offline Band-8 packed expert files (`strata_experts.py repack`)
+  Hy4-Flash 3.08 bpw (with its bundled EXL3 DFly2 drafter and default-on `--expert-adapt`)
+- Expected system RAM occupation per model/quant and fast zero-disk in-RAM Band-8 packing
 - Starting and verifying the local OpenAI/Anthropic/Web server on `127.0.0.1:8085`
   using the minimal launchers (`run-peer.sh`, `run-hy4.sh`, `run-hy4-peer.sh`, `examples/`)
 

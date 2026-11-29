@@ -10,25 +10,27 @@ If you already have a matching Strata MTP runtime, pass its directory:
 ./run-peer.sh --model-dir /path/to/qwen-exl3 --mtp-dir /path/to/mtp/rt --spec 4
 ```
 
-The directory contains `experts.bin`, `dense.bin` and `dense.txt`. Do not pass the
-EXL3 model's quantized `mtp.layers.0` weights as a runtime directory.
+The directory contains `experts.bin`, `dense.bin`, `dense.txt`, and `draft_vocab.bin`
+(the exact same `mtp/rt` folder created by upstream GGUF Strata's `setup.py`, so an
+existing `Strata-data/mtp/rt` folder can be reused directly). Do not pass the EXL3
+model's quantized `mtp.layers.0` weights as a runtime directory.
 
-To build a runtime, use the tools already in Strata. This downloads several GB of
-draft tensors from the original BF16 checkpoint, **not** the whole checkpoint.
-It needs extra disk space for the fetched tensors, an intermediate pack and the
-runtime. Ask before downloading on somebody else's machine.
+To build a fresh MTP runtime without running GGUF `setup.py`, use the tools in `tools/`.
+This downloads only the 31 BF16 `mtp.*` draft tensors (~4.9 GB) from the original Qwen
+checkpoint, **not** the whole BF16 checkpoint (~6 GB temporary disk space while packing,
+~0.8 GB final `rt/` folder). Ask before downloading on somebody else's machine.
 
-Activate `.venv`. The pack tools need `numpy` and the **pinned llama.cpp checkout's**
-`gguf-py`, not an arbitrary version from pip. If that checkout is not at
-`third_party/llama.cpp`, point `STRATA_GGUF_PY` at its `gguf-py` directory (the same
-dependency used by the engine build):
+Activate `.venv` (`numpy` is already in `tools/exl3/requirements.txt`). After building
+the CMake `strata` target, `tools/_paths.py` discovers the pinned `llama.cpp/gguf-py`
+from `build*/_deps/strata_llamacpp-src/gguf-py` automatically (or set
+`export STRATA_GGUF_PY=/path/to/llama.cpp/gguf-py` if you passed a custom checkout):
 
 ```sh
-export STRATA_GGUF_PY=/path/to/pinned/llama.cpp/gguf-py
-python tools/mtp_fetch.py fetch --out /path/to/mtp/raw
-python tools/mtp_fetch.py verify --out /path/to/mtp/raw
-python tools/mtp_pack.py --src /path/to/mtp/raw --experts q2_0 --out /path/to/mtp/mtp-q2_0.gguf
+python tools/mtp_fetch.py fetch --out /path/to/mtp
+python tools/mtp_fetch.py verify --out /path/to/mtp
+python tools/mtp_pack.py --src /path/to/mtp --experts q2_0 --out /path/to/mtp/mtp-q2_0.gguf
 python tools/mtp_rt.py --gguf /path/to/mtp/mtp-q2_0.gguf --out /path/to/mtp/rt
+cp -n data/draft_vocab.bin /path/to/mtp/rt/draft_vocab.bin
 ```
 
 Fetching checks HTTP ranges and tensor checksums. Keep a failed download for

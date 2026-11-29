@@ -75,10 +75,12 @@ struct Placement {
     bool verify_exl3 = false;  // --verify-exl3: the EXL3 pack through its kernels (EXL3 builds)
     bool exl3_cpu = false;      // --exl3-cpu: accept the scalar CPU reference for the EXL3 dense weights
     int expert_ram_mib = 0;     // --expert-ram-mib N: repacked (banded) copy of hot EXL3 experts, host RAM
-    bool expert_arena = false;  // --expert-arena: every routed expert staged in owned RAM (EXL3 builds)
+    bool expert_arena = false;  // --expert-arena: every routed expert staged in owned RAM (default on for EXL3 GPU runs)
+    int expert_arena_mode = -1; // -1: auto (default on for EXL3 GPU runs), 0: --no-expert-arena, 1: --expert-arena
     bool arena_keep_pages = false;  // --expert-arena-keep-pages: leave the staged tensors' file pages cached
     bool no_band8 = false;      // --no-band8: keep Native tile order in --expert-arena instead of Band-8
-    bool expert_adapt = false;  // --expert-adapt: the GPU expert caches fill and replace at run time
+    bool expert_adapt = false;  // --expert-adapt: the GPU expert caches fill and replace at run time (default on with arena+caches)
+    int expert_adapt_mode = -1; // -1: auto (default on with --expert-arena + GPU caches), 0: --no-expert-adapt, 1: --expert-adapt
     std::string adapt_log;      // --adapt-log FILE: every fill and replacement of the runtime placement
     // ---- the EXL3 checkpoint on a HIP device ----
     // HY4_GPU_RESIDENT=0 keeps the older path (a host round trip per dense product, the attention on
@@ -1110,6 +1112,9 @@ public:
     }
 
     Vec eval(int token, bool logits) {
+#if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
+        flush_pending_adapt();
+#endif
         WallScope wall(profiler);
         const int pos = int(history.size());
         require(pos < 1048576 && token >= 0 && token < Vocab, "position or token ID out of range");
@@ -1168,6 +1173,7 @@ public:
 
     Vec prefill(const std::vector<int>& prompt, int width, const PrefillProgressFn* on_chunk = nullptr) {
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
+        flush_pending_adapt();
         if (can_batched_prefill(prompt.size(), width))
             return gpu_batched_prefill(prompt, std::min(width, hy4p::kMaxChunk), on_chunk);
 #endif
@@ -1190,6 +1196,12 @@ public:
     // Clears per-conversation KV / sparse-indexer / DFly2 state while keeping all weights, the
     // 52 GiB Band-8 RAM arena, and GPU expert caches resident across `--serve` requests.
     void reset_session() {
+#if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
+        flush_pending_adapt();
+        if (expert_adapt) {
+            for (float& u : adapt.usage) u *= 0.5f;
+        }
+#endif
         history.clear();
         anchor_hidden_.clear();
         for (auto& p : pick_) p.clear();
@@ -1815,13 +1827,17 @@ private:
     // With --draft a verify window sees one placement and only its committed rows are counted
     // (hy4_adapt.hpp; spec_round).
     struct Adapt {
+        struct Victim { float usage; int expert, slot; };
         std::vector<float> usage;                // [MoE index][expert]
         std::vector<uint8_t> incoming;           // [layer][expert]: a fill is on its way
         std::vector<uint64_t> windows;           // [MoE index]: layer calls seen
+        std::vector<uint8_t> swap_due;           // [MoE index]: deferred swap/decay pending ring room
+        std::vector<std::pair<float, int>> cand_buf;
+        std::array<std::vector<Victim>, 2> vic_buf;
         uint64_t rounds = 0, compulsory = 0, swaps = 0, published = 0;
         double submit_ms = 0;
-        int every = 4, max_swaps = 4;            // a replacement round per layer every `every` calls, at most `max_swaps`
-        float decay = 0.7f, margin = 1.5f, min_usage = 2.f;
+        int every = 8, max_swaps = 1;            // link-friendly replacement cadence across staggered layers
+        float decay = 0.80f, margin = 2.5f, min_usage = 3.5f;
         std::array<std::array<uint64_t,3>,2> routes{};   // [0 prefill, 1 decode][tier 0 CPU, 1 main, 2 peer]: selections
         uint64_t spec_windows = 0, spec_fed = 0, spec_unfed = 0;   // --draft: verify windows, their rows fed and not fed
         std::ofstream log;
@@ -2077,12 +2093,37 @@ private:
         }
         expert_cache = true;
         expert_adapt = placement.expert_adapt;
+        if (expert_adapt && expert_slots[0] <= 0 && expert_slots[1] <= 0 && placement.expert_adapt_mode != 1) {
+            expert_adapt = false;
+        }
         if (expert_adapt) {
             // (the model's own pointer is set after the caches: the pack is the parameter here)
             require(pack.arena_staged(), "--expert-adapt fills the caches from the arena: pass --expert-arena");
+            require(expert_slots[0] > 0 || expert_slots[1] > 0,
+                    "--expert-adapt needs at least one cached expert slot in VRAM");
             adapt.usage.assign(moe_layers.size() * E, 0.f);
             adapt.incoming.assign(size_t(NL) * E, 0);
             adapt.windows.assign(moe_layers.size(), 0);
+            adapt.swap_due.assign(moe_layers.size(), 0);
+            adapt.cand_buf.reserve(E);
+            adapt.vic_buf[0].reserve(size_t(std::max(0, expert_slots[0])));
+            adapt.vic_buf[1].reserve(size_t(std::max(0, expert_slots[1])));
+            // On 1 GPU (~33% of experts fit in VRAM vs ~76% on 2 GPUs), slightly higher hysteresis
+            // prevents cold flukes from churning warm residents while adapting sustained hot experts.
+            if (expert_slots[1] <= 0) {
+                adapt.min_usage = 4.0f;
+                adapt.margin = 3.0f;
+            }
+            if (const char* v = std::getenv("HY4_ADAPT_EVERY"); v && *v)
+                adapt.every = std::max(1, std::atoi(v));
+            if (const char* v = std::getenv("HY4_ADAPT_MAX_SWAPS"); v && *v)
+                adapt.max_swaps = std::max(1, std::atoi(v));
+            if (const char* v = std::getenv("HY4_ADAPT_MIN_USAGE"); v && *v)
+                adapt.min_usage = std::max(1.0f, std::strtof(v, nullptr));
+            if (const char* v = std::getenv("HY4_ADAPT_MARGIN"); v && *v)
+                adapt.margin = std::max(0.0f, std::strtof(v, nullptr));
+            if (const char* v = std::getenv("HY4_ADAPT_DECAY"); v && *v)
+                adapt.decay = std::clamp(std::strtof(v, nullptr), 0.0f, 1.0f);
             if (!placement.adapt_log.empty()) {
                 adapt.log.open(placement.adapt_log);
                 require(bool(adapt.log), "could not open " + placement.adapt_log);
@@ -2338,7 +2379,13 @@ private:
         std::vector<std::pair<int,int>> landed;
         for (int d = 0; d < 2; ++d)
             if (expert_dev[size_t(d)]) {
-                (void)expert_dev[size_t(d)]->poll_fills(landed);
+                // On device 0 (where Engine::forward runs a persistent doorbell wait kernel across
+                // multiple streams that may share ROCm's 4 hardware AQL queues), ensure fill_stream
+                // is completely quiet before forward() begins (~0.0 ms after propose_dfly on x16).
+                if (d == 0 && gpu != nullptr)
+                    expert_dev[0]->drain_fills(landed);
+                else
+                    (void)expert_dev[size_t(d)]->poll_fills(landed);
                 publish(d, landed);
                 landed.clear();   // the next device's landed fills are checked against the table as it stands now
             }
@@ -2420,11 +2467,16 @@ private:
         const uint64_t window = adapt.windows[size_t(m)];
         const char phase = profiler.phase == &profiler.decode ? 'D' : 'P';
         const float* usage = adapt.usage.data() + size_t(m) * E;
+        auto room_of = [&](int d) -> int {
+            auto* dev = expert_dev[size_t(d)].get();
+            if (!dev || expert_slots[size_t(d)] <= 0) return 0;
+            return adapt_sync_fills() ? dev->fill_room() : dev->adapt_room();
+        };
         for (const int e : misses) {
             if (tier[size_t(e)] || incoming[size_t(e)] || usage[size_t(e)] < adapt.min_usage) continue;
             for (int d = 0; d < 2; ++d) {
                 auto* dev = expert_dev[size_t(d)].get();
-                if (!dev || dev->fill_room() == 0) continue;
+                if (!dev || room_of(d) == 0) continue;
                 const int slot = dev->free_slot(m, expert_slots[size_t(d)]);
                 if (slot < 0) continue;
                 dev->submit_fill(m, slot, e, exl3->expert_record(il, e));
@@ -2437,9 +2489,15 @@ private:
             }
         }
         ++adapt.windows[size_t(m)];
-        if (adapt.windows[size_t(m)] % uint64_t(adapt.every) == 0) {
-            plan_swaps(il, m);
-            for (int e = 0; e < E; ++e) const_cast<float*>(usage)[e] *= adapt.decay;
+        if ((adapt.windows[size_t(m)] + uint64_t(m)) % uint64_t(adapt.every) == 0)
+            adapt.swap_due[size_t(m)] = 1;
+        if (adapt.swap_due[size_t(m)]) {
+            const bool any_room = room_of(0) > 0 || room_of(1) > 0;
+            if (any_room || adapt_sync_fills()) {
+                adapt.swap_due[size_t(m)] = 0;
+                plan_swaps(il, m);
+                for (int e = 0; e < E; ++e) const_cast<float*>(usage)[e] *= adapt.decay;
+            }
         }
         adapt.submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     }
@@ -2447,40 +2505,59 @@ private:
     // Strata's peer rule (peer_adapt_plan.hpp) over one layer: the hottest non-residents, each with
     // at least min_usage counts, against the coldest resident of either device; a replacement needs
     // the candidate to beat the victim by `margin`.  Deterministic: candidates by usage then id,
-    // victims by usage then id, the colder device first.  The victim is withdrawn now - its routes
-    // go to the CPU tier until it is cached again - and its slot receives the candidate.
+    // victims by usage then coldest profile rank (slot descending), the colder device (peer) first on
+    // ties so startup profile ranks on Main GPU 0 stay intact until genuinely cold.  The victim is
+    // withdrawn now - its routes go to the CPU tier until it is cached again - and its slot receives
+    // the candidate.
     void plan_swaps(int il, int m) {
         const float* usage = adapt.usage.data() + size_t(m) * E;
         const uint8_t* incoming = adapt.incoming.data() + size_t(il) * E;
         uint8_t* tier = expert_tier[size_t(il)].data();
-        std::vector<std::pair<float,int>> candidates;
+        auto& candidates = adapt.cand_buf;
+        candidates.clear();
         for (int e = 0; e < E; ++e)
             if (!tier[size_t(e)] && !incoming[size_t(e)] && usage[size_t(e)] >= adapt.min_usage)
                 candidates.emplace_back(usage[size_t(e)], e);
-        std::sort(candidates.begin(), candidates.end(), [](const auto& a, const auto& b) {
-            return a.first != b.first ? a.first > b.first : a.second < b.second;
-        });
-        struct Victim { float usage; int expert, slot; };
-        std::array<std::vector<Victim>,2> victims;
+        if (candidates.empty()) {
+            ++adapt.rounds;
+            return;
+        }
+        const size_t k_cand = std::min<size_t>(size_t(adapt.max_swaps), candidates.size());
+        std::partial_sort(candidates.begin(), candidates.begin() + static_cast<std::ptrdiff_t>(k_cand),
+                          candidates.end(), [](const auto& a, const auto& b) {
+                              return a.first != b.first ? a.first > b.first : a.second < b.second;
+                          });
+        using Victim = Adapt::Victim;
+        auto& victims = adapt.vic_buf;
+        victims[0].clear();
+        victims[1].clear();
         for (int d = 0; d < 2; ++d)
-            if (expert_dev[size_t(d)])
+            if (expert_dev[size_t(d)] && expert_slots[size_t(d)] > 0)
                 for (int e = 0; e < E; ++e)
                     if (tier[size_t(e)] == d + 1)
                         victims[size_t(d)].push_back({usage[size_t(e)], e, expert_dev[size_t(d)]->slot_of(m, e)});
-        for (auto& v : victims)
-            std::sort(v.begin(), v.end(), [](const Victim& a, const Victim& b) {
-                return a.usage != b.usage ? a.usage < b.usage : a.expert < b.expert;
-            });
+        for (auto& v : victims) {
+            const size_t k_vic = std::min<size_t>(size_t(adapt.max_swaps), v.size());
+            if (k_vic > 0)
+                std::partial_sort(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(k_vic), v.end(),
+                                  [](const Victim& a, const Victim& b) {
+                                      if (a.usage != b.usage) return a.usage < b.usage;
+                                      return a.slot != b.slot ? a.slot > b.slot : a.expert < b.expert;
+                                  });
+        }
         std::array<size_t,2> taken{};
         const uint64_t window = adapt.windows[size_t(m)];
         const char phase = profiler.phase == &profiler.decode ? 'D' : 'P';
         int swaps = 0;
-        for (const auto& [heat, e] : candidates) {
+        for (size_t ci = 0; ci < k_cand; ++ci) {
+            const auto& [heat, e] = candidates[ci];
             if (swaps >= adapt.max_swaps) break;
             int best = -1;
-            for (int d = 0; d < 2; ++d) {
+            for (int d = 1; d >= 0; --d) {
                 auto* dev = expert_dev[size_t(d)].get();
-                if (!dev || taken[size_t(d)] >= victims[size_t(d)].size() || dev->fill_room() == 0) continue;
+                const size_t v_cap = std::min<size_t>(size_t(adapt.max_swaps), victims[size_t(d)].size());
+                const int room = dev ? (adapt_sync_fills() ? dev->fill_room() : dev->adapt_room()) : 0;
+                if (!dev || expert_slots[size_t(d)] <= 0 || taken[size_t(d)] >= v_cap || room == 0) continue;
                 if (best < 0 || victims[size_t(d)][taken[size_t(d)]].usage < victims[size_t(best)][taken[size_t(best)]].usage)
                     best = d;
             }
@@ -2954,9 +3031,35 @@ private:
         req.full_logits = dump_logits || full_logits_wanted();
         req.want_hidden = host_spec_taps_;
         req.capture_taps = host_spec_taps_;
-        req.allow_doorbell = !placement.verify_experts;
+        req.allow_doorbell = !placement.verify_experts && !adapt_sync_fills();
+        const bool defer_step_adapt = expert_adapt && !window_ && req.allow_doorbell;
+        if (defer_step_adapt) publish_landed();
+        std::vector<RouteEntry> step_log;
+        struct StepAdaptHooks {
+            Model& m;
+            bool active;
+            ~StepAdaptHooks() {
+                if (active) {
+                    m.route_log_ = nullptr;
+                    m.defer_step_adapt_ = false;
+                }
+            }
+        } step_hooks{*this, defer_step_adapt};
+        if (defer_step_adapt) {
+            step_log.reserve(moe_layers.size() * size_t(n));
+            route_log_ = &step_log;
+            defer_step_adapt_ = true;
+        }
         hy4g::MoEHost host{this, &Model::gpu_moe_dispatch, &Model::gpu_moe_collect};
         engine.forward(req, host);
+        if (defer_step_adapt) {
+            step_hooks.active = false;
+            route_log_ = nullptr;
+            defer_step_adapt_ = false;
+            const int phase = profiler.phase == &profiler.decode ? 1 : 0;
+            const auto journal = hy4a::layer_rows(step_log, n);
+            hy4a::replay_committed(journal, n, n, [&](int, const RouteEntry& entry) { replay_call(entry, phase); });
+        }
         if (gpu_dfly_active_ && !window_ && logits)
             engine.commit_draft_source(pos, n - 1);
         const hy4g::Results& r = engine.results();
@@ -3153,6 +3256,7 @@ private:
         cb.observe_routes = [](void* c, int il, int m_tok, const int32_t* ids_h) {
             auto& m = *static_cast<Model*>(c);
             const size_t im = size_t(m.moe_index[size_t(il)]);
+            float* usage = m.expert_adapt ? (m.adapt.usage.data() + im * E) : nullptr;
             for (int t = 0; t < m_tok; ++t) {
                 std::array<uint8_t, E> seen{};
                 for (int i = 0; i < Top; ++i) {
@@ -3165,10 +3269,16 @@ private:
                         hy4a::observe_route(
                             e, tier, seen.data(),
                             [&](uint8_t served, int) {
-                                m.adapt.usage[im * E + size_t(e)] += 1.f;
+                                usage[size_t(e)] += 1.f;
                                 ++m.adapt.routes[0][served];
                             },
                             [&](int) {});
+                    }
+                }
+                if (m.expert_adapt) {
+                    ++m.adapt.windows[im];
+                    if ((m.adapt.windows[im] + im) % uint64_t(m.adapt.every) == 0) {
+                        for (int e = 0; e < E; ++e) usage[size_t(e)] *= m.adapt.decay;
                     }
                 }
             }
@@ -3255,6 +3365,51 @@ private:
         const size_t peer_ws = pf->peer_bytes();
         pf.reset(); // synchronize & release prefill workspaces BEFORE restoring lent ranks!
         const double restore_ms = loan_guard.restore();
+        if (expert_adapt) {
+            const auto t_ad0 = std::chrono::steady_clock::now();
+            for (size_t m = 0; m < moe_layers.size(); ++m) {
+                const int il = moe_layers[m];
+                uint8_t* incoming = adapt.incoming.data() + size_t(il) * E;
+                const uint8_t* tier = expert_tier[size_t(il)].data();
+                const float* usage = adapt.usage.data() + m * E;
+                const uint64_t window = adapt.windows[m];
+                // Fill any empty slots first (e.g. when started with --no-expert-profile)
+                for (int d = 0; d < 2; ++d) {
+                    auto* dev = expert_dev[size_t(d)].get();
+                    if (!dev || expert_slots[size_t(d)] <= 0) continue;
+                    while (dev->fill_room() > 0) {
+                        const int slot = dev->free_slot(int(m), expert_slots[size_t(d)]);
+                        if (slot < 0) break;
+                        int best_e = -1;
+                        float best_u = adapt.min_usage;
+                        for (int e = 0; e < E; ++e) {
+                            if (!tier[size_t(e)] && !incoming[size_t(e)] && usage[size_t(e)] >= best_u) {
+                                best_u = usage[size_t(e)];
+                                best_e = e;
+                            }
+                        }
+                        if (best_e < 0) break;
+                        dev->submit_fill(int(m), slot, best_e, exl3->expert_record(il, best_e));
+                        incoming[size_t(best_e)] = 1;
+                        ++adapt.compulsory;
+                        if (adapt.log)
+                            adapt.log << window << " P " << il << " fill    dev " << d << " slot " << slot
+                                      << " expert " << best_e << '\n';
+                    }
+                }
+                const bool any_room = (expert_dev[0] && expert_slots[0] > 0 && expert_dev[0]->adapt_room() > 0) ||
+                                      (expert_dev[1] && expert_slots[1] > 0 && expert_dev[1]->adapt_room() > 0);
+                if (any_room || adapt_sync_fills()) {
+                    if (adapt_sync_fills()) publish_landed();
+                    plan_swaps(il, int(m));
+                } else {
+                    adapt.swap_due[m] = 1;
+                }
+            }
+            if (adapt_sync_fills()) land_everything();
+            adapt.submit_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_ad0).count();
+        }
 
         {
             char line[384];
@@ -3307,7 +3462,7 @@ private:
         gmoe = GpuMoe{};
         gmoe.n = n;
         gmoe.xr = xr;
-        const bool live = expert_adapt && !window_;
+        const bool live = expert_adapt && !window_ && !defer_step_adapt_;
         if (live) publish_landed();
         std::array<uint8_t, E> seen{}, listed{};
         std::array<int, hy4g::MaxTokens * Top> unique{};
@@ -3416,7 +3571,7 @@ private:
                 ext_slots[count] = gmoe.host_slot[size_t(j)];
             }
         }
-        if (expert_adapt && !window_) {
+        if (expert_adapt && !window_ && !defer_step_adapt_) {
             if (expert_dev[0]) expert_dev[0]->order_fills_after(gpu->stream());
             adapt_step(il, moe_index[il], gmoe.misses);
         }
@@ -3580,22 +3735,50 @@ private:
         std::array<int, Top> experts;
         std::array<uint8_t, Top> tiers;
     };
-    std::vector<RouteEntry>* route_log_ = nullptr;  // active only inside a verify window
+    std::vector<RouteEntry>* route_log_ = nullptr;  // active inside a verify window or deferred step
+    bool defer_step_adapt_ = false;                 // defers non-window forward() adapt past doorbell completion
 
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
+    struct PendingAdapt {
+        std::vector<RouteEntry> log;
+        int rows = 0, keep = 0;
+        bool active = false;
+    } pending_adapt_;
+
+    static void flush_pending_adapt_cb(void* ctx) {
+        static_cast<Model*>(ctx)->flush_pending_adapt();
+    }
+
+    void flush_pending_adapt() {
+        if (!pending_adapt_.active) return;
+        pending_adapt_.active = false;
+        if (!expert_adapt) {
+            pending_adapt_.log.clear();
+            return;
+        }
+        const std::vector<hy4a::LayerRows<RouteEntry>> journal =
+            hy4a::layer_rows(pending_adapt_.log, pending_adapt_.rows);
+        hy4a::replay_committed(journal, pending_adapt_.rows, pending_adapt_.keep,
+                               [&](int, const RouteEntry& entry) { replay_call(entry); });
+        ++adapt.spec_windows;
+        adapt.spec_fed += size_t(pending_adapt_.keep);
+        adapt.spec_unfed += size_t(pending_adapt_.rows - pending_adapt_.keep);
+        pending_adapt_.log.clear();
+    }
+
     // One committed row's call of one MoE layer of a verify window, fed to the runtime placement
     // after the window and its rollback, in the place the serial layer call it stands for has
     // (spec_round; hy4_adapt.hpp).  The row's routes count under the tiers that served them in the
     // window - the journal's - and the experts the CPU tier served then are this call's misses; one
     // that has become resident since is left alone by adapt_step.  Nothing of the window is in
     // flight here.
-    void replay_call(const RouteEntry& entry) {
+    void replay_call(const RouteEntry& entry, int phase = 1) {
         const size_t il = size_t(entry.layer);
         const int m = moe_index[il];
         require(m >= 0, "the route journal of a verify window names a layer without routed experts");
         publish_landed();
         float* usage = adapt.usage.data() + size_t(m) * E;
-        uint64_t* served = adapt.routes[1].data();   // a verify window is a decode step
+        uint64_t* served = adapt.routes[size_t(phase)].data();
         std::array<uint8_t,E> seen{};
         std::vector<int> misses;
         hy4a::observe_row(entry, Top, seen.data(),
@@ -4498,8 +4681,8 @@ private:
 };
 
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
-void Model::final_slot_check() { verify_resident_slots(); }
-void Model::settle_placement() { placement_summary(); }
+void Model::final_slot_check() { flush_pending_adapt(); verify_resident_slots(); }
+void Model::settle_placement() { flush_pending_adapt(); placement_summary(); }
 #endif
 
 bool Model::load_drafter(const std::string& path, int block, int threads, std::string& err) {
@@ -4734,6 +4917,9 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
     const int req_block = spec_block_auto_ ? spec_ctrl_.cur_block : spec_block_;
     const hy4v::RoundStart start = hy4v::open_round(pending, req_block, eos_id, cap);
     if (!start.drafts) {
+#if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
+        flush_pending_adapt();
+#endif
         stop = true;
         why = start.halt;
         return {};
@@ -4748,8 +4934,10 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
         ProfileScope scope(profiler, profiler.phase->draft);
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
         if (gpu_dfly_active_ && !verify_dfly_gpu_) {
-            gpu->propose_dfly(pending.token, pos0, rows, proposed.data());
+            gpu->propose_dfly(pending.token, pos0, rows, proposed.data(), nullptr,
+                              pending_adapt_.active ? &Model::flush_pending_adapt_cb : nullptr, this);
         } else if (gpu_dfly_active_ && verify_dfly_gpu_) {
+            flush_pending_adapt();
             std::array<int64_t, MaxBatch> cpu_prop{};
             cpu_step0_hidden_.clear();
             hy4dfly::DraftInputs in;
@@ -4794,6 +4982,9 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
         } else
 #endif
         {
+#if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
+            flush_pending_adapt();
+#endif
             hy4dfly::DraftInputs in;
             in.anchor_token = pending.token;
             in.pos0 = pos0;
@@ -4917,16 +5108,19 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
                 --routed[entry.tiers[size_t(i)]];
             }
         }
+    stop = plan.stop != hy4v::Stop::none;
+    why = plan.stop;
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
     // With the runtime placement on, the committed rows - the anchor and the accepted drafts, row 0
-    // to keep - 1 - now become the layer calls they stand for: fed row by row, each row's MoE layers
-    // in decoder order, every call with its journaled tiers.  The rows past keep are never fed
-    // (hy4_adapt.hpp).
+    // to keep - 1 - become the layer calls they stand for: fed row by row, each row's MoE layers in
+    // decoder order, every call with its journaled tiers.  The rows past keep are never fed
+    // (hy4_adapt.hpp).  When another GPU DFly2 round follows immediately, defer the host replay into
+    // `propose_dfly` so it overlaps GPU0 drafting with zero critical-path verify latency.
     if (expert_adapt) {
-        hy4a::replay_committed(journal, rows, plan.keep, [&](int, const RouteEntry& entry) { replay_call(entry); });
-        ++adapt.spec_windows;
-        adapt.spec_fed += size_t(plan.keep);
-        adapt.spec_unfed += size_t(rows - plan.keep);
+        pending_adapt_ = {std::move(log), rows, plan.keep, true};
+        if (stop || !gpu_dfly_active_ || verify_dfly_gpu_ || adapt_sync_fills()) {
+            flush_pending_adapt();
+        }
     }
 #endif
     const auto v1 = Clock::now();
@@ -4937,8 +5131,6 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
     spec_metrics_.perfect += plan.correct == n ? 1 : 0;
     spec_metrics_.verify_ms += ms(v0,v1);
     if (spec_block_auto_) spec_ctrl_.observe(rows, n, plan.correct, ms(g0, v1));
-    stop = plan.stop != hy4v::Stop::none;
-    why = plan.stop;
     std::array<int,MaxBatch> out{};
     const int emitted = hy4v::emitted_tokens(plan, draft.data(), out.data());
     if (!stop) {
@@ -5663,11 +5855,13 @@ int main(int argc, char** argv) {
                          "              tier. --exl3-cpu accepts the slow scalar CPU\n"
                          "              reference without a GPU; --expert-ram-mib N keeps a banded copy of hot experts\n"
                          "              in host RAM (0, the default, reads the files as stored); --verify-exl3 checks\n"
-                         "              the pack through the kernels that serve it. --expert-arena stages every\n"
+                         "              the pack through the kernels that serve it. --expert-arena (on by default on\n"
+                         "              EXL3 GPU runs; pass --no-expert-arena to stay file-backed) stages every\n"
                          "              routed expert in owned RAM (about 52 GiB; refused without the headroom);\n"
-                         "              --expert-adapt lets the GPU expert caches fill and replace from it at run\n"
-                         "              time (--adapt-log FILE journals each); --expert-arena-keep-pages keeps the\n"
-                         "              staged tensors' file pages cached as well.\n"
+                         "              --expert-adapt (on by default with --expert-arena and GPU caches; pass\n"
+                         "              --no-expert-adapt for static placement) lets the GPU expert caches fill and\n"
+                         "              replace from it at run time (--adapt-log FILE journals each);\n"
+                         "              --expert-arena-keep-pages keeps the staged tensors' file pages cached as well.\n"
                          "GPU-resident forward (an EXL3 checkpoint with --gpu, the default; HY4_GPU_RESIDENT=0 keeps the\n"
                          "              older per-product round trips): every layer, the attention and the head run in\n"
                          "              VRAM.  --vram-reserve-mib N is the free VRAM the main GPU keeps (default 512),\n"
@@ -5725,13 +5919,16 @@ int main(int argc, char** argv) {
 #ifdef STRATA_HY4_EXL3
             if (arg == "--exl3-cpu") { placement.exl3_cpu = true; continue; }
             if (arg == "--verify-exl3") { placement.verify_exl3 = true; continue; }
-            if (arg == "--expert-arena") { placement.expert_arena = true; continue; }
+            if (arg == "--expert-arena") { placement.expert_arena = true; placement.expert_arena_mode = 1; continue; }
+            if (arg == "--no-expert-arena") { placement.expert_arena = false; placement.expert_arena_mode = 0; continue; }
             if (arg == "--expert-arena-keep-pages") { placement.arena_keep_pages = true; continue; }
             if (arg == "--no-band8") { placement.no_band8 = true; continue; }
-            if (arg == "--expert-adapt") { placement.expert_adapt = true; continue; }
+            if (arg == "--expert-adapt") { placement.expert_adapt = true; placement.expert_adapt_mode = 1; continue; }
+            if (arg == "--no-expert-adapt") { placement.expert_adapt = false; placement.expert_adapt_mode = 0; continue; }
 #else
             if (arg == "--exl3-cpu" || arg == "--verify-exl3" || arg == "--expert-ram-mib" || arg == "--expert-arena" ||
-                arg == "--expert-arena-keep-pages" || arg == "--no-band8" || arg == "--expert-adapt" || arg == "--adapt-log")
+                arg == "--no-expert-arena" || arg == "--expert-arena-keep-pages" || arg == "--no-band8" ||
+                arg == "--expert-adapt" || arg == "--no-expert-adapt" || arg == "--adapt-log")
                 throw std::runtime_error("Hy4 Flash: " + arg + " needs a build with EXL3 checkpoint support "
                                          "(STRATA_HY4_EXL3)");
 #endif
@@ -5801,6 +5998,24 @@ int main(int argc, char** argv) {
         // --verify-exl3 checks the pack through the older path's kernels (HipExl3::gemv, the per-head
         // BF16 GEMV); the GPU-resident forward has its own kernel checks in --self-test-hip.
         if (placement.verify_exl3) placement.gpu_resident = false;
+        if (placement.expert_arena_mode < 0) {
+            const char* env_ar = std::getenv("HY4_EXPERT_ARAPT_ARENA");
+            (void)env_ar;
+            const char* env_arena = std::getenv("HY4_EXPERT_ARENA");
+            const bool allow_arena = !(env_arena && *env_arena && std::strcmp(env_arena, "0") == 0);
+            if (allow_arena && hy4x::is_checkpoint(model_arg) && !check && !placement.verify_exl3 &&
+                placement.gpu >= 0 && placement.expert_ram_mib == 0) {
+                placement.expert_arena = true;
+            }
+        }
+        if (placement.expert_adapt_mode < 0) {
+            const char* env_ad = std::getenv("HY4_EXPERT_ADAPT");
+            const bool allow_auto = !(env_ad && *env_ad && std::strcmp(env_ad, "0") == 0);
+            if (allow_auto && hy4x::is_checkpoint(model_arg) && !check && !placement.verify_exl3 &&
+                placement.expert_arena && (placement.main_slots != 0 || placement.peer_slots != 0)) {
+                placement.expert_adapt = true;
+            }
+        }
 #else
         require(placement.main_slots >= 0 && placement.peer_slots >= 0,
                 "--expert-cache auto needs a build with EXL3 checkpoint support (STRATA_HY4_EXL3)");
@@ -5831,10 +6046,12 @@ int main(int argc, char** argv) {
 #ifdef STRATA_HY4_EXL3
         // A directory selects the EXL3 checkpoint path; a file stays the GGUF.
         const bool checkpoint = hy4x::is_checkpoint(model_arg);
-        if (!checkpoint)
+        if (!checkpoint) {
             // `auto` sizes the caches from the free VRAM after the EXL3 checkpoint's upload.
             require(placement.main_slots >= 0 && placement.peer_slots >= 0,
                     "--expert-cache auto is for the EXL3 checkpoint; a GGUF shard takes explicit counts");
+            require(placement.expert_adapt_mode != 1, "--expert-adapt is for the EXL3 checkpoint directory");
+        }
         if (checkpoint && !check) {
             // --draft takes the official BF16 sidecar file or this checkpoint directory itself
             // (Drafter::load_auto); the rounds run the same target arithmetic as serial decode.

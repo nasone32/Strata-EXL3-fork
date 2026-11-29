@@ -6948,13 +6948,18 @@ int main(int argc, char** argv) {
                                          "follows its fill\n");
                 } else {
                 auto options = strata::kernels::exl3_resident_host_options();
+                const int load_thr = options.load_threads;
                 options.progress = [](size_t done,size_t total) {
                     std::fprintf(stderr,"strata generate: resident EXL3 load %zu/%zu experts\n",done,total);
                 };
+                const auto res_t0 = std::chrono::steady_clock::now();
                 exl3_resident->activate({},std::move(options));
-                std::fprintf(stderr,"strata generate: resident EXL3 full arena: %.2f GiB locked; "
-                                    "no runtime file tier%s%s\n",
-                                    exl3_resident->stats().locked_bytes/1073741824.0,
+                const double res_s = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - res_t0).count();
+                const double gib = exl3_resident->stats().locked_bytes / 1073741824.0;
+                std::fprintf(stderr,"strata generate: resident EXL3 full arena: %.2f GiB locked in %.2f s "
+                                    "(%.2f GiB/s, %d threads); no runtime file tier%s%s\n",
+                                    gib, res_s, res_s > 0.0 ? (gib / res_s) : 0.0, load_thr,
                                     qwen_band8_on && repack == strata::Exl3ResidentRepack::None
                                         ? "; packed band-8 source (CPU/GPU share one physical copy)" : "",
                                     repack == strata::Exl3ResidentRepack::ToBand8
