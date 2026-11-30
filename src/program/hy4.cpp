@@ -89,6 +89,7 @@ struct Placement {
     int vram_reserve_mib = 512;   // --vram-reserve-mib N: free VRAM the main GPU keeps (the GPU-resident path)
     int peer_reserve_mib = 1792;  // --peer-reserve-mib N: the peer's reserve (the display card's desktop)
     int sparse_cap = 16384;       // pre-sized sparse KV capacity before auto expert cache probing
+    bool kv_q8 = false;           // rotated Q8_0 latent KV on the resident HIP path
 };
 
 // Non-overlapping wall buckets. GPU round trips time themselves inside the
@@ -332,7 +333,7 @@ void exl3_gemv(const Tensor& w, const float* x, float* y, int tokens
     for (size_t i = 0; i < x16.size(); ++i) x16[i] = kernels::f16_from_f32(x[i]);
     std::vector<float> full(size_t(tokens) * stored);
     kernels::cpu::exl3_folded_gemv(L.trellis, L.ki, L.nj, L.bits, kernels::cpu::Exl3Codebook(L.cb), L.suh, L.svh,
-                                   x16.data(), tokens, full.data());
+                                   x16.data(), tokens, full.data(), L.frac);
     for (int t = 0; t < tokens; ++t)
         std::memcpy(y + size_t(t) * L.out, full.data() + size_t(t) * stored, size_t(L.out) * 4);
 }
@@ -1635,7 +1636,7 @@ public:
             for (size_t i = 0; i < x.size(); ++i) x16[i] = kernels::f16_from_f32(x[i]);
             std::vector<float> ref(size_t(MaxBatch) * stored);
             kernels::cpu::exl3_folded_gemv(L.trellis, L.ki, L.nj, L.bits, kernels::cpu::Exl3Codebook(L.cb), L.suh,
-                                           L.svh, x16.data(), MaxBatch, ref.data());
+                                           L.svh, x16.data(), MaxBatch, ref.data(), L.frac);
             double err = 0, norm = 0, peak = 0;
             bool finite = true;
             for (int r = 0; r < MaxBatch; ++r)
@@ -1694,7 +1695,7 @@ public:
                 const auto e = exl3->expert(1, ids[i]);
                 const auto product = [&](const TrellisLinear& L, const std::vector<uint16_t>& activation, float* y) {
                     kernels::cpu::exl3_folded_gemv(L.trellis, L.ki, L.nj, L.bits, kernels::cpu::Exl3Codebook(L.cb),
-                                                   L.suh, L.svh, activation.data(), 1, y);
+                                                   L.suh, L.svh, activation.data(), 1, y, L.frac);
                 };
                 std::vector<uint16_t> act(F);
                 for (int j = 0; j < F; ++j) act[j] = kernels::f16_from_f32(x[j]);
@@ -1906,11 +1907,18 @@ private:
         pack->experts().set_threads(omp_get_max_threads());
         pack->experts().set_cache_budget(size_t(std::max(0, placement.expert_ram_mib)) << 20);
         int moe = 0;
-        for (uint8_t m : c.moe) moe += m != 0;
+        size_t expert_trellis_bytes = 0;
+        for (int i = 0; i < NL; ++i) {
+            if (!c.moe[size_t(i)]) continue;
+            ++moe;
+            const auto gate = pack->expert(i, 0).gate;
+            expert_trellis_bytes += size_t(E) * 3 * gate.ki * gate.nj * gate.words() * sizeof(uint16_t);
+        }
         const auto loaded = std::chrono::steady_clock::now();
         std::cerr << "Hy4 EXL3: " << dir << ": " << NL << " layers, " << moe * E
-                  << " routed experts (" << (double(moe) * E * 3 * double(F) * F * 3 / 8 / (1ull << 30))
-                  << " GiB of trellis, read from the files and faulted on use) on the CPU tier with "
+                  << " routed experts (" << double(expert_trellis_bytes) / (1ull << 30)
+                  << " GiB of trellis, " << (pack->arena_staged() ? "resident RAM arena" : "file-backed")
+                  << ") on the CPU tier with "
                   << omp_get_max_threads() << " threads and a " << placement.expert_ram_mib
                   << " MiB repack cache; dense trellis " << (pack->trellis_bytes() >> 20) << " MiB and BF16 matrices "
                   << (pack->dense_bytes() >> 20) << " MiB " << (placement.gpu >= 0 ? "uploaded" : "on the host")
@@ -1935,7 +1943,7 @@ private:
         const auto upload = [&](Tensor& t) {
             if (t.type == kExl3) {
                 const auto& L = *t.exl;
-                t.exl_device = exl_gpu->upload(L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb);
+                t.exl_device = exl_gpu->upload(L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb, L.frac);
                 t.exl_runtime = exl_gpu.get();
             } else if (t.type == 30 && t.data) {
                 t.hip = hip.get();
@@ -2028,7 +2036,8 @@ private:
             }
             // The whole cache is one device block, reserved here, so the reserve is settled up front.
             expert_dev[size_t(d)]->reserve_cache(need);
-            expert_dev[size_t(d)]->configure_slots(int(moe_layers.size()), expert_slots[size_t(d)], one, sample.gate.bits);
+            expert_dev[size_t(d)]->configure_slots(int(moe_layers.size()), expert_slots[size_t(d)], one,
+                                                  sample.gate.bits, sample.gate.frac);
         }
         size_t cached = 0;
         if (seed) {
@@ -2080,7 +2089,7 @@ private:
                         for (int j = 0; j < n; ++j)
                             hy4x::HipExl3Experts::gather_expert(staged.data() + size_t(j) * one, experts[size_t(j)].gate,
                                                                 experts[size_t(j)].up, experts[size_t(j)].down);
-                        expert_dev[d]->upload(int(m), ids.data(), n, staged.data(), sample.gate.bits);
+                        expert_dev[d]->upload(int(m), ids.data(), n, staged.data(), sample.gate.bits, sample.gate.frac);
                         for (int j = 0; j < n; ++j) {
                             require(expert_tier[size_t(moe_layers[m])][size_t(ids[size_t(j)])] == 0,
                                     "two devices hold expert " + std::to_string(ids[size_t(j)]) + " of layer " +
@@ -2821,11 +2830,12 @@ private:
         params.route_scale = route_scale;
         params.max_groups = max_groups;
         params.sparse_cap = std::max(16384, placement.sparse_cap);
+        params.kv_q8 = placement.kv_q8;
         gpu = std::make_unique<hy4g::Engine>(params);
         const auto lin = [&](const Tensor& t, hy4g::Lin& L) {
             require(t.type == kExl3 && t.exl, "expected an EXL3 trellis linear");
             const auto& h = *t.exl;
-            const size_t tb = size_t(h.ki) * h.nj * 16 * h.bits * 2;
+            const size_t tb = size_t(h.ki) * h.nj * h.words() * 2;
             const size_t sb = size_t(h.ki) * 16 * 2;
             const size_t vb = size_t(h.nj) * 16 * 2;
             L.trellis = reinterpret_cast<const uint16_t*>(gpu->upload(h.trellis, tb));
@@ -2834,6 +2844,7 @@ private:
             L.ki = h.ki;
             L.nj = h.nj;
             L.bits = h.bits;
+            L.frac = h.frac;
             L.out = h.out;
         };
         const auto f32 = [&](const Tensor& t) -> const float* {
@@ -2936,14 +2947,15 @@ private:
                                     {layout.trellis[0], layout.trellis[1], layout.trellis[2]},
                                     {layout.suh[0], layout.suh[1], layout.suh[2]},
                                     {layout.svh[0], layout.svh[1], layout.svh[2]},
-                                    sample.gate.bits});
+                                    sample.gate.bits, sample.gate.frac});
         }
         // Main GPU's expert runner (for cached experts and/or scratch-streamed cold misses).
         expert_dev[0] = std::make_unique<hy4x::HipExl3Experts>(placement.gpu, main_reserve_bytes());
         expert_dev[0]->set_stats(&profiler.experts);
         expert_dev[0]->set_band8(pack.arena_band8());
         std::cerr << "Hy4 GPU: resident forward on device " << placement.gpu << ": " << (gpu->device_bytes() >> 20)
-                  << " MiB of weights and scratch (kv_b and the Engram projections planar Q8_0, routers FP16, KV fp16), "
+                  << " MiB of weights and scratch (kv_b and the Engram projections planar Q8_0, routers FP16, KV "
+                  << (placement.kv_q8 ? "q8_0 + Hadamard, FP16 RoPE" : "fp16") << "), "
                   << gpu_sparse.size() << " sparse layers, " << gpu->scratch_room() << " scratch experts, reserve "
                   << (main_reserve_bytes() >> 20) << " MiB, free VRAM " << (gpu->free_bytes() >> 20) << " MiB\n";
     }
@@ -3127,6 +3139,11 @@ private:
 
     bool can_batched_prefill(size_t prompt_len, int width) const {
         if (!gpu || prompt_len <= 64 || width <= MaxBatch) return false;
+        // Stage 5's routed-expert kernels accept homogeneous K3 or K3.5.
+        if (!moe_layers.empty()) {
+            const auto gate = exl3->expert(moe_layers.front(), 0).gate;
+            if (gate.bits != 3) return false;
+        }
         if (placement.verify_experts || host_spec_taps_ || !fast_prefill_env_enabled()) return false;
         if (!hy4p::supported(placement.gpu)) return false;
         if (expert_dev[1] && expert_slots[1] > 0 && !hy4p::supported(placement.peer)) return false;
@@ -3142,7 +3159,8 @@ private:
 
         const size_t sparse_rows_need = std::max<size_t>(size_t(placement.sparse_cap),
                                                          history.size() + prompt.size() + 64);
-        const size_t ws_need = hy4p::PrefillEngine::workspace_bytes(max_c, sparse_rows_need);
+        const bool frac = !moe_layers.empty() && exl3->expert(moe_layers.front(), 0).gate.frac;
+        const size_t ws_need = hy4p::PrefillEngine::workspace_bytes(max_c, sparse_rows_need, frac);
         const size_t reserve0 = size_t(std::max(0, placement.vram_reserve_mib)) << 20;
         const size_t free_before = gpu->free_bytes();
 
@@ -3207,7 +3225,7 @@ private:
         const int peer_ord = (expert_dev[1] && expert_slots[1] > 0) ? placement.peer : -1;
         auto pf = std::make_unique<hy4p::PrefillEngine>(
             *gpu, max_c, history.size() + prompt.size() + 64,
-            lent_ptr, lent_bytes, reserve0, peer_ord, peer_reserve_bytes(), exl3->arena_band8());
+            lent_ptr, lent_bytes, reserve0, peer_ord, peer_reserve_bytes(), exl3->arena_band8(), frac);
 
         const size_t main_free_pf = gpu->free_bytes();
         const size_t peer_free_pf = (peer_ord >= 0 && expert_dev[1]) ? expert_dev[1]->free_bytes() : 0;
@@ -5867,6 +5885,7 @@ int main(int argc, char** argv) {
                          "              VRAM.  --vram-reserve-mib N is the free VRAM the main GPU keeps (default 512),\n"
                          "              --peer-reserve-mib N the peer's (default 1792); --expert-cache auto and\n"
                          "              --peer-cache auto take every expert per MoE layer that fits above them.\n"
+                         "              --kv q8_0 stores rotated INT8 latents with FP16 RoPE (default: --kv fp16).\n"
 #endif
                          "Expert tiers: --warm-experts, --record-routes FILE, --expert-profile FILE,\n"
                          "              --expert-cache N, --peer N --peer-cache N (slots per MoE layer).\n"
@@ -5952,6 +5971,12 @@ int main(int argc, char** argv) {
 #ifdef STRATA_HY4_EXL3
             else if (arg == "--vram-reserve-mib") placement.vram_reserve_mib = number(argv[++i]);
             else if (arg == "--peer-reserve-mib") placement.peer_reserve_mib = number(argv[++i]);
+            else if (arg == "--kv") {
+                require(i + 1 < argc, "--kv needs fp16 or q8_0");
+                const std::string mode = argv[++i];
+                require(mode == "fp16" || mode == "q8_0", "--kv needs fp16 or q8_0");
+                placement.kv_q8 = mode == "q8_0";
+            }
 #endif
             else if (arg == "--expert-profile") placement.profile = argv[++i];
             else if (arg == "--record-routes") placement.record = argv[++i];
@@ -6046,6 +6071,8 @@ int main(int argc, char** argv) {
 #ifdef STRATA_HY4_EXL3
         // A directory selects the EXL3 checkpoint path; a file stays the GGUF.
         const bool checkpoint = hy4x::is_checkpoint(model_arg);
+        require(!placement.kv_q8 || (checkpoint && placement.gpu >= 0 && placement.gpu_resident && !check),
+                "--kv q8_0 requires a GPU-resident Hy4 EXL3 run");
         if (!checkpoint) {
             // `auto` sizes the caches from the free VRAM after the EXL3 checkpoint's upload.
             require(placement.main_slots >= 0 && placement.peer_slots >= 0,

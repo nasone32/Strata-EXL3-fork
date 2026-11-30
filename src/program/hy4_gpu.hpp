@@ -63,6 +63,7 @@ struct Lin {
     int ki = 0, nj = 0, bits = 0;      // 16x16 tiles along input / output, bits a weight
     int out = 0;                       // logical outputs (<= nj * 16: kv_a is stored with 640 for 576)
     int parts = 1, tiles_per_part = 0;
+    int frac = 0;
 };
 
 // A planar Q8_0 matrix: `rows` rows of `cols` int8 codes, then the fp16 scales [rows][cols/32]
@@ -186,6 +187,7 @@ struct RecordLayout {
     size_t bytes = 0;
     size_t trellis[3]{}, suh[3]{}, svh[3]{};
     int bits = 3;
+    int frac = 0;
 };
 
 // GPU-resident DFly2 drafter layer and model descriptors (5 layers, 44 trellis linears + 5 planar Q8_0 kv_b).
@@ -222,6 +224,7 @@ public:
         float eps = 0, hc_eps = 0, hc_mag = 0, route_scale = 0;
         int max_groups = 0;            // the indexer's: pos / Group above this selects groups
         int sparse_cap = 8192;         // first capacity of each sparse layer's KV block (rows)
+        bool kv_q8 = false;            // rotated Q8_0 latent; FP16 RoPE tail
     };
 
     explicit Engine(const Params& params);
@@ -309,8 +312,9 @@ public:
         const LayerIn* layers = nullptr;
         int nlayers = 0;
         HeadIn head{};
-        uint16_t* swa = nullptr;         // [n_swa][kSwaRing][Kr + R]
-        uint16_t* sparse = nullptr;      // [12][sparse_cap][Kr + R]
+        uint16_t* swa = nullptr;         // [n_swa][kSwaRing][kv_words]
+        uint16_t* sparse = nullptr;      // [12][sparse_cap][kv_words]
+        bool kv_q8 = false;
         size_t sparse_cap = 0;
         float* pooled = nullptr;         // [12][sparse_cap / Group][I]
         float* index_vg = nullptr;       // [12][16][2 * I]

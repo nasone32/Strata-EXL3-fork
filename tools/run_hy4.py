@@ -307,11 +307,15 @@ def main():
     p.add_argument("--spec-threads", type=int, help="drafter OpenMP threads (default: engine threads)")
     p.add_argument("--threads", type=int, default=16)
     p.add_argument("--prefill-batch", type=int, default=2048)
+    p.add_argument("--kv", choices=("fp16", "q8_0"),
+                   help="GPU EXL3 KV storage: fp16 (default) or rotated Q8_0")
     p.add_argument("--generate", type=int, default=32)
     p.add_argument("--raw", action="store_true", help="use the prompt verbatim, not as a chat message")
     p.add_argument("--reasoning-effort", choices=("no_think", "high", "max"), default="high")
     p.add_argument("--show-ids", action="store_true", help="print prompt token IDs to stderr")
     args = p.parse_args()
+    if args.kv == "q8_0" and (args.gpu is None or not args.model.is_dir()):
+        p.error("--kv q8_0 requires a Hy4 EXL3 model directory and --gpu")
     metadata = exl3_metadata(args.model) if args.model.is_dir() else GGUFFile(args.model).metadata
     tk = load_tokenizer(metadata)
     text = args.prompt
@@ -334,7 +338,7 @@ def main():
         command += ["--gpu", str(args.gpu)]
     for name in ("peer", "expert_cache", "peer_cache", "vram_reserve_mib", "peer_reserve_mib",
                  "expert_profile", "record_routes", "draft",
-                 "spec_block", "spec_threads", "expert_ram_mib", "adapt_log"):
+                  "spec_block", "spec_threads", "expert_ram_mib", "adapt_log", "kv"):
         if (value := getattr(args, name)) is not None:
             command += ["--" + name.replace("_", "-"), str(value)]
     for name in ("warm_experts", "require_warm_experts", "verify_experts", "fast_experts", "fast_prefill",

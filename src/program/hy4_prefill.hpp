@@ -61,7 +61,7 @@ class PrefillEngine {
 public:
     PrefillEngine(hy4g::Engine& engine, int max_chunk, size_t total_prompt_plus_gen,
                   uint8_t* lent_dev, size_t lent_bytes, size_t main_reserve_bytes,
-                  int peer_device, size_t peer_reserve_bytes, bool band8_experts);
+                  int peer_device, size_t peer_reserve_bytes, bool band8_experts, bool fractional_experts);
     ~PrefillEngine();
     PrefillEngine(const PrefillEngine&) = delete;
     PrefillEngine& operator=(const PrefillEngine&) = delete;
@@ -69,7 +69,7 @@ public:
     void run_chunk(const ChunkInput& in, const PrefillCallbacks& cb,
                    int* out_argmax, float* out_logits);
 
-    static size_t workspace_bytes(int max_chunk, size_t max_sparse_rows = 65536);
+    static size_t workspace_bytes(int max_chunk, size_t max_sparse_rows = 65536, bool fractional_experts = false);
     size_t main_extra_bytes() const;
     size_t peer_bytes() const;
 

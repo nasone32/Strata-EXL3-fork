@@ -409,12 +409,11 @@ struct Checkpoint::Impl {
     // One trellis linear; `out` is the logical output count where the pack padded the projection.
     Tensor linear(const std::string& name, int out, int in) {
         const strata::Exl3Linear L = model->linear(name);
-        need(L.frac == 0, name + ": half-integer bitrates are not supported here");
         need(L.layout == Exl3TrellisLayout::Native, name + ": not in the safetensors trellis order");
         need(L.in() == in && L.out() >= out && out % 16 == 0 && (L.out() - out) % 16 == 0,
              name + ": a " + std::to_string(L.out()) + " x " + std::to_string(L.in()) + " linear, expected " +
                  std::to_string(out) + " x " + std::to_string(in));
-        linears.push_back({L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb, out});
+        linears.push_back({L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb, out, L.frac});
         trellis += trellis_bytes_of(L.ki, L.nj, L.words());
         Tensor t;
         t.cols = in;
@@ -457,11 +456,11 @@ void reconstruct_chunk(const TrellisLinear& L, int first, int count, std::vector
         std::memcpy(tiles.data() + size_t(kt) * count * w, L.trellis + (size_t(kt) * L.nj + first) * w,
                     size_t(count) * w * 2);
     kernels::cpu::exl3_reconstruct_weight(tiles.data(), L.ki, count, L.bits, kernels::cpu::Exl3Codebook(L.cb),
-                                          L.suh, L.svh + size_t(first) * 16, part.data(), 0);
+                                          L.suh, L.svh + size_t(first) * 16, part.data(), L.frac);
 }
 
 TrellisLinear linear_of(const strata::Exl3Linear& L) {
-    return {L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb, L.out()};
+    return {L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb, L.out(), L.frac};
 }
 
 size_t part_trellis_bytes(const TrellisLinear& L) { return size_t(L.ki) * L.nj * L.words() * 2; }
@@ -493,12 +492,10 @@ RecordParts expert_record_layout(const TrellisLinear& gate, const TrellisLinear&
     const TrellisLinear* parts[3] = {&gate, &up, &down};
     for (int i = 0; i < 3; ++i) {
         const TrellisLinear& L = *parts[i];
-        // The runner's experts: 1536 x 1536, the safetensors trellis order, an integer bitrate at
-        // 1..8 bits, the mul1 codebook, all three at one bitrate.
-        need(L.in() == F && L.out == F && L.words() == 16 * L.bits &&
-                 L.bits == gate.bits && L.cb == 2,
+        // The runner's experts share one mul1 record layout for a device's slots.
+        need(L.in() == F && L.out == F && L.words() == gate.words() && L.cb == 2,
              "a routed expert is not a " + std::to_string(F) + " x " + std::to_string(F) +
-                 " native integer-rate mul1 trellis at one bitrate");
+                 " native mul1 trellis at one bitrate");
         p.trellis[size_t(i)] = at;
         at += record_align(part_trellis_bytes(L));
         p.suh[size_t(i)] = at;
@@ -824,8 +821,7 @@ void Checkpoint::Impl::build_kv_b() {
         const strata::Exl3Linear& L = linears[size_t(il)] =
             model->linear("model.layers." + std::to_string(il) + ".self_attn.kv_b_proj");
         const int heads = cfg.heads[size_t(il)];
-        need(L.frac == 0 && L.layout == Exl3TrellisLayout::Native,
-             "self_attn.kv_b_proj: not an integer-rate native trellis");
+        need(L.layout == Exl3TrellisLayout::Native, "self_attn.kv_b_proj: not a native trellis");
         need(L.in() == Kr && L.out() == heads * (NoR + V), "self_attn.kv_b_proj of layer " + std::to_string(il) +
                                                                  ": expected " + std::to_string(heads * (NoR + V)) +
                                                                  " x " + std::to_string(Kr));
@@ -863,6 +859,7 @@ void Checkpoint::Impl::build_kv_b() {
 
 void Checkpoint::Impl::build_experts() {
     expert_mats.assign(cfg.layers, {});
+    int words = 0;
     for (int il = 0; il < cfg.layers; ++il) {
         if (!cfg.moe[size_t(il)]) continue;
         auto& mats = expert_mats[size_t(il)];
@@ -872,9 +869,11 @@ void Checkpoint::Impl::build_experts() {
             const std::string base = "model.layers." + std::to_string(il) + ".mlp.experts." + std::to_string(e) + ".";
             for (int p = 0; p < 3; ++p) {
                 const strata::Exl3Linear L = model->linear(base + projection[p]);
-                need(L.frac == 0 && L.layout == Exl3TrellisLayout::Native && L.in() == F && L.out() == F,
+                need(L.layout == Exl3TrellisLayout::Native && L.in() == F && L.out() == F,
                      base + projection[p] + ": expected a " + std::to_string(F) + " x " + std::to_string(F) +
                          " native trellis");
+                if (!words) words = L.words();
+                need(L.words() == words, base + projection[p] + ": different bitrate from the shared expert slot layout");
                 if (e == 0 && p == 0) expert_cb[il] = L.cb;
                 else need(expert_cb[il] == L.cb, base + projection[p] + ": a different codebook from expert 0's");
                 mats[size_t(p)][size_t(e)] = {L.trellis, L.suh, L.svh, L.in(), L.out(), L.bits, L.frac,
@@ -950,14 +949,14 @@ const std::vector<int>& Checkpoint::no_ngram() const { return impl->no_ngram; }
 TrellisLinear Checkpoint::find_linear(const std::string& name) const {
     Impl& d = *impl;
     const strata::Exl3Linear L = d.model->linear(name);
-    need(L.frac == 0 && L.layout == Exl3TrellisLayout::Native, name + ": not an integer-rate native trellis");
-    return {L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, L.cb, L.out()};
+    need(L.layout == Exl3TrellisLayout::Native, name + ": not a native trellis");
+    return linear_of(L);
 }
 Checkpoint::Expert Checkpoint::expert(int il, int e) const {
     const auto& mats = impl->expert_mats.at(size_t(il));
     need(e >= 0 && e < impl->cfg.n_experts, "expert index out of range");
     const auto pick = [&](const kernels::cpu::Exl3CpuMatrix& m) {
-        return TrellisLinear{m.trellis, m.suh, m.svh, m.k / 16, m.n / 16, m.bits, impl->expert_cb.at(size_t(il)), m.n};
+        return TrellisLinear{m.trellis, m.suh, m.svh, m.k / 16, m.n / 16, m.bits, impl->expert_cb.at(size_t(il)), m.n, m.hb};
     };
     return {pick(mats[0][size_t(e)]), pick(mats[1][size_t(e)]), pick(mats[2][size_t(e)])};
 }
@@ -1044,9 +1043,10 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
         }
     const auto& first = d.expert_mats.at(size_t(moe.front()));
     const TrellisLinear probe{first[0][0].trellis, first[0][0].suh, first[0][0].svh, first[0][0].k / 16,
-                              first[0][0].n / 16, first[0][0].bits, d.expert_cb.at(moe.front()), first[0][0].n};
+                              first[0][0].n / 16, first[0][0].bits, d.expert_cb.at(moe.front()), first[0][0].n,
+                              first[0][0].hb};
     const bool use_band8 = enable_band8 && kernels::cpu::Exl3CpuMoe::band8_supported() &&
-                           strata::exl3_band8_verified_rate(probe.bits, 0) && (probe.nj % 8 == 0);
+                           strata::exl3_band8_verified_rate(probe.bits, probe.frac) && (probe.nj % 8 == 0);
     const RecordParts layout = expert_record_layout(probe, probe, probe);
     const size_t suh_n = part_suh_bytes(probe), svh_n = part_svh_bytes(probe), trellis_n = part_trellis_bytes(probe);
     const size_t count = moe.size() * size_t(c.n_experts), total = count * layout.bytes;
@@ -1128,7 +1128,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
         size_t layer_differing = 0;
         const auto layer_at = std::chrono::steady_clock::now();
         if (use_band8) {
-            const size_t tile_words = size_t(16 * probe.bits);
+            const size_t tile_words = size_t(probe.words());
             #pragma omp parallel for schedule(dynamic, 1) reduction(+:layer_differing)
             for (int e = 0; e < c.n_experts; ++e) {
                 const int thread = omp_get_thread_num();

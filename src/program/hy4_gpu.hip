@@ -5,6 +5,7 @@
 // helpers only, so a device pass for another target compiles them as scalar code and the host pass
 // never sees the guard.
 #include "hy4_gpu.hpp"
+#include "hy4_kv_q8.cuh"
 
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
@@ -59,7 +60,6 @@ constexpr int kEventRing = 8;
 constexpr int kScoresCap = 262144;       // indexer groups scored at once: positions up to 1,048,576 (1M)
 constexpr int kDenseWidth = 13824;       // layer 0's MLP
 constexpr int kSparseLayers = 12;
-constexpr size_t kRingRow = size_t(kSwaRing) * (Kr + R);
 constexpr float kUnit = 0.08838834764831845f;
 constexpr float kMul1Inv = 0.00676727294921875f;
 constexpr float kMul1Bias = -10.3828125f;
@@ -201,11 +201,12 @@ __device__ __forceinline__ int8_t q8_code(float v) {
 // accumulates the raw codebook pair (1024 + byte sum) and the epilogue applies the mul1 scale/bias
 // once per partial product.  The partitioning depends on the shape alone, so a row is the same
 // bits whatever the token count of the call is.
-template <int KB, int MAX_ROWS, bool PRE>
+template <int KB, int MAX_ROWS, bool PRE, bool Frac = false>
 __global__ __launch_bounds__(256) void dense_gemv_kernel(const float* __restrict__ xa, int xa_stride, Lin a,
                                                          const float* __restrict__ xb, int xb_stride, Lin b,
                                                          float* __restrict__ za, float* __restrict__ zb, int rows) {
-    constexpr int kWords = 8 * KB;
+    constexpr int kWords = 8 * KB + (Frac ? 4 : 0);
+    constexpr int shift1 = KB + int(Frac), shift2 = 2 * KB + int(Frac), shift3 = 3 * KB + 2 * int(Frac);
     __shared__ uint32_t slices[MAX_ROWS][kMaxTilesPerPart * 8];
     __shared__ float sh_scale[MAX_ROWS], sh_inv[MAX_ROWS], sh_xsum[MAX_ROWS];
     const int tid = int(threadIdx.x), lane = tid & 31, r = tid >> 5, sel = int(blockIdx.z);
@@ -286,11 +287,12 @@ __global__ __launch_bounds__(256) void dense_gemv_kernel(const float* __restrict
     const bool active = nt < L.nj;
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(L.trellis);
     // Run geometry in the tile's ring: window 8L starts at K(8L+1)-16, window 8L+4 four windows on.
-    const int bf0 = KB * (8 * lane + 1) - 16 + kWords * 32, bf1 = bf0 + 4 * KB;
-    const int w0a = (bf0 >> 5) % kWords, w0b = ((bf0 + 3 * KB + 15) >> 5) % kWords;
-    const int w1a = (bf1 >> 5) % kWords, w1b = ((bf1 + 3 * KB + 15) >> 5) % kWords;
-    const uint32_t sh0 = uint32_t(32 * ((bf0 + 3 * KB + 15) >> 5) + 16 - (bf0 + 3 * KB));
-    const uint32_t sh1 = uint32_t(32 * ((bf1 + 3 * KB + 15) >> 5) + 16 - (bf1 + 3 * KB));
+    const int bf0 = KB * (8 * lane + 1) + int(Frac) * 4 * lane - 16 + kWords * 32;
+    const int bf1 = bf0 + 4 * KB + 2 * int(Frac);
+    const int w0a = (bf0 >> 5) % kWords, w0b = ((bf0 + shift3 + 15) >> 5) % kWords;
+    const int w1a = (bf1 >> 5) % kWords, w1b = ((bf1 + shift3 + 15) >> 5) % kWords;
+    const uint32_t sh0 = uint32_t(32 * ((bf0 + shift3 + 15) >> 5) + 16 - (bf0 + shift3));
+    const uint32_t sh1 = uint32_t(32 * ((bf1 + shift3 + 15) >> 5) + 16 - (bf1 + shift3));
     uint32_t pf[4][4]{};
     auto load = [&](int kt, int at) {
         pf[at][0] = pf[at][1] = pf[at][2] = pf[at][3] = 0u;
@@ -312,10 +314,10 @@ __global__ __launch_bounds__(256) void dense_gemv_kernel(const float* __restrict
         const uint32_t run1 = funnel(pf[at][2], pf[at][3], sh1);
         load(kt + 4, at);
         sched_barrier();
-        const uint32_t w01 = mul1_pair(hash16(run0 >> (3 * KB)), hash16(run0 >> (2 * KB)));
-        const uint32_t w89 = mul1_pair(hash16(run0 >> KB), hash16(run0));
-        const uint32_t w01b = mul1_pair(hash16(run1 >> (3 * KB)), hash16(run1 >> (2 * KB)));
-        const uint32_t w89b = mul1_pair(hash16(run1 >> KB), hash16(run1));
+        const uint32_t w01 = mul1_pair(hash16(run0 >> shift3), hash16(run0 >> shift2));
+        const uint32_t w89 = mul1_pair(hash16(run0 >> shift1), hash16(run0));
+        const uint32_t w01b = mul1_pair(hash16(run1 >> shift3), hash16(run1 >> shift2));
+        const uint32_t w89b = mul1_pair(hash16(run1 >> shift1), hash16(run1));
         const int p0 = (kt - kt0) * 8 + (lane & 3), p1 = p0 + 4;
 #pragma unroll
         for (int mm = 0; mm < MAX_ROWS; ++mm) {
@@ -636,6 +638,7 @@ __global__ void __launch_bounds__(256) q8_gemv_kernel(const uint8_t* __restrict_
 //  the KV row: kv_a's RMSNorm on the first 512, RoPE on the 64 tail, the fp16 cache row; and the
 //  RoPE of every head's query tail.  `rope` is this layer's theta: per row 32 (cos, sin) pairs.
 // =====================================================================================================
+template<bool Q8 = false>
 __global__ void kv_norm_rope_kernel(float* __restrict__ kv, const float* __restrict__ kv_n, float eps,
                                     const float* __restrict__ rope, uint16_t* __restrict__ swa,
                                     uint16_t* __restrict__ sparse, int sparse_cap, int swa_index, int sparse_index,
@@ -660,10 +663,12 @@ __global__ void kv_norm_rope_kernel(float* __restrict__ kv, const float* __restr
         row[Kr + 2 * j + 1] = b * cs[2 * j] + a * cs[2 * j + 1];
     }
     __syncthreads();
+    constexpr int words = Q8 ? kv8::Words : kv8::Fp16Words;
     uint16_t* cache = sparse_index >= 0
-                          ? sparse + (size_t(sparse_index) * sparse_cap + p) * (Kr + R)
-                          : swa + (size_t(swa_index) * kSwaRing + p % kSwaRing) * (Kr + R);
-    for (int i = i0; i < Kr + R; i += 256) cache[i] = f16b(row[i]);
+                          ? sparse + (size_t(sparse_index) * sparse_cap + p) * words
+                          : swa + (size_t(swa_index) * kSwaRing + p % kSwaRing) * words;
+    if constexpr (Q8) kv8::store(cache, row, i0);
+    else for (int i = i0; i < Kr + R; i += 256) cache[i] = f16b(row[i]);
     for (int idx = i0; idx < heads * (R / 2); idx += 256) {
         const int h = idx >> 5, j = idx & 31;
         float* qh = q + size_t(blockIdx.x) * q_stride + size_t(h) * (NoR + R) + NoR + 2 * j;
@@ -890,13 +895,19 @@ __global__ void __launch_bounds__(1024) sparse_select_kernel(float* __restrict__
 // keys (eight waves, a key eight apart each, one 32-lane sum a key), the value part of each key
 // accumulated in fp32.  The block's eight partials merge in LDS; the merge kernel folds the splits
 // in order with the head's sink: out = sum_k a_k v_k / (exp(sink - m) + sum_k a_k).
-template <bool SWA>
+__global__ void pack_kv_test_rows(const float* src, uint16_t* dst) {
+    kv8::store(dst + size_t(blockIdx.x) * kv8::Words, src + size_t(blockIdx.x) * (Kr + R), int(threadIdx.x));
+}
+
+template <bool SWA, bool Q8 = false, bool Dfly = false>
 __global__ void __launch_bounds__(256) attn_partial_kernel(const float* __restrict__ q, int q_stride,
                                                                  const float* __restrict__ qa, int qa_stride,
                                                                  const uint16_t* __restrict__ cache,
                                                                  const int32_t* __restrict__ selected,
                                                                  const int* __restrict__ plan, int pos0,
-                                                                 float* __restrict__ ws, int heads, int max_splits) {
+                                                                 float* __restrict__ ws, int heads, int max_splits,
+                                                                 const kv8::Row* __restrict__ qa8 = nullptr,
+                                                                 const uint16_t* __restrict__ dkv = nullptr, int n_hist = 0) {
     __shared__ float sm[8], sl[8], sacc[8][32][16];
     const int tid = int(threadIdx.x), lane = tid & 31, wave = tid >> 5;
     const int row = int(blockIdx.z), h = int(blockIdx.y), s = int(blockIdx.x);
@@ -916,10 +927,19 @@ __global__ void __launch_bounds__(256) attn_partial_kernel(const float* __restri
     }
     const float* qrow = q + size_t(row) * q_stride + size_t(h) * (NoR + R) + NoR;
     const float* arow = qa + size_t(row) * qa_stride + size_t(h) * Kr;
-    const int32_t* sel_row = selected ? selected + size_t(row) * kMaxSelected : nullptr;
+    const int32_t* sel_row = Dfly ? selected : selected ? selected + size_t(row) * kMaxSelected : nullptr;
+    constexpr int words = Q8 ? kv8::Words : kv8::Fp16Words;
     uint32_t qn[8];
+    float qscale = 0.f;
+    if constexpr (Q8) {
+        const kv8::Row& qr8 = qa8[size_t(row) * heads + h];
+        const uint4 qv = reinterpret_cast<const uint4*>(qr8.codes)[lane];
+        qn[0] = qv.x; qn[1] = qv.y; qn[2] = qv.z; qn[3] = qv.w;
+        qscale = h2f(qr8.scales[lane >> 1]);
+    } else {
 #pragma unroll
-    for (int j = 0; j < 8; ++j) qn[j] = pack2(arow[16 * lane + 2 * j], arow[16 * lane + 2 * j + 1]);
+        for (int j = 0; j < 8; ++j) qn[j] = pack2(arow[16 * lane + 2 * j], arow[16 * lane + 2 * j + 1]);
+    }
     const uint32_t qr = pack2(qrow[2 * lane], qrow[2 * lane + 1]);
     const int first = pos0 + row - n_keys + 1;    // the position of key 0
     int slot = 0;
@@ -929,16 +949,44 @@ __global__ void __launch_bounds__(256) attn_partial_kernel(const float* __restri
     for (int j = 0; j < 16; ++j) acc[j] = 0.f;
     for (int i = k0 + wave; i < k1; i += 8) {
         uint16_t const* krow;
-        if constexpr (SWA)
-            krow = cache + size_t(slot) * (Kr + R);
+        if constexpr (Dfly) {
+            krow = i < n_hist ? cache + size_t(gather ? sel_row[i] : i) * words
+                              : dkv + size_t(i - n_hist) * words;
+        } else if constexpr (SWA)
+            krow = cache + size_t(slot) * words;
         else
-            krow = cache + size_t(gather ? sel_row[i] : i) * (Kr + R);
-        const uint4 lo = *reinterpret_cast<const uint4*>(krow + 16 * lane);
-        const uint4 hi = *reinterpret_cast<const uint4*>(krow + 16 * lane + 8);
-        const uint32_t kv[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
-        const uint32_t kr = *reinterpret_cast<const uint32_t*>(krow + Kr + 2 * lane);
-        float sc = dot2(qn[0], kv[0], dot2(qn[1], kv[1], dot2(qn[2], kv[2], dot2(qn[3], kv[3], 0.f))));
-        sc = dot2(qn[4], kv[4], dot2(qn[5], kv[5], dot2(qn[6], kv[6], dot2(qn[7], kv[7], sc))));
+            krow = cache + size_t(gather ? sel_row[i] : i) * words;
+        uint32_t kv[8];
+        float sc, kscale = 0.f;
+        const uint16_t* rope = krow + Kr;
+        if constexpr (Q8) {
+            const auto& row8 = *reinterpret_cast<const kv8::Row*>(krow);
+            const uint4 codes = reinterpret_cast<const uint4*>(row8.codes)[lane];
+            kv[0] = codes.x; kv[1] = codes.y; kv[2] = codes.z; kv[3] = codes.w;
+            kscale = h2f(row8.scales[lane >> 1]);
+            int dot = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+#if (defined(__GFX11__) && __has_builtin(__builtin_amdgcn_sudot4)) || __has_builtin(__builtin_amdgcn_sdot4)
+                dot += sdot4(qn[j], kv[j]);
+#else
+                // The scalar sdot4 fallback used by the projection kernels expects offset-binary codes.
+#pragma unroll
+                for (int b = 0; b < 32; b += 8)
+                    dot += int(int8_t(qn[j] >> b)) * int(int8_t(kv[j] >> b));
+#endif
+            }
+            sc = float(dot) * (qscale * kscale);
+            rope = row8.rope;
+        } else {
+            const uint4 lo = *reinterpret_cast<const uint4*>(krow + 16 * lane);
+            const uint4 hi = *reinterpret_cast<const uint4*>(krow + 16 * lane + 8);
+            kv[0] = lo.x; kv[1] = lo.y; kv[2] = lo.z; kv[3] = lo.w;
+            kv[4] = hi.x; kv[5] = hi.y; kv[6] = hi.z; kv[7] = hi.w;
+            sc = dot2(qn[0], kv[0], dot2(qn[1], kv[1], dot2(qn[2], kv[2], dot2(qn[3], kv[3], 0.f))));
+            sc = dot2(qn[4], kv[4], dot2(qn[5], kv[5], dot2(qn[6], kv[6], dot2(qn[7], kv[7], sc))));
+        }
+        const uint32_t kr = *reinterpret_cast<const uint32_t*>(rope + 2 * lane);
         sc = dot2(qr, kr, sc);
         sc = warp_sum(sc) * (1.f / 16.f);
         const float m_new = fmaxf(m, sc);
@@ -946,10 +994,17 @@ __global__ void __launch_bounds__(256) attn_partial_kernel(const float* __restri
         const float a = fast_exp(sc - m_new);
         l = l * alpha + a;
         m = m_new;
+        if constexpr (Q8) {
+            const float weight = a * kscale;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            acc[2 * j] = fmaf(acc[2 * j], alpha, a * h2f(uint16_t(kv[j])));
-            acc[2 * j + 1] = fmaf(acc[2 * j + 1], alpha, a * h2f(uint16_t(kv[j] >> 16)));
+            for (int j = 0; j < 16; ++j)
+                acc[j] = fmaf(acc[j], alpha, weight * float(int8_t(kv[j / 4] >> (8 * (j % 4)))));
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc[2 * j] = fmaf(acc[2 * j], alpha, a * h2f(uint16_t(kv[j])));
+                acc[2 * j + 1] = fmaf(acc[2 * j + 1], alpha, a * h2f(uint16_t(kv[j] >> 16)));
+            }
         }
         if constexpr (SWA) {
             slot += 8;
@@ -986,6 +1041,7 @@ __global__ void __launch_bounds__(256) attn_partial_kernel(const float* __restri
     }
 }
 
+template<bool Q8 = false>
 __global__ void __launch_bounds__(256) attn_merge_kernel(const float* __restrict__ ws, const int* __restrict__ plan,
                                                                int heads, int max_splits,
                                                                const float* __restrict__ sinks,
@@ -1005,6 +1061,7 @@ __global__ void __launch_bounds__(256) attn_merge_kernel(const float* __restrict
         const int dd = d + 256 * e;
         float v = 0.f;
         for (int s = 0; s < splits; ++s) v = fmaf(base[s * (Kr + 2) + dd], fw[s], v);
+        if constexpr (Q8) v = kv8::rotate<true>(v, d % kv8::Block);
         accum[size_t(row) * acc_stride + size_t(h) * Kr + dd] = v / L;
     }
 }
@@ -1563,16 +1620,17 @@ void attention_plan(int n_keys, int min_splits, int& splits, int& per) {
     splits = (n_keys + per - 1) / per;
 }
 
-template <int KB, int MAX_ROWS, bool PRE>
+template <int KB, int MAX_ROWS, bool PRE, bool Frac = false>
 void launch_dense(const Lin& L, const float* x, int xs, float* z, int rows, hipStream_t st) {
     const dim3 grid(unsigned((L.nj + 7) / 8), unsigned(L.parts), 1);
-    dense_gemv_kernel<KB, MAX_ROWS, PRE><<<grid, 256, 0, st>>>(x, xs, L, nullptr, 0, L, z, nullptr, rows);
+    dense_gemv_kernel<KB, MAX_ROWS, PRE, Frac><<<grid, 256, 0, st>>>(x, xs, L, nullptr, 0, L, z, nullptr, rows);
     check(hipGetLastError(), "launch the dense product");
 }
 template <bool PRE>
 void dispatch_dense(const Lin& L, const float* x, int xs, float* z, int rows, hipStream_t st) {
     const auto go = [&](auto kb, auto mr) {
-        launch_dense<decltype(kb)::value, decltype(mr)::value, PRE>(L, x, xs, z, rows, st);
+        constexpr int k = decltype(kb)::value;
+        launch_dense<k / 2, decltype(mr)::value, PRE, (k % 2 != 0)>(L, x, xs, z, rows, st);
     };
     const auto by_rows = [&](auto kb) {
         if (rows == 1)
@@ -1584,12 +1642,14 @@ void dispatch_dense(const Lin& L, const float* x, int xs, float* z, int rows, hi
         else
             go(kb, std::integral_constant<int, 8>{});
     };
-    if (L.bits == 3)
-        by_rows(std::integral_constant<int, 3>{});
-    else if (L.bits == 5)
-        by_rows(std::integral_constant<int, 5>{});
+    if (L.bits == 3 && L.frac)
+        by_rows(std::integral_constant<int, 7>{});
+    else if (L.bits == 3)
+        by_rows(std::integral_constant<int, 6>{});
+    else if (L.bits == 5 && !L.frac)
+        by_rows(std::integral_constant<int, 10>{});
     else
-        throw std::runtime_error("Hy4 GPU: a trellis linear of " + std::to_string(L.bits) + " bits (K3 and K5 only)");
+        throw std::runtime_error("Hy4 GPU: dense trellis needs K3, K3.5, or K5");
 }
 
 } // namespace
@@ -1674,7 +1734,8 @@ struct Engine::Impl {
     size_t dfly_state_bytes = 0;
     float *dfly_a = nullptr, *dfly_b = nullptr, *dfly_s1 = nullptr, *dfly_xn = nullptr, *dfly_cat = nullptr;
     float *committed_hidden_d = nullptr, *dfly_h0_d = nullptr;
-    uint16_t* dfly_dkv = nullptr;          // [MaxT][Kr + R] fp16
+    uint16_t* dfly_dkv = nullptr;          // [MaxT][kv_words]
+    kv8::Row* qa8 = nullptr;               // [MaxT][64], only with quantized KV
     int32_t* committed_sel_d = nullptr;    // [kDflyLayers][kMaxSelected]
     int32_t* dfly_drafts_d = nullptr;      // [MaxT]
     DflyRoundIn* dfly_in_d = nullptr;
@@ -1740,26 +1801,29 @@ struct Engine::Impl {
     // one launch for the products, one for the postscale.
     void launch_dense_pair(const Lin& A, const Lin& B, const float* x, int xs, float* za, float* zb, float* ya, int ysa,
                            float* yb, int ysb, int rows, hipStream_t st) {
-        if (A.bits != B.bits || A.ki != B.ki || A.parts != B.parts || A.tiles_per_part != B.tiles_per_part)
+        if (A.bits != B.bits || A.frac != B.frac || A.ki != B.ki || A.parts != B.parts || A.tiles_per_part != B.tiles_per_part)
             throw std::runtime_error("Hy4 GPU: paired linears have incompatible K partitioning");
         const int max_nj = std::max(A.nj, B.nj);
         const dim3 grid(unsigned((max_nj + 7) / 8), unsigned(A.parts), 2);
         const auto go = [&](auto kb, auto mr) {
-            dense_gemv_kernel<decltype(kb)::value, decltype(mr)::value, true>
+            constexpr int k = decltype(kb)::value;
+            dense_gemv_kernel<k / 2, decltype(mr)::value, true, (k % 2 != 0)>
                 <<<grid, 256, 0, st>>>(x, xs, A, x, xs, B, za, zb, rows);
         };
-        if (A.bits == 3) {
-            if (rows == 1) go(std::integral_constant<int, 3>{}, std::integral_constant<int, 1>{});
-            else if (rows == 2) go(std::integral_constant<int, 3>{}, std::integral_constant<int, 2>{});
-            else if (rows <= 4) go(std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{});
-            else go(std::integral_constant<int, 3>{}, std::integral_constant<int, 8>{});
-        } else if (A.bits == 5) {
-            if (rows == 1) go(std::integral_constant<int, 5>{}, std::integral_constant<int, 1>{});
-            else if (rows == 2) go(std::integral_constant<int, 5>{}, std::integral_constant<int, 2>{});
-            else if (rows <= 4) go(std::integral_constant<int, 5>{}, std::integral_constant<int, 4>{});
-            else go(std::integral_constant<int, 5>{}, std::integral_constant<int, 8>{});
-        } else
-            throw std::runtime_error("Hy4 GPU: a trellis linear of " + std::to_string(A.bits) + " bits (K3 and K5 only)");
+        const auto by_rows = [&](auto rate) {
+            if (rows == 1) go(rate, std::integral_constant<int, 1>{});
+            else if (rows == 2) go(rate, std::integral_constant<int, 2>{});
+            else if (rows <= 4) go(rate, std::integral_constant<int, 4>{});
+            else go(rate, std::integral_constant<int, 8>{});
+        };
+        if (A.bits == 3 && A.frac)
+            by_rows(std::integral_constant<int, 7>{});
+        else if (A.bits == 3)
+            by_rows(std::integral_constant<int, 6>{});
+        else if (A.bits == 5 && !A.frac)
+            by_rows(std::integral_constant<int, 10>{});
+        else
+            throw std::runtime_error("Hy4 GPU: paired dense trellises need K3, K3.5, or K5");
         check(hipGetLastError(), "launch the paired products");
         dense_postscale_kernel<<<dim3(unsigned((max_nj * 16 + 127) / 128), unsigned(rows), 2), 128, 0, st>>>(
             za, zb, A, B, ya, ysa, yb, ysb);
@@ -1864,17 +1928,29 @@ void Engine::Impl::grow_sparse(size_t rows) {
     while (cap < rows) cap *= 2;
     uint16_t* fresh = nullptr;
     float* fresh_pooled = nullptr;
-    check(hipMalloc(&fresh, size_t(kSparseLayers) * cap * (Kr + R) * sizeof(uint16_t)), "grow the sparse KV block");
-    check(hipMalloc(&fresh_pooled, size_t(kSparseLayers) * (cap / Group) * I * sizeof(float)), "grow the indexer's pool");
-    if (sparse) {
-        check(hipMemcpyAsync(fresh, sparse, size_t(kSparseLayers) * sparse_cap * (Kr + R) * sizeof(uint16_t),
-                             hipMemcpyDeviceToDevice, main), "copy the sparse KV rows");
-        check(hipMemcpyAsync(fresh_pooled, pooled, size_t(kSparseLayers) * (sparse_cap / Group) * I * sizeof(float),
-                             hipMemcpyDeviceToDevice, main), "copy the pooled rows");
-        check(hipStreamSynchronize(main), "complete the KV growth");
-        check(hipFree(sparse), "release the old KV block");
-        check(hipFree(pooled), "release the old pool");
+    const size_t words = kv8::row_words(P.kv_q8);
+    check(hipMalloc(&fresh, size_t(kSparseLayers) * cap * words * sizeof(uint16_t)), "grow the sparse KV block");
+    try {
+        check(hipMalloc(&fresh_pooled, size_t(kSparseLayers) * (cap / Group) * I * sizeof(float)), "grow the indexer's pool");
+        if (sparse) {
+            for (size_t layer = 0; layer < kSparseLayers; ++layer) {
+                check(hipMemcpyAsync(fresh + layer * cap * words, sparse + layer * sparse_cap * words,
+                                     sparse_cap * words * sizeof(uint16_t), hipMemcpyDeviceToDevice, main),
+                      "copy the sparse KV rows");
+                check(hipMemcpyAsync(fresh_pooled + layer * (cap / Group) * I,
+                                     pooled + layer * (sparse_cap / Group) * I,
+                                     (sparse_cap / Group) * I * sizeof(float), hipMemcpyDeviceToDevice, main),
+                      "copy the pooled rows");
+            }
+            check(hipStreamSynchronize(main), "complete the KV growth");
+        }
+    } catch (...) {
+        (void)hipFree(fresh_pooled);
+        (void)hipFree(fresh);
+        throw;
     }
+    if (sparse) check(hipFree(sparse), "release the old KV block");
+    if (pooled) check(hipFree(pooled), "release the old pool");
     sparse = fresh;
     pooled = fresh_pooled;
     sparse_cap = cap;
@@ -1902,7 +1978,8 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
     check(hipStreamWaitEvent(sh, attn_ev[e], 0), "order the output gate");
     launch_dense(L.gate, cur, H, gate, hv, n, sh, z_sh);
     check(hipEventRecord(gate_ev[e], sh), "record the output gate");
-    if (L.q_a.parts == L.kv_a.parts && L.q_a.tiles_per_part == L.kv_a.tiles_per_part && L.q_a.bits == L.kv_a.bits) {
+    if (L.q_a.parts == L.kv_a.parts && L.q_a.tiles_per_part == L.kv_a.tiles_per_part &&
+        L.q_a.bits == L.kv_a.bits && L.q_a.frac == L.kv_a.frac) {
         launch_dense_pair(L.q_a, L.kv_a, cur, H, z, z + size_t(L.q_a.parts) * (L.q_a.nj * 16) * MaxT,
                           qr, Qr, kv, 640, n, st);
     } else {
@@ -1913,8 +1990,12 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
     check(hipGetLastError(), "launch the query norm");
     launch_dense(L.q_b, qr, Qr, q, hq, n, st, z);
     // --- the KV row and the queries' RoPE
-    kv_norm_rope_kernel<<<unsigned(n), 256, 0, st>>>(kv, L.kv_n, P.eps, rope, swa, sparse, int(sparse_cap), L.swa_index,
-                                                     L.sparse_index, pos0, q, heads, hq);
+    if (P.kv_q8)
+        kv_norm_rope_kernel<true><<<unsigned(n), 256, 0, st>>>(kv, L.kv_n, P.eps, rope, swa, sparse, int(sparse_cap),
+                                                             L.swa_index, L.sparse_index, pos0, q, heads, hq);
+    else
+        kv_norm_rope_kernel<><<<unsigned(n), 256, 0, st>>>(kv, L.kv_n, P.eps, rope, swa, sparse, int(sparse_cap),
+                                                         L.swa_index, L.sparse_index, pos0, q, heads, hq);
     check(hipGetLastError(), "launch the KV row");
     // --- k_b: the keys' unrotated projection, straight from the query rows at head stride
     q8<NoR, false, false>(L.k_b, heads, q, NoR + R, nullptr, 0, nullptr, qa, Kr, n, st);
@@ -1937,22 +2018,36 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
             check(hipGetLastError(), "launch the sparse selection");
         }
     }
-    // --- attention over the fp16 rows, the output gate applied in v_b's epilogue, o_proj, the residual
+    // --- attention, the output gate applied in v_b's epilogue, o_proj, the residual
     const int* plan = L.sliding ? &in->swa_plan[0][0] : &in->sp_plan[0][0];
     const int* plan_h = L.sliding ? &in_h->swa_plan[0][0] : &in_h->sp_plan[0][0];
     int max_s = 0;
     for (int t = 0; t < n; ++t) max_s = std::max(max_s, plan_h[4 * t + 2]);
-    const uint16_t* cache = L.sliding ? swa + size_t(L.swa_index) * kRingRow
-                                      : sparse + size_t(L.sparse_index) * sparse_cap * (Kr + R);
+    const size_t words = kv8::row_words(P.kv_q8);
+    const uint16_t* cache = L.sliding ? swa + size_t(L.swa_index) * kSwaRing * words
+                                      : sparse + size_t(L.sparse_index) * sparse_cap * words;
     const int32_t* sel = L.sliding ? nullptr : selected + size_t(L.sparse_index) * MaxT * kMaxSelected;
-    if (L.sliding)
+    if (P.kv_q8) {
+        kv8::pack_queries<<<dim3(unsigned(heads), unsigned(n)), 256, 0, st>>>(qa, hk, heads, qa8);
+        if (L.sliding)
+            attn_partial_kernel<true, true><<<dim3(unsigned(max_s), unsigned(heads), unsigned(n)), 256, 0, st>>>(
+                q, hq, qa, hk, cache, nullptr, plan, pos0, ws, heads, kMaxSplits, qa8);
+        else
+            attn_partial_kernel<false, true><<<dim3(unsigned(max_s), unsigned(heads), unsigned(n)), 256, 0, st>>>(
+                q, hq, qa, hk, cache, sel, plan, pos0, ws, heads, kMaxSplits, qa8);
+    } else if (L.sliding)
         attn_partial_kernel<true><<<dim3(unsigned(max_s), unsigned(heads), unsigned(n)), 256, 0, st>>>(
             q, hq, qa, hk, cache, nullptr, plan, pos0, ws, heads, kMaxSplits);
     else
         attn_partial_kernel<false><<<dim3(unsigned(max_s), unsigned(heads), unsigned(n)), 256, 0, st>>>(
             q, hq, qa, hk, cache, sel, plan, pos0, ws, heads, kMaxSplits);
     check(hipGetLastError(), "launch the attention");
-    attn_merge_kernel<<<dim3(unsigned(heads), unsigned(n)), 256, 0, st>>>(ws, plan, heads, kMaxSplits, L.sinks, accum, hk);
+    if (P.kv_q8)
+        attn_merge_kernel<true><<<dim3(unsigned(heads), unsigned(n)), 256, 0, st>>>(
+            ws, plan, heads, kMaxSplits, L.sinks, accum, hk);
+    else
+        attn_merge_kernel<><<<dim3(unsigned(heads), unsigned(n)), 256, 0, st>>>(
+            ws, plan, heads, kMaxSplits, L.sinks, accum, hk);
     check(hipGetLastError(), "launch the attention merge");
     check(hipStreamWaitEvent(st, gate_ev[e], 0), "wait for the output gate");
     q8<Kr, true, false>(L.v_b, heads, accum, Kr, gate, hv, nullptr, v, V, n, st);
@@ -2088,11 +2183,19 @@ void Engine::Impl::run_head(const Request& req) {
         if (any)
             check(hipMemcpyAsync(sel_h, selected, size_t(kSparseLayers) * MaxT * kMaxSelected * sizeof(int32_t),
                                  hipMemcpyDeviceToHost, st), "download the selections");
-        for (int si = 0; si < kSparseLayers; ++si)
+        const size_t words = kv8::row_words(P.kv_q8);
+        for (int si = 0; si < kSparseLayers; ++si) {
+            const uint16_t* source = sparse + (size_t(si) * sparse_cap + size_t(req.pos0)) * words;
+            if (P.kv_q8) {
+                kv8::unpack_rows<<<unsigned(n), 256, 0, st>>>(reinterpret_cast<const kv8::Row*>(source),
+                                                             reinterpret_cast<uint16_t*>(kv));
+                check(hipGetLastError(), "unpack the diagnostic KV rows");
+                source = reinterpret_cast<const uint16_t*>(kv);
+            }
             check(hipMemcpyAsync(kvrows_h + size_t(si) * n * (Kr + R),
-                                 sparse + (size_t(si) * sparse_cap + size_t(req.pos0)) * (Kr + R),
-                                 size_t(n) * (Kr + R) * sizeof(uint16_t), hipMemcpyDeviceToHost, st),
+                                 source, size_t(n) * (Kr + R) * sizeof(uint16_t), hipMemcpyDeviceToHost, st),
                   "download the KV rows");
+        }
     }
 }
 
@@ -2226,6 +2329,7 @@ void Engine::set_layers(const std::vector<LayerIn>& layers, const HeadIn& head) 
         BUF(gate, MaxT * 64 * V);
         BUF(v, MaxT * 64 * V);
         BUF(qa, MaxT * 64 * Kr);
+        if (d.P.kv_q8) BUF(qa8, MaxT * 64);
         BUF(accum, MaxT * 64 * Kr);
         BUF(kv, MaxT * 640);
         BUF(xh, xh_floats * MaxT);
@@ -2269,8 +2373,9 @@ void Engine::set_layers(const std::vector<LayerIn>& layers, const HeadIn& head) 
         if (L.sliding) d.swa_layers = std::max(d.swa_layers, L.swa_index + 1);
     d.swa_layers = std::max(1, d.swa_layers);
     d.sparse_cap = size_t(std::max(16384, d.P.sparse_cap));
-    check(hipMalloc(&d.swa, size_t(d.swa_layers) * kRingRow * sizeof(uint16_t)), "allocate the sliding KV rings");
-    check(hipMalloc(&d.sparse, kSparseLayers * d.sparse_cap * (Kr + R) * sizeof(uint16_t)), "allocate the sparse KV block");
+    const size_t words = kv8::row_words(d.P.kv_q8);
+    check(hipMalloc(&d.swa, size_t(d.swa_layers) * kSwaRing * words * sizeof(uint16_t)), "allocate the sliding KV rings");
+    check(hipMalloc(&d.sparse, kSparseLayers * d.sparse_cap * words * sizeof(uint16_t)), "allocate the sparse KV block");
     check(hipMalloc(&d.pooled, kSparseLayers * (d.sparse_cap / Group) * I * sizeof(float)), "allocate the indexer's pool");
     // pinned host
     check(hipHostMalloc(reinterpret_cast<void**>(&d.in_h), sizeof(Input), hipHostMallocPortable), "allocate the pinned input");
@@ -2339,7 +2444,7 @@ void Engine::set_record_layout(const RecordLayout& layout) {
         hy4x::DeviceLinear* out[3] = {&d.scratch_e[size_t(s)].gate, &d.scratch_e[size_t(s)].up, &d.scratch_e[size_t(s)].down};
         for (int p = 0; p < 3; ++p)
             *out[p] = {base + layout.trellis[size_t(p)] / 2, base + layout.suh[size_t(p)] / 2,
-                       base + layout.svh[size_t(p)] / 2, F / 16, F / 16, layout.bits, 2};
+                       base + layout.svh[size_t(p)] / 2, F / 16, F / 16, layout.bits, 2, layout.frac};
     }
 }
 
@@ -2353,8 +2458,9 @@ size_t Engine::free_bytes() const {
 }
 size_t Engine::device_bytes() const {
     const auto& d = *impl;
-    size_t n = d.allocated + d.arena_bytes + size_t(d.swa_layers) * kRingRow * sizeof(uint16_t) +
-               kSparseLayers * d.sparse_cap * (Kr + R) * sizeof(uint16_t) +
+    const size_t words = kv8::row_words(d.P.kv_q8);
+    size_t n = d.allocated + d.arena_bytes + size_t(d.swa_layers) * kSwaRing * words * sizeof(uint16_t) +
+               kSparseLayers * d.sparse_cap * words * sizeof(uint16_t) +
                kSparseLayers * (d.sparse_cap / Group) * I * sizeof(float) + kScratchExperts * d.record +
                d.dfly_weight_bytes + d.dfly_state_bytes;
     return n;
@@ -2523,6 +2629,7 @@ Engine::PrefillBind Engine::bind_prefill(size_t ensure_sparse_rows) {
     b.head = d.head;
     b.swa = d.swa;
     b.sparse = d.sparse;
+    b.kv_q8 = d.P.kv_q8;
     b.sparse_cap = d.sparse_cap;
     b.pooled = d.pooled;
     b.index_vg = d.index_vg;
@@ -2690,7 +2797,7 @@ void Engine::set_dfly(const DflyIn& dfly_in, const uint8_t* embed_bf16_host, siz
         DBUF(dfly_cat, 2 * H);
         DBUF(committed_hidden_d, H);
         DBUF(dfly_h0_d, H);
-        DBUF(dfly_dkv, MaxT * (Kr + R));
+        DBUF(dfly_dkv, MaxT * kv8::row_words(d.P.kv_q8));
         DBUF(committed_sel_d, kDflyLayers * kMaxSelected);
         DBUF(dfly_drafts_d, MaxT);
         DBUF(dfly_in_d, 1);
@@ -2863,7 +2970,8 @@ void Engine::propose_dfly(int anchor_token, int pos0, int width, int64_t* out_dr
         d.launch_dense(L.gate, d.dfly_xn, H, d.gate, hv, width, d.sh, d.z_sh);
         check(hipEventRecord(d.gate_ev[e], d.sh), "record DFly2 output gate");
 
-        if (L.q_a.parts == L.kv_a.parts && L.q_a.tiles_per_part == L.kv_a.tiles_per_part && L.q_a.bits == L.kv_a.bits) {
+        if (L.q_a.parts == L.kv_a.parts && L.q_a.tiles_per_part == L.kv_a.tiles_per_part &&
+            L.q_a.bits == L.kv_a.bits && L.q_a.frac == L.kv_a.frac) {
             d.launch_dense_pair(L.q_a, L.kv_a, d.dfly_xn, H, d.z,
                                 d.z + size_t(L.q_a.parts) * (L.q_a.nj * 16) * MaxT,
                                 d.qr, Qr, d.kv, 640, width, st);
@@ -2875,20 +2983,36 @@ void Engine::propose_dfly(int anchor_token, int pos0, int width, int64_t* out_dr
         check(hipGetLastError(), "launch DFly2 q_ln");
         d.launch_dense(L.q_b, d.qr, Qr, d.q, hq, width, st, d.z);
 
-        kv_norm_rope_kernel<<<unsigned(width), 256, 0, st>>>(
-            d.kv, L.kv_ln, d.dfly.eps, &d.dfly_in_d->rope[0][0][0][0], nullptr, d.dfly_dkv, MaxT,
-            -1, 0, 0, d.q, kDflyHeads, hq);
+        if (d.P.kv_q8)
+            kv_norm_rope_kernel<true><<<unsigned(width), 256, 0, st>>>(
+                d.kv, L.kv_ln, d.dfly.eps, &d.dfly_in_d->rope[0][0][0][0], nullptr, d.dfly_dkv, MaxT,
+                -1, 0, 0, d.q, kDflyHeads, hq);
+        else
+            kv_norm_rope_kernel<><<<unsigned(width), 256, 0, st>>>(
+                d.kv, L.kv_ln, d.dfly.eps, &d.dfly_in_d->rope[0][0][0][0], nullptr, d.dfly_dkv, MaxT,
+                -1, 0, 0, d.q, kDflyHeads, hq);
         check(hipGetLastError(), "launch DFly2 kv/q rope");
 
         d.q8<NoR, false, false>(L.k_b, kDflyHeads, d.q, NoR + R, nullptr, 0, nullptr, d.qa, Kr, width, st);
 
-        const uint16_t* tcache = d.sparse + size_t(L.target_sparse_index) * d.sparse_cap * (Kr + R);
+        const uint16_t* tcache = d.sparse + size_t(L.target_sparse_index) * d.sparse_cap * kv8::row_words(d.P.kv_q8);
         const int32_t* tsel = gather ? (d.committed_sel_d + size_t(il) * kMaxSelected) : nullptr;
-        dfly_attn_partial_kernel<<<dim3(unsigned(max_s), unsigned(kDflyHeads), unsigned(width)), 256, 0, st>>>(
-            d.q, hq, d.qa, hk, tcache, tsel, d.dfly_dkv, &d.dfly_in_d->plan[0][0], n_hist, d.ws, kDflyHeads, kMaxSplits);
+        if (d.P.kv_q8) {
+            kv8::pack_queries<<<dim3(unsigned(kDflyHeads), unsigned(width)), 256, 0, st>>>(d.qa, hk, kDflyHeads, d.qa8);
+            attn_partial_kernel<false, true, true>
+                <<<dim3(unsigned(max_s), unsigned(kDflyHeads), unsigned(width)), 256, 0, st>>>(
+                    d.q, hq, d.qa, hk, tcache, tsel, &d.dfly_in_d->plan[0][0], 0, d.ws, kDflyHeads, kMaxSplits,
+                    d.qa8, d.dfly_dkv, n_hist);
+        } else
+            dfly_attn_partial_kernel<<<dim3(unsigned(max_s), unsigned(kDflyHeads), unsigned(width)), 256, 0, st>>>(
+                d.q, hq, d.qa, hk, tcache, tsel, d.dfly_dkv, &d.dfly_in_d->plan[0][0], n_hist, d.ws, kDflyHeads, kMaxSplits);
         check(hipGetLastError(), "launch DFly2 attention");
-        attn_merge_kernel<<<dim3(unsigned(kDflyHeads), unsigned(width)), 256, 0, st>>>(
-            d.ws, &d.dfly_in_d->plan[0][0], kDflyHeads, kMaxSplits, L.sinks, d.accum, hk);
+        if (d.P.kv_q8)
+            attn_merge_kernel<true><<<dim3(unsigned(kDflyHeads), unsigned(width)), 256, 0, st>>>(
+                d.ws, &d.dfly_in_d->plan[0][0], kDflyHeads, kMaxSplits, L.sinks, d.accum, hk);
+        else
+            attn_merge_kernel<><<<dim3(unsigned(kDflyHeads), unsigned(width)), 256, 0, st>>>(
+                d.ws, &d.dfly_in_d->plan[0][0], kDflyHeads, kMaxSplits, L.sinks, d.accum, hk);
         check(hipGetLastError(), "launch DFly2 attention merge");
 
         check(hipStreamWaitEvent(st, d.gate_ev[e], 0), "wait for DFly2 output gate");
@@ -3018,11 +3142,12 @@ bool self_test(int device) {
             return std::sqrt(err / std::max(nrm, 1e-300));
         };
 
-        // ---- the dense fdot2 kernel: K5 and K3, 1/2/4/8 rows + sliced L.out < nj*16, against the scalar CPU decode ----
+        // ---- dense fdot2: K5, K3 and K3.5 against the scalar CPU decode ----
         double worst_dense = 0;
-        for (const int bits : {5, 3}) {
+        for (const int twice_rate : {10, 6, 7}) {
+            const int bits = twice_rate / 2, frac = twice_rate % 2;
             const int ki = bits == 5 ? 40 : 56, nj = 40, k = ki * 16, n = nj * 16, out = bits == 5 ? 576 : n;
-            std::vector<uint16_t> trellis(size_t(ki) * nj * 16 * bits), suh(size_t(ki) * 16), svh(size_t(nj) * 16);
+            std::vector<uint16_t> trellis(size_t(ki) * nj * 8 * twice_rate), suh(size_t(ki) * 16), svh(size_t(nj) * 16);
             for (auto& w : trellis) w = uint16_t(next());
             for (auto& v : suh) v = kernels::f16_from_f32(float(int(next() % 49) + 8) / 32.f);
             for (auto& v : svh) v = kernels::f16_from_f32(float(int(next() % 49) + 8) / 32.f);
@@ -3030,6 +3155,7 @@ bool self_test(int device) {
             L.ki = ki;
             L.nj = nj;
             L.bits = bits;
+            L.frac = frac;
             L.out = out;
             Engine::plan_linear(L);
             L.trellis = static_cast<const uint16_t*>(upload(trellis.data(), trellis.size() * 2));
@@ -3040,7 +3166,7 @@ bool self_test(int device) {
             for (float& v : x) v = float(int(next() % 1025) - 512) / 256.f;
             for (size_t i = 0; i < x.size(); ++i) x16[i] = kernels::f16_from_f32(x[i]);
             kernels::cpu::exl3_folded_gemv(trellis.data(), ki, nj, bits, kernels::cpu::Exl3Codebook::Mul1, suh.data(),
-                                           svh.data(), x16.data(), MaxT, ref.data());
+                                           svh.data(), x16.data(), MaxT, ref.data(), frac);
             const float* x_d = static_cast<const float*>(upload(x.data(), x.size() * sizeof(float)));
             float* zb = static_cast<float*>(alloc(size_t(L.parts) * MaxT * n * sizeof(float)));
             float* yb = static_cast<float*>(alloc(size_t(MaxT) * n * sizeof(float)));
@@ -3068,7 +3194,7 @@ bool self_test(int device) {
             check(hipStreamSynchronize(st), "self-test dense");
             check(hipMemcpy(y.data(), yb, size_t(n) * sizeof(float), hipMemcpyDeviceToHost), "self-test read");
             worst = std::max(worst, rel_error(y.data(), ref.data(), size_t(out)));
-            std::cerr << "Hy4 GPU self-test: dense fdot2 K" << bits << " " << k << "x" << out << " (stored " << n << ", "
+            std::cerr << "Hy4 GPU self-test: dense fdot2 K" << bits + 0.5 * frac << " " << k << "x" << out << " (stored " << n << ", "
                       << L.parts << " partitions), 1/2/4/8 rows against the scalar CPU decode: worst relative L2 " << worst
                       << "; row 0 of the 1-row call and of the 8-row call are the same bits\n";
             worst_dense = std::max(worst_dense, worst);
@@ -3192,7 +3318,7 @@ bool self_test(int device) {
                 attn_partial_kernel<true><<<dim3(unsigned(plan[2]), unsigned(heads), 1), 256, 0, st>>>(q_d, NoR + R, qa_d, Kr, kv_d, nullptr, plan_d, pos, ws_d, heads, kMaxSplits);
             else
                 attn_partial_kernel<false><<<dim3(unsigned(plan[2]), unsigned(heads), 1), 256, 0, st>>>(q_d, NoR + R, qa_d, Kr, kv_d, nullptr, plan_d, pos, ws_d, heads, kMaxSplits);
-            attn_merge_kernel<<<dim3(unsigned(heads), 1), 256, 0, st>>>(ws_d, plan_d, heads, kMaxSplits, sinks_d, acc_d, Kr);
+            attn_merge_kernel<><<<dim3(unsigned(heads), 1), 256, 0, st>>>(ws_d, plan_d, heads, kMaxSplits, sinks_d, acc_d, Kr);
             check(hipGetLastError(), "self-test attention launch");
             check(hipStreamSynchronize(st), "self-test attention");
             std::vector<float> got(ref.size());
@@ -3201,6 +3327,28 @@ bool self_test(int device) {
             std::cerr << "Hy4 GPU self-test: MLA attention " << name << ", " << heads << " heads, " << nk << " keys in "
                       << plan[2] << " splits, against the scalar softmax with the sink: relative L2 " << rel << '\n';
             worst_attn = std::max(worst_attn, rel);
+
+            const int rows = swa ? kSwaRing : nk;
+            std::vector<float> kv_f32(kv.size());
+            std::transform(kv.begin(), kv.end(), kv_f32.begin(), kernels::f32_from_f16);
+            const auto* kv_src = static_cast<const float*>(upload(kv_f32.data(), kv_f32.size() * sizeof(float)));
+            auto* kv_q8 = static_cast<uint16_t*>(alloc(size_t(rows) * sizeof(kv8::Row)));
+            auto* q_q8 = static_cast<kv8::Row*>(alloc(size_t(heads) * sizeof(kv8::Row)));
+            pack_kv_test_rows<<<unsigned(rows), 256, 0, st>>>(kv_src, kv_q8);
+            kv8::pack_queries<<<unsigned(heads), 256, 0, st>>>(qa_d, heads * Kr, heads, q_q8);
+            if (swa)
+                attn_partial_kernel<true, true><<<dim3(unsigned(plan[2]), unsigned(heads), 1), 256, 0, st>>>(
+                    q_d, NoR + R, qa_d, Kr, kv_q8, nullptr, plan_d, pos, ws_d, heads, kMaxSplits, q_q8);
+            else
+                attn_partial_kernel<false, true><<<dim3(unsigned(plan[2]), unsigned(heads), 1), 256, 0, st>>>(
+                    q_d, NoR + R, qa_d, Kr, kv_q8, nullptr, plan_d, pos, ws_d, heads, kMaxSplits, q_q8);
+            attn_merge_kernel<true><<<unsigned(heads), 256, 0, st>>>(ws_d, plan_d, heads, kMaxSplits, sinks_d, acc_d, Kr);
+            check(hipGetLastError(), "self-test rotated Q8_0 attention launch");
+            check(hipStreamSynchronize(st), "self-test rotated Q8_0 attention");
+            check(hipMemcpy(got.data(), acc_d, ref.size() * 4, hipMemcpyDeviceToHost), "self-test Q8_0 read");
+            const double q8_rel = rel_error(got.data(), ref.data(), ref.size());
+            std::cerr << "Hy4 GPU self-test: rotated Q8_0 MLA " << name << ", relative L2 " << q8_rel << '\n';
+            if (!(q8_rel < 0.035)) throw std::runtime_error("rotated Q8_0 MLA differs from the FP16 reference");
         };
         attn_case(false, "(direct rows)");
         attn_case(true, "(the sliding ring)");
@@ -3317,7 +3465,7 @@ bool self_test(int device) {
             float* acc_d = static_cast<float*>(alloc(ref.size() * 4));
             dfly_attn_partial_kernel<<<dim3(unsigned(max_s), unsigned(heads), unsigned(width)), 256, 0, st>>>(
                 q_d, heads * (NoR + R), qa_d, heads * Kr, tkv_d, nullptr, dkv_d, plan_d, n_hist, ws_d, heads, kMaxSplits);
-            attn_merge_kernel<<<dim3(unsigned(heads), unsigned(width)), 256, 0, st>>>(
+            attn_merge_kernel<><<<dim3(unsigned(heads), unsigned(width)), 256, 0, st>>>(
                 ws_d, plan_d, heads, kMaxSplits, sinks_d, acc_d, heads * Kr);
             check(hipGetLastError(), "self-test DFly2 attention launch");
             check(hipStreamSynchronize(st), "self-test DFly2 attention");

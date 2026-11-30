@@ -68,7 +68,7 @@ vision tower is not loaded; `--draft` takes the drafter from the directory (belo
 decoder layers, the hyper-connection mixers, RMSNorms, the Engram gate, the sparse indexer, split-K
 MLA and sliding-window attention, and `lm_head` stay in VRAM on `src/program/hy4_gpu.hip` (4,529 MiB
 of weights and scratch on device 0: dense trellises decoded through RDNA3 `fdot2`, `kv_b` and
-Engram projections in planar Q8_0 through `sdot4`, FP16 routers and KV caches). A mapped-doorbell
+Engram projections in planar Q8_0 through `sdot4`, FP16 routers and FP16 KV by default). A mapped-doorbell
 producer/worker pipeline (`HY4_DOORBELL=0` falls back to per-layer host sync) lets the main thread
 enqueue all 42 layers onto the main stream uninterrupted while a persistent MoE worker dispatches
 GPU 0 cached hits on a dedicated `moe_st` stream concurrently with Peer GPU 1 and the CPU tier. Only
@@ -453,6 +453,39 @@ Launch on `127.0.0.1:8085` with all recommended performance flags:
 ./run-hy4-8085.sh --test          # run a streaming benchmark + live tok/s readout against port 8085
 ```
 Never expose the server beyond `127.0.0.1` without `--api-key` (or `STRATA_API_KEY`).
+
+**Optional rotated Q8_0 KV cache (HIP, GPU-resident EXL3):**
+
+```sh
+./run-hy4-peer.sh --model-dir /path/to/hy4-flash-exl3 --max-context 500000 --kv q8_0
+```
+
+FP16 remains the default. `--kv q8_0` applies a signed, orthonormal 32-point
+Walsh–Hadamard transform to each block of the shared 512-channel MLA latent before
+rounding it to INT8. The 64 RoPE channels stay FP16. Decode and the GPU DFly2
+drafter rotate and quantize the latent query and use packed INT8 dot products;
+softmax and value accumulation stay FP32. Batched prefill expands tiles in the
+rotated basis for FP16 WMMA. Both paths rotate the accumulated value back before
+the value projection. The sparse indexer's FP32 pool is separate.
+
+The KV row layout takes 672 bytes instead of 1,152, including the block scales
+and FP16 RoPE tail. This is a storage figure for the KV rows, separate from the
+indexer, weights, and workspaces. At a 500,000-token capacity this saves about
+2.72 GiB on GPU 0.
+
+On two RX 7900 XTX cards with the 3.08 bpw pack, static caches of 96 main / 176
+peer experts per layer and DFly2 block 4, decode went from 30.8 to 31.4 tok/s
+after an 11-token prompt, and from 40.3 to 38.4 tok/s after a 4,096-token
+prompt (192 generated tokens in each run, 500,000-token capacity). In a
+separate check of 43 next-token positions across three short texts with the
+same static caches, rotation reduced mean KL against FP16 from 0.0430 to
+0.0341 nats compared with unrotated Q8_0. Sampled perplexity was 22.42 with
+FP16, 23.85 with unrotated Q8_0, and 24.16 with rotation.
+
+The 3.56 bpw EXL3 checkpoint can be used with the same launcher by changing
+`--model-dir`. Its routed experts and indexer-query projection use genuine K3.5
+tiles (56 words per tile). The routed expert arena uses Native tile order for
+this rate, and needs about 60 GiB for the routed weights alone.
 
 **With a static placement the emitted tokens are plain greedy decode's.** On the 43-token prompt
 with 24 tokens generated, the uncached path at blocks 4 and 8 and the static caches 160/208 at

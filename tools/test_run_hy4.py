@@ -660,7 +660,7 @@ class WrapperTest(unittest.TestCase):
             "--exl3-cpu", "--expert-ram-mib", "--expert-arena", "--no-expert-arena",
             "--expert-arena-keep-pages", "--expert-adapt",
             "--no-expert-adapt", "--adapt-log", "--draft", "--spec-block", "--spec-threads", "--threads",
-            "--prefill-batch", "--generate", "--raw", "--reasoning-effort", "--show-ids"])
+             "--prefill-batch", "--kv", "--generate", "--raw", "--reasoning-effort", "--show-ids"])
         help_text = " ".join(out.getvalue().split())                  # one line, however the terminal wraps it
         self.assertIn("first Hy4 Flash GGUF shard, or its EXL3 model directory", help_text)
         self.assertIn("--vram-reserve-mib VRAM_RESERVE_MIB EXL3 directory: free VRAM in MiB to keep on the main GPU",

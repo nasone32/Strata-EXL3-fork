@@ -31,7 +31,7 @@ struct PfGroup {
 };
 
 inline PfMat to_pf_mat(const hy4x::DeviceLinear& L) {
-    return {L.trellis, L.suh, L.svh, L.ki, L.nj, 16 * L.bits};
+    return {L.trellis, L.suh, L.svh, L.ki, L.nj, L.words()};
 }
 
 // =====================================================================================================
@@ -151,7 +151,16 @@ struct PfFrag {
     __half2 v[2];
 };
 
+template<bool Frac>
 __device__ __forceinline__ void pf_decode_k3_mul1(const uint32_t* ptr, int offset, PfFrag& f0, PfFrag& f1) {
+    if constexpr (Frac) {
+        const auto* words = reinterpret_cast<const uint16_t*>(ptr);
+        f0.v[0] = pf_mul1_h2(pf_read_window(words, offset, 3, 1), pf_read_window(words, offset + 1, 3, 1));
+        f0.v[1] = pf_mul1_h2(pf_read_window(words, offset + 2, 3, 1), pf_read_window(words, offset + 3, 3, 1));
+        f1.v[0] = pf_mul1_h2(pf_read_window(words, offset + 4, 3, 1), pf_read_window(words, offset + 5, 3, 1));
+        f1.v[1] = pf_mul1_h2(pf_read_window(words, offset + 6, 3, 1), pf_read_window(words, offset + 7, 3, 1));
+        return;
+    }
     const int b1 = (offset + 257) * 3;
     const int b0 = b1 - 16;
     const int b2 = b1 + 3 * 7;
@@ -209,7 +218,7 @@ __global__ void pf_gather_h128_f16_kernel(
     dst[base + 3] = f16b(h3 * kUnit);
 }
 
-template <int ROW_TILES, bool BATCHED, int STG_SLOTS, bool BAND8>
+template <int ROW_TILES, bool BATCHED, int STG_SLOTS, bool BAND8, bool Frac = false>
 __global__ void __launch_bounds__(512) pf_routed_wmma_k3_kernel(
         const uint16_t* __restrict__ input16, const uint16_t* __restrict__ trellis,
         float* __restrict__ output, int rows, int in_features, int out_features,
@@ -225,7 +234,7 @@ __global__ void __launch_bounds__(512) pf_routed_wmma_k3_kernel(
 
     constexpr int kWarps = 16;
     constexpr int kChunk = 16;
-    constexpr int kWords16 = 48; // 16 * 3 uint16 words per K3 tile
+    constexpr int kWords16 = Frac ? 56 : 48;
     __shared__ __half2 sh_a[kChunk][16 * ROW_TILES][STG_SLOTS];
 
     const int lane = int(threadIdx.x) & 31, wave = int(threadIdx.x) >> 5;
@@ -270,7 +279,7 @@ __global__ void __launch_bounds__(512) pf_routed_wmma_k3_kernel(
                                 trellis + (size_t(kc + k + step) * (out_features >> 4) + size_t(subtile)) * kWords16);
                         }
                         PfFrag f0, f1;
-                        pf_decode_k3_mul1(packed, lane * 8, f0, f1);
+                        pf_decode_k3_mul1<Frac>(packed, lane * 8, f0, f1);
                         d00[step] = __builtin_bit_cast(uint32_t, f0.v[0]);
                         d01[step] = __builtin_bit_cast(uint32_t, f0.v[1]);
                         d10[step] = __builtin_bit_cast(uint32_t, f1.v[0]);
@@ -452,13 +461,16 @@ __device__ __forceinline__ void pf_rdna_sched_barrier() {
 #endif
 }
 
-template <int MAX_ROWS, bool FUSED_PRE, bool BAND8>
+template <int MAX_ROWS, bool FUSED_PRE, bool BAND8, bool Frac = false>
 __global__ void __launch_bounds__(256) pf_rdna_k3_grouped_kernel(
         const uint16_t* __restrict__ x16_dev, const int32_t* __restrict__ rows_dev,
         const uint32_t* __restrict__ xh_pairs, const float* __restrict__ xh_scale,
         const PfGroup* __restrict__ groups, int num_groups, int routes_cap,
         float* __restrict__ z) {
-    constexpr int kWords = 24; // dwords per 16x16 K3 tile
+    constexpr int kWords = Frac ? 28 : 24;
+    constexpr int last = Frac ? 11 : 9;
+    constexpr int second = Frac ? 7 : 6;
+    constexpr int third = Frac ? 4 : 3;
     constexpr int kPartTiles = kMoeTiles / kK3Parts; // 16 k-tiles = 256 elements
     __shared__ uint32_t slices[MAX_ROWS][kPartTiles * 8];
     __shared__ float sh_scale[MAX_ROWS];
@@ -539,12 +551,12 @@ __global__ void __launch_bounds__(256) pf_rdna_k3_grouped_kernel(
     __syncthreads();
 
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(m.trellis);
-    const int bf0 = 3 * (8 * lane + 1) - 16 + kWords * 32;
-    const int bf1 = bf0 + 12;
-    const int w0a = (bf0 >> 5) % kWords, w0b = ((bf0 + 24) >> 5) % kWords;
-    const int w1a = (bf1 >> 5) % kWords, w1b = ((bf1 + 24) >> 5) % kWords;
-    const uint32_t sh0 = uint32_t(32 * ((bf0 + 24) >> 5) + 7 - bf0);
-    const uint32_t sh1 = uint32_t(32 * ((bf1 + 24) >> 5) + 7 - bf1);
+    const int bf0 = 3 * (8 * lane + 1) + int(Frac) * 4 * lane - 16 + kWords * 32;
+    const int bf1 = bf0 + (Frac ? 14 : 12);
+    const int w0a = (bf0 >> 5) % kWords, w0b = ((bf0 + last + 15) >> 5) % kWords;
+    const int w1a = (bf1 >> 5) % kWords, w1b = ((bf1 + last + 15) >> 5) % kWords;
+    const uint32_t sh0 = uint32_t(32 * ((bf0 + last + 15) >> 5) + 16 - last - bf0);
+    const uint32_t sh1 = uint32_t(32 * ((bf1 + last + 15) >> 5) + 16 - last - bf1);
 
     uint32_t pf0[4], pf1[4], pf2[4], pf3[4];
     auto load = [&](int kt, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
@@ -572,10 +584,10 @@ __global__ void __launch_bounds__(256) pf_rdna_k3_grouped_kernel(
 
         const uint32_t run0 = pf_rdna_alignbit(a, b, sh0);
         const uint32_t run1 = pf_rdna_alignbit(c, d, sh1);
-        const uint32_t w0 = pf_rdna_raw_pair_mul1(run0 >> 9, run0 >> 6);
-        const uint32_t w1 = pf_rdna_raw_pair_mul1(run0 >> 3, run0);
-        const uint32_t w2 = pf_rdna_raw_pair_mul1(run1 >> 9, run1 >> 6);
-        const uint32_t w3 = pf_rdna_raw_pair_mul1(run1 >> 3, run1);
+        const uint32_t w0 = pf_rdna_raw_pair_mul1(run0 >> last, run0 >> second);
+        const uint32_t w1 = pf_rdna_raw_pair_mul1(run0 >> third, run0);
+        const uint32_t w2 = pf_rdna_raw_pair_mul1(run1 >> last, run1 >> second);
+        const uint32_t w3 = pf_rdna_raw_pair_mul1(run1 >> third, run1);
 
         const int p0 = (kt - kt0) * 8 + lane_pair;
         const int p1 = p0 + 4;
@@ -763,20 +775,22 @@ inline void launch_pf_rdna_k3_grouped(
         int max_grows, bool band8, dim3 grid, hipStream_t st,
         const uint16_t* x16_dev, const int32_t* rows_dev,
         const uint32_t* xp, const float* xs, const PfGroup* groups_dev,
-        int num_groups, int routes_cap, float* z_out) {
-    auto go = [&](auto mr, auto b8) {
-        pf_rdna_k3_grouped_kernel<decltype(mr)::value, FUSED_PRE, decltype(b8)::value><<<grid, 256, 0, st>>>(
+        int num_groups, int routes_cap, float* z_out, bool frac = false) {
+    auto go = [&](auto mr, auto b8, auto half_rate) {
+        pf_rdna_k3_grouped_kernel<decltype(mr)::value, FUSED_PRE, decltype(b8)::value, decltype(half_rate)::value>
+            <<<grid, 256, 0, st>>>(
             x16_dev, rows_dev, xp, xs, groups_dev, num_groups, routes_cap, z_out);
     };
-    auto by_rows = [&](auto b8) {
-        if (max_grows <= 1) go(std::integral_constant<int, 1>{}, b8);
-        else if (max_grows <= 2) go(std::integral_constant<int, 2>{}, b8);
-        else if (max_grows <= 4) go(std::integral_constant<int, 4>{}, b8);
-        else if (max_grows <= 8) go(std::integral_constant<int, 8>{}, b8);
-        else go(std::integral_constant<int, 16>{}, b8);
+    auto by_rows = [&](auto b8, auto half_rate) {
+        if (max_grows <= 1) go(std::integral_constant<int, 1>{}, b8, half_rate);
+        else if (max_grows <= 2) go(std::integral_constant<int, 2>{}, b8, half_rate);
+        else if (max_grows <= 4) go(std::integral_constant<int, 4>{}, b8, half_rate);
+        else if (max_grows <= 8) go(std::integral_constant<int, 8>{}, b8, half_rate);
+        else go(std::integral_constant<int, 16>{}, b8, half_rate);
     };
-    if (band8) by_rows(std::true_type{});
-    else by_rows(std::false_type{});
+    if (frac) by_rows(std::false_type{}, std::true_type{});
+    else if (band8) by_rows(std::true_type{}, std::false_type{});
+    else by_rows(std::false_type{}, std::false_type{});
 }
 
 // =====================================================================================================
@@ -874,7 +888,7 @@ inline void launch_wmma_moe_batch(
         bool band8, float clamp, const uint16_t* x16_dev,
         const int32_t* tok_rows_dev, const int32_t* dst_slots_dev,
         const MoePassScratch& sc, float* out_f32, uint16_t* out_f16, float* out_scales,
-        hipStream_t st) {
+        hipStream_t st, bool frac = false) {
     const int rt = max_rows >= 48 ? 4 : (max_rows >= 24 ? 2 : 1);
     const int mb = min((max_rows + 16 * rt - 1) / (16 * rt), 32);
     const dim3 wmma_grid(unsigned(mb), unsigned(F / 256), unsigned(batch_count));
@@ -882,7 +896,17 @@ inline void launch_wmma_moe_batch(
     auto run_proj = [&](int proj, const uint16_t* in_ptr, const int32_t* r_ptr, uint16_t* h_out) {
         pf_gather_h128_f16_kernel<true><<<dim3(unsigned(F / 128), unsigned(max_rows), unsigned(batch_count)), 32, 0, st>>>(
             in_ptr, r_ptr, nullptr, sc.wmma_x, F, groups_dev, proj);
-        if (band8) {
+        if (frac) {
+            if (rt == 1)
+                pf_routed_wmma_k3_kernel<1, true, 9, false, true><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+            else if (rt == 2)
+                pf_routed_wmma_k3_kernel<2, true, 9, false, true><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+            else
+                pf_routed_wmma_k3_kernel<4, true, 9, false, true><<<wmma_grid, 512, 0, st>>>(
+                    sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);
+        } else if (band8) {
             if (rt == 1)
                 pf_routed_wmma_k3_kernel<1, true, 9, true><<<wmma_grid, 512, 0, st>>>(
                     sc.wmma_x, nullptr, sc.group_y, 0, F, F, groups_dev, proj);

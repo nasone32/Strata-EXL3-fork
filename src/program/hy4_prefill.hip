@@ -57,13 +57,8 @@ struct DevGuard {
 
 constexpr size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
-size_t k3_record_bytes() {
-    const hy4::TrellisLinear probe{nullptr, nullptr, nullptr, F / 16, F / 16, 3, 2, F};
-    return hy4x::expert_record_bytes(probe, probe, probe);
-}
-
-hy4x::RecordParts k3_record_layout() {
-    const hy4::TrellisLinear probe{nullptr, nullptr, nullptr, F / 16, F / 16, 3, 2, F};
+hy4x::RecordParts k3_record_layout(bool frac = false) {
+    const hy4::TrellisLinear probe{nullptr, nullptr, nullptr, F / 16, F / 16, 3, 2, F, int(frac)};
     return hy4x::expert_record_layout(probe, probe, probe);
 }
 
@@ -245,6 +240,7 @@ void enqueue_expert_groups(
         const MoePassScratch& sc, float* out_f32, uint16_t* out_f16, float* out_scales,
         hipStream_t st) {
     if (n_groups <= 0) return;
+    const bool frac = groups_in[0].dev.gate.frac != 0;
 
     std::vector<int> wmma_ord, small_ord;
     wmma_ord.reserve(size_t(n_groups));
@@ -325,7 +321,7 @@ void enqueue_expert_groups(
             launch_wmma_moe_batch<SCALED_F16>(
                 d_grp_w + sp.g_begin, sp.g_count, sp.total_rows, sp.max_rows, band8, clamp,
                 x16_dev, d_tok_w + sp.r_offset, d_dst_w + sp.r_offset, sc,
-                out_f32, out_f16, out_scales, st);
+                out_f32, out_f16, out_scales, st, frac);
         }
     }
 
@@ -379,13 +375,13 @@ void enqueue_expert_groups(
 
             launch_pf_rdna_k3_grouped<true>(
                 max_grows, band8, dim3(unsigned(kMoeTiles / 8), unsigned(kK3Parts), unsigned(2 * sg_cnt)),
-                st, x16_dev, d_tok_s, nullptr, nullptr, d_grp_s, sg_cnt, kSmallRoutesCap, sc.z_small);
+                st, x16_dev, d_tok_s, nullptr, nullptr, d_grp_s, sg_cnt, kSmallRoutesCap, sc.z_small, frac);
             pf_middle_grouped_f16_kernel<<<unsigned(sr_cnt), 256, 0, st>>>(
                 sc.z_small, sc.z_small + size_t(kSmallRoutesCap) * kK3Parts * F,
                 d_grp_s, d_rgrp_s, clamp, sc.mid_pairs, sc.mid_scale);
             launch_pf_rdna_k3_grouped<false>(
                 max_grows, band8, dim3(unsigned(kMoeTiles / 8), unsigned(kK3Parts), unsigned(sg_cnt)),
-                st, nullptr, nullptr, sc.mid_pairs, sc.mid_scale, d_grp_s, sg_cnt, kSmallRoutesCap, sc.z_down);
+                st, nullptr, nullptr, sc.mid_pairs, sc.mid_scale, d_grp_s, sg_cnt, kSmallRoutesCap, sc.z_down, frac);
             pf_postscale_grouped_scatter_kernel<SCALED_F16><<<unsigned(sr_cnt), 256, 0, st>>>(
                 sc.z_down, d_grp_s, d_rgrp_s, d_dst_s, out_f32, out_f16, out_scales);
         }
@@ -408,10 +404,10 @@ bool supported(int device) {
     return prop.warpSize == 32 && strata::kernels::gfx_arch_is_rdna34_wmma(prop.gcnArchName);
 }
 
-size_t PrefillEngine::workspace_bytes(int max_chunk, size_t max_sparse_rows) {
+size_t PrefillEngine::workspace_bytes(int max_chunk, size_t max_sparse_rows, bool fractional_experts) {
     const int M = std::clamp(max_chunk, 1, kMaxChunk);
     const size_t scores_stride = std::max<size_t>(16384, (max_sparse_rows + Group - 1) / Group);
-    return MainWorkspacePlan::build(M, scores_stride, k3_record_bytes()).total_bytes;
+    return MainWorkspacePlan::build(M, scores_stride, k3_record_layout(fractional_experts).bytes).total_bytes;
 }
 
 // =====================================================================================================
@@ -424,6 +420,7 @@ struct PrefillEngine::Impl {
     int max_chunk = 0;
     int peer_dev = -1;
     bool band8 = false;
+    bool frac = false;
     hy4x::RecordParts rec_layout{};
     size_t scores_stride = 16384;
     MainWorkspacePlan plan{};
@@ -508,13 +505,13 @@ struct PrefillEngine::Impl {
 
     Impl(hy4g::Engine& eng, int mc, size_t total_rows,
          uint8_t* lent_dev, size_t lent_bytes, size_t main_reserve,
-         int pdev, size_t peer_reserve, bool b8)
-        : engine(eng), max_chunk(std::clamp(mc, 1, kMaxChunk)), peer_dev(pdev), band8(b8) {
+         int pdev, size_t peer_reserve, bool b8, bool fractional_experts)
+        : engine(eng), max_chunk(std::clamp(mc, 1, kMaxChunk)), peer_dev(pdev), band8(b8), frac(fractional_experts) {
         bind = engine.bind_prefill(total_rows);
         if (!supported(bind.device))
             throw std::runtime_error("Hy4 Prefill: device " + std::to_string(bind.device) + " is not RDNA3/RDNA4 WMMA");
 
-        rec_layout = k3_record_layout();
+        rec_layout = k3_record_layout(frac);
         scores_stride = std::max<size_t>(4096, (bind.sparse_cap + Group - 1) / Group);
         plan = MainWorkspacePlan::build(max_chunk, scores_stride, rec_layout.bytes);
 
@@ -741,7 +738,7 @@ struct PrefillEngine::Impl {
             *out[p] = {base16 + rec_layout.trellis[size_t(p)] / 2,
                        base16 + rec_layout.suh[size_t(p)] / 2,
                        base16 + rec_layout.svh[size_t(p)] / 2,
-                       F / 16, F / 16, 3, 2};
+                       F / 16, F / 16, 3, 2, int(frac)};
         return de;
     }
 
@@ -1140,10 +1137,14 @@ struct PrefillEngine::Impl {
 
             // KV RMSNorm + RoPE + cache writeout + Query RoPE
             const float* rope_layer = d_rope + (L.sliding ? R : 0);
-            pf_kv_norm_rope_kernel<<<unsigned(m), 256, 0, main_st>>>(
-                d_kv, Kr + R, L.kv_n, bind.eps, rope_layer, 2 * R,
-                bind.swa, bind.sparse, bind.sparse_cap, L.swa_index, L.sparse_index,
-                pos0, d_q, heads, hq);
+            if (bind.kv_q8)
+                pf_kv_norm_rope_kernel<true><<<unsigned(m), 256, 0, main_st>>>(
+                    d_kv, Kr + R, L.kv_n, bind.eps, rope_layer, 2 * R,
+                    bind.swa, bind.sparse, bind.sparse_cap, L.swa_index, L.sparse_index, pos0, d_q, heads, hq);
+            else
+                pf_kv_norm_rope_kernel<false><<<unsigned(m), 256, 0, main_st>>>(
+                    d_kv, Kr + R, L.kv_n, bind.eps, rope_layer, 2 * R,
+                    bind.swa, bind.sparse, bind.sparse_cap, L.swa_index, L.sparse_index, pos0, d_q, heads, hq);
 
             // k_b per-head planar Q8_0 -> qa (in off_swa_qa or off_sp_qa)
             float* d_qa = ptr<float>(L.sliding ? plan.off_swa_qa : plan.off_sp_qa);
@@ -1188,7 +1189,20 @@ struct PrefillEngine::Impl {
 
             // Unified 16-head x 32-key causal WMMA Flash-MLA (in-place d_qa -> d_accum!)
             float* d_accum = d_qa;
-            if (L.sliding) {
+            if (bind.kv_q8) {
+                hy4g::kv8::rotate_heads<false><<<dim3(unsigned(heads), unsigned(m)), 256, 0, main_st>>>(d_qa, hk);
+                if (L.sliding) {
+                    const uint16_t* cache = bind.swa + size_t(L.swa_index) * hy4g::kSwaRing * hy4g::kv8::Words;
+                    hy4_mla_wmma_kernel<true, true><<<dim3(unsigned(m), unsigned(heads / 16)), 256, 0, main_st>>>(
+                        d_q, hq, d_qa, hk, cache, nullptr, L.sinks, pos0, bind.max_groups, heads, d_accum, hk);
+                } else {
+                    const uint16_t* cache = bind.sparse + size_t(L.sparse_index) * bind.sparse_cap * hy4g::kv8::Words;
+                    hy4_mla_wmma_kernel<false, true><<<dim3(unsigned(m), unsigned(heads / 16)), 256, 0, main_st>>>(
+                        d_q, hq, d_qa, hk, cache, gather_any ? d_sel : nullptr, L.sinks, pos0, bind.max_groups,
+                        heads, d_accum, hk);
+                }
+                hy4g::kv8::rotate_heads<true><<<dim3(unsigned(heads), unsigned(m)), 256, 0, main_st>>>(d_accum, hk);
+            } else if (L.sliding) {
                 const uint16_t* swa_cache = bind.swa + size_t(L.swa_index) * hy4g::kSwaRing * (Kr + R);
                 hy4_mla_wmma_kernel<true><<<dim3(unsigned(m), unsigned(heads / 16)), 256, 0, main_st>>>(
                     d_q, hq, d_qa, hk, swa_cache, nullptr, L.sinks, pos0, bind.max_groups, heads, d_accum, hk);
@@ -1642,10 +1656,10 @@ struct PrefillEngine::Impl {
 
 PrefillEngine::PrefillEngine(hy4g::Engine& engine, int max_chunk, size_t total_prompt_plus_gen,
                              uint8_t* lent_dev, size_t lent_bytes, size_t main_reserve_bytes,
-                             int peer_device, size_t peer_reserve_bytes, bool band8_experts)
+                             int peer_device, size_t peer_reserve_bytes, bool band8_experts, bool fractional_experts)
     : impl(std::make_unique<Impl>(engine, max_chunk, total_prompt_plus_gen,
                                   lent_dev, lent_bytes, main_reserve_bytes,
-                                  peer_device, peer_reserve_bytes, band8_experts)) {}
+                                  peer_device, peer_reserve_bytes, band8_experts, fractional_experts)) {}
 
 PrefillEngine::~PrefillEngine() = default;
 
@@ -1877,21 +1891,21 @@ bool self_test(int device) {
         }
 
         // 4. Clamped K3 mul1 routed_wmma (20+22 rt=1 batch, 28+30 rt=2 batch) + rdna_k3_grouped (11 rows) in Native AND Band-8!
-        double moe_native_err = 0.0, moe_band8_err = 0.0;
-        {
+        double moe_native_err = 0.0, moe_band8_err = 0.0, moe_frac_err = 0.0;
+        for (const int frac : {0, 1}) {
             constexpr int n_exp = 7;
             const int exp_rows[n_exp] = {56, 20, 22, 28, 30, 11, 3}; // rt=4, rt=1, rt=2, mr=16 & mr=4 small buckets!
             const int total_routes = 56 + 20 + 22 + 28 + 30 + 11 + 3;
             const int M = 64;
             const float clamp = 7.0f;
-            const auto rec_lay = k3_record_layout();
+            const auto rec_lay = k3_record_layout(frac);
 
             struct HostExp {
                 std::vector<uint16_t> g_tr, g_su, g_sv, u_tr, u_su, u_sv, d_tr, d_su, d_sv;
             };
             std::array<HostExp, n_exp> hexp;
             auto init_mat = [&](std::vector<uint16_t>& tr, std::vector<uint16_t>& su, std::vector<uint16_t>& sv) {
-                tr.resize(size_t(F / 16) * (F / 16) * 48);
+                tr.resize(size_t(F / 16) * (F / 16) * (48 + 8 * frac));
                 su.resize(F);
                 sv.resize(F);
                 for (auto& w : tr) w = uint16_t(rng());
@@ -1918,9 +1932,14 @@ bool self_test(int device) {
             int r_base = 0;
             for (int e = 0; e < n_exp; ++e) {
                 std::vector<uint16_t> wg(size_t(F) * F), wu(size_t(F) * F), wd(size_t(F) * F);
-                kernels::cpu::exl3_reconstruct_weight(hexp[size_t(e)].g_tr.data(), 96, 96, 3, kernels::cpu::Exl3Codebook::Mul1, hexp[size_t(e)].g_su.data(), hexp[size_t(e)].g_sv.data(), wg.data());
-                kernels::cpu::exl3_reconstruct_weight(hexp[size_t(e)].u_tr.data(), 96, 96, 3, kernels::cpu::Exl3Codebook::Mul1, hexp[size_t(e)].u_su.data(), hexp[size_t(e)].u_sv.data(), wu.data());
-                kernels::cpu::exl3_reconstruct_weight(hexp[size_t(e)].d_tr.data(), 96, 96, 3, kernels::cpu::Exl3Codebook::Mul1, hexp[size_t(e)].d_su.data(), hexp[size_t(e)].d_sv.data(), wd.data());
+                const auto& w = hexp[size_t(e)];
+                const auto recon = [&](const auto& tr, const auto& su, const auto& sv, auto& dst) {
+                    kernels::cpu::exl3_reconstruct_weight(tr.data(), 96, 96, 3, kernels::cpu::Exl3Codebook::Mul1,
+                                                         su.data(), sv.data(), dst.data(), frac);
+                };
+                recon(w.g_tr, w.g_su, w.g_sv, wg);
+                recon(w.u_tr, w.u_su, w.u_sv, wu);
+                recon(w.d_tr, w.d_su, w.d_sv, wd);
                 for (int r = 0; r < exp_rows[e]; ++r) {
                     const int tok = csr_tok[size_t(r_base + r)];
                     std::vector<float> mid(F);
@@ -1946,7 +1965,7 @@ bool self_test(int device) {
             }
 
             std::vector<float> got_native(size_t(total_routes) * F, 0.0f), got_band8(size_t(total_routes) * F, 0.0f);
-            for (int mode = 0; mode < 2; ++mode) {
+            for (int mode = 0; mode < 2 - frac; ++mode) {
                 const bool b8 = (mode == 1);
                 std::vector<uint8_t> recs(size_t(n_exp) * rec_lay.bytes);
                 for (int e = 0; e < n_exp; ++e) {
@@ -1956,9 +1975,10 @@ bool self_test(int device) {
                         strata::exl3_band8_permute(hexp[size_t(e)].u_tr.data(), ut.data(), 96, 96, 48);
                         strata::exl3_band8_permute(hexp[size_t(e)].d_tr.data(), dt.data(), 96, 96, 48);
                     }
-                    const hy4::TrellisLinear lg{gt.data(), hexp[size_t(e)].g_su.data(), hexp[size_t(e)].g_sv.data(), 96, 96, 3, 2, F};
-                    const hy4::TrellisLinear lu{ut.data(), hexp[size_t(e)].u_su.data(), hexp[size_t(e)].u_sv.data(), 96, 96, 3, 2, F};
-                    const hy4::TrellisLinear ld{dt.data(), hexp[size_t(e)].d_su.data(), hexp[size_t(e)].d_sv.data(), 96, 96, 3, 2, F};
+                    const auto& w = hexp[size_t(e)];
+                    const hy4::TrellisLinear lg{gt.data(), w.g_su.data(), w.g_sv.data(), 96, 96, 3, 2, F, frac};
+                    const hy4::TrellisLinear lu{ut.data(), w.u_su.data(), w.u_sv.data(), 96, 96, 3, 2, F, frac};
+                    const hy4::TrellisLinear ld{dt.data(), w.d_su.data(), w.d_sv.data(), 96, 96, 3, 2, F, frac};
                     hy4x::gather_expert_record(recs.data() + size_t(e) * rec_lay.bytes, lg, lu, ld);
                 }
 
@@ -2003,7 +2023,7 @@ bool self_test(int device) {
                     hy4x::DeviceLinear* dl[3] = {&de.gate, &de.up, &de.down};
                     for (int p = 0; p < 3; ++p)
                         *dl[p] = {b16 + rec_lay.trellis[size_t(p)] / 2, b16 + rec_lay.suh[size_t(p)] / 2,
-                                  b16 + rec_lay.svh[size_t(p)] / 2, 96, 96, 3, 2};
+                                  b16 + rec_lay.svh[size_t(p)] / 2, 96, 96, 3, 2, frac};
                     groups_in[size_t(e)] = {e, cur, exp_rows[e], de};
                     cur += exp_rows[e];
                 }
@@ -2026,6 +2046,11 @@ bool self_test(int device) {
                     (void)hipFree(p);
                 for (void* p : {static_cast<void*>(h_grp), static_cast<void*>(h_tok), static_cast<void*>(h_dst), static_cast<void*>(h_rgrp)})
                     (void)hipHostFree(p);
+            }
+            if (frac) {
+                moe_frac_err = rel_l2(got_native.data(), ref.data(), ref.size());
+                if (!(moe_frac_err < 2e-3)) throw std::runtime_error("K3.5 routed MoE error too high");
+                continue;
             }
             moe_native_err = rel_l2(got_native.data(), ref.data(), ref.size());
             moe_band8_err = rel_l2(got_band8.data(), ref.data(), ref.size());
@@ -2084,7 +2109,8 @@ bool self_test(int device) {
         std::cout << "Hy4 Prefill HIP self-test passed (dense recon+BK64 rel L2 " << max_dense_err
                   << ", Q8_0 WMMA " << q8_err << ", causal 16x32 WMMA MLA " << mla_err
                   << ", WMMA indexer scorer " << scorer_err
-                  << ", clamped K3 MoE Native/Band8 " << moe_native_err << " bitwise equal, workspace "
+                  << ", clamped K3 MoE Native/Band8 " << moe_native_err << " bitwise equal, K3.5 MoE " << moe_frac_err
+                  << ", workspace "
                   << (PrefillEngine::workspace_bytes(kMaxChunk) >> 20) << " MiB)\n";
         return true;
     } catch (const std::exception& e) {

@@ -392,10 +392,10 @@ __global__ void __launch_bounds__(256) pf_engram_gate_add_kernel(
 //  Dense EXL3 K5 / K3 mul1 128x128 tile reconstruction into [N_stored, ldw] FP16 slab
 // =====================================================================================================
 
-__device__ __forceinline__ uint16_t pf_read_window_int(const uint16_t* __restrict__ tw, int pos, int bits) {
+__device__ __forceinline__ uint16_t pf_read_window(const uint16_t* __restrict__ tw, int pos, int bits, int frac = 0) {
     const uint32_t* p32 = reinterpret_cast<const uint32_t*>(tw);
-    const int nw = 8 * bits; // (16 * bits) / 2 dwords per 16x16 tile
-    const int b0 = (pos + 1) * bits - 16 + nw * 32;
+    const int nw = 8 * bits + 4 * frac;
+    const int b0 = (pos + 1) * bits + frac * ((pos + 1) / 2) - 16 + nw * 32;
     const int b2 = b0 + 16;
     const int i0r = b0 >> 5, i1r = (b2 - 1) >> 5;
     const int s1 = (i1r + 1) * 32 - b2;
@@ -417,11 +417,11 @@ __device__ __forceinline__ float pf_decode_mul1_f32(uint16_t w) {
 // butterflies AND the transposed coalesced global store run with zero LDS bank conflicts.
 __global__ void __launch_bounds__(512) hy4_recon_tile_kernel(
         const uint16_t* __restrict__ trellis, const uint16_t* __restrict__ suh,
-        const uint16_t* __restrict__ svh, int ki, int nj, int bits,
+        const uint16_t* __restrict__ svh, int ki, int nj, int bits, int frac,
         uint16_t* __restrict__ slab, int ldw) {
     (void)ki;
     __shared__ float tile[kHad][kHad];
-    const int words = 16 * bits;
+    const int words = 16 * bits + 8 * frac;
     const int t = int(threadIdx.x);
 
     for (int base = 0; base < 64; base += 2) {
@@ -434,7 +434,7 @@ __global__ void __launch_bounds__(512) hy4_recon_tile_kernel(
         const int r0_sub = (g & 3) * 2, c0_sub = g >> 2;
         const int r = (sub >> 3) * 16 + r0_sub + ((s & 3) >= 2 ? 8 : 0) + (s & 1);
         const int c = (sub & 7) * 16 + c0_sub + (s >= 4 ? 8 : 0);
-        tile[r][c ^ (r & 31)] = pf_decode_mul1_f32(pf_read_window_int(tw, pos, bits));
+        tile[r][c ^ (r & 31)] = pf_decode_mul1_f32(pf_read_window(tw, pos, bits, frac));
     }
     __syncthreads();
 
@@ -657,7 +657,7 @@ inline void launch_trellis_bk64(const hy4g::Lin& L, const uint16_t* X16, int ldx
     const int N_stored = L.nj * 16;
     const int ldw = padded_ld(K);
     hy4_recon_tile_kernel<<<dim3(unsigned(L.nj / 8), unsigned(L.ki / 8), 1), 512, 0, st>>>(
-        L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, w_slab, ldw);
+        L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, L.frac, w_slab, ldw);
     (void)N_stored;
     launch_gemm_bk64_f16(X16, ldx, w_slab, ldw, Y, ldy, M, L.out, K, st);
 }
@@ -667,7 +667,7 @@ inline void launch_trellis_bk64_bf16_out(const hy4g::Lin& L, const uint16_t* X16
     const int K = L.ki * 16;
     const int ldw = padded_ld(K);
     hy4_recon_tile_kernel<<<dim3(unsigned(L.nj / 8), unsigned(L.ki / 8), 1), 512, 0, st>>>(
-        L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, w_slab, ldw);
+        L.trellis, L.suh, L.svh, L.ki, L.nj, L.bits, L.frac, w_slab, ldw);
     const unsigned blocks = unsigned(((M + 127) / 128) * ((L.out + 255) / 256));
     hy4_kernel_bk64<false, false, uint16_t><<<blocks, 256, 0, st>>>(
         X16, w_slab, Y_bf16, M, L.out, K, ldy, ldx, ldw, 1.0f);

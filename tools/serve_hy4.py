@@ -218,6 +218,8 @@ def main() -> int:
                     help="pre-allocated sparse KV context capacity in tokens (default: 32768)")
     ap.add_argument("--prefill-batch", type=int, default=2048,
                     help="Stage 5 WMMA prefill chunk size (1..2048, default: 2048)")
+    ap.add_argument("--kv", choices=("fp16", "q8_0"), default="fp16",
+                    help="GPU EXL3 KV storage: fp16 (default) or rotated Q8_0 with FP16 RoPE")
     ap.add_argument("--threads", type=int, default=min(16, max(2, (os.cpu_count() or 8) // 2)),
                     help="CPU threads for arena staging & cold tail")
     ap.add_argument("--gpu", type=int, default=0, help="main GPU device ordinal (default: 0)")
@@ -268,6 +270,8 @@ def main() -> int:
     a.model = Path(model_path).expanduser()
     if not a.model.exists():
         ap.error(f"model path does not exist: {a.model}")
+    if a.kv == "q8_0" and not a.model.is_dir():
+        ap.error("--kv q8_0 requires a Hy4 EXL3 model directory")
 
     if a.host not in ("127.0.0.1", "localhost", "::1") and not a.api_key.strip():
         ap.error("refusing to expose server beyond 127.0.0.1 without --api-key (or STRATA_API_KEY)")
@@ -323,6 +327,8 @@ def main() -> int:
         "--threads", str(a.threads),
         "--eos-ids", str(eos_id),
     ]
+    if a.kv != "fp16":
+        eng_args += ["--kv", a.kv]
     if a.gpu is not None:
         eng_args += ["--gpu", str(a.gpu)]
         if a.expert_cache is not None:

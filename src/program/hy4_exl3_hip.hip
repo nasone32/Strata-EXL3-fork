@@ -1,6 +1,7 @@
 #include "hy4_exl3_hip.hpp"
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 
 #include "strata/kernels/exl3.hpp"
 
@@ -31,6 +32,16 @@ using Clock = std::chrono::steady_clock;
 void check(hipError_t code, const char* op) {
     if (code != hipSuccess)
         throw std::runtime_error(std::string("Hy4 EXL3 HIP: ") + op + ": " + hipGetErrorString(code));
+}
+
+__global__ void fractional_input(const float* x, uint16_t* y, int count) {
+    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (i < count) y[i] = __half_as_ushort(__float2half_rn(x[i]));
+}
+
+__global__ void fractional_output(const uint16_t* x, float* y, int count) {
+    const int i = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (i < count) y[i] = __half2float(__ushort_as_half(x[i]));
 }
 
 // Walk `/sys/bus/pci/devices/DDDD:BB:DD.0` and all upstream PCIe bridge directories to find the
@@ -77,6 +88,7 @@ struct HipExl3::Impl {
     hipStream_t stream = nullptr;
     float* x = nullptr;
     float* y = nullptr;
+    uint16_t* fractional_io = nullptr;
     std::vector<void*> blocks;
     std::deque<DeviceLinear> linear;
     ~Impl() {
@@ -86,6 +98,7 @@ struct HipExl3::Impl {
         for (auto* b : blocks) if (b) (void)hipFree(b);
         if (x) (void)hipFree(x);
         if (y) (void)hipFree(y);
+        if (fractional_io) (void)hipFree(fractional_io);
         if (stream) (void)hipStreamDestroy(stream);
     }
 };
@@ -126,12 +139,14 @@ size_t HipExl3::free_bytes() const {
 }
 
 const DeviceLinear* HipExl3::upload(const uint16_t* trellis, const uint16_t* suh, const uint16_t* svh,
-                                    int ki, int nj, int bits, int cb) {
+                                    int ki, int nj, int bits, int cb, int frac) {
     check(hipSetDevice(impl->dev), "select upload device");
     if (ki <= 0 || nj <= 0 || bits <= 0 || bits > 8 || cb < 0 || cb > 2 || ki > MaxIn / 16 || nj > MaxOut / 16)
         throw std::runtime_error("Hy4 EXL3 HIP: linear out of range (ki " + std::to_string(ki) + ", nj " +
                                  std::to_string(nj) + ", bits " + std::to_string(bits) + ", cb " + std::to_string(cb) + ")");
-    const size_t bytes[3] = {size_t(ki) * nj * 16 * bits * 2, size_t(ki) * 16 * 2, size_t(nj) * 16 * 2};
+    if (frac && !impl->fractional_io)
+        check(hipMalloc(&impl->fractional_io, (MaxIn + MaxOut) * sizeof(uint16_t)), "allocate fractional GEMV scratch");
+    const size_t bytes[3] = {size_t(ki) * nj * (16 * bits + 8 * frac) * 2, size_t(ki) * 16 * 2, size_t(nj) * 16 * 2};
     const uint16_t* host[3] = {trellis, suh, svh};
     uint16_t* dev[3]{};
     size_t free = 0, total = 0;
@@ -157,7 +172,7 @@ const DeviceLinear* HipExl3::upload(const uint16_t* trellis, const uint16_t* suh
             }
         throw;
     }
-    impl->linear.push_back({dev[0], dev[1], dev[2], ki, nj, bits, cb});
+    impl->linear.push_back({dev[0], dev[1], dev[2], ki, nj, bits, cb, frac});
     return &impl->linear.back();
 }
 
@@ -170,7 +185,17 @@ void HipExl3::gemv(const DeviceLinear& m, int out, const float* x, float* y, int
     const auto t0 = Clock::now();
     check(hipMemcpyAsync(impl->x, x, size_t(tokens) * k * sizeof(float), hipMemcpyHostToDevice, impl->stream),
           "copy activation");
-    if (multirow())
+    if (m.frac) {
+        // The shared FP32 wrappers can route to the integer-only multirow kernel.
+        // Enter the scalar fractional GEMV directly on the legacy Hy4 path.
+        uint16_t* x16 = impl->fractional_io;
+        uint16_t* y16 = x16 + MaxIn;
+        for (int t = 0; t < tokens; ++t) {
+            fractional_input<<<unsigned((k + 255) / 256), 256, 0, impl->stream>>>(impl->x + size_t(t) * k, x16, k);
+            kernels::exl3_gemv(x16, m.suh, m.svh, m.trellis, m.ki, m.nj, m.bits, m.cb, y16, impl->stream, m.frac);
+            fractional_output<<<unsigned((n + 255) / 256), 256, 0, impl->stream>>>(y16, impl->y + size_t(t) * n, n);
+        }
+    } else if (multirow())
         kernels::exl3_dense_gemv_multi(0, impl->x, k, m.trellis, m.suh, m.svh, m.ki, m.nj, m.bits,
                                        m.cb, tokens, impl->y, n, impl->stream);
     else
@@ -332,13 +357,16 @@ __device__ __forceinline__ void rdna_sched_barrier() {
 // - When FUSED_PRE is false (down), gridDim.z = num_groups and slices[r] come from mid_pairs.
 // - Decodes each 16x16 K3 mul1 trellis tile ONCE in registers with 4-tile prefetch + v_alignbit_b32
 //   + v_sad_u8/hi_u8, and dots it against all live rows (1..MAX_ROWS) in the group via v_dot2_f32_f16.
-template <int MAX_ROWS, bool FUSED_PRE, bool BAND8>
+template <int MAX_ROWS, bool FUSED_PRE, bool BAND8, bool Frac = false>
 __global__ __launch_bounds__(256) void rdna_k3_grouped_kernel(
         const float* __restrict__ x_dev, size_t x_stride, const int32_t* __restrict__ rows_dev,
         const uint32_t* __restrict__ xh_pairs, const float* __restrict__ xh_scale,
         const GroupDesc* __restrict__ groups, int num_groups,
         float* __restrict__ z) {
-    constexpr int kWords = 24;               // 256 * 3 / 32 dwords per 16x16 K3 tile
+    constexpr int kWords = Frac ? 28 : 24;
+    constexpr int last = Frac ? 11 : 9;
+    constexpr int second = Frac ? 7 : 6;
+    constexpr int third = Frac ? 4 : 3;
     constexpr int kPartTiles = kK3Tiles / kK3Parts; // 16 k-tiles = 256 elements = 128 half2 pairs
     __shared__ uint32_t slices[MAX_ROWS][kPartTiles * 8];
     __shared__ float sh_scale[MAX_ROWS];
@@ -423,12 +451,12 @@ __global__ __launch_bounds__(256) void rdna_k3_grouped_kernel(
     __syncthreads();
 
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(m.trellis);
-    const int bf0 = 3 * (8 * lane + 1) - 16 + kWords * 32;
-    const int bf1 = bf0 + 12;
-    const int w0a = (bf0 >> 5) % kWords, w0b = ((bf0 + 24) >> 5) % kWords;
-    const int w1a = (bf1 >> 5) % kWords, w1b = ((bf1 + 24) >> 5) % kWords;
-    const uint32_t sh0 = uint32_t(32 * ((bf0 + 24) >> 5) + 7 - bf0);
-    const uint32_t sh1 = uint32_t(32 * ((bf1 + 24) >> 5) + 7 - bf1);
+    const int bf0 = 3 * (8 * lane + 1) + int(Frac) * 4 * lane - 16 + kWords * 32;
+    const int bf1 = bf0 + (Frac ? 14 : 12);
+    const int w0a = (bf0 >> 5) % kWords, w0b = ((bf0 + last + 15) >> 5) % kWords;
+    const int w1a = (bf1 >> 5) % kWords, w1b = ((bf1 + last + 15) >> 5) % kWords;
+    const uint32_t sh0 = uint32_t(32 * ((bf0 + last + 15) >> 5) + 16 - last - bf0);
+    const uint32_t sh1 = uint32_t(32 * ((bf1 + last + 15) >> 5) + 16 - last - bf1);
 
     uint32_t pf0[4], pf1[4], pf2[4], pf3[4];
     auto load = [&](int kt, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
@@ -456,10 +484,10 @@ __global__ __launch_bounds__(256) void rdna_k3_grouped_kernel(
 
         const uint32_t run0 = rdna_alignbit(a, b, sh0);
         const uint32_t run1 = rdna_alignbit(c, d, sh1);
-        const uint32_t w0 = rdna_raw_pair_mul1(run0 >> 9, run0 >> 6);
-        const uint32_t w1 = rdna_raw_pair_mul1(run0 >> 3, run0);
-        const uint32_t w2 = rdna_raw_pair_mul1(run1 >> 9, run1 >> 6);
-        const uint32_t w3 = rdna_raw_pair_mul1(run1 >> 3, run1);
+        const uint32_t w0 = rdna_raw_pair_mul1(run0 >> last, run0 >> second);
+        const uint32_t w1 = rdna_raw_pair_mul1(run0 >> third, run0);
+        const uint32_t w2 = rdna_raw_pair_mul1(run1 >> last, run1 >> second);
+        const uint32_t w3 = rdna_raw_pair_mul1(run1 >> third, run1);
 
         const int p0 = (kt - kt0) * 8 + lane_pair;
         const int p1 = p0 + 4;
@@ -507,19 +535,21 @@ template <bool FUSED_PRE>
 void launch_rdna_k3_grouped(int max_grows, bool band8, dim3 grid, hipStream_t st,
                             const float* x_dev, size_t x_stride, const int32_t* rows_dev,
                             const uint32_t* xp, const float* xs, const GroupDesc* groups_dev,
-                            int num_groups, float* z_out) {
-    auto go = [&](auto mr, auto b8) {
-        rdna_k3_grouped_kernel<decltype(mr)::value, FUSED_PRE, decltype(b8)::value><<<grid, 256, 0, st>>>(
+                            int num_groups, float* z_out, bool frac) {
+    auto go = [&](auto mr, auto b8, auto half_rate) {
+        rdna_k3_grouped_kernel<decltype(mr)::value, FUSED_PRE, decltype(b8)::value, decltype(half_rate)::value>
+            <<<grid, 256, 0, st>>>(
             x_dev, x_stride, rows_dev, xp, xs, groups_dev, num_groups, z_out);
     };
-    auto by_rows = [&](auto b8) {
-        if (max_grows <= 1) go(std::integral_constant<int, 1>{}, b8);
-        else if (max_grows <= 2) go(std::integral_constant<int, 2>{}, b8);
-        else if (max_grows <= 4) go(std::integral_constant<int, 4>{}, b8);
-        else go(std::integral_constant<int, 8>{}, b8);
+    auto by_rows = [&](auto b8, auto half_rate) {
+        if (max_grows <= 1) go(std::integral_constant<int, 1>{}, b8, half_rate);
+        else if (max_grows <= 2) go(std::integral_constant<int, 2>{}, b8, half_rate);
+        else if (max_grows <= 4) go(std::integral_constant<int, 4>{}, b8, half_rate);
+        else go(std::integral_constant<int, 8>{}, b8, half_rate);
     };
-    if (band8) by_rows(std::true_type{});
-    else by_rows(std::false_type{});
+    if (frac) by_rows(std::false_type{}, std::true_type{});
+    else if (band8) by_rows(std::true_type{}, std::false_type{});
+    else by_rows(std::false_type{}, std::false_type{});
 }
 
 __global__ __launch_bounds__(256) void copy_bytes_64_kernel(
@@ -719,7 +749,8 @@ __global__ void __launch_bounds__(256, 6) gemv_kernel(const float* __restrict__ 
     #pragma unroll
     for (int r = 0; r < 16; ++r) {
         const int t = pinv[r * 16 + c];
-        const int b0 = (t + 1) * bits - 16 + nw * 32, b2 = b0 + 16;
+        const int end = (t + 1) * bits + ((words & 8) ? (t + 1) / 2 : 0);
+        const int b0 = end - 16 + nw * 32, b2 = b0 + 16;
         const int i0 = b0 >> 5, i1 = (b2 - 1) >> 5;
         wo[r] = (i0 % nw) | ((i1 % nw) << 8) | (((i1 + 1) * 32 - b2) << 16);
     }
@@ -874,7 +905,7 @@ struct HipExl3Experts::Impl {
     // The cache block and its slots.
     uint8_t* arena = nullptr;    // the reserved block; upload() and the fills write slots in it
     size_t arena_left = 0;
-    int layers = 0, slots = 0, lent_ranks = 0, bits = 0;
+    int layers = 0, slots = 0, lent_ranks = 0, bits = 0, frac = 0;
     size_t record = 0;           // bytes of one expert's record, 0 until the slots are configured
     RecordParts layout{};        // where the nine parts sit in a record of this bitrate
     std::vector<int32_t> owner;  // [slot][layer]: the expert a slot holds or is being filled with, -1 empty
@@ -914,7 +945,7 @@ struct HipExl3Experts::Impl {
         DeviceLinear* out_lin[Parts] = {&t.gate, &t.up, &t.down};
         for (int p = 0; p < Parts; ++p)
             *out_lin[p] = {base + layout.trellis[size_t(p)] / 2, base + layout.suh[size_t(p)] / 2,
-                           base + layout.svh[size_t(p)] / 2, kDim / 16, kDim / 16, bits, 2};
+                           base + layout.svh[size_t(p)] / 2, kDim / 16, kDim / 16, bits, 2, frac};
         table[expert_index(layer, expert)] = t;
         where[expert_index(layer, expert)] = slot;
         owner[slot_index(layer, slot)] = expert;
@@ -1051,7 +1082,7 @@ void HipExl3Experts::reserve_cache(size_t bytes) {
     d.arena_left = bytes;
 }
 
-void HipExl3Experts::configure_slots(int layers, int slots, size_t record_bytes, int bits) {
+void HipExl3Experts::configure_slots(int layers, int slots, size_t record_bytes, int bits, int frac) {
     auto& d = *impl;
     check(hipSetDevice(d.dev), "select expert device");
     if (d.slots) throw std::runtime_error("Hy4 EXL3 experts: the slots are configured twice");
@@ -1066,8 +1097,9 @@ void HipExl3Experts::configure_slots(int layers, int slots, size_t record_bytes,
     d.slots = slots;
     d.record = record_bytes;
     d.bits = bits;
+    d.frac = frac;
     const int tiles = kDim / 16;
-    const TrellisLinear probe{nullptr, nullptr, nullptr, tiles, tiles, bits, 2, kDim};
+    const TrellisLinear probe{nullptr, nullptr, nullptr, tiles, tiles, bits, 2, kDim, frac};
     d.layout = expert_record_layout(probe, probe, probe);
     if (d.layout.bytes != record_bytes)
         throw std::runtime_error("Hy4 EXL3 experts: a record of K" + std::to_string(bits) + " is " +
@@ -1095,7 +1127,7 @@ int HipExl3Experts::free_slot(int layer, int limit) const {
     return -1;
 }
 
-void HipExl3Experts::upload(int layer, const int* expert_ids, int count, const uint8_t* bytes, int bits) {
+void HipExl3Experts::upload(int layer, const int* expert_ids, int count, const uint8_t* bytes, int bits, int frac) {
     auto& d = *impl;
     check(hipSetDevice(d.dev), "select expert device");
     if (!d.slots || layer < 0 || layer >= d.layers || count < 1 || count > kUploadChunk || !bytes || bits < 1 || bits > 8)
@@ -1106,7 +1138,7 @@ void HipExl3Experts::upload(int layer, const int* expert_ids, int count, const u
             throw std::runtime_error("Hy4 EXL3 experts: expert " + std::to_string(e) + " of layer " +
                                      std::to_string(layer) + " is uploaded twice or out of range");
     }
-    if (d.bits != bits) throw std::runtime_error("Hy4 EXL3 experts: experts of different bitrates on one device");
+    if (d.bits != bits || d.frac != frac) throw std::runtime_error("Hy4 EXL3 experts: experts of different bitrates on one device");
     // The records go into the layer's first empty slots, in order (rank-major stride across slots).
     const int cap = d.slots - d.lent_ranks;
     const int first = free_slot(layer, cap);
@@ -1419,6 +1451,7 @@ void HipExl3Experts::begin(const DeviceExpert* routes, const int* rows, const fl
     if (count < 1 || count > kMaxRoutes || tokens < 1 || tokens > kMaxTokens)
         throw std::runtime_error("Hy4 EXL3 experts: invalid chain (" + std::to_string(count) + " routes, " +
                                  std::to_string(tokens) + " tokens)");
+    const int frac = routes[0].gate.frac;
     bool all_k3_mul1 = true;
     for (int r = 0; r < count; ++r) {
         if (rows[r] < 0 || rows[r] >= tokens) throw std::runtime_error("Hy4 EXL3 experts: a route's token row is out of range");
@@ -1427,7 +1460,7 @@ void HipExl3Experts::begin(const DeviceExpert* routes, const int* rows, const fl
             const DeviceLinear& L = *in_lin[p];
             if (!L.trellis || L.ki * 16 != Dim || L.nj * 16 != Dim || L.bits < 1 || L.bits > 8)
                 throw std::runtime_error("Hy4 EXL3 experts: a route names a linear that was not uploaded");
-            if (L.bits != 3 || L.cb != 2) all_k3_mul1 = false;
+            if (L.bits != 3 || L.frac != frac || L.cb != 2) all_k3_mul1 = false;
         }
     }
 
@@ -1454,7 +1487,7 @@ void HipExl3Experts::begin(const DeviceExpert* routes, const int* rows, const fl
                routes[order[size_t(s_idx + run)]].down.trellis == routes[r0].down.trellis) {
             ++run;
         }
-        auto to_mat = [](const DeviceLinear& L) -> Mat { return {L.trellis, L.suh, L.svh, L.ki, L.nj, 16 * L.bits}; };
+        auto to_mat = [](const DeviceLinear& L) -> Mat { return {L.trellis, L.suh, L.svh, L.ki, L.nj, L.words()}; };
         grp_tmp[size_t(num_groups)] = {to_mat(routes[r0].gate), to_mat(routes[r0].up), to_mat(routes[r0].down), s_idx, run};
         if (run > max_grows) max_grows = run;
         ++num_groups;
@@ -1477,7 +1510,7 @@ void HipExl3Experts::begin(const DeviceExpert* routes, const int* rows, const fl
         const DeviceLinear* in_lin[3] = {&routes[r].gate, &routes[r].up, &routes[r].down};
         for (int p = 0; p < 3; ++p) {
             const DeviceLinear& L = *in_lin[p];
-            st_routes[3 * s_idx + p] = {L.trellis, L.suh, L.svh, L.ki, L.nj, 16 * L.bits};
+            st_routes[3 * s_idx + p] = {L.trellis, L.suh, L.svh, L.ki, L.nj, L.words()};
         }
         st_rows[s_idx] = rows[r];
         st_orig[s_idx] = r;
@@ -1509,7 +1542,7 @@ void HipExl3Experts::begin(const DeviceExpert* routes, const int* rows, const fl
             float* mid_scale = d.xh_scale + 2 * MaxRoutes;
 
             launch_rdna_k3_grouped<true>(max_grows, d.is_band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * num_groups)),
-                                         d.stream, x_dev, Dim, rows_dev, nullptr, nullptr, groups_dev, num_groups, d.z);
+                                         d.stream, x_dev, Dim, rows_dev, nullptr, nullptr, groups_dev, num_groups, d.z, frac);
             check(hipGetLastError(), "launch expert RDNA gate/up");
 
             middle_grouped_f16_kernel<<<dim3(unsigned(count)), 256, 0, d.stream>>>(
@@ -1517,7 +1550,8 @@ void HipExl3Experts::begin(const DeviceExpert* routes, const int* rows, const fl
             check(hipGetLastError(), "launch expert RDNA SwiGLU");
 
             launch_rdna_k3_grouped<false>(max_grows, d.is_band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(num_groups)),
-                                          d.stream, nullptr, 0, nullptr, mid_pairs, mid_scale, groups_dev, num_groups, d.z_down);
+                                          d.stream, nullptr, 0, nullptr, mid_pairs, mid_scale, groups_dev, num_groups,
+                                          d.z_down, frac);
             check(hipGetLastError(), "launch expert RDNA down");
 
             const size_t scale_bytes = align16(size_t(count) * sizeof(float));
@@ -1611,6 +1645,7 @@ void HipExl3Experts::enqueue_device(const DeviceExpert* routes, const int* rows,
         throw std::runtime_error("Hy4 EXL3 experts: invalid device chain");
     auto st = static_cast<hipStream_t>(compute_stream);
 
+    const int frac = routes[0].gate.frac;
     bool all_k3_mul1 = true;
     for (int r = 0; r < count; ++r) {
         const DeviceLinear* in_lin[3] = {&routes[r].gate, &routes[r].up, &routes[r].down};
@@ -1618,7 +1653,7 @@ void HipExl3Experts::enqueue_device(const DeviceExpert* routes, const int* rows,
             const DeviceLinear& L = *in_lin[p];
             if (!L.trellis || L.ki * 16 != Dim || L.nj * 16 != Dim || L.bits < 1 || L.bits > 8)
                 throw std::runtime_error("Hy4 EXL3 experts: a route names a linear that was not uploaded");
-            if (L.bits != 3 || L.cb != 2) all_k3_mul1 = false;
+            if (L.bits != 3 || L.frac != frac || L.cb != 2) all_k3_mul1 = false;
         }
     }
 
@@ -1644,7 +1679,7 @@ void HipExl3Experts::enqueue_device(const DeviceExpert* routes, const int* rows,
                routes[order[size_t(s_idx + run)]].down.trellis == routes[r0].down.trellis) {
             ++run;
         }
-        auto to_mat = [](const DeviceLinear& L) -> Mat { return {L.trellis, L.suh, L.svh, L.ki, L.nj, 16 * L.bits}; };
+        auto to_mat = [](const DeviceLinear& L) -> Mat { return {L.trellis, L.suh, L.svh, L.ki, L.nj, L.words()}; };
         grp_tmp[size_t(num_groups)] = {to_mat(routes[r0].gate), to_mat(routes[r0].up), to_mat(routes[r0].down), s_idx, run};
         if (run > max_grows) max_grows = run;
         ++num_groups;
@@ -1672,7 +1707,7 @@ void HipExl3Experts::enqueue_device(const DeviceExpert* routes, const int* rows,
         const DeviceLinear* in_lin[3] = {&routes[r].gate, &routes[r].up, &routes[r].down};
         for (int p = 0; p < 3; ++p) {
             const DeviceLinear& L = *in_lin[p];
-            st_routes[3 * s_idx + p] = {L.trellis, L.suh, L.svh, L.ki, L.nj, 16 * L.bits};
+            st_routes[3 * s_idx + p] = {L.trellis, L.suh, L.svh, L.ki, L.nj, L.words()};
         }
         st_rows[s_idx] = rows[r];
         st_dst[s_idx] = dst_slots[r];
@@ -1700,7 +1735,7 @@ void HipExl3Experts::enqueue_device(const DeviceExpert* routes, const int* rows,
         float* mid_scale = d.xh_scale + 2 * MaxRoutes;
 
         launch_rdna_k3_grouped<true>(max_grows, d.is_band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * num_groups)),
-                                     st, x_dev, x_stride, rows_dev, nullptr, nullptr, groups_dev, num_groups, d.z);
+                                     st, x_dev, x_stride, rows_dev, nullptr, nullptr, groups_dev, num_groups, d.z, frac);
         check(hipGetLastError(), "launch expert device gate/up");
 
         middle_grouped_f16_kernel<<<dim3(unsigned(count)), 256, 0, st>>>(
@@ -1708,7 +1743,7 @@ void HipExl3Experts::enqueue_device(const DeviceExpert* routes, const int* rows,
         check(hipGetLastError(), "launch expert device SwiGLU");
 
         launch_rdna_k3_grouped<false>(max_grows, d.is_band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(num_groups)),
-                                      st, nullptr, 0, nullptr, mid_pairs, mid_scale, groups_dev, num_groups, d.z_down);
+                                      st, nullptr, 0, nullptr, mid_pairs, mid_scale, groups_dev, num_groups, d.z_down, frac);
         check(hipGetLastError(), "launch expert device down");
 
         postscale_scatter_f32_kernel<<<dim3(unsigned(count)), 256, 0, st>>>(

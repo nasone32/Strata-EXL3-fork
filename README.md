@@ -32,6 +32,7 @@ or `config.json` files from different downloads.
 | **Qwen3.8-Flash-Next** | [EXL3 4.05 bpw (`4.05bpw_h6_ng6`)](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/4.05bpw_h6_ng6) | ~56.7 GiB routed experts + n-gram table |
 | **Qwen DFlash2 Drafter** *(optional)* | [`Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw`](https://huggingface.co/r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw) | Direct compressed EXL3 block drafter (586 MiB VRAM); alternative to [Qwen MTP](docs/QWEN_MTP.md) |
 | **Tencent Hy4-Flash** | [`TandemLLM-Hy4-flash-EXL3-3.0`](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0) | 3.08 bpw (~51.9 GiB routed experts + 40.9 GB Engram tables); **includes the EXL3 DFly2 drafter & tokenizer** |
+| **Tencent Hy4-Flash** | [`TandemLLM-Hy4-flash-EXL3-3.5`](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.5) | 3.56 bpw overall; K3.5 routed experts, bundled EXL3 DFly2 drafter and tokenizer |
 | **MiMo-V2.6-Flash-MOPD** *(experimental)* | [EXL3 2.20 bpw only](https://huggingface.co/vcruz305/MiMo-V2.6-Flash-MOPD-EXL3/tree/main/2.20bpw) | Separate experimental engine path |
 
 ---
@@ -138,7 +139,15 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
 
 # 2 GPUs (primary GPU 0 + peer GPU 1 + online --expert-adapt + Band-8 RAM arena + bundled GPU DFly2):
 ./run-hy4-peer.sh --model-dir /path/to/hy4-flash-exl3
+
+# 3.56 bpw checkpoint with the optional Q8_0 KV cache:
+./run-hy4-peer.sh --model-dir /path/to/TandemLLM-Hy4-flash-EXL3-3.5 --max-context 500000 --kv q8_0
 ```
+
+**FP16 KV is the default for both checkpoints.** Pass `--kv q8_0` to opt in to
+Hadamard-rotated INT8 KV latents with FP16 RoPE on GPU. At 500,000 tokens of
+capacity it saves about **2.72 GiB** on the main GPU for KV rows.
+See [Hy4 KV details and measurements](docs/HY4_FLASH_EXL3.md).
 
 *(At startup, `data/hy4-expert-profile.txt` populates VRAM with the hottest ranked experts;
 from there, `--expert-adapt` is enabled by default alongside `--draft` and tunes its
@@ -168,6 +177,7 @@ a lower-RAM flag based on your machine's free memory (`free -h`):
 | **Qwen3.8 `4.05 bpw`** | `--resident 0` *(opt-out)* | **~2–4 GiB** process RAM (+ OS page cache) | File-backed expert staging from SSD (`--cpu off` or native CPU tier). |
 | **Hy4-Flash `3.08 bpw`** | `--expert-arena` *(default)* | **~52.3 GiB** Band-8 arena + **~1.4 GiB** host copies (**~54–56 GiB** + OS-paged Engram reads) | Fits on **64 GB RAM** with a slim Linux OS, or comfortably on **72–96 GB+ RAM**. |
 | **Hy4-Flash `3.08 bpw`** | `--no-expert-arena` *(opt-out)* | **~1.5–3 GiB** anonymous RAM (+ OS page cache) | Keeps the 51.9 GiB routed experts and 40.9 GB Engram tables file-backed on SSD (`--expert-adapt` stays off). |
+| **Hy4-Flash `3.56 bpw`** | `--expert-arena` *(default)* | **~60 GiB** Native expert arena alone | Allow extra RAM for host weights, OS and Engram page cache. |
 
 ---
 
@@ -197,8 +207,9 @@ Band-8 packing is a lossless, size-preserving tile permutation of the routed exp
 trellis planes so AVX-512BW CPU workers and RDNA3/RDNA4 GPUs read the **exact same
 physical memory copy** with zero runtime repacking:
 
-- **Tencent Hy4-Flash EXL3:** `--expert-arena` (enabled by default) reads and permutes
-  all 20,992 routed experts into Band-8 in RAM during startup (~25 s cold SSD, ~4 s warm).
+- **Tencent Hy4-Flash EXL3:** `--expert-arena` (enabled by default) stages all 20,992
+  routed experts in RAM. The 3.08 bpw checkpoint uses Band-8 (~25 s cold SSD, ~4 s warm);
+  the 3.56 bpw checkpoint uses Native tile order for its K3.5 experts.
 - **Qwen3.8-Flash-Next EXL3 (1 GPU + CPU help):** Enabled automatically on 1-GPU launches
   (`--repack-in-memory` when AVX-512BW + RDNA3/RDNA4 + `--resident all` are active;
   measured **15.0 s at 3.78 GiB/s** for all 56.72 GiB of Qwen 4.05 bpw across 16 threads,

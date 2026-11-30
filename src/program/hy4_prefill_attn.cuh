@@ -3,6 +3,7 @@
 #pragma once
 
 #include "hy4_prefill_dense.cuh"
+#include "hy4_kv_q8.cuh"
 
 #include <climits>
 
@@ -12,6 +13,7 @@ namespace strata::hy4p::detail {
 //  KV RMSNorm + RoPE + FP16 cache writeout (SWA ring 2560 or Sparse block) + Query RoPE
 // =====================================================================================================
 
+template<bool Q8>
 __global__ void __launch_bounds__(256) pf_kv_norm_rope_kernel(
         float* __restrict__ kv, int kv_stride, const float* __restrict__ kv_n, float eps,
         const float* __restrict__ rope_base, int rope_row_stride,
@@ -41,10 +43,12 @@ __global__ void __launch_bounds__(256) pf_kv_norm_rope_kernel(
     }
     __syncthreads();
 
+    constexpr int words = Q8 ? hy4g::kv8::Words : hy4g::kv8::Fp16Words;
     uint16_t* cache = sparse_index >= 0
-                          ? (sparse + (size_t(sparse_index) * sparse_cap + size_t(p)) * (Kr + R))
-                          : (swa + (size_t(swa_index) * hy4g::kSwaRing + size_t(p % hy4g::kSwaRing)) * (Kr + R));
-    for (int i = i0; i < Kr + R; i += 256) cache[i] = f16b(row[i]);
+                          ? sparse + (size_t(sparse_index) * sparse_cap + size_t(p)) * words
+                          : swa + (size_t(swa_index) * hy4g::kSwaRing + size_t(p % hy4g::kSwaRing)) * words;
+    if constexpr (Q8) hy4g::kv8::store(cache, row, i0);
+    else for (int i = i0; i < Kr + R; i += 256) cache[i] = f16b(row[i]);
 
     for (int idx = i0; idx < heads * (R / 2); idx += 256) {
         const int h = idx >> 5, j = idx & 31;
@@ -484,7 +488,7 @@ struct alignas(16) MlaWmmaSmem {
     float alpha[16];
 };
 
-template <bool SWA>
+template <bool SWA, bool Q8 = false>
 __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
         const float* __restrict__ q, int q_stride,
         const float* __restrict__ qa, int qa_stride,
@@ -602,7 +606,16 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
                 } else {
                     k_row = gather ? __ldg(sel_row + c0 + key) : (c0 + key);
                 }
-                val = *reinterpret_cast<const uint4*>(cache + size_t(k_row) * (Kr + R) + u4 * 8);
+                if constexpr (Q8) {
+                    const auto& row8 = reinterpret_cast<const hy4g::kv8::Row*>(cache)[k_row];
+                    const float scale = dh2f(row8.scales[u4 / 4]);
+                    uint16_t expanded[8];
+                    const int8_t* codes = reinterpret_cast<const int8_t*>(row8.codes) + u4 * 8;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) expanded[j] = f16b(float(codes[j]) * scale);
+                    val = __builtin_bit_cast(uint4, expanded);
+                } else
+                    val = *reinterpret_cast<const uint4*>(cache + size_t(k_row) * (Kr + R) + u4 * 8);
             }
             *reinterpret_cast<uint4*>(&S.kv[w_dst][key][off_w]) = val;
         }
@@ -620,7 +633,9 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
                 } else {
                     k_row = gather ? __ldg(sel_row + c0 + key) : (c0 + key);
                 }
-                val = *reinterpret_cast<const uint4*>(cache + size_t(k_row) * (Kr + R) + Kr + u4 * 8);
+                const uint16_t* rope = Q8 ? reinterpret_cast<const hy4g::kv8::Row*>(cache)[k_row].rope
+                                           : cache + size_t(k_row) * (Kr + R) + Kr;
+                val = *reinterpret_cast<const uint4*>(rope + u4 * 8);
             }
             *reinterpret_cast<uint4*>(&S.kr[w_dst][key][off_w]) = val;
         }

@@ -31,6 +31,8 @@ struct DeviceLinear {
     const uint16_t* svh = nullptr;
     int ki = 0, nj = 0, bits = 0;
     int cb = 2;        // codebook (0 3inst, 1 mcg, 2 mul1), from the pack's marker tensor
+    int frac = 0;
+    int words() const { return 16 * bits + 8 * frac; }
 };
 
 class HipExl3 {
@@ -47,7 +49,7 @@ public:
     // descriptor stays valid for the object's life.  The multi-row workspace for this shape is
     // grown here as well, so no later product allocates.
     const DeviceLinear* upload(const uint16_t* trellis, const uint16_t* suh, const uint16_t* svh,
-                               int ki, int nj, int bits, int cb);
+                               int ki, int nj, int bits, int cb, int frac = 0);
 
     // y[t * out + o] = sum_i W[o][i] x[t * (ki*16) + i] for every o < out and `tokens` rows
     // (1..8).  `out` may cut the pack's padded tail (a projection stored with 640 outputs for 576).
@@ -105,7 +107,7 @@ public:
     // Copy `count` (1..kUploadChunk) cached experts of MoE layer `layer` to the device:
     // `bytes` holds their gathered records back to back, each exactly as the pack stores it, and
     // `bits` is their bitrate (every record a kDim x kDim trellis at that integer rate).
-    void upload(int layer, const int* expert_ids, int count, const uint8_t* bytes, int bits);
+    void upload(int layer, const int* expert_ids, int count, const uint8_t* bytes, int bits, int frac = 0);
     // One device block for the whole cache, `bytes` long, for the uploads that follow: the reserve
     // is checked once, here, and the device is not asked for an allocation per upload.  The uploads
     // fill it in order.
@@ -162,7 +164,7 @@ public:
     // a fill never races the chain kernels; results still come back through the pinned host buffer.
     static constexpr int kFillRing = 16;   // records in flight at most, each a pinned staging slot
     // Call after reserve_cache(): the block must hold layers * slots records of `bits` bitrate each.
-    void configure_slots(int layers, int slots, size_t record_bytes, int bits);
+    void configure_slots(int layers, int slots, size_t record_bytes, int bits, int frac = 0);
     int slots() const;
     // The lowest empty slot of `layer` below `limit`, or -1.
     int free_slot(int layer, int limit) const;

@@ -49,7 +49,8 @@ struct TrellisLinear {
     int ki = 0, nj = 0, bits = 0;
     int cb = 2;
     int out = 0;        // logical outputs, <= nj * 16
-    int words() const { return 16 * bits; }
+    int frac = 0;       // half-integer bitrate: 8 extra words per tile
+    int words() const { return 16 * bits + 8 * frac; }
     int in() const { return ki * 16; }
 };
 
