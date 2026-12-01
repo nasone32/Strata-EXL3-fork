@@ -129,7 +129,16 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
 
 # 2 GPUs with lower pinned-RAM footprint (--resident peer: peer-owned experts live only in peer VRAM):
 ./examples/qwen-exl3-4bpw-resident-peer.sh --model-dir /path/to/qwen-4.05bpw --mtp-dir /path/to/mtp/rt
+
+# Optional wider sparse-attention recall on long prompts (--qsa-indexer 4096 instead of model default 2048; no extra build needed):
+./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-4.05bpw --mtp-dir /path/to/mtp/rt --qsa-indexer 4096
 ```
+
+- **Optional `--qsa-indexer 4096` (Qwen long-context recall):** Qwen3.8-Flash-Next's 12 QSA
+  full-attention layers select up to `2048` KV cells per query by default. Passing
+  `--qsa-indexer 4096` (any multiple of 4 in `256..16384`) doubles sparse-attention selection
+  width beyond 2,048 tokens of context at runtime using the **same `strata` binary** (no second
+  CMake build needed; at `<= 2048` tokens both attend to the full prefix identically).
 
 On 2-GPU launches (`--peer-device` / `--peer`), **direct PCIe BAR1 peer-to-peer decode is enabled
 automatically (`--peer-p2p auto`, alias `--enable-p2p`)** whenever a startup C++ hardware probe

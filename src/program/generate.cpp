@@ -510,6 +510,7 @@ struct Options {
     /// (-1 = adapt_swaps).
     int peer_device = -1;
     int peer_p2p = -1;   ///< -1 = default auto (or STRATA_EXL3_PEER_P2P), 0 = off, 1 = auto, 2 = on
+    int64_t qsa_indexer = 0; ///< --qsa-indexer N: QSA sparse-attention selection budget in cells/query (0 = model's 2048)
     int peer_reserve_mib = 600;
     bool peer_reserve_given = false;
     int64_t peer_slots = 0;
@@ -947,6 +948,8 @@ void usage() {
                  "                       computes its experts' prompt rows).  Not with --layer-split or\n"
                  "                       --expert-cache-device1..3.  Default output unchanged without it.\n"
                  "  --peer-p2p off|auto|on  direct PCIe BAR1 peer-to-peer decode mode (default: auto; --enable-p2p = auto)\n"
+                 "  --qsa-indexer CELLS  QSA sparse-attention selection budget per query in cells (default: 2048;\n"
+                 "                       e.g. 4096 doubles long-context recall above 2048 tokens; multiple of 4 in 256..16384)\n"
                  "  --peer-reserve-mib N  VRAM the peer tier leaves free on its card (default 600)\n"
                  "  --peer-slots N       expert slots on the peer (default: what fits)\n"
                  "  --peer-adapt-swaps N  peer cache swaps per adaptation step (default: --adapt-swaps)\n"
@@ -2966,6 +2969,18 @@ int main(int argc, char** argv) {
                 return 2;
             }
         }
+        else if (a == "--qsa-indexer" || a == "--qsa-indexer-budget") {
+            const std::string qv = next(a.c_str());
+            int64_t number = 0;
+            const auto res = std::from_chars(qv.data(), qv.data() + qv.size(), number);
+            if (res.ec != std::errc{} || res.ptr != qv.data() + qv.size() ||
+                number < 256 || number > 16384 || (number % 4) != 0) {
+                std::fprintf(stderr, "strata generate: %s requires a multiple of 4 in 256..16384 (e.g. 2048 or 4096)\n",
+                             a.c_str());
+                return 2;
+            }
+            o.qsa_indexer = number;
+        }
         else if (a == "--peer-reserve-mib") {
             o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
             o.peer_reserve_given = true;
@@ -3873,6 +3888,16 @@ int main(int argc, char** argv) {
                              o.native_preset.c_str(), e.what());
                 return 1;
             }
+        }
+        if (o.qsa_indexer > 0) {
+            if (g.family != strata::ModelFamily::Qwen4Exp || !g.has_indexer()) {
+                std::fprintf(stderr, "strata generate: --qsa-indexer is only supported on Qwen3.8-Flash-Next QSA models\n");
+                return 2;
+            }
+            const int64_t prev_topk = g.idx_top_k;
+            g.idx_top_k = o.qsa_indexer;
+            std::fprintf(stderr, "strata generate: QSA indexer selection budget set to %lld cells/query (model default %lld)\n",
+                         (long long) g.idx_top_k, (long long) prev_topk);
         }
         using RST = strata::kernels::RopeScalingType;
         if (!o.rope_scaling.empty()) {
@@ -4951,7 +4976,7 @@ int main(int argc, char** argv) {
             int mode = 0;
             const int64_t kv_res = strata::core::qsa_kv_resident();
             if (kv_res > 0) {
-                const int64_t r = (std::max(kv_res, strata::core::qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
+                const int64_t r = (std::max(kv_res, strata::core::qsa_kv_resident_min(g.idx_top_k)) + s.page_size - 1) / s.page_size;
                 if (r < pages) mode = 1;
             }
             const bool q4 = strata::core::qsa_kv_q4();
@@ -5604,7 +5629,8 @@ int main(int argc, char** argv) {
     strata::core::Dflash2Drafter df2;   // --draft dflash2 (empty unless asked for)
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
-    static const strata::core::ModelGeometry draft_geometry{};
+    static strata::core::ModelGeometry draft_geometry{};
+    draft_geometry.idx_top_k = g.idx_top_k;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) {

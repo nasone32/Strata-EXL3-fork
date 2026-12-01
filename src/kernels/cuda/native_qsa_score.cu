@@ -57,10 +57,10 @@ __device__ __forceinline__ void mma(TileC& c,const TileA& a,const TileB& b) {
 __global__ __launch_bounds__(64,1) void score_kernel(
         const float* __restrict__ pooled,const float* __restrict__ query,
         const float* __restrict__ bias,const int32_t* __restrict__ step,
-        int max_cells,float* __restrict__ cells) {
+        int max_cells,int max_width,float* __restrict__ cells) {
     const int n=step[kStepNKv],full=step[kStepNBid];
     if(n<1||n>max_cells||step[kStepPos]!=n-1||full!=n/R||
-       step[kStepWidth]!=(n<2051?n:2051))return;
+       step[kStepWidth]!=(n<max_width?n:max_width))return;
     const int row0=blockIdx.x*ROWS;
     if(row0>full)return;
     const int lane=threadIdx.x,warp=threadIdx.y;
@@ -151,10 +151,10 @@ __global__ __launch_bounds__(64,1) void score_kernel(
 __global__ void scalar_score_kernel(
         const float* __restrict__ pooled,const float* __restrict__ query,
         const float* __restrict__ bias,const int32_t* __restrict__ step,
-        int max_cells,float* __restrict__ cells) {
+        int max_cells,int max_width,float* __restrict__ cells) {
     const int n=step[kStepNKv],full=step[kStepNBid];
     if(n<1||n>max_cells||step[kStepPos]!=n-1||full!=n/R||
-       step[kStepWidth]!=(n<2051?n:2051))return;
+       step[kStepWidth]!=(n<max_width?n:max_width))return;
     const int row=blockIdx.x;
     if(row>full)return;
     __shared__ float head_score[HEADS];
@@ -194,21 +194,23 @@ bool native_qsa_score_enabled(){return enabled.load(std::memory_order_relaxed);}
 void native_qsa_score(const float* pooled,const float* query,const float* bias,
                       const QsaShapes& s,const int32_t* step,int64_t max_blocks,int64_t max_cells,
                       float* cells,void* stream){
-    if(!stream||s.idx_dim!=D||s.idx_n_head!=HEADS||s.idx_block!=R||s.idx_top_k!=2048||
+    if(!stream||s.idx_dim!=D||s.idx_n_head!=HEADS||s.idx_block!=R||
+       s.idx_top_k<256||s.idx_top_k>kTopkMaxCells-R||(s.idx_top_k%R)!=0||
        max_cells<1||max_cells>INT32_MAX-3||max_blocks!=max_cells/R+1)
-        throw std::invalid_argument("native QSA score requires128dim/4heads/4cells/2048budget, exact capacities and explicit stream");
+        throw std::invalid_argument("native QSA score requires 128dim/4heads/4cells/valid indexer budget, exact capacities and explicit stream");
     const Span spans[]={{pooled,size_t(max_blocks)*D*4},{query,HEADS*D*4},
         {step,kStepCount*4},{cells,size_t(max_cells)*4},{bias,bias?size_t(max_blocks)*4:0}};
     const int count=bias?5:4;
     for(int i=0;i<count;++i)validate(spans[i]);
     for(int i=0;i<count;++i)for(int j=i+1;j<count;++j)
         if(overlaps(spans[i],spans[j]))throw std::invalid_argument("native QSA score spans overlap");
+    const int max_width=int(s.idx_top_k+R-1);
 #if defined(__HIPCC__)
     scalar_score_kernel<<<unsigned(max_blocks),128,0,static_cast<cudaStream_t>(stream)>>>(
-        pooled,query,bias,step,int(max_cells),cells);
+        pooled,query,bias,step,int(max_cells),max_width,cells);
 #else
     score_kernel<<<unsigned((max_blocks+ROWS-1)/ROWS),dim3(32,WARPS),0,static_cast<cudaStream_t>(stream)>>>(
-        pooled,query,bias,step,int(max_cells),cells);
+        pooled,query,bias,step,int(max_cells),max_width,cells);
 #endif
     const auto error=cudaGetLastError();
     if(error!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(error));

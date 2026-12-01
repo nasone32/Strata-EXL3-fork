@@ -63,6 +63,8 @@ def parser():
     p.add_argument("--peer-slots", type=int, default=None,
                    help="Qwen peer cap; default fills the engine's free-VRAM budget")
     p.add_argument("--max-context", type=int, help="default: Qwen 65536, MiMo 16384")
+    p.add_argument("--qsa-indexer", type=int, default=None,
+                   help="Qwen QSA sparse-attention selection budget in cells/query (default: 2048; e.g. 4096)")
     p.add_argument("--prefill", type=int, help="default: Qwen 8192, MiMo 512")
     p.add_argument("--qwen-16k-peer", action="store_true",
                    help="native 4.05 bpw on 2×7900 XTX: 16384-token prefill, 7200 peer slots, prompt loan")
@@ -224,6 +226,10 @@ def make_config(a):
         args += ["--ple-exl3", str(ple), "--ple-io", "direct", "--expert-cache", a.expert_cache,
                  "--prefill", str(a.prefill), "--max-context", str(a.max_context), "--kv", "int8",
                  "--vram-reserve-mib", str(a.reserve)]
+        if getattr(a, "qsa_indexer", None) is not None:
+            if a.qsa_indexer < 256 or a.qsa_indexer > 16384 or (a.qsa_indexer % 4) != 0:
+                raise experts.Refused("--qsa-indexer must be a multiple of 4 in 256..16384 (e.g. 2048 or 4096)")
+            args += ["--qsa-indexer", str(a.qsa_indexer)]
         profile = Path(a.expert_profile).expanduser() if a.expert_profile else ROOT / "data/expert-profile.bin"
         if not a.no_expert_profile and profile.is_file():
             args += ["--expert-profile", str(profile)]
@@ -244,6 +250,8 @@ def make_config(a):
             args += ["--mtp", str(Path(a.mtp_dir).expanduser()), "--spec", str(a.spec),
                      "--spec-min-p", str(a.spec_min_p)]
     else:
+        if getattr(a, "qsa_indexer", None) is not None:
+            raise experts.Refused("--qsa-indexer is only supported on --family qwen")
         args += ["--dense-q8", "--max-context", str(a.max_context), "--prefill", str(a.prefill)]
         if a.expert_vram is not None:
             args += ["--expert-vram", str(a.expert_vram)]

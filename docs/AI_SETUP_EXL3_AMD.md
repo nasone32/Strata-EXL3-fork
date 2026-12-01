@@ -281,7 +281,16 @@ Always test with `--dry-run` first, then start the server cleanly:
 
 # 2 GPUs (fastest PCIe slot first; defaults to --reserve 512 headless main / --peer-reserve 1700 display peer):
 ./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-exl3 --mtp-dir /path/to/mtp/rt
+
+# Optional: double Qwen's QSA sparse-attention selection budget from 2048 -> 4096 cells/query on long contexts (runtime flag, same binary):
+./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-exl3 --mtp-dir /path/to/mtp/rt --qsa-indexer 4096
 ```
+
+- **Optional `--qsa-indexer 4096` on Qwen:** By default, Qwen3.8-Flash-Next's 12 QSA layers
+  select up to `2048` KV cells per query (`attention.indexer.top_k = 2048`). Passing
+  `--qsa-indexer 4096` (multiple of 4 in `256..16384`) raises the sparse-attention selection
+  budget at runtime in the **same `strata` binary** (no separate `-DSTRATA_QSA_INDEXER_BUDGET`
+  build needed), attending to twice as many cells per query once context exceeds 2,048 tokens.
 
 ### Tencent Hy4-Flash EXL3
 

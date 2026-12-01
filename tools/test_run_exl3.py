@@ -62,6 +62,14 @@ class Launch(unittest.TestCase):
         model_name = "qwen3.8-flash-next-exl3-4bpw"
         self.assertEqual(self.config("--model-name", model_name)["model_name"], model_name)
 
+    def test_qsa_indexer_option(self):
+        self.assertNotIn("--qsa-indexer", self.config()["args"])
+        args = self.config("--qsa-indexer", "4096")["args"]
+        self.assertEqual(args[args.index("--qsa-indexer") + 1], "4096")
+        for bad in ("0", "2047", "32768"):
+            with self.subTest(bad=bad), self.assertRaises(run.experts.Refused):
+                self.config("--qsa-indexer", bad)
+
     def test_cpu_and_affinity(self):
         c = self.config('--peer-device', '1', '--cpu', 'on', '--cpu-threads', '3', '--aux-cpus', 'off')
         self.assertEqual(c['env']['STRATA_EXL3_CPU_THREADS'], '3')

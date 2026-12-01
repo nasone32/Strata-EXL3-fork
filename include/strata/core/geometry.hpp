@@ -15,6 +15,10 @@
 
 #include <cstdint>
 
+#ifndef STRATA_QSA_INDEXER_BUDGET
+#define STRATA_QSA_INDEXER_BUDGET 2048
+#endif
+
 namespace strata::core {
 
 /// Every field is a number a kernel depends on, so a change to the compiled values is a change to a kernel
@@ -43,7 +47,7 @@ struct ModelGeometry {
     int64_t idx_q_heads = 4;        ///< attention.indexer.head_count
     int64_t idx_key_dim = 128;      ///< attention.indexer.key_length
     int64_t idx_block = 4;          ///< the non-zero attention.compress_ratios entry: one pooled key per 4 cells
-    int64_t idx_top_k = 2048;       ///< attention.indexer.top_k: cells of selection budget
+    int64_t idx_top_k = STRATA_QSA_INDEXER_BUDGET;  ///< attention.indexer.top_k: cells of selection budget (default 2048; runtime --qsa-indexer)
 
     // gated residual, on every layer
     int64_t hc = 4;                 ///< hyper_connection.count
