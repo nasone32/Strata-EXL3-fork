@@ -44,13 +44,23 @@ class Launch(unittest.TestCase):
         self.assertEqual(c['gpu'], [0, 1])
         self.assertEqual(c['env']['STRATA_EXL3_CPU_TIER'], '0')
         self.assertIn('--peer-device', c['args'])
+        self.assertNotIn('--peer-p2p', c['args'])
         self.assertEqual(c['args'][c['args'].index('--peer-slots') + 1], '65535')
+        for flag, expected in (('--enable-p2p', 'auto'), ('--peer-p2p', 'off'), ('--peer-p2p', 'on')):
+            args = [flag] if flag == '--enable-p2p' else [flag, expected]
+            p = self.config('--peer-device', '1', *args)['args']
+            self.assertEqual(p[p.index('--peer-p2p') + 1], expected)
 
     def test_engine_log_is_opt_in(self):
         path = Path(self.tmp.name) / "engine diagnostics.log"
         self.assertNotIn("log", self.config())
         self.assertEqual(self.config("--engine-log", str(path))["log"], str(path.resolve()))
         self.assertFalse(path.exists())
+
+    def test_model_name_is_opt_in(self):
+        self.assertNotIn("model_name", self.config())
+        model_name = "qwen3.8-flash-next-exl3-4bpw"
+        self.assertEqual(self.config("--model-name", model_name)["model_name"], model_name)
 
     def test_cpu_and_affinity(self):
         c = self.config('--peer-device', '1', '--cpu', 'on', '--cpu-threads', '3', '--aux-cpus', 'off')

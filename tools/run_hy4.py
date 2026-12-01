@@ -256,6 +256,9 @@ def main():
     p.add_argument("--engine", required=True, type=Path)
     p.add_argument("--gpu", type=int, help="HIP device ordinal after HIP_VISIBLE_DEVICES filtering")
     p.add_argument("--peer", type=int, help="peer HIP device ordinal")
+    p.add_argument("--peer-p2p", choices=("off", "auto", "on"), help="PCIe BAR1 P2P decode mode (default: auto)")
+    p.add_argument("--enable-p2p", dest="peer_p2p", action="store_const", const="auto",
+                   help="alias for --peer-p2p auto")
     p.add_argument("--expert-cache", type=_cache_slots, help="hot experts per layer on the main GPU, or 'auto'")
     p.add_argument("--peer-cache", type=_cache_slots, help="next-ranked experts per layer on the peer GPU, or 'auto'")
     p.add_argument("--vram-reserve-mib", type=int,
@@ -338,7 +341,7 @@ def main():
         command += ["--gpu", str(args.gpu)]
     for name in ("peer", "expert_cache", "peer_cache", "vram_reserve_mib", "peer_reserve_mib",
                  "expert_profile", "record_routes", "draft",
-                  "spec_block", "spec_threads", "expert_ram_mib", "adapt_log", "kv"):
+                  "spec_block", "spec_threads", "expert_ram_mib", "adapt_log", "kv", "peer_p2p"):
         if (value := getattr(args, name)) is not None:
             command += ["--" + name.replace("_", "-"), str(value)]
     for name in ("warm_experts", "require_warm_experts", "verify_experts", "fast_experts", "fast_prefill",

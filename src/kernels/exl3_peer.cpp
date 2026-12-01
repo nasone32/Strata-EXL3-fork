@@ -1,6 +1,8 @@
 // src/kernels/exl3_peer.cpp - see include/strata/kernels/exl3_peer.hpp for the API contract.
 #include "strata/kernels/exl3_peer.hpp"
 
+#include <atomic>
+
 #include "strata/core/exl3_flags.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -264,6 +266,54 @@ struct Exl3Peer::Impl {
     std::vector<int> pf_first;          // per group: its absolute row in the rows slab (host-side)
     std::vector<int> pf_rowsn;          // per group: its row count (host-side)
     std::vector<int> pf_batch_end;      // per group: one-past its batch's last group, or -1: standalone
+
+    // ---- Direct BAR1 P2P + uncached VRAM doorbell ----
+    bool p2p_on = false;
+    int p2p_primary_dev = -1;
+    int p2p_layers = 0;
+    size_t p2p_parts16_elems = 0;
+    uint16_t* p2p_prim_x16 = nullptr;      // [n_layers][max_tokens * n_embd] uncached on primary
+    uint16_t* p2p_peer_x16 = nullptr;      // [n_layers][max_tokens * n_embd] uncached on peer
+    uint32_t* p2p_peer_x_seq = nullptr;    // [n_layers] uncached on peer
+    uint32_t* p2p_peer_blk_cnt = nullptr;  // [n_layers] on peer
+    uint32_t* p2p_peer_flag_view = nullptr;// peer view of p2p_h_win_gen[1] (abort)
+    uint16_t* p2p_prim_parts16 = nullptr;  // [n_layers][p2p_parts16_elems] uncached on primary
+    uint8_t* p2p_prim_state = nullptr;     // uncached on primary: [dev_win_gen | prim_done[n_layers] | peer_done[n_layers]]
+    uint32_t* p2p_dev_win_gen = nullptr;
+    uint32_t* p2p_prim_done = nullptr;
+    uint32_t* p2p_peer_done = nullptr;
+    uint32_t* p2p_h_win_gen = nullptr;     // mapped host word for latching win_gen at graph launch
+    uint32_t* p2p_m_win_gen = nullptr;     // primary device view of p2p_h_win_gen
+    int64_t p2p_calls = 0, p2p_routes = 0;
+
+    void p2p_free() {
+        int prev = -1;
+        (void) cudaGetDevice(&prev);
+        if (p2p_on) release_p2p_waits();
+        if (device >= 0 && switch_to(device)) {
+            if (stream) (void) cudaStreamSynchronize(stream);
+            for (void** p : {(void**) &p2p_peer_x16, (void**) &p2p_peer_x_seq, (void**) &p2p_peer_blk_cnt})
+                if (*p) { (void) cudaFree(*p); *p = nullptr; }
+        }
+        if (p2p_primary_dev >= 0 && switch_to(p2p_primary_dev)) {
+            for (void** p : {(void**) &p2p_prim_x16, (void**) &p2p_prim_parts16, (void**) &p2p_prim_state})
+                if (*p) { (void) cudaFree(*p); *p = nullptr; }
+            if (p2p_h_win_gen) { (void) cudaFreeHost(p2p_h_win_gen); p2p_h_win_gen = nullptr; }
+        }
+        if (prev >= 0) (void) cudaSetDevice(prev);
+        p2p_on = false;
+        p2p_primary_dev = -1;
+        p2p_layers = 0;
+        p2p_parts16_elems = 0;
+        p2p_peer_flag_view = nullptr;
+        p2p_dev_win_gen = p2p_prim_done = p2p_peer_done = p2p_m_win_gen = nullptr;
+    }
+
+    void release_p2p_waits() {
+        if (!p2p_h_win_gen) return;
+        *(volatile uint32_t*) (p2p_h_win_gen + 1) = UINT32_MAX;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     void pf_free() {
         // device buffers (cudaFree) / host allocations (cudaFreeHost; covers pinned and mapped)
         for (void** p : {(void**) &pf_d_x16, (void**) &pf_d_rows, (void**) &pf_d_sum, (void**) &pf_d_wk,
@@ -364,6 +414,11 @@ struct Exl3Peer::Impl {
         pf_d_ires = pf_d_pair = nullptr; pf_d_wk = nullptr; pf_d_rire = pf_d_rdest = nullptr;
         pf_d_dest = nullptr; pf_d_grp = nullptr;
         pf_done = nullptr; pf_on = pf_pending = false; pf_slab_bytes = 0;
+        p2p_on = false; p2p_primary_dev = -1; p2p_layers = 0; p2p_parts16_elems = 0;
+        p2p_prim_x16 = p2p_peer_x16 = p2p_prim_parts16 = nullptr;
+        p2p_peer_x_seq = p2p_peer_blk_cnt = p2p_peer_flag_view = nullptr;
+        p2p_prim_state = nullptr;
+        p2p_dev_win_gen = p2p_prim_done = p2p_peer_done = p2p_h_win_gen = p2p_m_win_gen = nullptr;
         ws.release();
         ws_pf.release();   // the loan's prefill workspace: same cross-context rule as ws
         stream = nullptr;
@@ -1076,6 +1131,11 @@ void Exl3Peer::close() {
                                      "were still lent at close\n",
                              (long long) m.lent.size(), (double) m.lent_bytes_total / 1073741824.0,
                              (long long) m.lent_restored_total);
+            if (m.p2p_calls > 0)
+                std::fprintf(stderr, "exl3 peer P2P: %lld BAR1 launches (%lld routes, zero host bounce)\n",
+                             (long long) m.p2p_calls, (long long) m.p2p_routes);
+            m.p2p_calls = m.p2p_routes = 0;
+            m.p2p_free();
             m.free_all();
             m.pf_free();
         } else {
@@ -1371,6 +1431,445 @@ bool Exl3Peer::finish_deferred(std::string& err) {
         err=cudaGetErrorString(status);m.failed=true;return false;
     }
     m.pending=false; m.pending_rows=0; m.deferred=false;
+    return true;
+}
+
+namespace {
+bool alloc_p2p_coherent(void** ptr, size_t bytes) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if (hipExtMallocWithFlags(ptr, bytes, hipDeviceMallocUncached) == hipSuccess) return true;
+    (void) hipGetLastError();
+#ifdef hipDeviceMallocFinegrained
+    if (hipExtMallocWithFlags(ptr, bytes, hipDeviceMallocFinegrained) == hipSuccess) return true;
+    (void) hipGetLastError();
+#endif
+    *ptr = nullptr;
+    return false;
+#else
+    return cudaMalloc(ptr, bytes) == cudaSuccess;
+#endif
+}
+}  // namespace
+
+bool Exl3Peer::open_p2p(int primary_device, int n_layers, int win_routes_cap,
+                        P2pMode mode, std::string& err) {
+    static constexpr const char* kBiosHint =
+        "optional: enable Above 4G Decoding / Resizable BAR in BIOS and boot Linux with amd_iommu=pt to unlock PCIe BAR1 P2P";
+    if (mode == P2pMode::Off) {
+        err = "disabled by configuration (--peer-p2p off)";
+        return false;
+    }
+    if (!valid()) { err = "peer tier not open"; return false; }
+    Impl& m = *impl_;
+    if (m.p2p_on) return true;
+    if (primary_device < 0 || primary_device == m.device || n_layers < 1 || n_layers > 256 ||
+        win_routes_cap < 1 || win_routes_cap > kExl3P2pMaxRoutes ||
+        win_routes_cap > m.max_routes || (m.n_embd % 8) != 0) {
+        err = "unsupported geometry for P2P verify windows";
+        return false;
+    }
+    int caller = -1;
+    (void) cudaGetDevice(&caller);
+    struct Restore { int prev; ~Restore() { if (prev >= 0) (void) cudaSetDevice(prev); } } restore{caller};
+
+    int can01 = 0, can10 = 0;
+    if (cudaDeviceCanAccessPeer(&can01, primary_device, m.device) != cudaSuccess ||
+        cudaDeviceCanAccessPeer(&can10, m.device, primary_device) != cudaSuccess || !can01 || !can10) {
+        (void) cudaGetLastError();
+        err = "bidirectional PCIe P2P unavailable between GPU " + std::to_string(primary_device) +
+              " and GPU " + std::to_string(m.device) + " (" + kBiosHint + ")";
+        return false;
+    }
+    if (!switch_to(primary_device)) { err = "primary device switch failed"; return false; }
+    cudaError_t e0 = cudaDeviceEnablePeerAccess(m.device, 0);
+    if (e0 == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+    else if (e0 != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("enablePeerAccess GPU ") + std::to_string(primary_device) + " -> " +
+              std::to_string(m.device) + " failed (" + kBiosHint + ")";
+        return false;
+    }
+
+    if (!switch_to(m.device)) { err = "peer device switch failed"; return false; }
+    cudaError_t e1 = cudaDeviceEnablePeerAccess(primary_device, 0);
+    if (e1 == cudaErrorPeerAccessAlreadyEnabled) (void) cudaGetLastError();
+    else if (e1 != cudaSuccess) {
+        (void) cudaGetLastError();
+        err = std::string("enablePeerAccess GPU ") + std::to_string(m.device) + " -> " +
+              std::to_string(primary_device) + " failed (" + kBiosHint + ")";
+        return false;
+    }
+
+    m.p2p_primary_dev = primary_device;
+    m.p2p_layers = n_layers;
+    m.p2p_parts16_elems = (size_t) win_routes_cap * m.n_embd;
+    const size_t x16_bytes = (size_t) n_layers * m.max_tokens * m.n_embd * sizeof(uint16_t);
+    const size_t peer_seq_bytes = ((size_t) n_layers * sizeof(uint32_t) + 4095u) & ~size_t(4095u);
+    const size_t prim_parts16_bytes = (size_t) n_layers * m.p2p_parts16_elems * sizeof(uint16_t);
+    const size_t off_prim_done = 256;
+    const size_t off_peer_done = (off_prim_done + (size_t) n_layers * sizeof(uint32_t) + 255u) & ~size_t(255u);
+    const size_t prim_state_bytes = (off_peer_done + (size_t) n_layers * sizeof(uint32_t) + 4095u) & ~size_t(4095u);
+
+    if (!alloc_p2p_coherent((void**) &m.p2p_peer_x16, x16_bytes) ||
+        !alloc_p2p_coherent((void**) &m.p2p_peer_x_seq, peer_seq_bytes) ||
+        cudaMalloc((void**) &m.p2p_peer_blk_cnt, (size_t) n_layers * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMemset(m.p2p_peer_x_seq, 0, peer_seq_bytes) != cudaSuccess ||
+        cudaMemset(m.p2p_peer_blk_cnt, 0, (size_t) n_layers * sizeof(uint32_t)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        m.p2p_free();
+        err = "peer coherent VRAM buffer allocation failed";
+        return false;
+    }
+    if (!switch_to(primary_device) ||
+        !alloc_p2p_coherent((void**) &m.p2p_prim_x16, x16_bytes) ||
+        !alloc_p2p_coherent((void**) &m.p2p_prim_parts16, prim_parts16_bytes) ||
+        !alloc_p2p_coherent((void**) &m.p2p_prim_state, prim_state_bytes) ||
+        cudaMemset(m.p2p_prim_state, 0, prim_state_bytes) != cudaSuccess ||
+        cudaHostAlloc((void**) &m.p2p_h_win_gen, 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostGetDevicePointer((void**) &m.p2p_m_win_gen, m.p2p_h_win_gen, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        m.p2p_free();
+        err = "primary coherent VRAM buffer allocation failed";
+        return false;
+    }
+    std::memset(m.p2p_h_win_gen, 0, 64);
+    void* peer_view = nullptr;
+    if (!switch_to(m.device) || cudaHostGetDevicePointer(&peer_view, m.p2p_h_win_gen, 0) != cudaSuccess) {
+        (void) cudaGetLastError();
+        m.p2p_free();
+        err = "peer abort mapping failed";
+        return false;
+    }
+    m.p2p_peer_flag_view = static_cast<uint32_t*>(peer_view) + 1;
+    m.p2p_dev_win_gen = reinterpret_cast<uint32_t*>(m.p2p_prim_state);
+    m.p2p_prim_done = reinterpret_cast<uint32_t*>(m.p2p_prim_state + off_prim_done);
+    m.p2p_peer_done = reinterpret_cast<uint32_t*>(m.p2p_prim_state + off_peer_done);
+
+    // ---- Automatic startup BAR1 RTT & sentinel integrity probe vs blocking host bounce ----
+    cudaStream_t prim_probe_st = nullptr;
+    uint8_t* h_probe = nullptr;
+    const int probe_tok = std::min(4, m.max_tokens);
+    const int probe_routes = std::min(16, win_routes_cap);
+    const size_t act_bytes = (size_t) probe_tok * m.n_embd * sizeof(uint16_t);
+    const size_t ret_bytes = (size_t) probe_routes * m.n_embd * sizeof(uint16_t);
+    const int act_vec4 = (int) (act_bytes / sizeof(uint4));
+    const int ret_vec4 = (int) (ret_bytes / sizeof(uint4));
+
+    if (!switch_to(primary_device) ||
+        cudaStreamCreateWithFlags(&prim_probe_st, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaHostAlloc((void**) &h_probe, std::max(act_bytes, ret_bytes), cudaHostAllocPortable) != cudaSuccess) {
+        (void) cudaGetLastError();
+        if (prim_probe_st) (void) cudaStreamDestroy(prim_probe_st);
+        if (h_probe) (void) cudaFreeHost(h_probe);
+        m.p2p_free();
+        err = "startup P2P probe allocation failed";
+        return false;
+    }
+    struct ProbeClean {
+        int prim_dev;
+        cudaStream_t st;
+        uint8_t* h_buf;
+        ~ProbeClean() {
+            if (h_buf) (void) cudaFreeHost(h_buf);
+            if (st) {
+                int cur = -1;
+                (void) cudaGetDevice(&cur);
+                if (switch_to(prim_dev)) (void) cudaStreamDestroy(st);
+                if (cur >= 0) (void) cudaSetDevice(cur);
+            }
+        }
+    } probe_clean{primary_device, prim_probe_st, h_probe};
+
+    uint32_t* d_probe_ok = m.p2p_prim_done;
+    uint32_t* d_prim_seq = m.p2p_peer_done;
+    uint32_t h_ok_init = 1u, h_ok_out = 0u;
+    (void) cudaMemcpy(d_probe_ok, &h_ok_init, sizeof(uint32_t), cudaMemcpyHostToDevice);
+    (void) cudaDeviceSynchronize();
+    if (switch_to(m.device)) (void) cudaDeviceSynchronize();
+
+    auto run_bar1_batch = [&](uint32_t r_begin, uint32_t r_end, double* out_us) -> bool {
+        if (!switch_to(m.device)) return false;
+        exl3_p2p_probe_pong(m.p2p_peer_x16, act_vec4, m.p2p_peer_x_seq,
+                            m.p2p_prim_parts16, ret_vec4, d_prim_seq, r_begin, r_end, m.stream);
+        (void) cudaStreamQuery(m.stream);
+        if (!switch_to(primary_device)) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        exl3_p2p_probe_ping(m.p2p_peer_x16, act_vec4, m.p2p_peer_x_seq,
+                            m.p2p_prim_parts16, ret_vec4, d_prim_seq, d_probe_ok, r_begin, r_end, prim_probe_st);
+        (void) cudaStreamQuery(prim_probe_st);
+        if (cudaStreamSynchronize(prim_probe_st) != cudaSuccess) return false;
+        const auto t1 = std::chrono::steady_clock::now();
+        if (out_us) *out_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(r_end - r_begin);
+        if (!switch_to(m.device) || cudaStreamSynchronize(m.stream) != cudaSuccess) return false;
+        if (!switch_to(primary_device)) return false;
+        return cudaMemcpy(&h_ok_out, d_probe_ok, sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess &&
+               h_ok_out == 1u;
+    };
+
+    using Clock = std::chrono::steady_clock;
+    constexpr uint32_t kWarmup = 8, kBar1Rounds = 64;
+    double bar1_us = 0.0;
+    bool bar1_ok = run_bar1_batch(1, 1 + kWarmup, nullptr) &&
+                   run_bar1_batch(1 + kWarmup, 1 + kWarmup + kBar1Rounds, &bar1_us);
+    if (!bar1_ok) {
+        (void) cudaGetLastError();
+        m.p2p_free();
+        err = "BAR1 round-trip probe failed or timed out between GPU " + std::to_string(primary_device) +
+              " and GPU " + std::to_string(m.device) + " (" + kBiosHint + ")";
+        return false;
+    }
+
+    auto run_host_round = [&]() -> bool {
+        if (!switch_to(primary_device) ||
+            cudaMemcpyAsync(h_probe, m.p2p_prim_x16, act_bytes, cudaMemcpyDeviceToHost, prim_probe_st) != cudaSuccess ||
+            cudaStreamSynchronize(prim_probe_st) != cudaSuccess) return false;
+        if (!switch_to(m.device) ||
+            cudaMemcpyAsync(m.d_x16, h_probe, act_bytes, cudaMemcpyHostToDevice, m.stream) != cudaSuccess ||
+            cudaMemcpyAsync(h_probe, m.d_rows16, ret_bytes, cudaMemcpyDeviceToHost, m.stream) != cudaSuccess ||
+            cudaStreamSynchronize(m.stream) != cudaSuccess) return false;
+        if (!switch_to(primary_device) ||
+            cudaMemcpyAsync(m.p2p_prim_parts16, h_probe, ret_bytes, cudaMemcpyHostToDevice, prim_probe_st) != cudaSuccess ||
+            cudaStreamSynchronize(prim_probe_st) != cudaSuccess) return false;
+        return true;
+    };
+    double host_us = 0.0;
+    bool host_ok = true;
+    for (int i = 0; i < 4 && host_ok; ++i) host_ok = run_host_round();
+    if (host_ok) {
+        constexpr int kHostRounds = 24;
+        const auto t2 = Clock::now();
+        for (int i = 0; i < kHostRounds && host_ok; ++i) host_ok = run_host_round();
+        const auto t3 = Clock::now();
+        host_us = std::chrono::duration<double, std::micro>(t3 - t2).count() / double(kHostRounds);
+    }
+
+    // Re-zero all doorbell words after the probe before live traffic begins.
+    if (!switch_to(m.device) ||
+        cudaMemset(m.p2p_peer_x_seq, 0, peer_seq_bytes) != cudaSuccess ||
+        !switch_to(primary_device) ||
+        cudaMemset(m.p2p_prim_state, 0, prim_state_bytes) != cudaSuccess ||
+        cudaMemset(m.p2p_prim_parts16, 0, prim_parts16_bytes) != cudaSuccess) {
+        (void) cudaGetLastError();
+        m.p2p_free();
+        err = "post-probe coherent state reset failed";
+        return false;
+    }
+
+    if (mode == P2pMode::Auto && host_ok && !(bar1_us < host_us * 0.90)) {
+        m.p2p_free();
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "BAR1 RTT %.1f us vs host %.1f us on GPU %d <-> GPU %d "
+                      "(host staging faster on this PCIe topology; pass --peer-p2p on to force)",
+                      bar1_us, host_us, primary_device, m.device);
+        err = buf;
+        return false;
+    }
+
+    m.p2p_on = true;
+    std::fprintf(stderr, "strata generate: P2P active: BAR1 RTT %.1f us vs host %.1f us "
+                         "(GPU %d <-> GPU %d%s, EXL3 peer P2P, BAR1 shader write + uncached VRAM doorbell; "
+                         "%zu MiB primary / %zu MiB peer)\n",
+                 bar1_us, host_us, primary_device, m.device,
+                 (mode == P2pMode::On && host_ok && !(bar1_us < host_us * 0.90)) ? ", forced --peer-p2p on" : "",
+                 (prim_parts16_bytes + x16_bytes) >> 20, (x16_bytes + peer_seq_bytes) >> 20);
+    return true;
+}
+
+bool Exl3Peer::p2p_ready() const { return impl_ != nullptr && impl_->p2p_on && valid(); }
+void Exl3Peer::release_p2p_waits() { if (impl_ && impl_->p2p_on) impl_->release_p2p_waits(); }
+size_t Exl3Peer::p2p_parts16_stride() const { return impl_ ? impl_->p2p_parts16_elems : 0; }
+uint16_t* Exl3Peer::p2p_prim_x16_base() const { return impl_ ? impl_->p2p_prim_x16 : nullptr; }
+uint16_t* Exl3Peer::p2p_peer_x16_base() const { return impl_ ? impl_->p2p_peer_x16 : nullptr; }
+uint32_t* Exl3Peer::p2p_peer_x_seq() const { return impl_ ? impl_->p2p_peer_x_seq : nullptr; }
+uint16_t* Exl3Peer::p2p_primary_parts16_base() const { return impl_ ? impl_->p2p_prim_parts16 : nullptr; }
+uint32_t* Exl3Peer::p2p_dev_win_gen() const { return impl_ ? impl_->p2p_dev_win_gen : nullptr; }
+uint32_t* Exl3Peer::p2p_mapped_win_gen() const { return impl_ ? impl_->p2p_m_win_gen : nullptr; }
+uint32_t* Exl3Peer::p2p_host_win_gen() const { return impl_ ? impl_->p2p_h_win_gen : nullptr; }
+uint32_t* Exl3Peer::p2p_prim_done() const { return impl_ ? impl_->p2p_prim_done : nullptr; }
+uint32_t* Exl3Peer::p2p_peer_done() const { return impl_ ? impl_->p2p_peer_done : nullptr; }
+
+bool Exl3Peer::launch_p2p(int64_t layer, const int32_t* ids, int tokens, int k,
+                          const int32_t* kind, uint32_t win_gen, std::string& err) {
+    if (!p2p_ready()) { err = "exl3 peer P2P: not ready"; return false; }
+    Impl& m = *impl_;
+    if (layer < 0 || layer >= m.p2p_layers || tokens < 0 || tokens > m.max_tokens || k < 0 || k > m.max_k) {
+        err = "exl3 peer P2P: bounds check failed";
+        return false;
+    }
+        const int64_t routes = (int64_t) tokens * k;
+    if (routes > m.max_routes || (size_t) routes * m.n_embd > m.p2p_parts16_elems) { err = "exl3 peer P2P: routes overflow"; return false; }
+    int64_t m_rows = 0;
+    for (int64_t i = 0; i < routes; ++i) {
+        if (kind[i] != 2) continue;
+        const int32_t e = ids[i];
+        if (e < 0 || !has(layer, e)) {
+            err = "exl3 peer P2P: route not resident on peer";
+            return false;
+        }
+        m.row_of[(size_t) m_rows++] = (int) i;
+    }
+    if (m_rows == 0) {
+        ++m.launches;
+        return true;
+    }
+    bool grouped = m.multirow > 0;
+    if (grouped) {
+        for (int64_t q = 0; q < m_rows; ++q) {
+            const auto& e = m.dev[m.where.at({layer, ids[m.row_of[(size_t) q]]})];
+            const bool frac_ok = m.multirow_frac && e.g.bits <= 4 && e.u.bits <= 4 && e.d.bits <= 4;
+            if (e.g.cb != 2 || e.u.cb != 2 || e.d.cb != 2 ||
+                ((e.g.frac != 0 || e.u.frac != 0 || e.d.frac != 0) && !frac_ok)) { grouped = false; break; }
+        }
+    }
+    if (grouped)
+        std::sort(m.row_of.begin(), m.row_of.begin() + m_rows, [&](int a, int b) {
+            return ids[a] != ids[b] ? ids[a] < ids[b] : a < b;
+        });
+    int groups = 0;
+    for (int64_t q = 0; q < m_rows; ++q) {
+        const int i = m.row_of[(size_t) q];
+        const size_t at = m.where.at({layer, ids[i]});
+        m.h_g[q] = m.dev[at].g;
+        m.h_u[q] = m.dev[at].u;
+        m.h_d[q] = m.dev[at].d;
+        m.h_rows_idx[q] = (int32_t) (i / k);
+        if (grouped) {
+            if (q == 0 || ids[i] != ids[m.row_of[(size_t) q - 1]] || m.h_group_rows[groups - 1] == m.multirow) {
+                m.h_group_first[groups] = (int) q;
+                m.h_group_rows[groups++] = 0;
+            }
+            ++m.h_group_rows[groups - 1];
+        }
+    }
+    grouped = grouped && (groups < m_rows || (m.singleton_grouped && groups <= m_rows));
+    if (grouped) {
+        for (int g = 0; g < groups; ++g) {
+            const int first = m.h_group_first[g];
+            m.h_g[g] = m.h_g[first]; m.h_u[g] = m.h_u[first]; m.h_d[g] = m.h_d[first];
+        }
+        if (m.native_width4) {
+            int widest = 1;
+            for (int g = 0; g < groups; ++g) widest = std::max(widest, m.h_group_rows[g]);
+            const char* ng = std::getenv("STRATA_EXL3_NATIVE_GROUPED");
+            const char* rn = std::getenv("STRATA_EXL3_RDNA_NATIVE");
+            int rates[3] = {0, 0, 0}, parts[3] = {0, 0, 0};
+            if (ng && ng[0] != '\0' && ng[0] != '0' && rn && rn[0] == '1' &&
+                exl3_native_grouped_plan(m.h_g, m.h_u, m.h_d, groups, widest, true, true, rates, parts)) {
+                ++m.native_width4_calls;
+                m.native_width4_rows += m_rows;
+            } else {
+                int regrouped = 0;
+                for (int64_t q = 0; q < m_rows; ++q) {
+                    const int i = m.row_of[(size_t) q];
+                    if (q == 0 || ids[i] != ids[m.row_of[(size_t) q - 1]] ||
+                        m.h_group_rows[regrouped - 1] == 2) {
+                        m.h_group_first[regrouped] = (int) q;
+                        m.h_group_rows[regrouped++] = 0;
+                    }
+                    ++m.h_group_rows[regrouped - 1];
+                }
+                groups = regrouped;
+                for (int g = 0; g < groups; ++g) {
+                    const int i = m.row_of[(size_t) m.h_group_first[g]];
+                    const size_t at = m.where.at({layer, ids[i]});
+                    m.h_g[g] = m.dev[at].g; m.h_u[g] = m.dev[at].u; m.h_d[g] = m.dev[at].d;
+                }
+            }
+        }
+        ++m.grouped_calls; m.grouped_rows += m_rows; m.grouped_groups += groups;
+    }
+
+    int caller = -1;
+    (void) cudaGetDevice(&caller);
+    if (!switch_to(m.device)) { err = "exl3 peer P2P: switch to peer failed"; return false; }
+    struct Restore { int prev; ~Restore() { if (prev >= 0) (void) cudaSetDevice(prev); } } restore{caller};
+
+    bool enq = false;
+    try {
+        ++m.enqueues;
+        const uint16_t* peer_x_src = m.p2p_peer_x16 + (size_t) layer * m.max_tokens * m.n_embd;
+        exl3_p2p_wait_stage_x16(peer_x_src, m.d_x16, tokens * m.n_embd,
+                                &m.p2p_peer_x_seq[layer], win_gen, m.p2p_peer_flag_view, m.stream);
+        enq = ck(cudaGetLastError(), "P2P wait+stage x16", err);
+
+        const uint16_t* result = m.d_rows16;
+        const int32_t* d_row_of_ptr = nullptr;
+        if (enq && m.pack_plan && grouped) {
+            size_t at = 0;
+            auto take = [&](size_t b) { const size_t o = at; at = (at + b + 255u) & ~size_t(255u); return o; };
+            const size_t o_row_of = take((size_t) m_rows * sizeof(int32_t));
+            const size_t o_idx = take((size_t) m_rows * sizeof(int));
+            const size_t o_g = take((size_t) groups * sizeof(Exl3Mat));
+            const size_t o_u = take((size_t) groups * sizeof(Exl3Mat));
+            const size_t o_d = take((size_t) groups * sizeof(Exl3Mat));
+            const size_t o_first = take((size_t) groups * sizeof(int));
+            const size_t o_rows = take((size_t) groups * sizeof(int));
+            if (at > m.plan_capacity) throw std::runtime_error("P2P packed plan exceeds capacity");
+            std::memcpy(m.h_plan + o_row_of, m.row_of.data(), (size_t) m_rows * sizeof(int32_t));
+            std::memcpy(m.h_plan + o_idx, m.h_rows_idx, (size_t) m_rows * sizeof(int));
+            std::memcpy(m.h_plan + o_g, m.h_g, (size_t) groups * sizeof(Exl3Mat));
+            std::memcpy(m.h_plan + o_u, m.h_u, (size_t) groups * sizeof(Exl3Mat));
+            std::memcpy(m.h_plan + o_d, m.h_d, (size_t) groups * sizeof(Exl3Mat));
+            std::memcpy(m.h_plan + o_first, m.h_group_first, (size_t) groups * sizeof(int));
+            std::memcpy(m.h_plan + o_rows, m.h_group_rows, (size_t) groups * sizeof(int));
+            enq = ck(cudaMemcpyAsync(m.d_plan, m.h_plan, at, cudaMemcpyHostToDevice, m.stream), "P2P plan H2D", err);
+            if (enq) {
+                d_row_of_ptr = (const int32_t*) (m.d_plan + o_row_of);
+                const Exl3MoeDevicePlan plan{
+                    (const Exl3Mat*) (m.d_plan + o_g),
+                    (const Exl3Mat*) (m.d_plan + o_u),
+                    (const Exl3Mat*) (m.d_plan + o_d),
+                    (const int*) (m.d_plan + o_first),
+                    (const int*) (m.d_plan + o_rows)};
+                result = exl3_moe_rows_grouped_device_plan(
+                    m.h_g, m.h_u, m.h_d, m.h_group_first, m.h_group_rows,
+                    groups, (int) m_rows, m.d_x16, (const int*) (m.d_plan + o_idx),
+                    plan, m.stream, *m.ws, true);
+                enq = ck(cudaGetLastError(), "P2P grouped FFN", err);
+                ++m.packed_calls;
+                m.packed_bytes += (int64_t) at;
+            }
+        } else if (enq) {
+            std::memcpy(m.h_x32, m.row_of.data(), (size_t) m_rows * sizeof(int32_t));
+            enq = ck(cudaMemcpyAsync(m.d_rows_idx, m.h_rows_idx, (size_t) m_rows * sizeof(int),
+                                     cudaMemcpyHostToDevice, m.stream), "P2P idx H2D", err) &&
+                  ck(cudaMemcpyAsync(m.d_x32, m.h_x32, (size_t) m_rows * sizeof(int32_t),
+                                     cudaMemcpyHostToDevice, m.stream), "P2P dst H2D", err);
+            if (enq) {
+                d_row_of_ptr = reinterpret_cast<const int32_t*>(m.d_x32);
+                if (grouped)
+                    exl3_moe_rows_grouped(m.h_g, m.h_u, m.h_d, m.h_group_first, m.h_group_rows,
+                                          groups, (int) m_rows, m.d_x16, m.d_rows_idx, m.d_rows16, m.stream, *m.ws, true);
+                else
+                    exl3_moe_rows_indexed(m.h_g, m.h_u, m.h_d, (int) m_rows,
+                                          m.d_x16, m.d_rows_idx, m.d_rows16, m.stream, *m.ws);
+                enq = ck(cudaGetLastError(), "P2P indexed FFN", err);
+            }
+        }
+        if (enq) {
+            exl3_p2p_push_f16_signal(result, d_row_of_ptr, (int) m_rows, m.n_embd,
+                                     m.p2p_prim_parts16 + (size_t) layer * m.p2p_parts16_elems,
+                                     &m.p2p_peer_blk_cnt[layer], &m.p2p_peer_done[layer],
+                                     win_gen, m.stream);
+            enq = ck(cudaGetLastError(), "P2P BAR1 push+signal", err);
+        }
+        if (enq) {
+            const auto state = cudaStreamQuery(m.stream); // kick ROCm queue before returning
+            enq = state == cudaErrorNotReady || ck(state, "P2P stream query", err);
+        }
+    } catch (const std::exception& e) {
+        err = std::string("exl3 peer P2P: ") + e.what();
+        enq = false;
+    }
+    if (!enq) {
+        m.failed = true;
+        return false;
+    }
+    ++m.launches;
+    ++m.p2p_calls;
+    m.rows += m_rows;
+    m.p2p_routes += m_rows;
     return true;
 }
 

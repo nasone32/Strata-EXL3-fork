@@ -10,11 +10,11 @@ online adaptation defaults automatically at startup.
 | Script | Model family | GPUs | Default behavior |
 | --- | --- | --- | --- |
 | `qwen-exl3-1gpu.sh` | Qwen3.8-Flash-Next EXL3 | 1 GPU | Auto VRAM cache (`512 MiB` headless reserve), fast 16-thread in-RAM Band-8 expert pool (`--repack-in-memory`, automatic on AVX-512BW + RDNA3/RDNA4), bounded CPU singleton-miss help (`STRATA_EXL3_CPU_HYBRID=3`). Accepts `--mtp-dir` or `--draft dflash2 --dflash2-dir`. |
-| `qwen-exl3-2gpu-peer.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | Primary GPU 0 + peer expert offload on GPU 1, automatic VRAM sizing (`512 MiB` headless primary / `1700 MiB` display-peer reserves), host collection (P2P off). |
-| `qwen-exl3-3bpw-resident-all.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | 250K-context 3.05 bpw preset (`--resident all`, automatic primary & peer sizing). |
-| `qwen-exl3-4bpw-resident-peer.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | Lower-RAM 4.05 bpw preset (`--resident peer`: peer-owned experts live only in peer VRAM). |
-| `hy4-exl3-1gpu.sh` | Tencent Hy4-Flash EXL3 | 1 GPU | GPU-resident 42-layer forward + profile-seeded VRAM cache with default-on `--expert-adapt` + 52 GiB in-RAM Band-8 `--expert-arena` + CPU Band-8 cold-miss overlap + bundled GPU DFly2 drafter (`block=3`). |
-| `hy4-exl3-2gpu-peer.sh` | Tencent Hy4-Flash EXL3 | 2 GPUs | Primary GPU 0 + peer GPU 1 profile-seeded caches (`auto`, `512 MiB` / `1700 MiB` reserves) with default-on `--expert-adapt`, 52 GiB Band-8 RAM arena, async WMMA prefill stager, and bundled GPU DFly2 drafter (`auto 2..6`). |
+| `qwen-exl3-2gpu-peer.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | Primary GPU 0 + peer expert offload on GPU 1, automatic VRAM sizing (`512 MiB` headless primary / `1700 MiB` display-peer reserves), automatic PCIe BAR1 P2P decode probe (`--peer-p2p auto`). |
+| `qwen-exl3-3bpw-resident-all.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | 250K-context 3.05 bpw preset (`--resident all`, automatic primary & peer sizing, auto BAR1 P2P). |
+| `qwen-exl3-4bpw-resident-peer.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | Lower-RAM 4.05 bpw preset (`--resident peer`: peer-owned experts live only in peer VRAM, auto BAR1 P2P). |
+| `hy4-exl3-1gpu.sh` | Tencent Hy4-Flash EXL3 | 1 GPU | GPU-resident 42-layer forward + profile-seeded VRAM cache with default-on `--expert-adapt` + 52 GiB in-RAM Band-8 `--expert-arena` + CPU Band-8 cold-miss overlap + bundled GPU DFly2 drafter (`block=3`). Pass `--kv q8_0` for Hadamard-rotated INT8 KV. |
+| `hy4-exl3-2gpu-peer.sh` | Tencent Hy4-Flash EXL3 | 2 GPUs | Primary GPU 0 + peer GPU 1 profile-seeded caches (`auto`, `512 MiB` / `1700 MiB` reserves) with default-on `--peer-p2p auto`, `--expert-adapt`, 52 GiB Band-8 RAM arena, async WMMA prefill stager, and bundled GPU DFly2 drafter (`auto 2..6`). Pass `--kv q8_0` for Hadamard-rotated INT8 KV. |
 
 ## Quick start
 

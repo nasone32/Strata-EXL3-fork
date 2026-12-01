@@ -690,6 +690,118 @@ __global__ __launch_bounds__(256) void postscale_grouped_f16_kernel(
     }
 }
 
+// Peer P2P metadata copy + hardware-ordered wait for `xr` BAR1 writes from GPU 0,
+// staging `xr` from uncached BAR1 landing VRAM into L2-cached `xr_cached_dst` for grouped GEMV reuse.
+__global__ __launch_bounds__(256) void copy_meta_wait_xr_kernel(
+        const uint4* __restrict__ src, uint4* __restrict__ dst, int n_vec,
+        const uint4* __restrict__ xr_uncached_src, uint4* __restrict__ xr_cached_dst, int xr_vec,
+        const uint32_t* __restrict__ xr_seq_dev, uint32_t xr_gen, const uint32_t* abort_dev) {
+    __shared__ bool aborted;
+    const int idx = int(blockIdx.x) * 256 + int(threadIdx.x);
+    if (idx < n_vec) dst[idx] = src[idx];
+    if (xr_seq_dev) {
+        if (threadIdx.x == 0) {
+            aborted = false;
+            uint32_t iter = 0;
+            while (__hip_atomic_load(xr_seq_dev, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != xr_gen) {
+                if (abort_dev && (((++iter) & 4095u) == 0u) &&
+                    __hip_atomic_load(abort_dev, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM)) {
+                    aborted = true;
+                    break;
+                }
+#if defined(__HIP_PLATFORM_AMD__)
+                __builtin_amdgcn_s_sleep(2);
+#endif
+            }
+            __threadfence_system();
+        }
+        __syncthreads();
+        for (int j = idx; j < xr_vec; j += int(gridDim.x) * 256) {
+            xr_cached_dst[j] = aborted ? uint4{} : xr_uncached_src[j];
+        }
+    }
+}
+
+// Peer P2P postscale: reduces down partitions, applies H128 + down.svh, normalizes to FP16 + scale,
+// stages contiguous 16-byte vectors in LDS, pushes them directly to GPU 0 VRAM over BAR1, and signals
+// GPU 0's uncached VRAM doorbell once the final block finishes flushing.
+__global__ __launch_bounds__(256) void postscale_p2p_f16_signal_kernel(
+        const float* __restrict__ z_down, const Mat* __restrict__ mats,
+        const int32_t* __restrict__ dst_slots, uint8_t* __restrict__ gpu0_pkt,
+        uint32_t* __restrict__ blk_cnt, uint32_t* __restrict__ done_seq_dev, uint32_t done_gen) {
+    __shared__ float bfly[2][HAD];
+    __shared__ float smax[256];
+    alignas(16) __shared__ uint16_t srow[Dim];
+    const int tid = int(threadIdx.x);
+    const int r = int(blockIdx.x);
+    const int half = tid >> 7, t = tid & 127;
+    const uint16_t* svh = mats[3 * r + 2].svh;
+
+    float vals[6];
+    float local_max = 0.f;
+    #pragma unroll
+    for (int p = 0; p < 6; ++p) {
+        const int idx = (2 * p + half) * HAD + t;
+        float v = z_down[size_t(r) * kK3Parts * Dim + idx];
+        #pragma unroll
+        for (int k = 1; k < kK3Parts; ++k) v += z_down[(size_t(r) * kK3Parts + k) * Dim + idx];
+        #pragma unroll
+        for (int step = 1; step < HAD; step <<= 1) {
+            __syncthreads();
+            bfly[half][t] = v;
+            __syncthreads();
+            const float d = bfly[half][t ^ step];
+            v = (t & step) ? (d - v) : (d + v);
+        }
+        v = v * Unit * dev_h2f(svh[idx]);
+        vals[p] = v;
+        local_max = fmaxf(local_max, fabsf(v));
+    }
+    smax[tid] = local_max;
+    __syncthreads();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) smax[tid] = fmaxf(smax[tid], smax[tid + s]);
+        __syncthreads();
+    }
+    const float amax = smax[0];
+    const float scale = (amax > 0.f) ? (amax * (1.f / 32.f)) : 1.f;
+    const float inv_scale = (amax > 0.f) ? (32.f / amax) : 0.f;
+
+    #pragma unroll
+    for (int p = 0; p < 6; ++p) {
+        const int idx = (2 * p + half) * HAD + t;
+        srow[idx] = __half_as_ushort(__float2half_rn(vals[p] * inv_scale));
+    }
+    __syncthreads();
+
+    auto* out_scale = reinterpret_cast<float*>(gpu0_pkt);
+    auto* out_dst = reinterpret_cast<int32_t*>(gpu0_pkt + MaxRoutes * sizeof(float));
+    auto* out16 = reinterpret_cast<uint16_t*>(gpu0_pkt + MaxRoutes * (sizeof(float) + sizeof(int32_t)));
+    if (tid == 0) {
+        out_scale[r] = scale;
+        out_dst[r] = dst_slots[r];
+    }
+    if (tid < Dim / 8) {
+        reinterpret_cast<uint4*>(out16 + size_t(r) * Dim)[tid] = reinterpret_cast<const uint4*>(srow)[tid];
+    }
+    __threadfence_system();
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence_system();
+        bool last = true;
+        if (gridDim.x > 1) {
+            const uint32_t prev = atomicAdd(blk_cnt, 1u);
+            if (prev + 1u == gridDim.x) *blk_cnt = 0u;
+            else last = false;
+        }
+        if (last) {
+            __threadfence_system();
+            __hip_atomic_store(done_seq_dev, done_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
 // Device-resident postscale: reduces down partitions, applies H128 + down.svh, and scatters FP32
 // directly into `parts_dev + dst_slots[r] * Dim` in VRAM (matching the FP16-rounded chain arithmetic).
 __global__ __launch_bounds__(256) void postscale_scatter_f32_kernel(
@@ -899,6 +1011,7 @@ struct HipExl3Experts::Impl {
     float* z_down = nullptr;           // [MaxRoutes][parts][Dim]
     float* y = nullptr;                // [MaxRoutes][Dim] (or compact OutPacket)
     int* pinv = nullptr;
+    uint32_t* p2p_blk_cnt_d = nullptr; // [kLayers] arrival counters for P2P BAR1 completion
     uint8_t* out_pkt = nullptr;        // pinned mapped host: compact fp16 + scales packet
     uint8_t* out_pkt_dev = nullptr;    // device view of out_pkt
     float* out = nullptr;              // pinned/host fp32 rows returned by finish()
@@ -960,7 +1073,8 @@ struct HipExl3Experts::Impl {
         for (auto* b : blocks) if (b) (void)hipFree(b);
         for (void* p : {static_cast<void*>(in), static_cast<void*>(meta_in), static_cast<void*>(xh),
                         static_cast<void*>(xh_scale), static_cast<void*>(z), static_cast<void*>(mid),
-                        static_cast<void*>(z_down), static_cast<void*>(y), static_cast<void*>(pinv)})
+                        static_cast<void*>(z_down), static_cast<void*>(y), static_cast<void*>(pinv),
+                        static_cast<void*>(p2p_blk_cnt_d)})
             if (p) (void)hipFree(p);
         for (void* p : {static_cast<void*>(stage), static_cast<void*>(meta_stage),
                         static_cast<void*>(out_pkt), static_cast<void*>(out), static_cast<void*>(ring)})
@@ -1026,6 +1140,8 @@ HipExl3Experts::HipExl3Experts(int device, size_t reserve_bytes) : impl(std::mak
     check(hipMalloc(&impl->z_down, size_t(MaxRoutes) * parts * Dim * 4), "allocate expert down partials");
     check(hipMalloc(&impl->y, size_t(MaxRoutes) * Dim * 4), "allocate expert rows");
     check(hipMalloc(&impl->pinv, 256 * 4), "allocate expert permutation");
+    check(hipMalloc(&impl->p2p_blk_cnt_d, kLayers * sizeof(uint32_t)), "allocate expert P2P block counters");
+    check(hipMemset(impl->p2p_blk_cnt_d, 0, kLayers * sizeof(uint32_t)), "zero expert P2P block counters");
     check(hipHostMalloc(&impl->stage, kMaxInPkt, hipHostMallocPortable | hipHostMallocMapped), "allocate expert host staging");
     check(hipHostGetDevicePointer(reinterpret_cast<void**>(&impl->stage_dev), impl->stage, 0), "map expert host staging");
     check(hipHostMalloc(&impl->meta_stage, meta_ring_bytes, hipHostMallocPortable | hipHostMallocMapped), "allocate expert host metadata ring");
@@ -1772,11 +1888,137 @@ void HipExl3Experts::set_stats(hy4::GemvStats* stats) { impl->stats = stats; }
 
 size_t HipExl3Experts::cached_bytes() const { return impl->cached; }
 
+bool HipExl3Experts::is_rdna34() const { return impl->is_gfx11; }
+
+void HipExl3Experts::enqueue_p2p(const DeviceExpert* routes, const int* rows, const int* dst_slots,
+                                 const float* peer_xr_dev, const uint32_t* peer_xr_seq_dev, uint32_t xr_gen,
+                                 const uint32_t* abort_dev,
+                                 int tokens, int count, float clamp,
+                                 uint8_t* gpu0_pkt_dev, uint32_t* gpu0_done_seq_dev, uint32_t done_gen) {
+    auto& d = *impl;
+    if (count < 1) return;
+    check(hipSetDevice(d.dev), "select expert device");
+    if (count > kMaxRoutes || tokens < 1 || tokens > kMaxTokens)
+        throw std::runtime_error("Hy4 EXL3 experts: invalid P2P chain");
+
+    const int frac = routes[0].gate.frac;
+    for (int r = 0; r < count; ++r) {
+        if (rows[r] < 0 || rows[r] >= tokens)
+            throw std::runtime_error("Hy4 EXL3 experts: a P2P route's token row is out of range");
+        const DeviceLinear* in_lin[3] = {&routes[r].gate, &routes[r].up, &routes[r].down};
+        for (int p = 0; p < 3; ++p) {
+            const DeviceLinear& L = *in_lin[p];
+            if (!L.trellis || L.ki * 16 != Dim || L.nj * 16 != Dim || L.bits != 3 || L.frac != frac || L.cb != 2)
+                throw std::runtime_error("Hy4 EXL3 experts: P2P requires RDNA3/4 K3/K3.5 mul1 experts");
+        }
+    }
+    if (!d.is_gfx11)
+        throw std::runtime_error("Hy4 EXL3 experts: P2P requires RDNA3/4");
+
+    std::array<int32_t, MaxRoutes> order{};
+    for (int r = 0; r < count; ++r) order[size_t(r)] = r;
+    std::sort(order.begin(), order.begin() + count, [&](int32_t a, int32_t b) {
+        if (routes[a].gate.trellis != routes[b].gate.trellis)
+            return routes[a].gate.trellis < routes[b].gate.trellis;
+        return a < b;
+    });
+
+    auto align16 = [](size_t v) -> size_t { return (v + 15u) & ~size_t(15u); };
+    const size_t off_routes = 0;
+    const size_t off_groups = align16(off_routes + size_t(3 * count) * sizeof(Mat));
+    std::array<GroupDesc, MaxRoutes> grp_tmp{};
+    int num_groups = 0, max_grows = 1;
+    for (int s_idx = 0; s_idx < count; ) {
+        const int r0 = order[size_t(s_idx)];
+        int run = 1;
+        while (s_idx + run < count && run < 8 &&
+               routes[order[size_t(s_idx + run)]].gate.trellis == routes[r0].gate.trellis &&
+               routes[order[size_t(s_idx + run)]].up.trellis == routes[r0].up.trellis &&
+               routes[order[size_t(s_idx + run)]].down.trellis == routes[r0].down.trellis) {
+            ++run;
+        }
+        auto to_mat = [](const DeviceLinear& L) -> Mat { return {L.trellis, L.suh, L.svh, L.ki, L.nj, L.words()}; };
+        grp_tmp[size_t(num_groups)] = {to_mat(routes[r0].gate), to_mat(routes[r0].up), to_mat(routes[r0].down), s_idx, run};
+        if (run > max_grows) max_grows = run;
+        ++num_groups;
+        s_idx += run;
+    }
+
+    const size_t off_rows = align16(off_groups + size_t(num_groups) * sizeof(GroupDesc));
+    const size_t off_dst = align16(off_rows + size_t(count) * sizeof(int32_t));
+    const size_t meta_bytes = align16(off_dst + size_t(count) * sizeof(int32_t));
+    if (meta_bytes > Impl::kMetaSlotBytes)
+        throw std::runtime_error("Hy4 EXL3 experts: P2P metadata overflow");
+
+    const uint32_t slot = (d.meta_cursor++) % Impl::kMetaRing;
+    uint8_t* h_slot = d.meta_stage + size_t(slot) * Impl::kMetaSlotBytes;
+    uint8_t* h_slot_dev = d.meta_stage_dev + size_t(slot) * Impl::kMetaSlotBytes;
+    uint8_t* d_slot = d.meta_in + size_t(slot) * Impl::kMetaSlotBytes;
+
+    auto* st_routes = reinterpret_cast<Mat*>(h_slot + off_routes);
+    auto* st_groups = reinterpret_cast<GroupDesc*>(h_slot + off_groups);
+    auto* st_rows = reinterpret_cast<int32_t*>(h_slot + off_rows);
+    auto* st_dst = reinterpret_cast<int32_t*>(h_slot + off_dst);
+
+    for (int s_idx = 0; s_idx < count; ++s_idx) {
+        const int r = order[size_t(s_idx)];
+        const DeviceLinear* in_lin[3] = {&routes[r].gate, &routes[r].up, &routes[r].down};
+        for (int p = 0; p < 3; ++p) {
+            const DeviceLinear& L = *in_lin[p];
+            st_routes[3 * s_idx + p] = {L.trellis, L.suh, L.svh, L.ki, L.nj, L.words()};
+        }
+        st_rows[s_idx] = rows[r];
+        st_dst[s_idx] = dst_slots[r];
+    }
+    std::memcpy(st_groups, grp_tmp.data(), size_t(num_groups) * sizeof(GroupDesc));
+
+    auto& s = d.s();
+    const auto t0 = Clock::now();
+    const int n_vec = int(meta_bytes / 16u);
+    const int xr_vec = tokens * (Dim / 4);
+    const unsigned grid_blocks = unsigned(std::max((n_vec + 255) / 256, (xr_vec + 255) / 256));
+    copy_meta_wait_xr_kernel<<<grid_blocks, 256, 0, d.stream>>>(
+        reinterpret_cast<const uint4*>(h_slot_dev), reinterpret_cast<uint4*>(d_slot), n_vec,
+        reinterpret_cast<const uint4*>(peer_xr_dev), reinterpret_cast<uint4*>(d.in), xr_vec,
+        peer_xr_seq_dev, xr_gen, abort_dev);
+    check(hipGetLastError(), "copy P2P metadata + wait xr");
+
+    const auto* mats_dev = reinterpret_cast<const Mat*>(d_slot + off_routes);
+    const auto* groups_dev = reinterpret_cast<const GroupDesc*>(d_slot + off_groups);
+    const auto* rows_dev = reinterpret_cast<const int32_t*>(d_slot + off_rows);
+    const auto* dst_dev = reinterpret_cast<const int32_t*>(d_slot + off_dst);
+    const auto* x_cached = reinterpret_cast<const float*>(d.in);
+    auto* mid_pairs = reinterpret_cast<uint32_t*>(d.mid);
+    float* mid_scale = d.xh_scale + 2 * MaxRoutes;
+
+    launch_rdna_k3_grouped<true>(max_grows, d.is_band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(2 * num_groups)),
+                                 d.stream, x_cached, Dim, rows_dev, nullptr, nullptr, groups_dev, num_groups, d.z, frac);
+    check(hipGetLastError(), "launch P2P expert gate/up");
+
+    middle_grouped_f16_kernel<<<dim3(unsigned(count)), 256, 0, d.stream>>>(
+        d.z, d.z + size_t(MaxRoutes) * kK3Parts * Dim, mats_dev, clamp, mid_pairs, mid_scale);
+    check(hipGetLastError(), "launch P2P expert SwiGLU");
+
+    launch_rdna_k3_grouped<false>(max_grows, d.is_band8, dim3(kK3Tiles / 8, kK3Parts, unsigned(num_groups)),
+                                  d.stream, nullptr, 0, nullptr, mid_pairs, mid_scale, groups_dev, num_groups, d.z_down, frac);
+    check(hipGetLastError(), "launch P2P expert down");
+
+    postscale_p2p_f16_signal_kernel<<<dim3(unsigned(count)), 256, 0, d.stream>>>(
+        d.z_down, mats_dev, dst_dev, gpu0_pkt_dev, &d.p2p_blk_cnt_d[slot % kLayers], gpu0_done_seq_dev, done_gen);
+    check(hipGetLastError(), "launch P2P expert postscale + BAR1 signal");
+    const hipError_t qst = hipStreamQuery(d.stream); // kick ROCm hardware queue before switching back to GPU 0
+    if (qst != hipSuccess && qst != hipErrorNotReady) check(qst, "kick P2P peer stream");
+
+    const auto t1 = Clock::now();
+    s.dispatch.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count(), std::memory_order_relaxed);
+    s.calls.fetch_add(1, std::memory_order_relaxed);
+}
+
 void HipExl3Experts::order_fills_after(void* compute_stream) {
     auto& d = *impl;
     if (!d.fill_stream) return;
     check(hipSetDevice(d.dev), "select expert device");
-    auto st = static_cast<hipStream_t>(compute_stream);
+    auto st = compute_stream ? static_cast<hipStream_t>(compute_stream) : d.stream;
     check(hipEventRecord(d.order_ev, st), "record the compute stream");
     check(hipStreamWaitEvent(d.fill_stream, d.order_ev, 0), "order the fills after the compute stream");
 }

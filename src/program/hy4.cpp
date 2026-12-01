@@ -90,6 +90,7 @@ struct Placement {
     int peer_reserve_mib = 1792;  // --peer-reserve-mib N: the peer's reserve (the display card's desktop)
     int sparse_cap = 16384;       // pre-sized sparse KV capacity before auto expert cache probing
     bool kv_q8 = false;           // rotated Q8_0 latent KV on the resident HIP path
+    int peer_p2p_mode = -1;       // -1: default auto (or HY4_P2P), 0: off, 1: auto, 2: on
 };
 
 // Non-overlapping wall buckets. GPU round trips time themselves inside the
@@ -1993,6 +1994,21 @@ private:
             expert_dev[size_t(d)]->set_band8(pack.arena_band8());
             free_at_admission[size_t(d)] = expert_dev[size_t(d)]->free_bytes();
         }
+        peer_p2p_active_ = false;
+        if (gpu && expert_dev[1]) {
+            const int p2p_mode = resolve_p2p_mode();
+            if (p2p_mode == 0) {
+                std::cerr << "Hy4 GPU: P2P disabled (fallback to host): disabled by configuration (--peer-p2p off)\n";
+            } else if (placement.verify_experts || sample.gate.bits != 3 || sample.gate.cb != 2 || !expert_dev[1]->is_rdna34()) {
+                std::cerr << "Hy4 GPU: P2P disabled (fallback to host): unsupported expert format or --verify-experts mode\n";
+            } else {
+                peer_p2p_active_ = gpu->enable_peer_p2p(placement.peer, reserves[1], p2p_mode == 2);
+                if (peer_p2p_active_) {
+                    for (int d = 0; d < 2; ++d)
+                        if (expert_dev[size_t(d)]) free_at_admission[size_t(d)] = expert_dev[size_t(d)]->free_bytes();
+                }
+            }
+        }
         for (int d = 0; d < 2; ++d) {
             if (expert_slots[size_t(d)] >= 0) continue;
             const int other = std::max(0, expert_slots[size_t(1 - d)]);
@@ -2018,7 +2034,10 @@ private:
         placement.peer_slots = expert_slots[1];
         for (int d = 0; d < 2; ++d) {
             if (expert_slots[size_t(d)] <= 0) {
-                if (d == 1) expert_dev[1].reset();
+                if (d == 1) {
+                    expert_dev[1].reset();
+                    peer_p2p_active_ = false;
+                }
                 continue;
             }
             const size_t need = size_t(expert_slots[size_t(d)]) * moe_layers.size() * one;
@@ -2777,6 +2796,16 @@ private:
         const float* xr = nullptr;
     } gmoe;
     bool dump_logits = false;   // --dump-logits: the forward copies every logits row back
+    bool peer_p2p_active_ = false;
+
+    int resolve_p2p_mode() const {
+        if (placement.peer_p2p_mode >= 0) return placement.peer_p2p_mode;
+        const char* env = std::getenv("HY4_P2P");
+        if (!env || !*env || std::strcmp(env, "auto") == 0) return 1; // auto by default
+        if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) return 0;
+        if (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 || std::strcmp(env, "true") == 0) return 2;
+        return 1;
+    }
 
     static bool stream_misses_enabled() {
         static const bool on = [] {
@@ -3068,6 +3097,7 @@ private:
             step_hooks.active = false;
             route_log_ = nullptr;
             defer_step_adapt_ = false;
+            if (peer_p2p_active_ && expert_dev[1]) expert_dev[1]->order_fills_after(nullptr);
             const int phase = profiler.phase == &profiler.decode ? 1 : 0;
             const auto journal = hy4a::layer_rows(step_log, n);
             hy4a::replay_committed(journal, n, n, [&](int, const RouteEntry& entry) { replay_call(entry, phase); });
@@ -3535,8 +3565,14 @@ private:
                                        gmoe.host_row.data(), gmoe.host_count, gmoe.host_values.data(), F);
             gmoe.cpu_bg = true;
         }
-        if (gmoe.count[1])
-            expert_dev[1]->begin(gmoe.routes[1].data(), gmoe.rows[1].data(), xr, F, n, gmoe.count[1], l.clamp);
+        if (gmoe.count[1]) {
+            if (peer_p2p_active_) {
+                gpu->dispatch_peer_p2p(il, *expert_dev[1], gmoe.routes[1].data(), gmoe.rows[1].data(),
+                                       gmoe.dst[1].data(), n, gmoe.count[1], l.clamp);
+            } else {
+                expert_dev[1]->begin(gmoe.routes[1].data(), gmoe.rows[1].data(), xr, F, n, gmoe.count[1], l.clamp);
+            }
+        }
         if (stream) {
             std::array<const void*, hy4g::kScratchExperts> records{};
             for (int u = 0; u < unique_count; ++u) records[size_t(u)] = exl3->expert_record(il, unique[size_t(u)]);
@@ -3576,7 +3612,7 @@ private:
     int gpu_moe_collect_(int il, float* ext_rows, int32_t* ext_slots) {
         ProfileScope scope(profiler, profiler.phase->moe);
         int count = 0;
-        if (gmoe.count[1]) {
+        if (gmoe.count[1] && !peer_p2p_active_) {
             expert_dev[1]->finish_into(ext_rows + size_t(count) * F);
             for (int j = 0; j < gmoe.count[1]; ++j, ++count)
                 ext_slots[count] = gmoe.dst[1][size_t(j)];
@@ -3591,6 +3627,7 @@ private:
         }
         if (expert_adapt && !window_ && !defer_step_adapt_) {
             if (expert_dev[0]) expert_dev[0]->order_fills_after(gpu->stream());
+            if (peer_p2p_active_ && expert_dev[1]) expert_dev[1]->order_fills_after(nullptr);
             adapt_step(il, moe_index[il], gmoe.misses);
         }
         if (placement.verify_experts && (gmoe.count[0] || gmoe.count[1]))
@@ -3774,6 +3811,7 @@ private:
             pending_adapt_.log.clear();
             return;
         }
+        if (peer_p2p_active_ && expert_dev[1]) expert_dev[1]->order_fills_after(nullptr);
         const std::vector<hy4a::LayerRows<RouteEntry>> journal =
             hy4a::layer_rows(pending_adapt_.log, pending_adapt_.rows);
         hy4a::replay_committed(journal, pending_adapt_.rows, pending_adapt_.keep,
@@ -5968,6 +6006,16 @@ int main(int argc, char** argv) {
                 placement.main_slots = std::strcmp(argv[++i], "auto") == 0 ? -1 : number(argv[i]);
             else if (arg == "--peer-cache")
                 placement.peer_slots = std::strcmp(argv[++i], "auto") == 0 ? -1 : number(argv[i]);
+            else if (arg == "--enable-p2p")
+                placement.peer_p2p_mode = 1;
+            else if (arg == "--peer-p2p") {
+                require(i + 1 < argc, "--peer-p2p needs off, auto, or on");
+                const std::string pm = argv[++i];
+                if (pm == "off" || pm == "0" || pm == "false") placement.peer_p2p_mode = 0;
+                else if (pm == "auto") placement.peer_p2p_mode = 1;
+                else if (pm == "on" || pm == "1" || pm == "true") placement.peer_p2p_mode = 2;
+                else throw std::runtime_error("Hy4 Flash: --peer-p2p needs off, auto, or on");
+            }
 #ifdef STRATA_HY4_EXL3
             else if (arg == "--vram-reserve-mib") placement.vram_reserve_mib = number(argv[++i]);
             else if (arg == "--peer-reserve-mib") placement.peer_reserve_mib = number(argv[++i]);

@@ -225,6 +225,10 @@ def main() -> int:
     ap.add_argument("--gpu", type=int, default=0, help="main GPU device ordinal (default: 0)")
     ap.add_argument("--peer", "--peer-device", dest="peer", type=int, default=None,
                     help="optional peer GPU device ordinal (e.g. 1)")
+    ap.add_argument("--peer-p2p", choices=("off", "auto", "on"), default=None,
+                    help="PCIe BAR1 peer-to-peer decode mode (default: engine auto probe)")
+    ap.add_argument("--enable-p2p", dest="peer_p2p", action="store_const", const="auto",
+                    help="alias for --peer-p2p auto")
     ap.add_argument("--expert-cache", type=_cache_slots, default="auto",
                     help="experts per MoE layer on main GPU, or 'auto' (default: auto)")
     ap.add_argument("--peer-cache", type=_cache_slots, default=None,
@@ -338,6 +342,8 @@ def main() -> int:
         eng_args += ["--peer", str(a.peer)]
         pc = a.peer_cache if a.peer_cache is not None else "auto"
         eng_args += ["--peer-cache", str(pc), "--peer-reserve-mib", str(a.peer_reserve_mib)]
+        if a.peer_p2p is not None:
+            eng_args += ["--peer-p2p", a.peer_p2p]
     if use_arena:
         eng_args.append("--expert-arena")
     elif a.expert_arena is False:

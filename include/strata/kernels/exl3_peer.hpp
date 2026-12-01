@@ -184,6 +184,24 @@ public:
     bool finish(float* out, std::string& err);
     bool finish_deferred(std::string& err);
 
+    // Direct bidirectional BAR1 P2P + uncached VRAM doorbell for speculative verify windows.
+    enum class P2pMode { Off = 0, Auto = 1, On = 2 };
+    bool open_p2p(int primary_device, int n_layers, int win_routes_cap, P2pMode mode, std::string& err);
+    void release_p2p_waits();
+    bool p2p_ready() const;
+    size_t p2p_parts16_stride() const;
+    uint16_t* p2p_prim_x16_base() const;
+    uint16_t* p2p_peer_x16_base() const;
+    uint32_t* p2p_peer_x_seq() const;
+    uint16_t* p2p_primary_parts16_base() const;
+    uint32_t* p2p_dev_win_gen() const;
+    uint32_t* p2p_mapped_win_gen() const;
+    uint32_t* p2p_host_win_gen() const;
+    uint32_t* p2p_prim_done() const;
+    uint32_t* p2p_peer_done() const;
+    bool launch_p2p(int64_t layer, const int32_t* ids, int tokens, int k,
+                    const int32_t* kind, uint32_t win_gen, std::string& err);
+
     // ---- STRATA_EXL3_PEER_PREFILL=1: the prompt chunks' peer-owned experts, on this tier ----
     //
     // The GGUF peer-prefill shape (src/prefill/prefill.cpp's PeerPrefill) with EXL3 kernels: the

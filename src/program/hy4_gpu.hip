@@ -473,13 +473,109 @@ struct DoorbellCtrl {
     uint32_t abort_flag;
 };
 
+constexpr uint32_t kHy4P2pProbeMaxSpins = 400000u;
+
+__global__ __launch_bounds__(256) void hy4_p2p_probe_ping_kernel(
+        uint4* __restrict__ peer_buf_uncached, int act_vec4, uint32_t* __restrict__ peer_seq_uncached,
+        const uint4* __restrict__ prim_ret_uncached, int ret_vec4, const uint32_t* __restrict__ prim_seq_uncached,
+        uint32_t* __restrict__ prim_ok_uncached, uint32_t r_begin, uint32_t r_end) {
+    __shared__ int s_abort;
+    const int tid = int(threadIdx.x);
+    for (uint32_t round = r_begin; round < r_end; ++round) {
+        const uint32_t seed = 0x9E3779B9u ^ (round * 0x85EBCA6Bu);
+        for (int i = tid; i < act_vec4; i += 256) {
+            const uint32_t v = seed ^ uint32_t(i);
+            peer_buf_uncached[i] = make_uint4(v, v ^ 1u, v ^ 2u, v ^ 3u);
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            int ab = 0;
+            __threadfence_system();
+            __hip_atomic_store(peer_seq_uncached, round, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            uint32_t spins = 0;
+            while (__hip_atomic_load(prim_seq_uncached, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != round) {
+                if (++spins > kHy4P2pProbeMaxSpins) {
+                    __hip_atomic_store(prim_ok_uncached, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    ab = 1;
+                    break;
+                }
+#if defined(__GFX11__) || defined(__HIP_PLATFORM_AMD__)
+                __builtin_amdgcn_s_sleep(2);
+#endif
+            }
+            if (!ab) {
+                __threadfence_system();
+                const uint4 u0 = prim_ret_uncached[0];
+                const uint4 u1 = prim_ret_uncached[ret_vec4 - 1];
+                const uint32_t want0 = seed ^ 0xA5A55A5Au;
+                const uint32_t want1 = (seed ^ uint32_t(ret_vec4 - 1)) ^ 0xA5A55A5Au;
+                if (u0.x != want0 || u1.x != want1) {
+                    __hip_atomic_store(prim_ok_uncached, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    ab = 1;
+                }
+            }
+            s_abort = ab;
+        }
+        __syncthreads();
+        if (s_abort) return;
+    }
+}
+
+__global__ __launch_bounds__(256) void hy4_p2p_probe_pong_kernel(
+        const uint4* __restrict__ peer_buf_uncached, int act_vec4, const uint32_t* __restrict__ peer_seq_uncached,
+        uint4* __restrict__ prim_ret_uncached, int ret_vec4, uint32_t* __restrict__ prim_seq_uncached,
+        uint32_t r_begin, uint32_t r_end) {
+    __shared__ uint32_t s_seed;
+    __shared__ int s_ok;
+    const int tid = int(threadIdx.x);
+    for (uint32_t round = r_begin; round < r_end; ++round) {
+        if (tid == 0) {
+            uint32_t spins = 0;
+            int ok = 1;
+            while (__hip_atomic_load(peer_seq_uncached, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != round) {
+                if (++spins > kHy4P2pProbeMaxSpins) { ok = 0; break; }
+#if defined(__GFX11__) || defined(__HIP_PLATFORM_AMD__)
+                __builtin_amdgcn_s_sleep(2);
+#endif
+            }
+            __threadfence_system();
+            if (ok) {
+                const uint32_t b0 = peer_buf_uncached[0].x;
+                const uint32_t b1 = peer_buf_uncached[act_vec4 - 1].x;
+                s_seed = (b1 == (b0 ^ uint32_t(act_vec4 - 1))) ? b0 : 0u;
+            }
+            s_ok = ok;
+        }
+        __syncthreads();
+        if (!s_ok) return;
+        const uint32_t base = s_seed;
+        for (int i = tid; i < ret_vec4; i += 256) {
+            const uint32_t v = (base ^ uint32_t(i)) ^ 0xA5A55A5Au;
+            prim_ret_uncached[i] = make_uint4(v, v ^ 1u, v ^ 2u, v ^ 3u);
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            __hip_atomic_store(prim_seq_uncached, round, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+        __syncthreads();
+    }
+}
+
 __global__ __launch_bounds__(32) void moe_wait_kernel(
-        uint32_t* __restrict__ done_ptr, uint32_t* __restrict__ abort_ptr, uint32_t gen) {
+        const uint32_t* __restrict__ done_ptr, const uint32_t* __restrict__ abort_ptr, uint32_t gen) {
     if (threadIdx.x != 0) return;
-    while (__hip_atomic_load(done_ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != gen &&
-           __hip_atomic_load(abort_ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) == 0u) {
-#if defined(__GFX11__)
-        __builtin_amdgcn_s_sleep(1);
+    uint32_t iter = 0;
+    for (;;) {
+        if (__hip_atomic_load(done_ptr, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) == gen) break;
+        if (abort_ptr && (((++iter) & 4095u) == 0u) &&
+            __hip_atomic_load(abort_ptr, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) != 0u) {
+            break;
+        }
+#if defined(__GFX11__) || defined(__HIP_PLATFORM_AMD__)
+        __builtin_amdgcn_s_sleep(2);
 #endif
     }
     __threadfence_system();
@@ -494,16 +590,26 @@ __global__ __launch_bounds__(32) void moe_signal_done_kernel(
 }
 
 // The router's verdict on one token row: wave 0 computes p = sigmoid(logit), rank = p + bias, top-16
-// with ties to lower expert, normalized weights, and optionally exports ids + latent row xr directly
-// to mapped host ring memory (and signals seq_out = step_gen once all n blocks have flushed).
+// with ties to lower expert, normalized weights, while waves 1..7 export latent row xr directly to
+// mapped host ring memory and/or GPU 1 VRAM over BAR1; thread 0 then signals peer_xr_seq and seq_out.
 __global__ void __launch_bounds__(256) router_post_kernel(
         const float* __restrict__ logits, const float* __restrict__ bias, float route_scale,
         int32_t* __restrict__ ids, float* __restrict__ w,
         const float* __restrict__ xr_src, int32_t* __restrict__ ids_mapped, float* __restrict__ xr_mapped,
-        uint32_t* __restrict__ blk_cnt, uint32_t* __restrict__ seq_out, uint32_t step_gen) {
+        uint32_t* __restrict__ blk_cnt, uint32_t* __restrict__ seq_out, uint32_t step_gen,
+        float* __restrict__ xr_peer = nullptr, uint32_t* __restrict__ peer_xr_seq = nullptr, uint32_t xr_gen = 0) {
     const int tid = int(threadIdx.x);
     const size_t row = size_t(blockIdx.x);
-    if (xr_src && xr_mapped) {
+    if (xr_src && xr_peer && tid >= 32) {
+        const int wtid = tid - 32; // 224 contiguous threads (waves 1..7) while wave 0 computes top-16
+        const auto* src4 = reinterpret_cast<const uint4*>(xr_src + row * F);
+        auto* peer4 = reinterpret_cast<uint4*>(xr_peer + row * F);
+        for (int j = wtid; j < F / 4; j += 224) peer4[j] = src4[j];
+        if (xr_mapped) {
+            auto* map4 = reinterpret_cast<uint4*>(xr_mapped + row * F);
+            for (int j = wtid; j < F / 4; j += 224) map4[j] = src4[j];
+        }
+    } else if (xr_src && xr_mapped && !xr_peer) {
         const float* src = xr_src + row * F;
         float* dst = xr_mapped + row * F;
         #pragma unroll
@@ -559,7 +665,8 @@ __global__ void __launch_bounds__(256) router_post_kernel(
             for (int k = 0; k < Top; ++k) wrow[k] *= norm;
         }
     }
-    if (!seq_out) return;
+    if (!seq_out && !peer_xr_seq) return;
+    if (peer_xr_seq) __threadfence_system(); // every writer must flush before publishing
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
@@ -574,7 +681,10 @@ __global__ void __launch_bounds__(256) router_post_kernel(
         }
         if (last) {
             __threadfence_system();
-            __hip_atomic_store(seq_out, step_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (peer_xr_seq)
+                __hip_atomic_store(peer_xr_seq, xr_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (seq_out)
+                __hip_atomic_store(seq_out, step_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
         }
     }
 }
@@ -1277,6 +1387,38 @@ __global__ void scatter_kernel(const float* __restrict__ rows, const int32_t* __
     if (j < F) parts[size_t(slots[r]) * F + j] = rows[size_t(r) * F + j];
 }
 
+// Unpacks scaled FP16 rows from GPU 0 coherent VRAM directly into `parts` at full GDDR6 bandwidth
+// after a single-wave `moe_wait_kernel` has confirmed Peer's BAR1 packet landed.
+__global__ __launch_bounds__(256) void p2p_unpack_scatter_kernel(
+        const uint8_t* __restrict__ pkt, float* __restrict__ parts) {
+    const int tid = int(threadIdx.x);
+    const int r = int(blockIdx.x);
+    constexpr int MaxR = MaxT * Top;
+    const auto* scales = reinterpret_cast<const float*>(pkt);
+    const auto* dst_slots = reinterpret_cast<const int32_t*>(pkt + MaxR * sizeof(float));
+    const auto* rows16 = reinterpret_cast<const uint16_t*>(pkt + MaxR * (sizeof(float) + sizeof(int32_t)));
+    const float sc = scales[r];
+    const int dst_r = dst_slots[r];
+    if (dst_r < 0 || dst_r >= MaxR) return;
+    float* dst = parts + size_t(dst_r) * F;
+    if (tid < F / 8) {
+        const uint4 u = reinterpret_cast<const uint4*>(rows16 + size_t(r) * F)[tid];
+        const auto* h = reinterpret_cast<const uint16_t*>(&u);
+        float4 a, b;
+        a.x = __half2float(__ushort_as_half(h[0])) * sc;
+        a.y = __half2float(__ushort_as_half(h[1])) * sc;
+        a.z = __half2float(__ushort_as_half(h[2])) * sc;
+        a.w = __half2float(__ushort_as_half(h[3])) * sc;
+        b.x = __half2float(__ushort_as_half(h[4])) * sc;
+        b.y = __half2float(__ushort_as_half(h[5])) * sc;
+        b.z = __half2float(__ushort_as_half(h[6])) * sc;
+        b.w = __half2float(__ushort_as_half(h[7])) * sc;
+        auto* dst4 = reinterpret_cast<float4*>(dst);
+        dst4[2 * tid + 0] = a;
+        dst4[2 * tid + 1] = b;
+    }
+}
+
 // The greedy pick of one logits row (the first maximum), and whether every value is finite.
 __global__ void __launch_bounds__(1024) argmax_kernel(const float* __restrict__ logits, int n,
                                                            int32_t* __restrict__ out, uint8_t* __restrict__ finite) {
@@ -1712,17 +1854,29 @@ struct Engine::Impl {
     size_t ring_slot_bytes = 0, ext_slot_bytes = 0;
     uint32_t router_cursor = 0, ext_cursor = 0;
 
-    // ---- Mapped-doorbell MoE worker ----
+    // ---- Mapped-doorbell MoE worker & PCIe P2P ----
+    static constexpr size_t kP2pPktBytes =
+        MaxT * Top * (sizeof(float) + sizeof(int32_t)) + size_t(MaxT * Top) * F * sizeof(uint16_t);
     std::thread moe_worker;
     std::mutex worker_mu;
     std::condition_variable worker_cv;
     bool worker_stop = false;
     uint32_t step_gen = 0;
+    uint32_t cur_step_gen = 0;
     uint32_t worker_req_gen = 0;
     std::atomic<uint32_t> worker_done_gen{0};
     int worker_n = 0;
     MoEHost worker_moe{};
     std::exception_ptr worker_exc = nullptr;
+    uint32_t* p2p_peer_done_d = nullptr;
+    uint32_t* p2p_main_done_d = nullptr;
+    bool p2p_enabled = false;
+    int p2p_peer_dev = -1;
+    const uint32_t* p2p_peer_abort_d = nullptr;
+    uint8_t* p2p_pkt_d = nullptr;          // [NL][kP2pPktBytes] on GPU 0
+    float* p2p_peer_xr_d = nullptr;        // [NL][MaxT * F] on GPU 1
+    uint32_t* p2p_peer_xr_seq_d = nullptr; // [NL] uncached on GPU 1
+    std::array<int, NL> p2p_layer_count{};
     void run_moe_worker();
 
     // ---- GPU-resident DFly2 drafter ----
@@ -1758,6 +1912,11 @@ struct Engine::Impl {
             moe_worker.join();
         }
         if (dev < 0) return;
+        if (p2p_peer_dev >= 0 && hipSetDevice(p2p_peer_dev) == hipSuccess) {
+            (void)hipDeviceSynchronize();
+            if (p2p_peer_xr_d) (void)hipFree(p2p_peer_xr_d);
+            if (p2p_peer_xr_seq_d) (void)hipFree(p2p_peer_xr_seq_d);
+        }
         (void)hipSetDevice(dev);
         if (main) (void)hipStreamSynchronize(main);
         if (sh) (void)hipStreamSynchronize(sh);
@@ -1766,7 +1925,8 @@ struct Engine::Impl {
         for (auto* b : blocks) if (b) (void)hipFree(b);
         for (void* p : {static_cast<void*>(arena), static_cast<void*>(swa), static_cast<void*>(sparse),
                         static_cast<void*>(pooled), static_cast<void*>(scratch_d),
-                        static_cast<void*>(dfly_weight_block), static_cast<void*>(dfly_state_d)})
+                        static_cast<void*>(dfly_weight_block), static_cast<void*>(dfly_state_d),
+                        static_cast<void*>(p2p_peer_done_d), static_cast<void*>(p2p_pkt_d)})
             if (p) (void)hipFree(p);
         for (void* p : {static_cast<void*>(in_h), static_cast<void*>(ctrl_h),
                         static_cast<void*>(ring_h), static_cast<void*>(ext_ring_h),
@@ -1909,7 +2069,16 @@ void Engine::Impl::run_moe_worker() {
                         rows_map, slots_map, parts);
                     check(hipGetLastError(), "launch worker scatter");
                 }
-                moe_signal_done_kernel<<<1, 1, 0, moe_st>>>(&ctrl_dev->done[il], gen);
+                const int p2p_cnt = p2p_layer_count[size_t(il)];
+                if (p2p_cnt > 0) {
+                    p2p_layer_count[size_t(il)] = 0;
+                    moe_wait_kernel<<<1, 1, 0, moe_st>>>(&p2p_peer_done_d[il], &ctrl_dev->abort_flag, gen);
+                    p2p_unpack_scatter_kernel<<<unsigned(p2p_cnt), 256, 0, moe_st>>>(
+                        p2p_pkt_d + size_t(il) * kP2pPktBytes, parts);
+                    check(hipGetLastError(), "launch worker P2P wait+scatter");
+                }
+                uint32_t* done_slot = p2p_enabled ? &p2p_main_done_d[il] : &ctrl_dev->done[il];
+                moe_signal_done_kernel<<<1, 1, 0, moe_st>>>(done_slot, gen);
                 check(hipGetLastError(), "launch worker done signal");
                 m_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw1).count();
             }
@@ -2072,15 +2241,19 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
         // the latent rows and the router's verdict, then the host's placement
         launch_dense(L.latent_down, cur, H, xr, F, n, st, z);
         f16(L.router, false, E, H, cur, H, 1.f, rt_logits, E, n, st);
+        float* xr_peer = p2p_enabled ? (p2p_peer_xr_d + size_t(il) * MaxT * F) : nullptr;
+        uint32_t* peer_xr_seq = p2p_enabled ? &p2p_peer_xr_seq_d[il] : nullptr;
         if (doorbell_gen != 0) {
             uint8_t* slot_dev = ring_dev + size_t(il) * ring_slot_bytes;
             int32_t* ids_map = reinterpret_cast<int32_t*>(slot_dev);
             float* xr_map = reinterpret_cast<float*>(slot_dev + MaxT * Top * sizeof(int32_t));
             router_post_kernel<<<unsigned(n), 256, 0, st>>>(
                 rt_logits, L.bias, P.route_scale, ids, w_rt, xr, ids_map, xr_map,
-                &db_blk_cnt_d[il], &ctrl_dev->seq[il], doorbell_gen);
+                &db_blk_cnt_d[il], &ctrl_dev->seq[il], doorbell_gen,
+                xr_peer, peer_xr_seq, cur_step_gen);
             check(hipGetLastError(), "launch doorbell router");
-            moe_wait_kernel<<<1, 1, 0, st>>>(&ctrl_dev->done[il], &ctrl_dev->abort_flag, doorbell_gen);
+            const uint32_t* done_slot = p2p_enabled ? &p2p_main_done_d[il] : &ctrl_dev->done[il];
+            moe_wait_kernel<<<1, 1, 0, st>>>(done_slot, &ctrl_dev->abort_flag, doorbell_gen);
             check(hipGetLastError(), "launch doorbell wait");
         } else {
             const uint32_t rs = router_cursor++ % NL;
@@ -2090,9 +2263,11 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
             float* xr_h = reinterpret_cast<float*>(slot + MaxT * Top * sizeof(int32_t));
             int32_t* ids_map = mapped_router ? reinterpret_cast<int32_t*>(slot_dev) : nullptr;
             float* xr_map = mapped_router ? reinterpret_cast<float*>(slot_dev + MaxT * Top * sizeof(int32_t)) : nullptr;
-            router_post_kernel<<<unsigned(n), 256, 0, st>>>(rt_logits, L.bias, P.route_scale, ids, w_rt,
-                                                            mapped_router ? xr : nullptr, ids_map, xr_map,
-                                                            nullptr, nullptr, 0);
+            router_post_kernel<<<unsigned(n), 256, 0, st>>>(
+                rt_logits, L.bias, P.route_scale, ids, w_rt,
+                (mapped_router || xr_peer) ? xr : nullptr, ids_map, xr_map,
+                peer_xr_seq ? &db_blk_cnt_d[il] : nullptr, nullptr, 0,
+                xr_peer, peer_xr_seq, cur_step_gen);
             check(hipGetLastError(), "launch the router");
             if (!mapped_router) {
                 check(hipMemcpyAsync(ids_h, ids, size_t(n) * Top * sizeof(int32_t), hipMemcpyDeviceToHost, st),
@@ -2132,6 +2307,14 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
                     scatter_kernel<<<dim3(unsigned(F / 256), unsigned(count)), 256, 0, st>>>(ext_rows_d, ext_slots_d, parts);
                 }
                 check(hipGetLastError(), "launch the scatter");
+            }
+            const int p2p_cnt = p2p_layer_count[size_t(il)];
+            if (p2p_cnt > 0) {
+                p2p_layer_count[size_t(il)] = 0;
+                moe_wait_kernel<<<1, 1, 0, st>>>(&p2p_peer_done_d[il], nullptr, cur_step_gen);
+                p2p_unpack_scatter_kernel<<<unsigned(p2p_cnt), 256, 0, st>>>(
+                    p2p_pkt_d + size_t(il) * kP2pPktBytes, parts);
+                check(hipGetLastError(), "launch P2P wait+scatter");
             }
         }
         combine_kernel<<<dim3(unsigned(F / 256), unsigned(n)), 256, 0, st>>>(parts, w_rt, y_ffn);
@@ -2497,6 +2680,263 @@ int Engine::scratch_room() const { return impl->scratch_d ? kScratchExperts : 0;
 void* Engine::stream() { return impl->doorbell_active ? impl->moe_st : impl->main; }
 const float* Engine::latent_dev() { return impl->xr; }
 float* Engine::parts_dev() { return impl->parts; }
+
+bool Engine::enable_peer_p2p(int peer_device, size_t peer_reserve_bytes, bool force_on) {
+    static constexpr const char* kBiosHint =
+        "optional: enable Above 4G Decoding / Resizable BAR in BIOS and boot Linux with amd_iommu=pt to unlock PCIe BAR1 P2P";
+    auto& d = *impl;
+    if (d.p2p_enabled) return true;
+    if (peer_device < 0 || peer_device == d.dev) {
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): invalid peer GPU ordinal\n";
+        return false;
+    }
+    if (hipSetDevice(d.dev) != hipSuccess) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): main device switch failed\n";
+        return false;
+    }
+    struct Setup {
+        Impl& d;
+        int peer;
+        ~Setup() {
+            if (!d.p2p_enabled && hipSetDevice(peer) == hipSuccess) {
+                if (d.p2p_peer_xr_d) (void)hipFree(d.p2p_peer_xr_d);
+                if (d.p2p_peer_xr_seq_d) (void)hipFree(d.p2p_peer_xr_seq_d);
+                d.p2p_peer_xr_d = nullptr;
+                d.p2p_peer_xr_seq_d = nullptr;
+            }
+            if (hipSetDevice(d.dev) == hipSuccess && !d.p2p_enabled) {
+                if (d.p2p_pkt_d) (void)hipFree(d.p2p_pkt_d);
+                if (d.p2p_peer_done_d) (void)hipFree(d.p2p_peer_done_d);
+                d.p2p_pkt_d = nullptr;
+                d.p2p_peer_done_d = nullptr;
+                d.p2p_main_done_d = nullptr;
+            }
+        }
+    } setup{d, peer_device};
+    int can01 = 0, can10 = 0;
+    if (hipDeviceCanAccessPeer(&can01, d.dev, peer_device) != hipSuccess ||
+        hipDeviceCanAccessPeer(&can10, peer_device, d.dev) != hipSuccess || !can01 || !can10) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): bidirectional PCIe P2P unavailable between GPU "
+                  << d.dev << " and GPU " << peer_device << " (" << kBiosHint << ")\n";
+        return false;
+    }
+    hipError_t e0 = hipDeviceEnablePeerAccess(peer_device, 0);
+    if (e0 == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
+    else if (e0 != hipSuccess) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): hipDeviceEnablePeerAccess GPU "
+                  << d.dev << " -> " << peer_device << " failed (" << kBiosHint << ")\n";
+        return false;
+    }
+
+    if (hipSetDevice(peer_device) != hipSuccess) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): peer device switch failed\n";
+        return false;
+    }
+    hipError_t e1 = hipDeviceEnablePeerAccess(d.dev, 0);
+    if (e1 == hipErrorPeerAccessAlreadyEnabled) (void)hipGetLastError();
+    else if (e1 != hipSuccess) {
+        (void)hipGetLastError();
+        (void)hipSetDevice(d.dev);
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): hipDeviceEnablePeerAccess GPU "
+                  << peer_device << " -> " << d.dev << " failed (" << kBiosHint << ")\n";
+        return false;
+    }
+
+    const size_t main_need = size_t(NL) * Impl::kP2pPktBytes;
+    const size_t peer_need = size_t(NL) * MaxT * F * sizeof(float) + 4096;
+    size_t peer_free = 0, peer_total = 0;
+    if (hipMemGetInfo(&peer_free, &peer_total) != hipSuccess || peer_free < peer_reserve_bytes + peer_need + (16u << 20)) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): insufficient free VRAM on peer GPU " << peer_device << '\n';
+        return false;
+    }
+    auto alloc_coherent_vram = [](void** ptr, size_t bytes) -> bool {
+        if (hipExtMallocWithFlags(ptr, bytes, hipDeviceMallocUncached) == hipSuccess) return true;
+        (void)hipGetLastError();
+#ifdef hipDeviceMallocFinegrained
+        if (hipExtMallocWithFlags(ptr, bytes, hipDeviceMallocFinegrained) == hipSuccess) return true;
+        (void)hipGetLastError();
+#endif
+        *ptr = nullptr;
+        return false;
+    };
+    size_t main_free = 0, main_total = 0;
+    if (hipSetDevice(d.dev) != hipSuccess || hipMemGetInfo(&main_free, &main_total) != hipSuccess ||
+        main_free < d.P.reserve_bytes + main_need + (16u << 20)) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): insufficient free VRAM on main GPU " << d.dev << '\n';
+        return false;
+    }
+    if (!alloc_coherent_vram(reinterpret_cast<void**>(&d.p2p_pkt_d), main_need) ||
+        !alloc_coherent_vram(reinterpret_cast<void**>(&d.p2p_peer_done_d), 4096)) {
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): main coherent VRAM allocation failed\n";
+        return false;
+    }
+    if (hipMemset(d.p2p_pkt_d, 0, main_need) != hipSuccess ||
+        hipMemset(d.p2p_peer_done_d, 0, 4096) != hipSuccess ||
+        hipSetDevice(peer_device) != hipSuccess) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): main coherent VRAM init failed\n";
+        return false;
+    }
+    d.p2p_main_done_d = d.p2p_peer_done_d + 64;
+    DoorbellCtrl* peer_ctrl = nullptr;
+    if (hipHostGetDevicePointer(reinterpret_cast<void**>(&peer_ctrl), d.ctrl_h, 0) != hipSuccess) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): peer doorbell mapping failed\n";
+        return false;
+    }
+    if (!alloc_coherent_vram(reinterpret_cast<void**>(&d.p2p_peer_xr_d), size_t(NL) * MaxT * F * sizeof(float)) ||
+        !alloc_coherent_vram(reinterpret_cast<void**>(&d.p2p_peer_xr_seq_d), 4096) ||
+        hipMemset(d.p2p_peer_xr_seq_d, 0, 4096) != hipSuccess) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): peer coherent VRAM allocation failed\n";
+        return false;
+    }
+
+    // ---- Automatic startup BAR1 RTT & sentinel integrity probe vs blocking host bounce ----
+    hipStream_t peer_probe_st = nullptr;
+    uint8_t* h_probe = nullptr;
+    constexpr size_t kActBytes = 4 * F * sizeof(float);       // 24 KiB (4-token latent activation)
+    constexpr size_t kRetBytes = 24 * F * sizeof(uint16_t);   // 72 KiB (24 peer route FP16 rows)
+    constexpr int kActVec4 = int(kActBytes / sizeof(uint4));
+    constexpr int kRetVec4 = int(kRetBytes / sizeof(uint4));
+
+    if (hipStreamCreateWithFlags(&peer_probe_st, hipStreamNonBlocking) != hipSuccess ||
+        hipSetDevice(d.dev) != hipSuccess ||
+        hipHostMalloc(reinterpret_cast<void**>(&h_probe), std::max(kActBytes, kRetBytes), hipHostMallocPortable) != hipSuccess) {
+        (void)hipGetLastError();
+        if (peer_probe_st && hipSetDevice(peer_device) == hipSuccess) (void)hipStreamDestroy(peer_probe_st);
+        if (h_probe) (void)hipHostFree(h_probe);
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): startup probe setup failed\n";
+        return false;
+    }
+    struct ProbeClean {
+        int main_dev, peer_dev;
+        hipStream_t peer_st;
+        uint8_t* h_buf;
+        ~ProbeClean() {
+            if (h_buf) (void)hipHostFree(h_buf);
+            if (peer_st && hipSetDevice(peer_dev) == hipSuccess) (void)hipStreamDestroy(peer_st);
+            (void)hipSetDevice(main_dev);
+        }
+    } probe_clean{d.dev, peer_device, peer_probe_st, h_probe};
+
+    uint32_t* d_prim_seq = d.p2p_peer_done_d;
+    uint32_t* d_probe_ok = d.p2p_main_done_d;
+    uint32_t h_ok_init = 1u, h_ok_out = 0u;
+    (void)hipMemcpy(d_probe_ok, &h_ok_init, sizeof(uint32_t), hipMemcpyHostToDevice);
+    (void)hipDeviceSynchronize();
+    if (hipSetDevice(peer_device) == hipSuccess) (void)hipDeviceSynchronize();
+
+    auto run_bar1_batch = [&](uint32_t r_begin, uint32_t r_end, double* out_us) -> bool {
+        if (hipSetDevice(peer_device) != hipSuccess) return false;
+        hy4_p2p_probe_pong_kernel<<<1, 256, 0, peer_probe_st>>>(
+            reinterpret_cast<const uint4*>(d.p2p_peer_xr_d), kActVec4, d.p2p_peer_xr_seq_d,
+            reinterpret_cast<uint4*>(d.p2p_pkt_d), kRetVec4, d_prim_seq, r_begin, r_end);
+        (void)hipStreamQuery(peer_probe_st);
+        if (hipSetDevice(d.dev) != hipSuccess) return false;
+        const auto t0 = std::chrono::steady_clock::now();
+        hy4_p2p_probe_ping_kernel<<<1, 256, 0, d.moe_st>>>(
+            reinterpret_cast<uint4*>(d.p2p_peer_xr_d), kActVec4, d.p2p_peer_xr_seq_d,
+            reinterpret_cast<const uint4*>(d.p2p_pkt_d), kRetVec4, d_prim_seq, d_probe_ok, r_begin, r_end);
+        (void)hipStreamQuery(d.moe_st);
+        if (hipStreamSynchronize(d.moe_st) != hipSuccess) return false;
+        const auto t1 = std::chrono::steady_clock::now();
+        if (out_us) *out_us = std::chrono::duration<double, std::micro>(t1 - t0).count() / double(r_end - r_begin);
+        if (hipSetDevice(peer_device) != hipSuccess || hipStreamSynchronize(peer_probe_st) != hipSuccess) return false;
+        if (hipSetDevice(d.dev) != hipSuccess) return false;
+        return hipMemcpy(&h_ok_out, d_probe_ok, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess &&
+               h_ok_out == 1u;
+    };
+
+    using Clock = std::chrono::steady_clock;
+    constexpr uint32_t kWarmup = 8, kBar1Rounds = 64;
+    double bar1_us = 0.0;
+    bool bar1_ok = run_bar1_batch(1, 1 + kWarmup, nullptr) &&
+                   run_bar1_batch(1 + kWarmup, 1 + kWarmup + kBar1Rounds, &bar1_us);
+    if (!bar1_ok) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): BAR1 round-trip probe failed or timed out between GPU "
+                  << d.dev << " and GPU " << peer_device << " (" << kBiosHint << ")\n";
+        return false;
+    }
+
+    auto run_host_round = [&]() -> bool {
+        if (hipSetDevice(d.dev) != hipSuccess ||
+            hipMemcpyAsync(h_probe, d.xr, kActBytes, hipMemcpyDeviceToHost, d.moe_st) != hipSuccess ||
+            hipStreamSynchronize(d.moe_st) != hipSuccess) return false;
+        if (hipSetDevice(peer_device) != hipSuccess ||
+            hipMemcpyAsync(d.p2p_peer_xr_d, h_probe, kActBytes, hipMemcpyHostToDevice, peer_probe_st) != hipSuccess ||
+            hipMemcpyAsync(h_probe, d.p2p_peer_xr_d, kRetBytes, hipMemcpyDeviceToHost, peer_probe_st) != hipSuccess ||
+            hipStreamSynchronize(peer_probe_st) != hipSuccess) return false;
+        if (hipSetDevice(d.dev) != hipSuccess ||
+            hipMemcpyAsync(d.p2p_pkt_d, h_probe, kRetBytes, hipMemcpyHostToDevice, d.moe_st) != hipSuccess ||
+            hipStreamSynchronize(d.moe_st) != hipSuccess) return false;
+        return true;
+    };
+    double host_us = 0.0;
+    bool host_ok = true;
+    for (int i = 0; i < 4 && host_ok; ++i) host_ok = run_host_round();
+    if (host_ok) {
+        constexpr int kHostRounds = 24;
+        const auto t2 = Clock::now();
+        for (int i = 0; i < kHostRounds && host_ok; ++i) host_ok = run_host_round();
+        const auto t3 = Clock::now();
+        host_us = std::chrono::duration<double, std::micro>(t3 - t2).count() / double(kHostRounds);
+    }
+
+    if (hipSetDevice(peer_device) != hipSuccess ||
+        hipMemset(d.p2p_peer_xr_seq_d, 0, 4096) != hipSuccess ||
+        hipSetDevice(d.dev) != hipSuccess ||
+        hipMemset(d.p2p_peer_done_d, 0, 4096) != hipSuccess ||
+        hipMemset(d.p2p_pkt_d, 0, main_need) != hipSuccess) {
+        (void)hipGetLastError();
+        std::cerr << "Hy4 GPU: P2P disabled (fallback to host): post-probe coherent state reset failed\n";
+        return false;
+    }
+
+    if (!force_on && host_ok && !(bar1_us < host_us * 0.90)) {
+        std::fprintf(stderr,
+                     "Hy4 GPU: P2P disabled (fallback to host): BAR1 RTT %.1f us vs host %.1f us on GPU %d <-> GPU %d "
+                     "(host staging faster on this PCIe topology; pass --peer-p2p on to force)\n",
+                     bar1_us, host_us, d.dev, peer_device);
+        return false;
+    }
+
+    d.p2p_peer_abort_d = &peer_ctrl->abort_flag;
+    d.p2p_peer_dev = peer_device;
+    d.p2p_enabled = true;
+    d.p2p_layer_count.fill(0);
+    std::fprintf(stderr,
+                 "Hy4 GPU: P2P active: BAR1 RTT %.1f us vs host %.1f us "
+                 "(GPU %d <-> GPU %d%s, bidirectional PCIe P2P, BAR1 shader write + uncached VRAM doorbell; "
+                 "%zu MiB main / %zu MiB peer)\n",
+                 bar1_us, host_us, d.dev, peer_device,
+                 (force_on && host_ok && !(bar1_us < host_us * 0.90)) ? ", forced --peer-p2p on" : "",
+                 main_need >> 20, peer_need >> 20);
+    return true;
+}
+
+void Engine::dispatch_peer_p2p(int il, hy4x::HipExl3Experts& peer_experts,
+                               const hy4x::DeviceExpert* routes, const int* rows, const int* dst_slots,
+                               int tokens, int count, float clamp) {
+    auto& d = *impl;
+    if (count < 1) return;
+    if (!d.p2p_enabled || il < 0 || il >= NL)
+        throw std::runtime_error("Hy4 GPU: invalid P2P dispatch");
+    d.p2p_layer_count[size_t(il)] = count;
+    peer_experts.enqueue_p2p(
+        routes, rows, dst_slots,
+        d.p2p_peer_xr_d + size_t(il) * MaxT * F, &d.p2p_peer_xr_seq_d[il], d.cur_step_gen,
+        d.p2p_peer_abort_d,
+        tokens, count, clamp,
+        d.p2p_pkt_d + size_t(il) * Impl::kP2pPktBytes, &d.p2p_peer_done_d[il], d.cur_step_gen);
+}
 void Engine::sync() {
     auto& d = *impl;
     Dev guard(d.dev);
@@ -2554,14 +2994,21 @@ void Engine::forward(const Request& req, const MoEHost& moe) {
                 (void)hipSetDevice(d.dev);
                 (void)hipStreamSynchronize(d.main);
                 (void)hipStreamSynchronize(d.moe_st);
+                if (d.p2p_enabled && hipSetDevice(d.p2p_peer_dev) == hipSuccess) {
+                    (void)hipDeviceSynchronize();
+                    (void)hipSetDevice(d.dev);
+                }
             }
             d.doorbell_active = false;
         }
     } db_scope{d, 0};
 
+    uint32_t step_id = ++d.step_gen;
+    if (step_id == 0) step_id = ++d.step_gen;
+    d.cur_step_gen = step_id;
+    d.p2p_layer_count.fill(0);
     if (use_db) {
-        gen = ++d.step_gen;
-        if (gen == 0) gen = ++d.step_gen;
+        gen = step_id;
         __atomic_store_n(&d.ctrl_h->abort_flag, 0u, __ATOMIC_RELEASE);
         d.doorbell_active = true;
         db_scope.gen = gen;
@@ -2588,9 +3035,9 @@ void Engine::forward(const Request& req, const MoEHost& moe) {
     while (hipEventQuery(d.step_ev) == hipErrorNotReady) _mm_pause();
     check(hipEventQuery(d.step_ev), "complete the step");
     if (use_db) {
+        if (d.worker_exc) std::rethrow_exception(d.worker_exc);
         db_scope.settled = true;
         d.doorbell_active = false;
-        if (d.worker_exc) std::rethrow_exception(d.worker_exc);
     }
     d.prof.tail_sync_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tt0).count();
     ++d.prof.steps;

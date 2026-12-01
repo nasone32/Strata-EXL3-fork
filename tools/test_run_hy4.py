@@ -607,6 +607,10 @@ class WrapperTest(unittest.TestCase):
                      [*defaults, "--draft", "drafter-dir", "--spec-block", "auto"]),
                     (["--draft", "drafter-dir", "--spec-block=auto"],
                      [*defaults, "--draft", "drafter-dir", "--spec-block", "auto"]),
+                    (["--gpu", "0", "--peer", "1", "--peer-cache", "auto", "--enable-p2p"],
+                     [*defaults, "--gpu", "0", "--peer", "1", "--peer-cache", "auto", "--peer-p2p", "auto"]),
+                    (["--gpu", "0", "--peer", "1", "--peer-cache", "auto", "--peer-p2p", "off"],
+                     [*defaults, "--gpu", "0", "--peer", "1", "--peer-cache", "auto", "--peer-p2p", "off"]),
             ):
                 with self.subTest(model=Path(model).name, given=given):
                     _, _, _, engine = wrapper(model, "x", "--engine", str(self.engine), *given)
@@ -653,7 +657,7 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(flags.count("-h"), 1)                       # argparse places it where it pleases
         flags.remove("-h")
         self.assertEqual(flags, [
-            "--engine", "--gpu", "--peer", "--expert-cache", "--peer-cache",
+            "--engine", "--gpu", "--peer", "--peer-p2p", "--enable-p2p", "--expert-cache", "--peer-cache",
             "--vram-reserve-mib", "--peer-reserve-mib", "--warm-experts",
             "--require-warm-experts", "--expert-profile", "--record-routes", "--verify-experts", "--fast-experts",
             "--fast-prefill", "--split-host", "--bundle-attn", "--bundle-moe", "--fused-ffn", "--profile-buckets",

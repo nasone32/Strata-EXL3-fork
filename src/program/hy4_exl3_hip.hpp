@@ -144,6 +144,18 @@ public:
                         const float* x_dev, size_t x_stride, int tokens, int count, float clamp,
                         float* parts_dev, void* compute_stream);
 
+    bool is_rdna34() const;
+
+    // Enqueue a peer P2P chain on this device's stream: waits on `peer_xr_seq_dev == xr_gen` in local
+    // uncached VRAM, reads `peer_xr_dev` from local VRAM, writes scaled FP16 rows + `dst_slots` directly
+    // into `gpu0_pkt_dev` via BAR1 posted writes, and signals `gpu0_done_seq_dev = done_gen` in GPU 0
+    // uncached VRAM with zero host blocking.
+    void enqueue_p2p(const DeviceExpert* routes, const int* rows, const int* dst_slots,
+                     const float* peer_xr_dev, const uint32_t* peer_xr_seq_dev, uint32_t xr_gen,
+                     const uint32_t* abort_dev,
+                     int tokens, int count, float clamp,
+                     uint8_t* gpu0_pkt_dev, uint32_t* gpu0_done_seq_dev, uint32_t done_gen);
+
     size_t free_bytes() const;
     void set_stats(hy4::GemvStats* stats);
     // Device bytes of the cached experts so far.

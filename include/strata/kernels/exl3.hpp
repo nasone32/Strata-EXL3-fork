@@ -27,6 +27,30 @@ void exl3_peer_output_transfer(const uint16_t* source,uint16_t* target,int64_t e
 void exl3_peer_output_copy(const Exl3PeerOutputRecord* record, const uint16_t* rows,
                           float* parts, int routes, int embd, const uint32_t* skip,
                           uint32_t ring, void* stream, bool fused = false);
+
+// Direct bidirectional BAR1 P2P + uncached VRAM doorbell primitives for speculative verify windows.
+static constexpr int kExl3P2pMaxRoutes = 128;
+void exl3_p2p_latch_window_gen(const uint32_t* mapped_gen, uint32_t* dev_gen, void* stream);
+void exl3_p2p_publish_x16(const float* xm, const int32_t* ids, int n_elems, int n_routes,
+                          uint16_t* prim_x16_uncached, uint16_t* peer_x16_uncached,
+                          uint32_t* peer_x_seq_uncached, const uint32_t* dev_gen,
+                          int32_t* mapped_ids, uint32_t* mapped_seq, uint32_t ring, void* stream);
+void exl3_p2p_wait_stage_x16(const uint16_t* peer_x16_uncached, uint16_t* peer_x16_cached, int n_elems,
+                             const uint32_t* peer_x_seq_uncached, uint32_t win_gen,
+                             const uint32_t* mapped_abort, void* stream);
+void exl3_p2p_push_f16_signal(const uint16_t* src_rows16, const int32_t* d_row_of, int count, int embd,
+                              uint16_t* prim_parts16_uncached, uint32_t* peer_blk_cnt,
+                              uint32_t* primary_peer_done_uncached, uint32_t win_gen, void* stream);
+void exl3_p2p_verify_join_scatter(const uint16_t* prim_parts16_uncached, const uint32_t* prim_done_uncached,
+                                  const uint32_t* peer_done_uncached, const uint32_t* dev_gen,
+                                  const uint32_t* mapped_flag, int routes_cap, int embd,
+                                  float* parts_out, void* stream);
+void exl3_p2p_probe_ping(uint16_t* peer_buf_uncached, int act_vec4, uint32_t* peer_seq_uncached,
+                         const uint16_t* prim_ret_uncached, int ret_vec4, const uint32_t* prim_seq_uncached,
+                         uint32_t* prim_ok_uncached, uint32_t r_begin, uint32_t r_end, void* stream);
+void exl3_p2p_probe_pong(const uint16_t* peer_buf_uncached, int act_vec4, const uint32_t* peer_seq_uncached,
+                         uint16_t* prim_ret_uncached, int ret_vec4, uint32_t* prim_seq_uncached,
+                         uint32_t r_begin, uint32_t r_end, void* stream);
 struct Exl3Mat;
 class Exl3MoeWorkspace;
 

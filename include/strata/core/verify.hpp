@@ -90,12 +90,26 @@ struct VerifyExternalGraph {
     void (*release_peer)(void*) = nullptr;
 };
 
+struct VerifyPeerP2P {
+    void* user = nullptr;
+    bool (*failed)(void* user) = nullptr;
+    void (*release)(void* user) = nullptr;
+    void (*begin_window)(void* user, int T) = nullptr;
+    void (*capture_latch)(void* user, void* stream) = nullptr;
+    void (*capture_publish)(void* user, int T, int layer, const float* xm, float* parts_out,
+                            const int32_t* ids, int n_tok, int k, int32_t* m_ids,
+                            uint32_t* m_seq, uint32_t ring, void* stream) = nullptr;
+    void (*capture_join)(void* user, int layer, const uint32_t* m_flag, int routes_cap,
+                         float* parts_out, void* stream) = nullptr;
+};
+
 struct VerifyHits {
     // PoolMultiFn returns routed FFN rows (e.g. EXL3); an external_graph provider may
     // instead keep its primary hit rows on the device and ask the pool only for misses.
     // No GGUF expert residency table, blob layout, hit kernels or transfer plan is used in this mode.
     bool external_experts = false;
     VerifyExternalGraph external_graph;
+    VerifyPeerP2P peer_p2p;
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
     const int32_t* h_res = nullptr;      ///< host [n_layers * n_expert] slot or -1 (when all >= 0 in stage: zero-doorbell)
     const uint8_t* cache_base = nullptr; ///< slot 0 of the VRAM expert arena

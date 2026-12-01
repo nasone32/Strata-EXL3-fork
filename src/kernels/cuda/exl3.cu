@@ -108,6 +108,322 @@ void exl3_peer_output_copy(const Exl3PeerOutputRecord* frame,const uint16_t* row
     peer_output_copy_kernel<<<(unsigned)(((long)routes*embd+255)/256),256,0,(cudaStream_t)stream>>>(
         frame,rows,parts,routes,embd,skip,ring);
 }
+
+namespace {
+__device__ __forceinline__ void p2p_sleep() {
+#if defined(__HIP_PLATFORM_AMD__)
+    __builtin_amdgcn_s_sleep(2);
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    __nanosleep(128);
+#endif
+}
+__device__ __forceinline__ uint32_t p2p_load32_acq(const uint32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __hip_atomic_load(p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    const uint32_t v = *(const volatile uint32_t*)p;
+    __threadfence_system();
+    return v;
+#endif
+}
+__device__ __forceinline__ void p2p_store32_rel(uint32_t* p, uint32_t v) {
+#if defined(__HIP_PLATFORM_AMD__)
+    __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    __threadfence_system();
+    *(volatile uint32_t*)p = v;
+#endif
+}
+
+__global__ void p2p_latch_window_gen_kernel(const uint32_t* mapped_gen, uint32_t* dev_gen) {
+    if (threadIdx.x == 0) *dev_gen = *(const volatile uint32_t*)mapped_gen;
+}
+
+__global__ __launch_bounds__(1024) void p2p_publish_x16_kernel(
+        const float* __restrict__ xm, const int32_t* __restrict__ ids, int n_elems, int n_routes,
+        uint16_t* __restrict__ prim_x16_uncached, uint16_t* __restrict__ peer_x16_uncached,
+        uint32_t* __restrict__ peer_x_seq_uncached, const uint32_t* __restrict__ dev_gen,
+        int32_t* __restrict__ mapped_ids, uint32_t* __restrict__ mapped_seq, uint32_t ring) {
+    const int tid = (int)threadIdx.x;
+    const int n_vec8 = n_elems >> 3;
+    const auto* xm4 = reinterpret_cast<const float4*>(xm);
+    auto* prim4 = reinterpret_cast<uint4*>(prim_x16_uncached);
+    auto* peer4 = reinterpret_cast<uint4*>(peer_x16_uncached);
+    for (int i = tid; i < n_vec8; i += 1024) {
+        const float4 a = xm4[2 * i + 0];
+        const float4 b = xm4[2 * i + 1];
+        alignas(16) uint16_t h[8];
+        h[0] = __half_as_ushort(__float2half_rn(a.x));
+        h[1] = __half_as_ushort(__float2half_rn(a.y));
+        h[2] = __half_as_ushort(__float2half_rn(a.z));
+        h[3] = __half_as_ushort(__float2half_rn(a.w));
+        h[4] = __half_as_ushort(__float2half_rn(b.x));
+        h[5] = __half_as_ushort(__float2half_rn(b.y));
+        h[6] = __half_as_ushort(__float2half_rn(b.z));
+        h[7] = __half_as_ushort(__float2half_rn(b.w));
+        const uint4 packed = *reinterpret_cast<const uint4*>(h);
+        prim4[i] = packed;
+        peer4[i] = packed;
+    }
+    if (tid < n_routes) mapped_ids[tid] = ids[tid];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t g = *dev_gen;
+        __threadfence_system();
+        p2p_store32_rel(peer_x_seq_uncached, g);
+        *(volatile uint32_t*)mapped_seq = ring;
+        __threadfence_system();
+    }
+}
+
+__global__ __launch_bounds__(1024) void p2p_wait_stage_x16_kernel(
+        const uint16_t* __restrict__ peer_x16_uncached, uint16_t* __restrict__ peer_x16_cached,
+        int n_elems, const uint32_t* __restrict__ peer_x_seq_uncached, uint32_t win_gen,
+        const uint32_t* __restrict__ mapped_abort) {
+    __shared__ int aborted;
+    const int tid = (int)threadIdx.x;
+    if (tid == 0) {
+        int ab = 0;
+        uint32_t iter = 0;
+        while (p2p_load32_acq(peer_x_seq_uncached) != win_gen) {
+            if (((++iter) & 4095u) == 0u && mapped_abort &&
+                *(const volatile uint32_t*)mapped_abort == UINT32_MAX) {
+                ab = 1;
+                break;
+            }
+            p2p_sleep();
+        }
+        __threadfence_system();
+        aborted = ab;
+    }
+    __syncthreads();
+    if (aborted) return;
+    const int n_vec8 = n_elems >> 3;
+    const auto* src4 = reinterpret_cast<const uint4*>(peer_x16_uncached);
+    auto* dst4 = reinterpret_cast<uint4*>(peer_x16_cached);
+    for (int i = tid; i < n_vec8; i += 1024) dst4[i] = src4[i];
+}
+
+__global__ __launch_bounds__(256) void p2p_push_f16_signal_kernel(
+        const uint16_t* __restrict__ src_rows16, const int32_t* __restrict__ d_row_of,
+        int embd, uint16_t* __restrict__ prim_parts16_uncached, uint32_t* __restrict__ peer_blk_cnt,
+        uint32_t* __restrict__ primary_peer_done_uncached, uint32_t win_gen) {
+    const int r = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int dst_slot = d_row_of[r];
+    const int n_vec8 = embd >> 3;
+    const auto* src4 = reinterpret_cast<const uint4*>(src_rows16 + (size_t)r * embd);
+    auto* dst4 = reinterpret_cast<uint4*>(prim_parts16_uncached + (size_t)dst_slot * embd);
+    for (int i = tid; i < n_vec8; i += 256) dst4[i] = src4[i];
+    __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        bool last = true;
+        if (gridDim.x > 1) {
+            const uint32_t prev = atomicAdd(peer_blk_cnt, 1u);
+            if (prev + 1u == gridDim.x) *peer_blk_cnt = 0u;
+            else last = false;
+        }
+        if (last) {
+            __threadfence_system();
+            p2p_store32_rel(primary_peer_done_uncached, win_gen);
+        }
+    }
+}
+
+// Single-wave doorbell wait on the verifier graph stream: zero CU contention while GPU 0's
+// external compute stream executes primary expert GEMVs, and zero PCIe polling in normal runs.
+__global__ __launch_bounds__(32) void p2p_verify_wait_kernel(
+        const uint32_t* __restrict__ prim_done_uncached,
+        const uint32_t* __restrict__ peer_done_uncached,
+        const uint32_t* __restrict__ dev_gen,
+        const uint32_t* __restrict__ mapped_flag) {
+    if (threadIdx.x != 0) return;
+    const uint32_t g = *dev_gen;
+    uint32_t iter = 0;
+    for (;;) {
+        if (p2p_load32_acq(prim_done_uncached) == g &&
+            p2p_load32_acq(peer_done_uncached) == g) {
+            break;
+        }
+        if (((++iter) & 4095u) == 0u && mapped_flag &&
+            *(const volatile uint32_t*)mapped_flag == UINT32_MAX) {
+            break;
+        }
+        p2p_sleep();
+    }
+    __threadfence_system();
+}
+
+// Runs on the verifier graph stream immediately AFTER p2p_verify_wait_kernel completes:
+// reads coherent uncached FP16 rows (both primary and peer routes) and writes all `routes_cap`
+// FP32 rows of `parts_out` on `cs_` itself, preserving full GL0/GL1/GL2 coherence for combine.
+__global__ __launch_bounds__(256) void p2p_widen_parts_kernel(
+        const uint16_t* __restrict__ prim_parts16_uncached, int embd, float* __restrict__ parts_out) {
+    const int r = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int n_vec8 = embd >> 3;
+    const auto* src4 = reinterpret_cast<const uint4*>(prim_parts16_uncached + (size_t)r * embd);
+    auto* dst4 = reinterpret_cast<float4*>(parts_out + (size_t)r * embd);
+    for (int i = tid; i < n_vec8; i += 256) {
+        const uint4 u = src4[i];
+        const auto* h = reinterpret_cast<const uint16_t*>(&u);
+        float4 a, b;
+        a.x = __half2float(__ushort_as_half(h[0]));
+        a.y = __half2float(__ushort_as_half(h[1]));
+        a.z = __half2float(__ushort_as_half(h[2]));
+        a.w = __half2float(__ushort_as_half(h[3]));
+        b.x = __half2float(__ushort_as_half(h[4]));
+        b.y = __half2float(__ushort_as_half(h[5]));
+        b.z = __half2float(__ushort_as_half(h[6]));
+        b.w = __half2float(__ushort_as_half(h[7]));
+        dst4[2 * i + 0] = a;
+        dst4[2 * i + 1] = b;
+    }
+}
+}  // namespace
+
+void exl3_p2p_latch_window_gen(const uint32_t* mapped_gen, uint32_t* dev_gen, void* stream) {
+    p2p_latch_window_gen_kernel<<<1, 1, 0, (cudaStream_t)stream>>>(mapped_gen, dev_gen);
+}
+void exl3_p2p_publish_x16(const float* xm, const int32_t* ids, int n_elems, int n_routes,
+                          uint16_t* prim_x16_uncached, uint16_t* peer_x16_uncached,
+                          uint32_t* peer_x_seq_uncached, const uint32_t* dev_gen,
+                          int32_t* mapped_ids, uint32_t* mapped_seq, uint32_t ring, void* stream) {
+    p2p_publish_x16_kernel<<<1, 1024, 0, (cudaStream_t)stream>>>(
+        xm, ids, n_elems, n_routes, prim_x16_uncached, peer_x16_uncached,
+        peer_x_seq_uncached, dev_gen, mapped_ids, mapped_seq, ring);
+}
+void exl3_p2p_wait_stage_x16(const uint16_t* peer_x16_uncached, uint16_t* peer_x16_cached, int n_elems,
+                             const uint32_t* peer_x_seq_uncached, uint32_t win_gen,
+                             const uint32_t* mapped_abort, void* stream) {
+    p2p_wait_stage_x16_kernel<<<1, 1024, 0, (cudaStream_t)stream>>>(
+        peer_x16_uncached, peer_x16_cached, n_elems, peer_x_seq_uncached, win_gen, mapped_abort);
+}
+void exl3_p2p_push_f16_signal(const uint16_t* src_rows16, const int32_t* d_row_of, int count, int embd,
+                              uint16_t* prim_parts16_uncached, uint32_t* peer_blk_cnt,
+                              uint32_t* primary_peer_done_uncached, uint32_t win_gen, void* stream) {
+    if (count < 1) return;
+    p2p_push_f16_signal_kernel<<<(unsigned)count, 256, 0, (cudaStream_t)stream>>>(
+        src_rows16, d_row_of, embd, prim_parts16_uncached, peer_blk_cnt, primary_peer_done_uncached, win_gen);
+}
+void exl3_p2p_verify_join_scatter(const uint16_t* prim_parts16_uncached, const uint32_t* prim_done_uncached,
+                                  const uint32_t* peer_done_uncached, const uint32_t* dev_gen,
+                                  const uint32_t* mapped_flag, int routes_cap, int embd,
+                                  float* parts_out, void* stream) {
+    if (routes_cap < 1) return;
+    const auto st = (cudaStream_t)stream;
+    p2p_verify_wait_kernel<<<1, 1, 0, st>>>(prim_done_uncached, peer_done_uncached, dev_gen, mapped_flag);
+    p2p_widen_parts_kernel<<<(unsigned)routes_cap, 256, 0, st>>>(prim_parts16_uncached, embd, parts_out);
+}
+
+namespace {
+constexpr uint32_t kP2pProbeMaxSpins = 400000u;
+
+__global__ __launch_bounds__(256) void p2p_probe_ping_kernel(
+        uint4* __restrict__ peer_buf_uncached, int act_vec4, uint32_t* __restrict__ peer_seq_uncached,
+        const uint4* __restrict__ prim_ret_uncached, int ret_vec4, const uint32_t* __restrict__ prim_seq_uncached,
+        uint32_t* __restrict__ prim_ok_uncached, uint32_t r_begin, uint32_t r_end) {
+    __shared__ int s_abort;
+    const int tid = (int)threadIdx.x;
+    for (uint32_t round = r_begin; round < r_end; ++round) {
+        const uint32_t seed = 0x9E3779B9u ^ (round * 0x85EBCA6Bu);
+        for (int i = tid; i < act_vec4; i += 256) {
+            const uint32_t v = seed ^ (uint32_t)i;
+            peer_buf_uncached[i] = make_uint4(v, v ^ 1u, v ^ 2u, v ^ 3u);
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            int ab = 0;
+            __threadfence_system();
+            p2p_store32_rel(peer_seq_uncached, round);
+            uint32_t spins = 0;
+            while (p2p_load32_acq(prim_seq_uncached) != round) {
+                if (++spins > kP2pProbeMaxSpins) {
+                    p2p_store32_rel(prim_ok_uncached, 0u);
+                    ab = 1;
+                    break;
+                }
+                p2p_sleep();
+            }
+            if (!ab) {
+                __threadfence_system();
+                const uint4 u0 = prim_ret_uncached[0];
+                const uint4 u1 = prim_ret_uncached[ret_vec4 - 1];
+                const uint32_t want0 = seed ^ 0xA5A55A5Au;
+                const uint32_t want1 = (seed ^ (uint32_t)(ret_vec4 - 1)) ^ 0xA5A55A5Au;
+                if (u0.x != want0 || u1.x != want1) {
+                    p2p_store32_rel(prim_ok_uncached, 0u);
+                    ab = 1;
+                }
+            }
+            s_abort = ab;
+        }
+        __syncthreads();
+        if (s_abort) return;
+    }
+}
+
+__global__ __launch_bounds__(256) void p2p_probe_pong_kernel(
+        const uint4* __restrict__ peer_buf_uncached, int act_vec4, const uint32_t* __restrict__ peer_seq_uncached,
+        uint4* __restrict__ prim_ret_uncached, int ret_vec4, uint32_t* __restrict__ prim_seq_uncached,
+        uint32_t r_begin, uint32_t r_end) {
+    __shared__ uint32_t s_seed;
+    __shared__ int s_ok;
+    const int tid = (int)threadIdx.x;
+    for (uint32_t round = r_begin; round < r_end; ++round) {
+        if (tid == 0) {
+            uint32_t spins = 0;
+            int ok = 1;
+            while (p2p_load32_acq(peer_seq_uncached) != round) {
+                if (++spins > kP2pProbeMaxSpins) { ok = 0; break; }
+                p2p_sleep();
+            }
+            __threadfence_system();
+            if (ok) {
+                const uint32_t b0 = peer_buf_uncached[0].x;
+                const uint32_t b1 = peer_buf_uncached[act_vec4 - 1].x;
+                s_seed = (b1 == (b0 ^ (uint32_t)(act_vec4 - 1))) ? b0 : 0u;
+            }
+            s_ok = ok;
+        }
+        __syncthreads();
+        if (!s_ok) return;
+        const uint32_t base = s_seed;
+        for (int i = tid; i < ret_vec4; i += 256) {
+            const uint32_t v = (base ^ (uint32_t)i) ^ 0xA5A55A5Au;
+            prim_ret_uncached[i] = make_uint4(v, v ^ 1u, v ^ 2u, v ^ 3u);
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            __threadfence_system();
+            p2p_store32_rel(prim_seq_uncached, round);
+        }
+        __syncthreads();
+    }
+}
+}  // namespace
+
+void exl3_p2p_probe_ping(uint16_t* peer_buf_uncached, int act_vec4, uint32_t* peer_seq_uncached,
+                         const uint16_t* prim_ret_uncached, int ret_vec4, const uint32_t* prim_seq_uncached,
+                         uint32_t* prim_ok_uncached, uint32_t r_begin, uint32_t r_end, void* stream) {
+    p2p_probe_ping_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<uint4*>(peer_buf_uncached), act_vec4, peer_seq_uncached,
+        reinterpret_cast<const uint4*>(prim_ret_uncached), ret_vec4, prim_seq_uncached,
+        prim_ok_uncached, r_begin, r_end);
+}
+
+void exl3_p2p_probe_pong(const uint16_t* peer_buf_uncached, int act_vec4, const uint32_t* peer_seq_uncached,
+                         uint16_t* prim_ret_uncached, int ret_vec4, uint32_t* prim_seq_uncached,
+                         uint32_t r_begin, uint32_t r_end, void* stream) {
+    p2p_probe_pong_kernel<<<1, 256, 0, (cudaStream_t)stream>>>(
+        reinterpret_cast<const uint4*>(peer_buf_uncached), act_vec4, peer_seq_uncached,
+        reinterpret_cast<uint4*>(prim_ret_uncached), ret_vec4, prim_seq_uncached, r_begin, r_end);
+}
 namespace {
 
 constexpr int HAD = 128;

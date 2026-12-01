@@ -131,23 +131,35 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
 ./examples/qwen-exl3-4bpw-resident-peer.sh --model-dir /path/to/qwen-4.05bpw --mtp-dir /path/to/mtp/rt
 ```
 
+On 2-GPU launches (`--peer-device` / `--peer`), **direct PCIe BAR1 peer-to-peer decode is enabled
+automatically (`--peer-p2p auto`, alias `--enable-p2p`)** whenever a startup C++ hardware probe
+verifies bidirectional BAR1 integrity and measures BAR1 round-trip latency faster than host staging
+(for example `P2P active: BAR1 RTT 12.1 us vs host 54.3 us`). If P2P is unavailable or slower on
+your topology, the engine automatically falls back to host staging (`P2P disabled (fallback to host): ...`).
+Pass `--peer-p2p off` to force host staging or `--peer-p2p on` to force BAR1 P2P; if your system
+blocks P2P and you want to unlock it, enable **Above 4G Decoding / Resizable BAR** in BIOS and boot
+Linux with `amd_iommu=pt`. Full architecture and benchmark details: [docs/EXL3_PCIE_P2P.md](docs/EXL3_PCIE_P2P.md).
+
 ### Tencent Hy4-Flash EXL3
 
 ```sh
 # 1 GPU (profile-seeded VRAM cache + online --expert-adapt + 52 GiB Band-8 RAM arena + bundled GPU DFly2):
-./run-hy4.sh --model-dir /path/to/hy4-flash-exl3
+./run-hy4.sh --model-dir /path/to/hy4-flash-exl3 --kv q8_0
 
-# 2 GPUs (primary GPU 0 + peer GPU 1 + online --expert-adapt + Band-8 RAM arena + bundled GPU DFly2):
-./run-hy4-peer.sh --model-dir /path/to/hy4-flash-exl3
+# 2 GPUs (primary GPU 0 + peer GPU 1 + auto BAR1 P2P + --expert-adapt + Band-8 RAM arena + GPU DFly2):
+./run-hy4-peer.sh --model-dir /path/to/hy4-flash-exl3 --kv q8_0
 
-# 3.56 bpw checkpoint with the optional Q8_0 KV cache:
+# 250K–500K long context with Hadamard-rotated Q8_0 KV cache (works on both 3.08 bpw and 3.56 bpw):
 ./run-hy4-peer.sh --model-dir /path/to/TandemLLM-Hy4-flash-EXL3-3.5 --max-context 500000 --kv q8_0
 ```
 
-**FP16 KV is the default for both checkpoints.** Pass `--kv q8_0` to opt in to
-Hadamard-rotated INT8 KV latents with FP16 RoPE on GPU. At 500,000 tokens of
-capacity it saves about **2.72 GiB** on the main GPU for KV rows.
-See [Hy4 KV details and measurements](docs/HY4_FLASH_EXL3.md).
+**Recommended for long context & maximum VRAM expert cache: `--kv q8_0`** *(default `--kv fp16` for
+backwards compatibility)*. `--kv q8_0` quantizes the shared 512-channel MLA KV latent to INT8 after
+applying **signed orthonormal 32-channel Hadamard rotations** to disperse channel outliers and minimize
+perplexity / KL divergence loss, while keeping the 64-channel RoPE tail in FP16 and attention
+accumulation in FP32. At 500,000 tokens of context capacity, `--kv q8_0` saves **~2.72 GiB** of VRAM
+on the main GPU (leaving room for ~26 more hottest experts per MoE layer in VRAM or higher context
+limits on 16–24 GB cards). See [docs/HY4_FLASH_EXL3.md](docs/HY4_FLASH_EXL3.md).
 
 *(At startup, `data/hy4-expert-profile.txt` populates VRAM with the hottest ranked experts;
 from there, `--expert-adapt` is enabled by default alongside `--draft` and tunes its
@@ -230,15 +242,30 @@ was tested:
 
 ---
 
-## Measured Benchmarks (`gfx1100`, 2026-11-29)
+## Measured Benchmarks (`gfx1100`, 2026-12-01)
 
 Measured on **Linux, ROCm `core-7.14`, AMD Ryzen 9 7950X (16C/32T, AVX-512), 96 GB DDR5**,
 with **1× or 2× AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)** (GPU 0 headless PCIe 4.0 x16,
-GPU 1 desktop display chipset PCIe 4.0 x4, P2P off). Greedy (`temperature=0, seed=1234`),
-`512` generated tokens on `CODE` and `PROSE` (two warm passes `r1 / r2` shown, startup
-excluded, no prompt/prefix cache reuse), plus an `8,192`-token 3-needle fresh prefill (`PP8K`).
+GPU 1 desktop display behind chipset PCIe 4.0 x4). Greedy (`temperature=0, seed=1234`), startup
+excluded, no prompt/prefix cache reuse, plus fresh `8,192`-token 3-needle prefill (`PP8K`).
 
-### Qwen3.8-Flash-Next EXL3 (64K INT8 KV, 8K prefill chunks, `RESIDENT=all`)
+### Direct PCIe BAR1 P2P Decode Improvements (`--peer-p2p auto`, 2× RX 7900 XTX)
+
+Startup hardware probe on this topology (`x16` root + chipset `x4`): **BAR1 RTT ~11–14 µs vs host ~53–61 µs**.
+
+| Model & Profile | Host Staging (`--peer-p2p off`) | **Direct BAR1 P2P (`--peer-p2p auto`)** | Speedup |
+| --- | ---: | ---: | ---: |
+| **Qwen3.8 `4.05 bpw` — 64K** (`124` main + `8,400` peer, MTP, CODE `no-think`) | 83.2 tok/s (`87.1 / 79.3`) | **98.4 tok/s (`102.5 / 94.2`)** | **+18.2%** |
+| **Qwen3.8 `4.05 bpw` — 64K** (`124` main + `8,400` peer, MTP, PROSE `no-think`) | 74.2 tok/s (`75.0 / 73.3`) | **81.5 tok/s (`80.8 / 82.2`)** | **+9.9%** |
+| **Qwen3.8 `4.05 bpw` — 250K** (`101` main + `8,525` peer, MTP, CODE `no-think`) | 85.3 tok/s (`87.0 / 83.6`) | **94.7 tok/s (`96.3 / 93.1`)** | **+11.0%** |
+| **Qwen3.8 `4.05 bpw` — 250K** (`101` main + `8,525` peer, MTP, PROSE `no-think`) | 72.4 tok/s (`72.1 / 72.6`) | **79.2 tok/s (`79.4 / 78.9`)** | **+9.4%** |
+| **Qwen3.8 `4.05 bpw` — Forced-token CLI** (`32 × 4-token` identical windows) | 106.3 tok/s | **114.0 tok/s** | **+7.3%** |
+| **Hy4-Flash `3.08 bpw` — 250K** (`139` main + `215` peer/layer, DFly2 `auto`, CODE `no-think`) | 38.7 tok/s (`39.8 / 37.6`) | **43.3 tok/s (`43.2 / 43.3`)** | **+11.8%** |
+| **Hy4-Flash `3.08 bpw` — 250K** (`139` main + `215` peer/layer, DFly2 `auto`, PROSE `no-think`) | 36.5 tok/s (`35.1 / 37.9`) | **39.0 tok/s (`38.8 / 39.1`)** | **+6.7%** |
+| **Hy4-Flash `3.08 bpw` — 250K** (`139` main + `215` peer/layer, DFly2 `auto`, CODE `thinking`) | 34.7 tok/s | **41.1 tok/s** | **+18.4%** |
+| **Hy4-Flash `3.08 bpw` — Fixed block 4** (token-exact, `HY4_ADAPT_SYNC=1`, PROSE) | 43.1 tok/s *(was 40.3)* | **45.6 tok/s** | **+5.7%** *(+13.1% vs prior host)* |
+
+### Qwen3.8-Flash-Next EXL3 Baseline Matrix (64K INT8 KV, 8K prefill chunks, `RESIDENT=all`)
 
 | Setup | Drafter | CODE (`r1 / r2` tok/s) | PROSE (`r1 / r2` tok/s) | PP8K Prefill (tok/s) |
 | --- | --- | ---: | ---: | ---: |

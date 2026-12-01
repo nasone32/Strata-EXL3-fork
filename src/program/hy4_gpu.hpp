@@ -282,6 +282,10 @@ public:
     void* stream();                          // the main stream, hipStream_t
     const float* latent_dev();               // [n][F] of the current layer
     float* parts_dev();                      // [n * Top][F]
+    bool enable_peer_p2p(int peer_device, size_t peer_reserve_bytes, bool force_on = false);
+    void dispatch_peer_p2p(int il, hy4x::HipExl3Experts& peer_experts,
+                           const hy4x::DeviceExpert* routes, const int* rows, const int* dst_slots,
+                           int tokens, int count, float clamp);
     // Copy `count` (<= kScratchExperts) expert records into the scratch ring (host staging, then
     // one async copy on the main stream, after what the hook enqueued before).  Returns the first
     // scratch slot; scratch_experts()[first + i] names record i.

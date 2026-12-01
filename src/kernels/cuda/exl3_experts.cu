@@ -318,6 +318,62 @@ __global__ void scatter_route_output(const float* in, const int* destinations, f
     if (i < (int64_t) rows * n) out[(int64_t) destinations[i / n] * n + i % n] = in[i];
 }
 
+__global__ void copy_uncached_x16_rows_kernel(const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, long n) {
+    if ((n & 7) == 0) {
+        const long n8 = n >> 3;
+        const auto* s4 = reinterpret_cast<const uint4*>(src);
+        auto* d4 = reinterpret_cast<uint4*>(dst);
+        for (long i = (long) blockIdx.x * blockDim.x + threadIdx.x; i < n8; i += (long) gridDim.x * blockDim.x)
+            d4[i] = s4[i];
+    } else {
+        const long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < n) dst[i] = src[i];
+    }
+}
+
+__global__ void scatter_f16_to_f16_route_output(const uint16_t* __restrict__ in, const int* __restrict__ destinations,
+                                                uint16_t* __restrict__ out16, int rows, int n) {
+    if ((n & 7) == 0) {
+        const int n8 = n >> 3;
+        const int64_t total8 = (int64_t) rows * n8;
+        const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < total8) {
+            const int r = (int) (i / n8);
+            const int col8 = (int) (i % n8);
+            reinterpret_cast<uint4*>(out16 + (int64_t) destinations[r] * n)[col8] =
+                reinterpret_cast<const uint4*>(in + (int64_t) r * n)[col8];
+        }
+    } else {
+        const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+        if (i < (int64_t) rows * n)
+            out16[(int64_t) destinations[i / n] * n + i % n] = in[i];
+    }
+}
+
+__global__ void scatter_f16_route_output(const uint16_t* __restrict__ in, const int* __restrict__ destinations,
+                                         float* __restrict__ out, int rows, int n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (int64_t) rows * n)
+        out[(int64_t) destinations[i / n] * n + i % n] = __half2float(__ushort_as_half(in[i]));
+}
+
+__global__ void signal_p2p_primary_done_kernel(uint32_t* prim_done, uint32_t win_gen,
+                                               uint32_t* empty_peer_done) {
+    if (threadIdx.x == 0) {
+        __threadfence_system();
+#if defined(__HIP_PLATFORM_AMD__)
+        if (empty_peer_done)
+            __hip_atomic_store(empty_peer_done, win_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        if (prim_done)
+            __hip_atomic_store(prim_done, win_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+        if (empty_peer_done) *(volatile uint32_t*)empty_peer_done = win_gen;
+        if (prim_done) *(volatile uint32_t*)prim_done = win_gen;
+        __threadfence_system();
+#endif
+    }
+}
+
 }  // namespace
 
 struct Exl3ExpertStream::Impl {
@@ -2990,12 +3046,27 @@ bool Exl3ExpertStream::run_multi_complement_device(int layer, const float* x_dev
                           cpu_skip, true);
 }
 
+bool Exl3ExpertStream::run_multi_complement_p2p(int layer, const uint16_t* x16_uncached, const int32_t* ids,
+                                                int tokens, int k, uint16_t* parts16_uncached,
+                                                uint32_t* prim_done_uncached, uint32_t win_gen,
+                                                uint32_t* empty_peer_done_uncached) {
+    if (!window_complement_device_ready(tokens, k) || !prim_done_uncached) return false;
+    return run_multi_impl(layer, nullptr, ids, tokens, k, nullptr, nullptr, true, nullptr, true,
+                          nullptr, true, true, x16_uncached, parts16_uncached,
+                          prim_done_uncached, win_gen, empty_peer_done_uncached);
+}
+
 bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32_t* ids, int tokens, int k,
                                      float* out, void* stream, bool device_io, uint8_t* cpu_rows, bool skip_owned,
-                                     const uint8_t* cpu_skip, bool window_device) {
+                                     const uint8_t* cpu_skip, bool window_device,
+                                     bool p2p_async, const uint16_t* p2p_x16_in,
+                                     uint16_t* p2p_parts16_out, uint32_t* p2p_prim_done,
+                                     uint32_t p2p_gen, uint32_t* p2p_empty_peer_done) {
     if (tokens == 0) return true;
+    const bool io_ok = p2p_async ? (p2p_x16_in != nullptr && p2p_parts16_out != nullptr)
+                                 : (x_f32 != nullptr && out != nullptr);
     if (tokens < 0 || k <= 0 || k > impl_->max_k || layer < impl_->layer_lo || layer >= impl_->layer_hi ||
-        !x_f32 || !ids || !out || tokens > INT32_MAX / k) return false;
+        !io_ok || !ids || tokens > INT32_MAX / k) return false;
     // STRATA_EXL3_CPU_TIER (B1): host-IO calls only (the prefill arm never passes a buffer),
     // and the env switch must be on
     if (cpu_rows != nullptr && (!impl_->cpu_tier || device_io)) cpu_rows = nullptr;
@@ -3051,7 +3122,15 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             for (size_t g = 0; g < plan.experts.size(); ++g)
                 drop[g] = impl_->owned_elsewhere(layer, plan.experts[g]);
             plan.drop_groups(drop);   // destinations retain the original token*k+j indices
-            if (plan.experts.empty()) return true;   // all peer-owned: no input upload or GPU work
+            if (plan.experts.empty()) {
+                if (p2p_async) {
+                    signal_p2p_primary_done_kernel<<<1, 1, 0, st>>>(
+                        p2p_prim_done, p2p_gen, p2p_empty_peer_done);
+                    if (cudaGetLastError() != cudaSuccess) return false;
+                    (void) cudaStreamQuery(st);
+                }
+                return true;   // all peer-owned: no input upload or GPU work
+            }
         }
         if (prof) impl_->prof_plan_ms += std::chrono::duration<double, std::milli>(
             std::chrono::steady_clock::now() - prof_t0).count();
@@ -3064,8 +3143,12 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                                           cudaMemcpyHostToDevice, st) != cudaSuccess)
             throw std::runtime_error("exl3: multi input upload failed");
         const long input_elements = (long) tokens * n;
-        f32_to_f16_rows_kernel<<<(unsigned) ((input_elements + 255) / 256), 256, 0, st>>>(
-            device_io ? x_f32 : batch.input.p, batch.x.p, input_elements);
+        if (p2p_async) {
+            copy_uncached_x16_rows_kernel<<<1, 1024, 0, st>>>(p2p_x16_in, batch.x.p, input_elements);
+        } else {
+            f32_to_f16_rows_kernel<<<(unsigned) ((input_elements + 255) / 256), 256, 0, st>>>(
+                device_io ? x_f32 : batch.input.p, batch.x.p, input_elements);
+        }
         // STRATA_EXL3_SMALL_M: this call's enablement.  HOST-IO arms only (device_io is the
         // prefill path), and ownership-elsewhere bypasses it unless this is the explicit peer
         // complement (owned groups have already been removed). NOTHING is allocated here:
@@ -3366,7 +3449,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             // Graph hits already run on a separate workspace/stream. Its host complement
             // contains misses only; a too-small/loaned cache's fallback uses the ordinary
             // single pass rather than nesting the older host hit/miss overlap scheduler.
-            const bool want_split = impl_->overlap_stage && !device_io && cache != nullptr &&
+            const bool want_split = impl_->overlap_stage && (!device_io || p2p_async) && cache != nullptr &&
                                     !verify_graph_host_active();
             std::vector<uint8_t> group_hit(want_split ? end - first : 0, 0);
             Impl::Blocks* wave_blocks = cache != nullptr ? static_cast<Impl::Blocks*>(cache) : &impl_->scratch;
@@ -3545,7 +3628,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             {
                 const auto prof_t3 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace stage-join begin\n");
-                impl_->stage_parallel(!device_io);
+                impl_->stage_parallel(!device_io || p2p_async);
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace stage-join done\n");
                 if (prof) impl_->prof_join_ms += std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - prof_t3).count();
@@ -3554,7 +3637,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 (void) cudaEventRecord(impl_->profile[1], impl_->work_stream);
                 if (pipeline) (void) cudaEventRecord(impl_->pipe_ev[wave * 4 + 1], impl_->work_stream);
             }
-            if ((!impl_->skip_empty_stage || device_io || !impl_->jobs.empty()) &&
+            if ((!impl_->skip_empty_stage || (device_io && !window_device) || !impl_->jobs.empty()) &&
                 (cudaEventRecord(impl_->stage_done, impl_->work_stream) != cudaSuccess ||
                  cudaStreamWaitEvent(st, impl_->stage_done, 0) != cudaSuccess))
                 throw std::runtime_error("exl3: expert upload event failed");
@@ -3597,9 +3680,36 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                                   batch.input_rows.p+nh,input_rows.data()+nh,batch.rows.p+(size_t)nh*n);
                 }
                 if (timing) (void) cudaEventRecord(impl_->profile[3], st);
+                const long total_elements = (long) total_routes * n;
+                if (device_io) {
+                    auto& p = impl_->host_plan[0];
+                    const size_t cap = (size_t) impl_->pinned_plan_capacity;
+                    const size_t dest_off = cap * (3 * sizeof(Exl3Mat) + 3 * sizeof(int));
+                    uint8_t* host = (uint8_t*) p.allocation + dest_off;
+                    uint8_t* dev = p.device + dest_off;
+                    std::memcpy(host, bank.ov_dest.data(), (size_t) total_routes * sizeof(int));
+                    if (cudaMemcpyAsync(dev, host, (size_t) total_routes * sizeof(int),
+                                        cudaMemcpyHostToDevice, st) != cudaSuccess)
+                        throw std::runtime_error("exl3: overlap window device destination upload failed");
+                    if (p2p_async) {
+                        const long units = (n & 7) == 0 ? (total_elements >> 3) : total_elements;
+                        scatter_f16_to_f16_route_output<<<(unsigned) ((units + 255) / 256), 256, 0, st>>>(
+                            batch.rows.p, (const int*) dev, p2p_parts16_out, total_routes, n);
+                    } else {
+                        scatter_f16_route_output<<<(unsigned) ((total_elements + 255) / 256), 256, 0, st>>>(
+                            batch.rows.p, (const int*) dev, out, total_routes, n);
+                    }
+                    const bool final_wave = (end == plan.experts.size());
+                    if ((!p2p_async || !final_wave || timing) && sync_compute() != cudaSuccess)
+                        throw std::runtime_error("exl3: overlap window device FFN failed");
+                    if (timing) {
+                        float ms = 0;
+                        if (cudaEventElapsedTime(&ms, impl_->profile[2], impl_->profile[3]) == cudaSuccess)
+                            impl_->ffn_ms += ms;
+                    }
+                } else {
                 // Download compact FP16 rows (half the PCIe D2H bytes, zero GPU widen kernels),
                 // non-sleeping spin-poll on `st` (matching Exl3Peer::finish), and widen via F16C/AVX2.
-                const long total_elements = (long) total_routes * n;
                 auto* host_rows16 = reinterpret_cast<uint16_t*>(batch.host_output);
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace overlap-flush begin\n");
                 if (cudaMemcpyAsync(host_rows16, batch.rows.p, (size_t) total_elements * sizeof(uint16_t),
@@ -3623,6 +3733,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 for (int i = 0; i < total_routes; ++i)
                     cpu::f16_to_f32_exact(host_rows16 + (size_t) i * n,
                                           out + (size_t) bank.ov_dest[(size_t) i] * n, (size_t) n);
+                }
                 ++impl_->ov_splits;
                 // Event-measured overlap evidence (STRATA_EXL3_TIME only; never inferred from the
                 // env): the hit pass' span on the compute stream against this wave's staging span
@@ -3914,7 +4025,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         if (prof) impl_->prof_arm_routes[0] += count;
                         indexed_entry(0,tile_g,tile_u,tile_d,count,tile_rows,input_rows.data()+tile_off,batch.rows.p);
                     }
-                    if (device_io)
+                    if (device_io && !p2p_async)
                         f16_to_f32_rows_kernel<<<(unsigned) ((elements + 255) / 256), 256, 0, st>>>(batch.rows.p, batch.output.p, elements);
                 }
                 if (timing && !wave_arm) (void) cudaEventRecord(impl_->profile[3], st);
@@ -3935,9 +4046,16 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         cudaMemcpyAsync(batch.destinations.p, plan.destinations.data() + route, (size_t) count * sizeof(int),
                                         cudaMemcpyHostToDevice, st) != cudaSuccess)
                         throw std::runtime_error("exl3: destination upload failed");
-                    scatter_route_output<<<(unsigned) ((elements + 255) / 256), 256, 0, st>>>(
-                        batch.output.p, scatter_dest, out, count, n);
-                    if (!wave_arm && sync_compute() != cudaSuccess)
+                    if (p2p_async) {
+                        const long units = (n & 7) == 0 ? (elements >> 3) : elements;
+                        scatter_f16_to_f16_route_output<<<(unsigned) ((units + 255) / 256), 256, 0, st>>>(
+                            batch.rows.p, scatter_dest, p2p_parts16_out, count, n);
+                    } else {
+                        scatter_route_output<<<(unsigned) ((elements + 255) / 256), 256, 0, st>>>(
+                            batch.output.p, scatter_dest, out, count, n);
+                    }
+                    const bool final_tile = (end == plan.experts.size()) && (route + count >= route_end);
+                    if (!wave_arm && (!p2p_async || !final_tile || timing) && sync_compute() != cudaSuccess)
                         throw std::runtime_error("exl3: device FFN failed");
                 } else {
                 auto* host_rows16 = reinterpret_cast<uint16_t*>(batch.host_output);
@@ -4137,6 +4255,13 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             std::fill(std::begin(impl_->prof_row_hist), std::end(impl_->prof_row_hist), 0);
             std::fill(std::begin(impl_->prof_arm_routes), std::end(impl_->prof_arm_routes), 0);
             impl_->prof_plan_ms = impl_->prof_prep_ms = impl_->prof_join_ms = 0;
+        }
+        if (p2p_async) {
+            signal_p2p_primary_done_kernel<<<1, 1, 0, st>>>(
+                p2p_prim_done, p2p_gen, p2p_empty_peer_done);
+            if (cudaGetLastError() != cudaSuccess)
+                throw std::runtime_error("exl3: P2P primary done signal failed");
+            (void) cudaStreamQuery(st);
         }
         drain.armed = false;   // the last barrier (per wave, or the pipeline's per call) has drained the stream
         // CPU-tier rows were never scattered (their groups left the plan) and are NOT written

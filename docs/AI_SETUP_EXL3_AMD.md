@@ -10,11 +10,14 @@ Supported models in this fork:
 2. **Tencent Hy4-Flash EXL3** (`3.08 bpw` and
    [3.56 bpw](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.5)), with its
    bundled **EXL3 DFly2** drafter, embedded tokenizer, and default-on PCIe-aware
-   **`--expert-adapt`** (`strata-hy4` engine). FP16 KV is the default; `--kv q8_0` is optional.
+   **`--expert-adapt`** (`strata-hy4` engine). Recommend **`--kv q8_0`** (Hadamard-rotated
+   INT8 MLA KV latent + FP16 RoPE) to save ~2.72 GiB VRAM at 500k context with minimal
+   perplexity impact (`--kv fp16` remains default when omitted).
 3. **MiMo-V2.6-Flash-MOPD EXL3** (`2.20 bpw`, experimental).
 
 All RDNA3/RDNA4 speed optimizations (`fdot2` trellis GEMVs, `DualGU` fused MoE chains,
 `16x16x16` WMMA prefill, `SINGLETON_GROUPED`, rank-ordered peer placement, Peer arena,
+automatic C++ **PCIe BAR1 peer-to-peer (`--peer-p2p auto`)** with live RTT probing,
 FP16 prefill combine, async prefill staging, fast multi-threaded **in-RAM Band-8** packing,
 and Hy4 online **`--expert-adapt`**) are **active by default inside the engines**.
 Keep launch commands short and clean — **never** paste walls of `STRATA_*` or `HY4_*`
@@ -97,7 +100,7 @@ arena + host copies in RAM!) or pass a lower-RAM opt-out flag:
 | **Hy4-Flash `3.08 bpw`** | `--no-expert-arena` *(opt-out)* | **~1.5–3 GiB** anonymous RAM (+ OS page cache) | Keeps routed experts & Engram tables file-backed on SSD (`--expert-adapt` stays off). |
 | **Hy4-Flash `3.56 bpw`** | `--expert-arena` *(default)* | **~60 GiB** Native expert arena alone | Check available RAM for the arena, host weights, OS and Engram page cache. |
 
-### 2. Multi-GPU PCIe slot ordering (`x16` main, `x4` peer)
+### 2. Multi-GPU PCIe slot ordering (`x16` main, `x4` peer) & Automatic BAR1 P2P (`--peer-p2p auto`)
 
 - If different PCIe slot speeds are present, **always assign the GPU in the fastest slot
   (e.g. CPU-attached `x16`) as the main/primary GPU** (first in `--gpu`), and **assign the
@@ -106,6 +109,20 @@ arena + host copies in RAM!) or pass a lower-RAM opt-out flag:
 - Check the full upstream PCIe bridge path in Step 1 (`current_link_width` all the way to
   the root port): `rocm-smi` often reports endpoint capability `x16` even when an upstream
   chipset bridge restricts the slot to `x4`.
+- **Direct PCIe BAR1 P2P is enabled by default (`--peer-p2p auto`, alias `--enable-p2p`)**
+  on 2-GPU launches for both `strata` (Qwen) and `strata-hy4` (Hy4):
+  - At startup, the C++ engine probes bidirectional peer access, verifies round-trip sentinel
+    integrity over BAR1, and measures real `BAR1 RTT` vs `host RTT` on the machine's PCIe
+    topology (~3 ms probe).
+  - Inspect the startup log for the clear verdict:
+    - `P2P active: BAR1 RTT 12.1 us vs host 54.3 us ...` (measured +9% to +18% faster decode
+      on 2× RX 7900 XTX across `x16` + chipset `x4`).
+    - `P2P disabled (fallback to host): ...` (automatic, zero-intervention fallback to host
+      staging when P2P is blocked or slower on that topology).
+  - CLI control: `--peer-p2p off|auto|on` (`--enable-p2p` = `auto`). Only if P2P reports
+    unavailable and the user *wants* to unlock it, mention enabling **Above 4G Decoding /
+    Resizable BAR** in BIOS and booting Linux with `amd_iommu=pt` (never modify GRUB/kernel
+    params without asking the user).
 
 ### 3. VRAM reserves (`512 MiB` headless vs `1700 MiB` with screen) & 8–16 GB cards
 
@@ -269,20 +286,24 @@ Always test with `--dry-run` first, then start the server cleanly:
 ### Tencent Hy4-Flash EXL3
 
 ```sh
-# 1 GPU (profile-seeded VRAM cache + default-on --expert-adapt + Band-8 RAM arena + bundled GPU DFly2):
-./run-hy4.sh --model-dir /path/to/hy4-flash-exl3 --dry-run
-./run-hy4.sh --model-dir /path/to/hy4-flash-exl3
+# 1 GPU (profile-seeded VRAM cache + default-on --expert-adapt + Band-8 RAM arena + bundled GPU DFly2 + rotated Q8_0 KV):
+./run-hy4.sh --model-dir /path/to/hy4-flash-exl3 --kv q8_0 --dry-run
+./run-hy4.sh --model-dir /path/to/hy4-flash-exl3 --kv q8_0
 
-# 2 GPUs (primary GPU 0 + peer GPU 1 + default-on --expert-adapt + Band-8 RAM arena + bundled GPU DFly2):
-./run-hy4-peer.sh --model-dir /path/to/hy4-flash-exl3
+# 2 GPUs (primary GPU 0 + peer GPU 1 + default-on --peer-p2p auto + --expert-adapt + Band-8 RAM arena + GPU DFly2):
+./run-hy4-peer.sh --model-dir /path/to/hy4-flash-exl3 --kv q8_0
 
-# 3.56 bpw checkpoint with optional Q8_0 KV; add --dry-run to inspect the command first:
+# 3.56 bpw checkpoint at 500k context with Hadamard-rotated Q8_0 KV; add --dry-run to inspect first:
 ./run-hy4-peer.sh --model-dir /path/to/TandemLLM-Hy4-flash-EXL3-3.5 --max-context 500000 --kv q8_0
 ```
 
-Tell the user that `--kv q8_0` is opt-in on either checkpoint. It stores
-Hadamard-rotated INT8 KV latents and keeps RoPE in FP16, saving about **2.72 GiB**
-of main-GPU KV storage at 500,000 tokens of capacity. Omit the flag for FP16 KV.
+**Encourage `--kv q8_0` on Hy4** (especially for `128k`–`500k` context or 8–24 GB cards):
+it applies **signed orthonormal 32-channel Hadamard rotations** across the 512-channel MLA
+KV latent before INT8 quantization to suppress channel outliers and reduce perplexity / KL
+loss, while keeping the 64-channel RoPE tail in FP16 and accumulation in FP32. At 500,000
+tokens of capacity it saves **~2.72 GiB** of main-GPU VRAM (freeing room for ~26 more
+resident experts/layer in VRAM). Omit `--kv q8_0` if the user explicitly wants unquantized
+FP16 KV (`--kv fp16` remains the default when the flag is omitted).
 
 ### Verify HTTP readiness
 

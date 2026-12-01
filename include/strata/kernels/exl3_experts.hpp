@@ -183,6 +183,14 @@ public:
     bool run_multi_complement_device(int layer, const float* x_device, const int32_t* ids,
                                      int tokens, int k, float* out_device, void* stream,
                                      const uint8_t* cpu_skip = nullptr);
+    /// Async device-resident complement for P2P verify windows: stages FP16 activations from coherent
+    /// `x16_uncached`, runs hit/miss overlap + RDNA grouped SMALL_M in VRAM, scatters FP16 rows into
+    /// coherent `parts16_uncached`, and signals `prim_done_uncached` (plus `empty_peer_done_uncached`
+    /// when the layer had 0 peer routes) with zero host stream spin.
+    bool run_multi_complement_p2p(int layer, const uint16_t* x16_uncached, const int32_t* ids,
+                                  int tokens, int k, uint16_t* parts16_uncached,
+                                  uint32_t* prim_done_uncached, uint32_t win_gen,
+                                  uint32_t* empty_peer_done_uncached = nullptr);
     /// Whether run_multi_complement_device can serve a tokens x k window on this stream:
     /// the packed pinned-plan slabs exist and cover the window's route count. Pure query,
     /// no device work; false means the caller keeps the host-IO complement.
@@ -385,7 +393,10 @@ private:
                          float* out, void* stream, uint8_t* cpu_rows, bool device_io);
     bool run_multi_impl(int layer, const float* x_f32, const int32_t* ids, int tokens, int k,
                          float* out, void* stream, bool device_io, uint8_t* cpu_rows,
-                         bool skip_owned, const uint8_t* cpu_skip, bool window_device);
+                         bool skip_owned, const uint8_t* cpu_skip, bool window_device,
+                         bool p2p_async = false, const uint16_t* p2p_x16_in = nullptr,
+                         uint16_t* p2p_parts16_out = nullptr, uint32_t* p2p_prim_done = nullptr,
+                         uint32_t p2p_gen = 0, uint32_t* p2p_empty_peer_done = nullptr);
     struct Impl;
     Impl* impl_ = nullptr;
 };

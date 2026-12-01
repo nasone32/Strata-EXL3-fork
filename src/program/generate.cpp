@@ -509,6 +509,7 @@ struct Options {
     /// there, `peer_slots` caps its size (0 = as many as fit), `peer_adapt_swaps` per adaptive round
     /// (-1 = adapt_swaps).
     int peer_device = -1;
+    int peer_p2p = -1;   ///< -1 = default auto (or STRATA_EXL3_PEER_P2P), 0 = off, 1 = auto, 2 = on
     int peer_reserve_mib = 600;
     bool peer_reserve_given = false;
     int64_t peer_slots = 0;
@@ -945,6 +946,7 @@ void usage() {
                  "  --peer-device N      a second GPU as an adaptive expert-cache tier (rows over P2P; it also\n"
                  "                       computes its experts' prompt rows).  Not with --layer-split or\n"
                  "                       --expert-cache-device1..3.  Default output unchanged without it.\n"
+                 "  --peer-p2p off|auto|on  direct PCIe BAR1 peer-to-peer decode mode (default: auto; --enable-p2p = auto)\n"
                  "  --peer-reserve-mib N  VRAM the peer tier leaves free on its card (default 600)\n"
                  "  --peer-slots N       expert slots on the peer (default: what fits)\n"
                  "  --peer-adapt-swaps N  peer cache swaps per adaptation step (default: --adapt-swaps)\n"
@@ -1099,6 +1101,15 @@ struct Exl3Drive {
     strata::kernels::Exl3Peer* peer = nullptr;
     strata::kernels::Exl3PeerOutput* peer_output = nullptr;
     strata::kernels::Exl3PeerAdapt* peer_adapt = nullptr;
+    bool p2p_active = false;
+    bool p2p_failed = false;
+    int p2p_cur_T = 0;
+    uint32_t p2p_win_gen = 0;
+    struct P2pLayerSlot {
+        const float* xm = nullptr;
+        float* parts_out = nullptr;
+    };
+    std::array<std::vector<P2pLayerSlot>, strata::kernels::kVerifyMaxT + 1> p2p_slots{};
     // Peer-owned experts have no primary fallback in RAM-complement mode.
     strata::Exl3ResidentBacking* resident_peer_arena = nullptr;
     int64_t n_embd = 2560;
@@ -1383,6 +1394,52 @@ void configure_exl3_verify_graph(strata::core::VerifyHits& vh,
     }
 }
 
+void configure_exl3_peer_p2p(strata::core::VerifyHits& vh, Exl3Drive& drive, int n_layers) {
+    if (!drive.p2p_active || !drive.peer || !drive.peer->p2p_ready() || vh.external_graph.user != nullptr) return;
+    for (int t = 1; t <= strata::kernels::kVerifyMaxT; ++t)
+        drive.p2p_slots[(size_t) t].assign((size_t) n_layers, Exl3Drive::P2pLayerSlot{});
+    auto& p2p = vh.peer_p2p;
+    p2p.user = &drive;
+    p2p.failed = [](void* u) { return static_cast<Exl3Drive*>(u)->p2p_failed; };
+    p2p.release = [](void* u) { static_cast<Exl3Drive*>(u)->peer->release_p2p_waits(); };
+    p2p.begin_window = [](void* u, int T) {
+        auto* d = static_cast<Exl3Drive*>(u);
+        d->p2p_cur_T = T;
+        uint32_t g = ++d->p2p_win_gen;
+        if (g == 0) g = ++d->p2p_win_gen;
+        *d->peer->p2p_host_win_gen() = g;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    };
+    p2p.capture_latch = [](void* u, void* st) {
+        auto* d = static_cast<Exl3Drive*>(u);
+        strata::kernels::exl3_p2p_latch_window_gen(
+            d->peer->p2p_mapped_win_gen(), d->peer->p2p_dev_win_gen(), st);
+    };
+    p2p.capture_publish = [](void* u, int T, int layer, const float* xm, float* parts_out,
+                             const int32_t* ids, int n_tok, int k, int32_t* m_ids,
+                             uint32_t* m_seq, uint32_t ring, void* st) {
+        auto* d = static_cast<Exl3Drive*>(u);
+        d->p2p_slots[(size_t) T][(size_t) layer] = {xm, parts_out};
+        const int embd = (int) d->n_embd;
+        const size_t x_off = (size_t) layer * strata::kernels::kVerifyMaxT * embd;
+        uint16_t* prim_x16 = d->peer->p2p_prim_x16_base() + x_off;
+        uint16_t* peer_x16 = d->peer->p2p_peer_x16_base() + x_off;
+        strata::kernels::exl3_p2p_publish_x16(
+            xm, ids, n_tok * embd, n_tok * k, prim_x16, peer_x16,
+            &d->peer->p2p_peer_x_seq()[layer], d->peer->p2p_dev_win_gen(),
+            m_ids, m_seq, ring, st);
+    };
+    p2p.capture_join = [](void* u, int layer, const uint32_t* m_flag, int routes_cap,
+                          float* parts_out, void* st) {
+        auto* d = static_cast<Exl3Drive*>(u);
+        const uint16_t* parts16 = d->peer->p2p_primary_parts16_base() +
+                                  (size_t) layer * d->peer->p2p_parts16_stride();
+        strata::kernels::exl3_p2p_verify_join_scatter(
+            parts16, &d->peer->p2p_prim_done()[layer], &d->peer->p2p_peer_done()[layer],
+            d->peer->p2p_dev_win_gen(), m_flag, routes_cap, (int) d->n_embd, parts_out, st);
+    };
+}
+
 void drive_exl3_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t tokens,
                            int64_t k, float* out, int64_t layer) {
     auto* drive = (Exl3Drive*) user;
@@ -1425,6 +1482,53 @@ void drive_exl3_pool_multi(void* user, const float* x_f, const int32_t* ids, int
     };
     const int64_t routes = tokens * k;
     drive->routes_seen += routes;   // the peer and CPU summaries share the denominator
+    if (drive->p2p_active && peer != nullptr && peer->p2p_ready() &&
+        tokens >= 1 && tokens <= strata::kernels::kVerifyMaxT &&
+        layer >= 0 && (size_t) layer < drive->p2p_slots[(size_t) tokens].size() &&
+        drive->p2p_slots[(size_t) tokens][(size_t) layer].xm != nullptr &&
+        routes <= (int64_t) drive->p_kind.size()) {
+        int64_t n_peer = 0;
+        for (int64_t i = 0; i < routes; ++i) {
+            drive->p_kind[(size_t) i] = peer->has(layer, ids[i]) ? 2 : -1;
+            n_peer += drive->p_kind[(size_t) i] == 2;
+        }
+        if (n_peer == 0) ++drive->win_zero;
+        else if (n_peer == routes) ++drive->win_all;
+        else ++drive->win_mixed;
+
+        std::string perr;
+        const Clock::time_point t_launch = kProf ? Clock::now() : Clock::time_point{};
+        bool ok = true;
+        if (n_peer > 0)
+            ok = peer->launch_p2p(layer, ids, (int) tokens, (int) k,
+                                  drive->p_kind.data(), drive->p2p_win_gen, perr);
+        if (kProf) drive->prof_peer_launch_ms += prof_ms(t_launch);
+        if (ok) {
+            const Clock::time_point t_prim = kProf ? Clock::now() : Clock::time_point{};
+            const uint16_t* prim_x16 = peer->p2p_prim_x16_base() +
+                                       (size_t) layer * strata::kernels::kVerifyMaxT * drive->n_embd;
+            uint16_t* prim_parts16 = peer->p2p_primary_parts16_base() +
+                                     (size_t) layer * peer->p2p_parts16_stride();
+            ok = experts->run_multi_complement_p2p(
+                (int) layer, prim_x16, ids, (int) tokens, (int) k, prim_parts16,
+                &peer->p2p_prim_done()[layer], drive->p2p_win_gen,
+                n_peer == 0 ? &peer->p2p_peer_done()[layer] : nullptr);
+            if (kProf) {
+                drive->prof_primary_ms += prof_ms(t_prim);
+                if (n_peer < routes) ++drive->prof_primary_calls;
+            }
+        }
+        if (ok) {
+            drive->peer_rows += n_peer;
+            if (kProf) { drive->prof_cb_ms += prof_ms(cb0); ++drive->prof_cb; }
+            return;
+        }
+        drive->p2p_failed = true;
+        if (drive->failed) *drive->failed = true;
+        std::fprintf(stderr, "strata generate: EXL3 P2P verify failed at layer %lld (%s)\n",
+                     (long long) layer, perr.c_str());
+        return;
+    }
     if (peer != nullptr && peer->valid() && routes <= (int64_t) drive->p_kind.size()) {
         int64_t n_peer = 0;
         for (int64_t i = 0; i < routes; ++i) {
@@ -2851,6 +2955,17 @@ int main(int argc, char** argv) {
         else if (a == "--expert-cache-cpu-order") o.expert_cache_cpu_order = true;
         else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
         else if (a == "--peer-device") o.peer_device = std::atoi(next("--peer-device"));
+        else if (a == "--enable-p2p") o.peer_p2p = 1;
+        else if (a == "--peer-p2p") {
+            const std::string pm = next("--peer-p2p");
+            if (pm == "off" || pm == "0" || pm == "false") o.peer_p2p = 0;
+            else if (pm == "auto") o.peer_p2p = 1;
+            else if (pm == "on" || pm == "1" || pm == "true") o.peer_p2p = 2;
+            else {
+                std::fprintf(stderr, "strata generate: --peer-p2p must be off, auto, or on\n");
+                return 2;
+            }
+        }
         else if (a == "--peer-reserve-mib") {
             o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
             o.peer_reserve_given = true;
@@ -7454,6 +7569,41 @@ int main(int argc, char** argv) {
         }
         exl3_drive.peer_output=peer_exl3_output.get();
     }
+#if defined(STRATA_USE_HIP)
+    else if (peer_exl3 && peer_exl3->valid()) {
+        using P2pMode = strata::kernels::Exl3Peer::P2pMode;
+        P2pMode p2p_mode = P2pMode::Auto;
+        if (o.peer_p2p >= 0) {
+            p2p_mode = o.peer_p2p == 0 ? P2pMode::Off : (o.peer_p2p == 2 ? P2pMode::On : P2pMode::Auto);
+        } else if (const char* pe = std::getenv("STRATA_EXL3_PEER_P2P"); pe && pe[0]) {
+            if (std::strcmp(pe, "0") == 0 || std::strcmp(pe, "off") == 0 || std::strcmp(pe, "false") == 0)
+                p2p_mode = P2pMode::Off;
+            else if (std::strcmp(pe, "1") == 0 || std::strcmp(pe, "on") == 0 || std::strcmp(pe, "true") == 0)
+                p2p_mode = P2pMode::On;
+            else
+                p2p_mode = P2pMode::Auto;
+        }
+        const char* vh_flag = std::getenv("STRATA_EXL3_VERIFY_HITS");
+        const bool vh_on = vh_flag && vh_flag[0] && vh_flag[0] != '0';
+        if (p2p_mode == P2pMode::Off) {
+            std::fprintf(stderr, "strata generate: P2P disabled (fallback to host): disabled by configuration (--peer-p2p off)\n");
+        } else if (exl3_cpu || exl3_drive.cpu != nullptr || exl3_drive.cpu_hybrid_groups > 0) {
+            std::fprintf(stderr, "strata generate: P2P disabled (fallback to host): CPU expert tier is active\n");
+        } else if (multi_gpu || !stages.empty() || o.batch > 0 || o.spec_split || vh_on ||
+                   !exl3_stream || !exl3_stream->window_complement_device_ready(strata::kernels::kVerifyMaxT, (int) K)) {
+            std::fprintf(stderr, "strata generate: P2P disabled (fallback to host): requires serial GPU verify windows\n");
+        } else {
+            int primary = 0;
+            (void) cudaGetDevice(&primary);
+            std::string p2p_err;
+            const int win_routes_cap = strata::kernels::kVerifyMaxT * (int) K;
+            if (peer_exl3->open_p2p(primary, (int) g.n_layers, win_routes_cap, p2p_mode, p2p_err))
+                exl3_drive.p2p_active = true;
+            else
+                std::fprintf(stderr, "strata generate: P2P disabled (fallback to host): %s\n", p2p_err.c_str());
+        }
+    }
+#endif
     // #731 (opt-in, STRATA_DISJOINT_ADAPT=1): the adaptive tiers leave an expert a helper GPU holds out of the primary's
     // promotion candidates (it would sit in both caches).  Asked live, from the helper's own cache (RemoteExperts::holds,
     // #854), so an expert the helper's tier swaps in or out later is followed - never a copy taken at load.
@@ -9681,6 +9831,8 @@ int main(int argc, char** argv) {
         strata::core::VerifyHits vh;
         vh.external_experts = !o.exl3_dir.empty();
         configure_exl3_verify_graph(vh, exl3_stream.get(), (int) ss.k,exl3_drive.peer_output);
+        if (split_devs.empty() && o.pipeline_windows <= 0)
+            configure_exl3_peer_p2p(vh, exl3_drive, (int) g.n_layers);
         vh.d_res = thits.d_res;
         // STRATA_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, with STRATA_ROUTE_RESIDENT=<margin>; changes the output): the MTP
         // draft's router gets the same residency bias, with the last layer's residency row as its table (single GPU)
@@ -15694,6 +15846,7 @@ int main(int argc, char** argv) {
         strata::core::VerifyHits vh;
         vh.external_experts = !o.exl3_dir.empty();
         configure_exl3_verify_graph(vh, exl3_stream.get(), (int) ss.k,exl3_drive.peer_output);
+        configure_exl3_peer_p2p(vh, exl3_drive, (int) g.n_layers);
         vh.d_res = thits.d_res;
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;

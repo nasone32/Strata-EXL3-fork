@@ -48,6 +48,10 @@ def parser():
                    help="physical GPU list, default 0 (0,1 when a peer is requested)")
     p.add_argument("--peer-device", type=int, default=os.environ.get("STRATA_EXL3_PEER_DEVICE"),
                    help="peer index within the visible --gpu list; usually 1")
+    p.add_argument("--peer-p2p", choices=("off", "auto", "on"), default=None,
+                   help="PCIe BAR1 peer-to-peer decode mode (default: engine auto probe)")
+    p.add_argument("--enable-p2p", dest="peer_p2p", action="store_const", const="auto",
+                   help="alias for --peer-p2p auto")
     p.add_argument("--resident", choices=("all", "peer", "0"),
                    default=os.environ.get("STRATA_EXL3_RESIDENT", "all"))
     p.add_argument("--cpu", choices=("auto", "on", "off"), default="auto",
@@ -86,6 +90,7 @@ def parser():
                    help="keep native tile layout in RAM instead of permuting into Band-8 at startup")
     p.add_argument("--port", type=int, default=8085)
     p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--model-name", help="override the model ID advertised by the API")
     p.add_argument("--api-key", help="required when listening beyond localhost")
     p.add_argument("--open", action="store_true", help="open the browser after loading")
     p.add_argument("--dry-run", action="store_true", help="print the config; start nothing")
@@ -261,6 +266,8 @@ def make_config(a):
             env["STRATA_MIMO_PEER_DEVICE_RESULTS"] = os.environ.get("STRATA_MIMO_PEER_DEVICE_RESULTS", "1")
     if a.peer_device is not None:
         args += ["--peer-device", str(a.peer_device)]
+        if getattr(a, "peer_p2p", None) is not None and a.family == "qwen":
+            args += ["--peer-p2p", a.peer_p2p]
         if a.family == "qwen":
             args += ["--peer-reserve-mib", str(a.peer_reserve)]
             # The inherited engine's unset cap is only 256 experts. Let its
@@ -272,9 +279,11 @@ def make_config(a):
                 raise experts.Refused("MiMo uses --expert-vram and STRATA_MIMO_PEER_RESERVE_MIB, not --peer-slots")
             env["STRATA_MIMO_PEER_RESERVE_MIB"] = str(a.peer_reserve)
     engine_log = getattr(a, "engine_log", None)
+    model_name = getattr(a, "model_name", None)
     return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),
             "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer),
             "lib_dirs": _default_rocm_lib_dirs(),
+            **({"model_name": model_name} if model_name else {}),
             **({"log": str(engine_log.expanduser().resolve())} if engine_log else {}),
             **({"arch": "mimo_v2"} if a.family == "mimo" else {}), "env": env, "args": args}
 
