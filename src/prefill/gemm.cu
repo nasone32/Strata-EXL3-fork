@@ -917,21 +917,34 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #endif
     if (ldx > 0 && ldx != K) {
 #ifdef STRATA_USE_HIP
-        // X arrived padded but the weight cannot be (an i-quant without a strided dequant, or the scratch is too
-        // small for N x (K + 64)): the weight unpadded, X read at its stride - the same products, the same bits
+        {
+            const int64_t rows = scratch_elems_ / K;
+            bool ok = rows > 0;
+            if (ldy <= 0) ldy = N;
+            for (int64_t r0 = 0; ok && r0 < N; r0 += rows) {
+                const int64_t n = (N - r0 < rows) ? N - r0 : rows;
+                strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+                ok = strata_pf_gemm_f16_ld(X, ldx, scratch_, K, Y + r0, T, n, K, ldy, beta, stream_);
+            }
+            if (ok) return;
+        }
+#endif
+        // Portable fallback when X arrives padded (ldx > K) on a non-WMMA / CUDA build or unsupported shape:
+        // dequantize W in row slices into scratch_ and pass ldx directly as X's leading dimension to BLAS.
         const int64_t rows = scratch_elems_ / K;
-        bool ok = rows > 0;
+        if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         if (ldy <= 0) ldy = N;
-        for (int64_t r0 = 0; ok && r0 < N; r0 += rows) {
+        const float alpha = 1.0f;
+        for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
             strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
-            ok = strata_pf_gemm_f16_ld(X, ldx, scratch_, K, Y + r0, T, n, K, ldy, beta, stream_);
+            ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) T, (int) K, &alpha,
+                            scratch_, CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) ldx, &beta, Y + r0, CUDA_R_32F,
+                            (int) ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+               "cublasGemmEx f16 (padded X fallback)");
         }
-        if (ok) return;
-#endif
-        std::fprintf(stderr, "prefill gemm: a padded X (ldx %lld, K %lld) needs STRATA_PF_PAD's path\n",
-                     (long long) ldx, (long long) K);
-        std::exit(1);
+        STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16 (padded X fallback)");
+        return;
     }
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;

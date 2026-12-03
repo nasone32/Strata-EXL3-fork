@@ -10,6 +10,7 @@
 #include <algorithm>
 
 #include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -1754,12 +1755,22 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict
 // GEMM sums K in another order than hipBLASLt: rounding-level, hence opt-in and quality-gated.
 #if defined(__HIPCC__)
 typedef __bf16 um_b16 __attribute__((ext_vector_type(16)));
+typedef __bf16 um_b8 __attribute__((ext_vector_type(8)));
 typedef float um_f8 __attribute__((ext_vector_type(8)));
 __device__ __forceinline__ um_f8 um_wmma(um_b16 a, um_b16 b, um_f8 c) {
-#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if defined(__gfx1200__) || defined(__gfx1201__)
+    const int hi = (threadIdx.x >> 4) & 1;
+    uint32_t au[8], bu[8];
+    __builtin_memcpy(au, &a, sizeof(au));
+    __builtin_memcpy(bu, &b, sizeof(bu));
+    const uint32_t a4[4] = {hi ? au[4] : au[0], hi ? au[5] : au[1], hi ? au[6] : au[2], hi ? au[7] : au[3]};
+    const uint32_t b4[4] = {hi ? bu[4] : bu[0], hi ? bu[5] : bu[1], hi ? bu[6] : bu[2], hi ? bu[7] : bu[3]};
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(
+        __builtin_bit_cast(um_b8, a4), __builtin_bit_cast(um_b8, b4), c);
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
     return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #else
-    (void) a; (void) b; return c;   // not a gfx11 device pass: never launched (runtime gate)
+    (void) a; (void) b; return c;   // not a gfx11/gfx12 device pass: never launched (runtime gate)
 #endif
 }
 constexpr int UM_T = 128, UM_D = 16, UM_LD = LR + 8;   // a block: 128 tokens x 16 columns x the 4 streams
@@ -1802,7 +1813,11 @@ __global__ void __launch_bounds__(256) gr_upmix_kernel(const uint16_t* __restric
     const int d = d0 + l16;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
+#if defined(__gfx1200__) || defined(__gfx1201__)
+        const int64_t t = t0 + 8 * hi + i;
+#else
         const int64_t t = t0 + 2 * i + hi;
+#endif
         if (t >= T) continue;
         float s = 0.0f;
 #pragma unroll
@@ -1875,14 +1890,19 @@ void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float*
 }
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream) {
-#if defined(__HIPCC__)
-    static const bool gfx11 = [] {
-        int dev = 0;
-        cudaDeviceProp p;
-        if (cudaGetDevice(&dev) != cudaSuccess || cudaGetDeviceProperties(&p, dev) != cudaSuccess) return false;
-        return strata::kernels::gfx_arch_is_rdna34_wmma(p.gcnArchName);
-    }();
-    if (!gfx11 || T <= 0) return false;
+#if defined(__HIPCC__) && defined(STRATA_WMMA_GFX11)
+    static std::atomic<int> arch_ok[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int c = arch_ok[dev].load(std::memory_order_acquire);
+    if (c == 0) {
+        cudaDeviceProp p{};
+        const bool ok = cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+                        strata::kernels::gfx_arch_is_rdna34_wmma(p.gcnArchName);
+        c = ok ? 1 : 2;
+        arch_ok[dev].store(c, std::memory_order_release);
+    }
+    if (c != 1 || T <= 0) return false;
     gr_upmix_kernel<<<dim3(N / UM_D, (unsigned) ((T + UM_T - 1) / UM_T)), 256, 0, (cudaStream_t) stream>>>(
         lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     check("gr_upmix");
@@ -2020,11 +2040,28 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16) {
     // Aurora (S23): four lanes per column + the grid-stride norm, the same bits (tests/hip/gdn_rec_head.cpp);
-    // STRATA_GDN_HEAD=1 (on by default on gfx1151; off with STRATA_GDN_HEAD=0 or STRATA_GDN_REC_HEADS) takes them
-    // (AMD builds only; the arch defaults set STRATA_GDN_HEAD=1 on gfx1151 and leave other cards on the earlier kernels)
+    // STRATA_GDN_HEAD=1 takes them on wave32 AMD GPUs and falls back cleanly on wave64 / non-HIP targets.
     static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
-    gdn_recurrence_variant(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16);
+    bool use_head = head && !serial;
+#if defined(__HIPCC__)
+    if (use_head) {
+        static std::atomic<int> wave32_ok[64];
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+            use_head = false;
+        } else {
+            int c = wave32_ok[dev].load(std::memory_order_acquire);
+            if (c == 0) {
+                cudaDeviceProp p{};
+                c = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32) ? 1 : 2;
+                wave32_ok[dev].store(c, std::memory_order_release);
+            }
+            use_head = (c == 1);
+        }
+    }
+#endif
+    gdn_recurrence_variant(use_head ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16);
 }
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
     if (n_expert == 512)

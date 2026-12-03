@@ -430,7 +430,9 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     m.last_issue_us = now;
     TicketState& ts = m.tickets[id];
     std::unordered_map<uint64_t, size_t> by_page;     // aligned offset -> index in `jobs`
+    by_page.reserve(std::min<size_t>(n, 131072));
     std::vector<Job> jobs;
+    jobs.reserve(std::min<size_t>(n, 65536));
     for (size_t i = 0; i < n; ++i) {
         const uint32_t rb = m.row_bytes;
         uint8_t* dst = out_raw + i * rb;

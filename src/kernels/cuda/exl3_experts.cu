@@ -728,6 +728,11 @@ struct Exl3ExpertStream::Impl {
         std::vector<int> input_rows;
         std::vector<Exl3Group> groups;  // wave-long descriptor sources, never mutate queued slices
         std::vector<int> ov_dest;       // STRATA_EXL3_OVERLAP: destinations in the permuted (hits-first) order
+        int* pinned_routes = nullptr;   // pinned [in_rows | dests] so ROCm hipMemcpyAsync never syncs st
+        size_t pinned_routes_cap = 0;   // capacity in routes (each slab is 2 * cap ints)
+        Exl3Group* pinned_groups = nullptr;
+        Exl3Group* dev_groups = nullptr;
+        size_t groups_cap = 0;
     } wave_host[2];
     cudaEvent_t wave_done[2] = {nullptr, nullptr};
     // STRATA_EXL3_TIME + STRATA_EXL3_PIPE: four timestamp events per wave (staging begin/end on the
@@ -815,7 +820,10 @@ struct Exl3ExpertStream::Impl {
     long long inline_waves = 0, inline_jobs = 0;
     long long prof_stage_jobs[7] = {}; // 0,1,2,3,4,5..8,>8 jobs per host wave
     cudaStream_t work_stream = nullptr;   // the staging copies' own stream (see the ctor)
+    static constexpr int kStageSubStride = 24;
+    static constexpr int kMaxStageSubs = 32;
     cudaEvent_t stage_done = nullptr;     // recorded on it, waited on the FFN's stream
+    cudaEvent_t stage_sub_ev[kMaxStageSubs] = {}; // fine-grained 24-expert sub-wave upload events
 
     bool staged(cudaError_t e) {
         if (e != cudaSuccess) stage_error.store((int) e, std::memory_order_relaxed);
@@ -1232,6 +1240,7 @@ struct Exl3ExpertStream::Impl {
         for (void* p : { (void*) d_x, (void*) d_input, (void*) d_rows, (void*) d_out, (void*) d_hit, (void*) d_miss,
                          (void*) d_hit_rows, (void*) d_miss_rows }) (void) cudaFree(p);
         if (stage_done != nullptr) (void) cudaEventDestroy(stage_done);
+        for (cudaEvent_t e : stage_sub_ev) if (e != nullptr) (void) cudaEventDestroy(e);
         for (auto e : profile) if (e) (void) cudaEventDestroy(e);
         for (cudaEvent_t e : wave_done) if (e != nullptr) (void) cudaEventDestroy(e);
         for (cudaEvent_t e : pipe_ev) if (e != nullptr) (void) cudaEventDestroy(e);
@@ -1247,6 +1256,12 @@ struct Exl3ExpertStream::Impl {
         if (arena) (void) cudaFree(arena);
         if (recon_scratch_rows) { (void) cudaFree(recon_scratch_rows); recon_scratch_rows = nullptr; }
         if (recon_scratch_dest) { (void) cudaFree(recon_scratch_dest); recon_scratch_dest = nullptr; }
+        for (WaveHost& b : wave_host) {
+            if (b.pinned_routes) { (void) cudaFreeHost(b.pinned_routes); b.pinned_routes = nullptr; }
+            if (b.pinned_groups) { (void) cudaFreeHost(b.pinned_groups); b.pinned_groups = nullptr; }
+            if (b.dev_groups) { (void) cudaFree(b.dev_groups); b.dev_groups = nullptr; }
+            b.pinned_routes_cap = b.groups_cap = 0;
+        }
         workspace.reset();
         for (auto& p : host_plan) if (p.device) { (void)cudaFree(p.device); p.device = nullptr; }
         multi.reset();
@@ -1441,6 +1456,12 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         std::fprintf(stderr, "strata generate: EXL3 expert stream: no staging stream\n");
         std::abort();
     }
+    for (cudaEvent_t& e : impl_->stage_sub_ev) {
+        if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+            std::fprintf(stderr, "strata generate: EXL3 expert stream: no sub-wave event\n");
+            std::abort();
+        }
+    }
     if (impl_->pipe_stage) for (cudaEvent_t& e : impl_->wave_done)   // the host bank's last enqueue
         if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: EXL3 expert stream: no wave event\n");
@@ -1598,7 +1619,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         impl_->multi->reserve(std::max(8, prefill_tokens), 4096, n_embd, false);
         impl_->workspace->reserve(4096, n_embd, max_ff, n_embd);
         if (impl_->expert_batch) // charge subgroup scratch before automatic cache sizing
-            impl_->workspace->reserve_expert_batch(8, 4096, n_embd, max_ff, n_embd);
+            impl_->workspace->reserve_expert_batch(24, 4096, n_embd, max_ff, n_embd);
         // C2's slab is charged here too (2 x cap F16 matrices + the padded activations), so the
         // arena's auto-fill budget shrinks around it exactly like the other prompt scratch.
         if (impl_->recon_batch) {
@@ -3349,12 +3370,40 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             }
             batch.input_rows.reserve(max_wave_routes);
             batch.destinations.reserve(max_wave_routes);
+            auto ensure_wave_pinned = [&](Impl::WaveHost& b) {
+                const size_t rwant = std::max<size_t>(max_wave_routes, (size_t) tokens * k);
+                if (rwant > b.pinned_routes_cap) {
+                    if (b.pinned_routes) { (void) cudaFreeHost(b.pinned_routes); b.pinned_routes = nullptr; }
+                    b.pinned_routes_cap = 0;
+                    const size_t cap = std::max<size_t>(rwant, 81920);
+                    if (cudaHostAlloc((void**) &b.pinned_routes, 2 * cap * sizeof(int), cudaHostAllocDefault) == cudaSuccess)
+                        b.pinned_routes_cap = cap;
+                    else
+                        (void) cudaGetLastError();
+                }
+                const size_t gwant = 24 * std::max<size_t>(plan.experts.size(), 512);
+                if (impl_->expert_batch && impl_->wmma_group && gwant > b.groups_cap) {
+                    if (b.pinned_groups) { (void) cudaFreeHost(b.pinned_groups); b.pinned_groups = nullptr; }
+                    if (b.dev_groups) { (void) cudaFree(b.dev_groups); b.dev_groups = nullptr; }
+                    b.groups_cap = 0;
+                    if (cudaHostAlloc((void**) &b.pinned_groups, gwant * sizeof(Exl3Group), cudaHostAllocDefault) == cudaSuccess &&
+                        cudaMalloc((void**) &b.dev_groups, gwant * sizeof(Exl3Group)) == cudaSuccess) {
+                        b.groups_cap = gwant;
+                    } else {
+                        (void) cudaGetLastError();
+                        if (b.pinned_groups) { (void) cudaFreeHost(b.pinned_groups); b.pinned_groups = nullptr; }
+                        if (b.dev_groups) { (void) cudaFree(b.dev_groups); b.dev_groups = nullptr; }
+                    }
+                }
+            };
+            if (pipeline) for (auto& b : impl_->wave_host) ensure_wave_pinned(b);
+            else ensure_wave_pinned(default_host);
             if (impl_->expert_batch && impl_->wmma_group) {
-                impl_->workspace->reserve_expert_batch(8, tile, n, ff, n);
-                // At most eight descriptors appended per attempted starting group, including
+                impl_->workspace->reserve_expert_batch(24, tile, n, ff, n);
+                // At most 24 descriptors appended per attempted starting group, including
                 // rejected attempts. This upper bound prevents reallocation under queued copies.
-                for (auto& b : impl_->wave_host) b.groups.reserve(8 * plan.experts.size());
-                default_host.groups.reserve(8 * plan.experts.size());
+                for (auto& b : impl_->wave_host) b.groups.reserve(24 * plan.experts.size());
+                default_host.groups.reserve(24 * plan.experts.size());
             }
             if (impl_->recon_batch) {   // C2: the same bounded-append rule for its descriptors
                 for (auto& b : impl_->wave_host) b.groups.reserve((size_t) impl_->recon_batch_max * plan.experts.size());
@@ -3453,6 +3502,56 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                                     !verify_graph_host_active();
             std::vector<uint8_t> group_hit(want_split ? end - first : 0, 0);
             Impl::Blocks* wave_blocks = cache != nullptr ? static_cast<Impl::Blocks*>(cache) : &impl_->scratch;
+            const size_t wg_count = end - first;
+            if (wave_arm && !want_split && impl_->expert_batch && impl_->wmma_group &&
+                !impl_->recon_batch && wg_count > 1) {
+                // Pre-pin any resident hits in [first, end) before reordering so an earlier miss
+                // in the sorted order can never evict an unvisited hit of the same wave.
+                if (cache != nullptr) {
+                    for (size_t g = first; g < end; ++g) {
+                        if (impl_->admission_excluded(layer, plan.experts[g])) continue;
+                        const auto hit = cache->at.find(plan.experts[g]);
+                        if (hit != cache->at.end()) pinned[(size_t) hit->second] = 1;
+                    }
+                }
+                std::vector<uint16_t> rate_key(wg_count, 0);
+                for (size_t i = 0; i < wg_count; ++i) {
+                    const auto& gl = impl_->model->linear(impl_->expert_base(layer, plan.experts[first + i]) + "gate_proj");
+                    rate_key[i] = (uint16_t) ((gl.bits << 2) | (gl.frac & 3));
+                }
+                std::vector<size_t> perm(wg_count);
+                for (size_t i = 0; i < wg_count; ++i) perm[i] = i;
+                std::stable_sort(perm.begin(), perm.end(), [&](size_t a, size_t b) {
+                    if (rate_key[a] != rate_key[b]) return rate_key[a] < rate_key[b];
+                    const int ra = plan.offsets[first + a + 1] - plan.offsets[first + a];
+                    const int rb = plan.offsets[first + b + 1] - plan.offsets[first + b];
+                    return ra > rb;
+                });
+                bool sorted_already = true;
+                for (size_t i = 0; i < wg_count; ++i) if (perm[i] != i) { sorted_already = false; break; }
+                if (!sorted_already) {
+                    const int rbase = plan.offsets[first], rend = plan.offsets[end];
+                    std::vector<int> ne(wg_count), noff(wg_count + 1), ndest((size_t) (rend - rbase));
+                    int cur = rbase;
+                    for (size_t i = 0; i < wg_count; ++i) {
+                        const size_t src_i = perm[i];
+                        ne[i] = plan.experts[first + src_i];
+                        noff[i] = cur;
+                        const int s0 = plan.offsets[first + src_i], cnt = plan.offsets[first + src_i + 1] - s0;
+                        std::memcpy(ndest.data() + (cur - rbase), plan.destinations.data() + s0,
+                                    (size_t) cnt * sizeof(int));
+                        cur += cnt;
+                    }
+                    noff[wg_count] = cur;
+                    for (size_t i = 0; i < wg_count; ++i) {
+                        plan.experts[first + i] = ne[i];
+                        plan.offsets[first + i] = noff[i];
+                    }
+                    std::memcpy(plan.destinations.data() + rbase, ndest.data(),
+                                (size_t) (rend - rbase) * sizeof(int));
+                }
+            }
+            std::vector<size_t> group_job_end(wave_arm ? wg_count : 0, 0);
             const auto prof_t2 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             for (size_t group = first; group < end; ++group) {
                 const int expert = plan.experts[group];
@@ -3515,6 +3614,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     wave_slots[group - first] = slot;
                     if (!wave_scratch.empty()) wave_scratch[group - first] = own ? 1 : 0;
                 }
+                if (!group_job_end.empty()) group_job_end[group - first] = impl_->jobs.size();
             }
             if (prof) {
                 impl_->prof_prep_ms += std::chrono::duration<double, std::milli>(
@@ -3625,7 +3725,40 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 }
                 if (timing && impl_->ov_ev[1] != nullptr) (void) cudaEventRecord(impl_->ov_ev[1], st);
             }
-            {
+            const size_t n_stage_subs = (wg_count + Impl::kStageSubStride - 1) / Impl::kStageSubStride;
+            bool can_subpipe = wave_arm && !overlap_arm && !impl_->recon_batch &&
+                               impl_->stage_inline > 0 && !impl_->jobs.empty() &&
+                               n_stage_subs > 1 && n_stage_subs <= (size_t) Impl::kMaxStageSubs;
+            for (size_t ji = 0; can_subpipe && ji < impl_->jobs.size(); ++ji)
+                can_subpipe = (impl_->jobs[ji].fd == -3);
+            bool sub_has_ev[Impl::kMaxStageSubs] = {};
+            size_t next_wait_sub = 0;
+            if (can_subpipe) {
+                const auto prof_t3 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                size_t j_prev = 0;
+                for (size_t s = 0; s < n_stage_subs; ++s) {
+                    const size_t g_last = std::min((s + 1) * (size_t) Impl::kStageSubStride, wg_count) - 1;
+                    const size_t j_end = group_job_end[g_last];
+                    if (j_end > j_prev) {
+                        for (size_t ji = j_prev; ji < j_end; ++ji) {
+                            const auto& jb = impl_->jobs[ji];
+                            if (jb.wait != nullptr && cudaStreamWaitEvent(impl_->work_stream, jb.wait, 0) != cudaSuccess)
+                                throw std::runtime_error("exl3: sub-wave slot wait failed");
+                            if (cudaMemcpyAsync(jb.dst, jb.src, jb.bytes, cudaMemcpyHostToDevice, impl_->work_stream) != cudaSuccess)
+                                throw std::runtime_error("exl3: sub-wave direct DMA failed");
+                        }
+                        if (cudaEventRecord(impl_->stage_sub_ev[s], impl_->work_stream) != cudaSuccess)
+                            throw std::runtime_error("exl3: sub-wave upload event failed");
+                        sub_has_ev[s] = true;
+                        j_prev = j_end;
+                    }
+                }
+                ++impl_->inline_waves;
+                impl_->inline_jobs += (long long) impl_->jobs.size();
+                impl_->packed_count = 0;
+                if (prof) impl_->prof_join_ms += std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - prof_t3).count();
+            } else {
                 const auto prof_t3 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace stage-join begin\n");
                 impl_->stage_parallel(!device_io || p2p_async);
@@ -3637,29 +3770,78 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 (void) cudaEventRecord(impl_->profile[1], impl_->work_stream);
                 if (pipeline) (void) cudaEventRecord(impl_->pipe_ev[wave * 4 + 1], impl_->work_stream);
             }
-            if ((!impl_->skip_empty_stage || (device_io && !window_device) || !impl_->jobs.empty()) &&
+            if (!can_subpipe &&
+                (!impl_->skip_empty_stage || (device_io && !window_device) || !impl_->jobs.empty()) &&
                 (cudaEventRecord(impl_->stage_done, impl_->work_stream) != cudaSuccess ||
                  cudaStreamWaitEvent(st, impl_->stage_done, 0) != cudaSuccess))
                 throw std::runtime_error("exl3: expert upload event failed");
+            auto wait_stage_up_to = [&](size_t last_local) {
+                if (!can_subpipe) return;
+                const size_t max_s = std::min<size_t>(last_local / (size_t) Impl::kStageSubStride, n_stage_subs - 1);
+                while (next_wait_sub <= max_s) {
+                    if (sub_has_ev[next_wait_sub]) {
+                        if (cudaStreamWaitEvent(st, impl_->stage_sub_ev[next_wait_sub], 0) != cudaSuccess)
+                            throw std::runtime_error("exl3: sub-wave upload stream wait failed");
+                    }
+                    ++next_wait_sub;
+                }
+            };
             // wave_arm: build and upload the wave's whole route table once.  The host vectors and the
             // pageable uploads that read them (this one and the FFN entry points' own matrix-array
             // uploads) must stay unmodified until this wave is done with them: the wave-end sync in
             // the default arm, or the bank's wave_done event under STRATA_EXL3_PIPE (the per-tile
             // loop only takes pointers into them).
             if (wave_arm) {
-                input_rows.clear(); route_g.clear(); route_u.clear(); route_d.clear();
-                size_t wg = first;
-                for (int r = route_base; r < route_end; ++r) {
-                    while (r >= plan.offsets[wg + 1]) ++wg;
-                    input_rows.push_back(plan.destinations[(size_t) r] / k);
-                    route_g.push_back(gates[wg - first]); route_u.push_back(ups[wg - first]); route_d.push_back(downs[wg - first]);
+                const bool use_pinned_routes = bank.pinned_routes != nullptr &&
+                                               (size_t) total_routes <= bank.pinned_routes_cap;
+                int* out_in_rows = use_pinned_routes ? bank.pinned_routes : nullptr;
+                if (!use_pinned_routes) input_rows.resize((size_t) total_routes);
+                else input_rows.clear();
+                route_g.resize((size_t) total_routes);
+                route_u.resize((size_t) total_routes);
+                route_d.resize((size_t) total_routes);
+                for (size_t wg = first; wg < end; ++wg) {
+                    const int g0 = plan.offsets[wg], g1 = plan.offsets[wg + 1], rows = g1 - g0;
+                    const size_t local = wg - first;
+                    int* ir_dst = (use_pinned_routes ? out_in_rows : input_rows.data()) + (g0 - route_base);
+                    const int* d_src = plan.destinations.data() + g0;
+                    for (int i = 0; i < rows; ++i) ir_dst[i] = d_src[i] / k;
+                    if (rows < 16 || !impl_->wmma_group || impl_->recon_batch) {
+                        for (int r = g0; r < g1; ++r) {
+                            const size_t at = (size_t) (r - route_base);
+                            route_g[at] = gates[local]; route_u[at] = ups[local]; route_d[at] = downs[local];
+                        }
+                    } else {
+                        for (int r = g0; r < g1; r += tile) {
+                            if (g1 - r < 16) {
+                                for (int rr = r; rr < g1; ++rr) {
+                                    const size_t at = (size_t) (rr - route_base);
+                                    route_g[at] = gates[local]; route_u[at] = ups[local]; route_d[at] = downs[local];
+                                }
+                            } else {
+                                const size_t at = (size_t) (r - route_base);
+                                route_g[at] = gates[local]; route_u[at] = ups[local]; route_d[at] = downs[local];
+                            }
+                        }
+                    }
                 }
-                if (route_end > route_base &&
-                    (cudaMemcpyAsync(batch.input_rows.p, input_rows.data(), (size_t) (route_end - route_base) * sizeof(int),
-                                     cudaMemcpyHostToDevice, st) != cudaSuccess ||
-                     cudaMemcpyAsync(batch.destinations.p, plan.destinations.data() + route_base,
-                                     (size_t) (route_end - route_base) * sizeof(int), cudaMemcpyHostToDevice, st) != cudaSuccess))
-                    throw std::runtime_error("exl3: route upload failed");
+                if (route_end > route_base) {
+                    if (use_pinned_routes) {
+                        int* pinned_dest = bank.pinned_routes + bank.pinned_routes_cap;
+                        std::memcpy(pinned_dest, plan.destinations.data() + route_base,
+                                    (size_t) total_routes * sizeof(int));
+                        if (cudaMemcpyAsync(batch.input_rows.p, out_in_rows, (size_t) total_routes * sizeof(int),
+                                            cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                            cudaMemcpyAsync(batch.destinations.p, pinned_dest, (size_t) total_routes * sizeof(int),
+                                            cudaMemcpyHostToDevice, st) != cudaSuccess)
+                            throw std::runtime_error("exl3: pinned route upload failed");
+                    } else if (cudaMemcpyAsync(batch.input_rows.p, input_rows.data(), (size_t) total_routes * sizeof(int),
+                                               cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                               cudaMemcpyAsync(batch.destinations.p, plan.destinations.data() + route_base,
+                                               (size_t) total_routes * sizeof(int), cudaMemcpyHostToDevice, st) != cudaSuccess) {
+                        throw std::runtime_error("exl3: route upload failed");
+                    }
+                }
             }
             if (overlap_arm) {
                 // The miss pass: ordered after this wave's staging by the stage_done wait above and
@@ -3775,7 +3957,8 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 if (wave_arm && impl_->expert_batch && impl_->wmma_group && route == plan.offsets[group]) {
                     const size_t begin = bank.groups.size();
                     int total = 0;
-                    for (size_t g = group; g < end && g < group+8; ++g) {
+                    const int first_rows = plan.offsets[group + 1] - route;
+                    for (size_t g = group; g < end && g < group + 24; ++g) {
                         const int rows = plan.offsets[g + 1] - plan.offsets[g];
                         if (rows < 16) {
                             if (timing) ++impl_->split_stops[0];
@@ -3785,7 +3968,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                             if (timing) ++impl_->split_stops[1];
                             break;
                         }
-                        if ((rows >= 24) != (plan.offsets[group + 1] - route >= 24)) {
+                        if ((rows >= 24) != (first_rows >= 24) || (rows >= 56) != (first_rows >= 56)) {
                             if (timing) ++impl_->split_stops[2];
                             break;
                         }
@@ -3801,10 +3984,22 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         total += rows;
                     }
                     const int groups = (int) (bank.groups.size() - begin);
-                    if (timing && groups == 8 && group + 8 < end) ++impl_->split_stops[3];
+                    if (timing && groups == 24 && group + 24 < end) ++impl_->split_stops[3];
+                    const Exl3Group* d_grp_slice = nullptr;
+                    if (groups >= 2 && bank.pinned_groups && bank.dev_groups &&
+                        begin + (size_t) groups <= bank.groups_cap) {
+                        std::memcpy(bank.pinned_groups + begin, bank.groups.data() + begin,
+                                    (size_t) groups * sizeof(Exl3Group));
+                        if (cudaMemcpyAsync(bank.dev_groups + begin, bank.pinned_groups + begin,
+                                            (size_t) groups * sizeof(Exl3Group),
+                                            cudaMemcpyHostToDevice, st) != cudaSuccess)
+                            throw std::runtime_error("exl3: pinned expert batch descriptor upload failed");
+                        d_grp_slice = bank.dev_groups + begin;
+                    }
+                    if (groups >= 2) wait_stage_up_to((group + (size_t) groups - 1) - first);
                     if (groups >= 2 && exl3_moe_expert_batch(bank.groups.data() + begin, groups, batch.x.p,
                             batch.input_rows.p + (route - route_base), batch.destinations.p + (route - route_base),
-                            out, (void*) st, *impl_->workspace)) {
+                            out, (void*) st, *impl_->workspace, false, d_grp_slice)) {
                         if (prof) impl_->prof_arm_routes[2] += total;
                         if (timing) {
                             impl_->batch_groups += groups;
@@ -3915,8 +4110,9 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 int count = std::min(tile, ((device_io && !window_device) ? plan.offsets[group + 1] : route_end) - route);
                 size_t indexed_end = group + 1;
                 if (indexed_batch && count < 16 && route == plan.offsets[group]) {
-                    // Native K4 uses fixed K splits in the indexed kernel; coalescing
+                    // K3/K4 mul1 uses fixed K splits in the indexed kernel; coalescing
                     // rows into one grid preserves that kernel and its per-route math.
+                    const Exl3TrellisLayout ref_lay = gates[group - first].layout;
                     auto eligible = [&](size_t g) {
                         const auto& a = gates[g-first];
                         const auto& b = ups[g-first];
@@ -3924,12 +4120,14 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         if (a.ki != 160 || a.nj != 40 || b.ki != 160 || b.nj != 40 ||
                             d.ki != 40 || d.nj != 160) return false;
                         for (const auto* m : {&a, &b, &d})
-                            if (m->bits != 4 || m->frac || m->cb != 2 ||
-                                m->layout != Exl3TrellisLayout::Native) return false;
+                            if ((m->bits != 3 && m->bits != 4) || m->frac || m->cb != 2 ||
+                                m->layout != ref_lay ||
+                                (m->layout != Exl3TrellisLayout::Native &&
+                                 m->layout != Exl3TrellisLayout::Band8)) return false;
                         return true;
                     };
                     if (eligible(group))
-                        while (indexed_end < end && indexed_end < group+8 && eligible(indexed_end)) {
+                        while (indexed_end < end && indexed_end < group + 24 && eligible(indexed_end)) {
                             const int more = plan.offsets[indexed_end+1] - plan.offsets[indexed_end];
                             if (more >= 16 || more > std::min(tile, indexed_batch_rows) - count) break;
                             count += more;
@@ -3962,7 +4160,11 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 const Exl3Mat* tile_u = route_u.data() + tile_off;
                 const Exl3Mat* tile_d = route_d.data() + tile_off;
                 const int* tile_rows = batch.input_rows.p + tile_off;
+                const int* host_tile_rows = ((wave_arm && bank.pinned_routes != nullptr &&
+                                              (size_t) total_routes <= bank.pinned_routes_cap)
+                                                 ? bank.pinned_routes : input_rows.data()) + tile_off;
                 const long elements = (long) count * n;
+                wait_stage_up_to((indexed_end - 1) - first);
                 if (timing && !wave_arm) (void) cudaEventRecord(impl_->profile[2], st);
                 if (device_io && !window_device && count >= 16 && !indexed_coalesced) {
                     if (prof) impl_->prof_arm_routes[1] += count;   // group arm (wmma|gemm)
@@ -4020,10 +4222,10 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                                          count, impl_->sm_grows[0].size());
                         if (prof) impl_->prof_arm_routes[3] += count;
                         ++impl_->small_m_calls; impl_->small_m_routes += count;
-                        grouped_entry(0,(int)impl_->sm_grows[0].size(),count,tile_rows,input_rows.data()+tile_off,batch.rows.p);
+                        grouped_entry(0,(int)impl_->sm_grows[0].size(),count,tile_rows,host_tile_rows,batch.rows.p);
                     } else {
                         if (prof) impl_->prof_arm_routes[0] += count;
-                        indexed_entry(0,tile_g,tile_u,tile_d,count,tile_rows,input_rows.data()+tile_off,batch.rows.p);
+                        indexed_entry(0,tile_g,tile_u,tile_d,count,tile_rows,host_tile_rows,batch.rows.p);
                     }
                     if (device_io && !p2p_async)
                         f16_to_f32_rows_kernel<<<(unsigned) ((elements + 255) / 256), 256, 0, st>>>(batch.rows.p, batch.output.p, elements);
@@ -4094,6 +4296,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                             throw std::runtime_error("exl3: slot last-reader event failed");
             }
             }   // end of the original single-pass tile loop (the overlap_arm else)
+            if (wg_count > 0) wait_stage_up_to(wg_count - 1);
             if (wave_arm) {
                 if (timing) {
                     (void) cudaEventRecord(impl_->profile[3], st);

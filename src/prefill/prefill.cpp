@@ -923,6 +923,10 @@ struct Prefill::Impl {
     core::PinnedRing up_ring;                // #1996: every other upload of the prompt path whose host side is pageable
     std::unique_ptr<PeerPrefill> pp;         // multi-GPU: the peer GPU's expert share (set_peer)
     std::unique_ptr<Exl3PeerPf> epf;         // STRATA_EXL3_PEER_PREFILL: the EXL3 peer's share
+    cudaStream_t exl3_d2h = nullptr;         // 1-GPU EXL3 D2H side stream so ids readback overlaps shared_expert()
+    cudaEvent_t exl3_route_ev = nullptr;
+    int32_t *exl3_ids_pinned = nullptr, *exl3_slot_pinned = nullptr;
+    size_t exl3_pinned_cap = 0, exl3_ident_filled = 0;
     // layer split: the next stage's GPU as a stream-only peer (set_stage_helper); its buffers are that stage's own
     // prompt buffers, bound per prompt, and it takes the place of `pp` for a run it helps
     std::unique_ptr<PeerPrefill> help_pp;
@@ -984,6 +988,10 @@ void Prefill::release() {
         std::fprintf(stderr, "strata prefill: the EXL3 peer computed %lld routed rows across %lld prompt layers\n",
                      (long long) impl_->epf->rows_total, (long long) impl_->epf->layers);
     impl_->epf.reset();
+    if (impl_->exl3_d2h) { cudaStreamSynchronize(impl_->exl3_d2h); cudaStreamDestroy(impl_->exl3_d2h); }
+    if (impl_->exl3_route_ev) cudaEventDestroy(impl_->exl3_route_ev);
+    if (impl_->exl3_ids_pinned) cudaFreeHost(impl_->exl3_ids_pinned);
+    if (impl_->exl3_slot_pinned) cudaFreeHost(impl_->exl3_slot_pinned);
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
     if (impl_->kv_copy) cudaStreamSynchronize(impl_->kv_copy);
@@ -2739,7 +2747,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
                 pt.mark(kPfHc, cs);
                 // the xn16 token stride of this chunk (the writers of both halves and of the fused write-backs use it)
-                const int64_t ldx = hc_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
+                const bool wmma_pf = strata_pf_wmma_available();
+                const int64_t ldx = hc_pad() && (wmma_pf || (hcd_exact() && !pf_hcdown())) &&
+                                            T >= std::max<int64_t>(pf_switch_min_t(), 64) && !gr_unfused() &&
                                             !m.xn16_lo ? D + XN_PAD : D;
                 if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs, m.xn16_lo);
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs, m.xn16_lo, ldx);
@@ -2749,15 +2759,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (ldx != D && !pf_hcdown()) {   // STRATA_HCD_EXACT: the exact-order down kernel when hipBLASLt would take 1176 / 1177
                     hdown = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
                             m.gemm.bf16_hcd_exact(m.xn16, ldx, (const uint16_t*) wd->data, m.lo, T, LR, D);
-                } else if (ldx != D) {
-                    if (wd->kind != core::WeightKind::Bf16InF32 || !wd->data || wd->ne0 != D || wd->ne1 != LR ||
-                        wi->kind != core::WeightKind::Bf16InF32 || !wi->data || wi->ne0 != D || wi->ne1 != HC ||
-                        !strata_pf_hcdown_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
-                                               HC, m.lo, m.inj, T, D, m.cs)) {
-                        err = "prefill: STRATA_PF_HCDOWN could not run the hyper-connection projections";
-                        return false;
-                    }
-                    hcd = true;
+                } else if (ldx != D && pf_hcdown()) {
+                    // Fall back cleanly to bf16_proj if the WMMA hcdown kernel refuses shape/device/kind.
+                    hcd = wd->kind == core::WeightKind::Bf16InF32 && wd->data && wd->ne0 == D && wd->ne1 == LR &&
+                          wi->kind == core::WeightKind::Bf16InF32 && wi->data && wi->ne0 == D && wi->ne1 == HC &&
+                          strata_pf_hcdown_bf16(m.xn16, ldx, (const uint16_t*) wd->data, (const uint16_t*) wi->data, LR,
+                                                HC, m.lo, m.inj, T, D, m.cs);
                 }
                 if (!hcd && !hdown && !bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err, 0, m.xn16_lo, ldx != D ? ldx : 0)) return false;
                 gr_silu(m.lo, m.lo16, T, m.cs, m.lo16_lo);
@@ -2824,7 +2831,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
                     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pt.mark(kPfGdnRec, cs);
-                    const int64_t ld_y = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_y = pf_pad() && wmma_pf && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                    ld_y);
                     pt.mark(kPfGdnOut, cs);
@@ -3062,7 +3069,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                     if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
                     pt.mark(kPfQsa, cs);
-                    const int64_t ld_a = pf_pad() && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_a = pf_pad() && wmma_pf && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
                     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     ++qsa_index;
@@ -3150,81 +3157,125 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         return true;
                     };
                     // Only the router needs to finish before readback. Queue the shared expert afterwards
-                    // so it can overlap CPU grouping and the routed-only path's initial expert uploads.
-                    const bool defer_shared = !stream_all && stream_ahead_enabled();
+                    // so it overlaps D2H readback, peer H2D/compute, CPU grouping, and Wave 0 expert uploads.
+                    const bool defer_shared = (exl3_experts_ != nullptr) || (!stream_all && stream_ahead_enabled());
                     if (!defer_shared && !shared_expert()) return false;
                     if (exl3_experts_) {
-                        if (defer_shared && !shared_expert()) return false;
-                        // STRATA_EXL3_PEER_PREFILL: the peer's activations/weights readback goes on
-                        // the side stream now, so both copies land while the host waits out the
-                        // routing readback below (the layer's gr_mix_r/mixed_h and route(m.w) are
-                        // already queued on m.cs at this point).
+                        const size_t tk = (size_t) T * K;
+                        if (m.exl3_pinned_cap < tk && !force_pageable()) {
+                            if (m.exl3_ids_pinned) { cudaFreeHost(m.exl3_ids_pinned); m.exl3_ids_pinned = nullptr; }
+                            if (m.exl3_slot_pinned) { cudaFreeHost(m.exl3_slot_pinned); m.exl3_slot_pinned = nullptr; }
+                            m.exl3_ident_filled = 0;
+                            const size_t cap = (size_t) std::max<int64_t>(T, m.T_max) * K;
+                            if (cudaHostAlloc((void**) &m.exl3_ids_pinned, cap * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess &&
+                                cudaHostAlloc((void**) &m.exl3_slot_pinned, cap * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess) {
+                                m.exl3_pinned_cap = cap;
+                            } else {
+                                cudaGetLastError();
+                                if (m.exl3_ids_pinned) { cudaFreeHost(m.exl3_ids_pinned); m.exl3_ids_pinned = nullptr; }
+                                if (m.exl3_slot_pinned) { cudaFreeHost(m.exl3_slot_pinned); m.exl3_slot_pinned = nullptr; }
+                                m.exl3_pinned_cap = 0;
+                            }
+                        }
                         Exl3PeerPf* epf = m.epf.get();
-                        if (epf && (cudaEventRecord(epf->ev, m.cs) != cudaSuccess ||
-                                    cudaStreamWaitEvent(epf->xs, epf->ev, 0) != cudaSuccess ||
-                                    cudaMemcpyAsync(epf->host_x16, m.mixed_h, (size_t) T * N * sizeof(uint16_t),
-                                                    cudaMemcpyDeviceToHost, epf->xs) != cudaSuccess ||
-                                    cudaMemcpyAsync(epf->host_w, m.w, (size_t) T * K * sizeof(float),
-                                                    cudaMemcpyDeviceToHost, epf->xs) != cudaSuccess)) {
-                            err = "prefill: EXL3 peer transport readback failed"; return false;
+                        if (!epf && !m.exl3_d2h) {
+                            if (cudaStreamCreateWithFlags(&m.exl3_d2h, cudaStreamNonBlocking) != cudaSuccess) {
+                                cudaGetLastError();
+                                m.exl3_d2h = nullptr;
+                            }
                         }
-                        m.ids_host.resize((size_t) T * K);
-                        if (cudaMemcpyAsync(m.ids_host.data(), m.ids, (size_t) T * K * sizeof(int32_t),
-                                            cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
-                            cudaStreamSynchronize(m.cs) != cudaSuccess) {
-                            err = "prefill: EXL3 routing readback failed"; return false;
+                        if (!epf && m.exl3_d2h && !m.exl3_route_ev) {
+                            if (cudaEventCreateWithFlags(&m.exl3_route_ev, cudaEventDisableTiming) != cudaSuccess) {
+                                cudaGetLastError();
+                                m.exl3_route_ev = nullptr;
+                            }
                         }
-                        // The route split: the peer's experts (whole groups - ownership is per
-                        // (layer, expert), so the skip mask never splits a group) are dropped from
-                        // the primary's plan, which keeps the LOCAL rows at their ORIGINAL Dm
-                        // positions (run_device's skip mask retains destinations).  The combine
-                        // reads them through identity slots; peer routes get the skip sentinel.
-                        // The peer share is capped first-come; routes past the cap stay local.
-                        bool use_peer = false;
-                        if (epf) {
-                            if (cudaStreamSynchronize(epf->xs) != cudaSuccess) {
+                        int32_t* ids_ptr = nullptr;
+                        if (m.exl3_ids_pinned && m.exl3_pinned_cap >= tk) {
+                            ids_ptr = m.exl3_ids_pinned;
+                        } else {
+                            m.ids_host.resize(tk);
+                            ids_ptr = m.ids_host.data();
+                        }
+                        cudaStream_t d2h_s = epf ? epf->xs : (m.exl3_route_ev ? m.exl3_d2h : nullptr);
+                        cudaEvent_t route_ev = epf ? epf->ev : m.exl3_route_ev;
+                        if (d2h_s && route_ev && m.exl3_ids_pinned && m.exl3_pinned_cap >= tk) {
+                            if (cudaEventRecord(route_ev, m.cs) != cudaSuccess ||
+                                cudaStreamWaitEvent(d2h_s, route_ev, 0) != cudaSuccess ||
+                                cudaMemcpyAsync(ids_ptr, m.ids, tk * sizeof(int32_t),
+                                                cudaMemcpyDeviceToHost, d2h_s) != cudaSuccess ||
+                                (epf && (cudaMemcpyAsync(epf->host_x16, m.mixed_h, (size_t) T * N * sizeof(uint16_t),
+                                                         cudaMemcpyDeviceToHost, d2h_s) != cudaSuccess ||
+                                         cudaMemcpyAsync(epf->host_w, m.w, tk * sizeof(float),
+                                                         cudaMemcpyDeviceToHost, d2h_s) != cudaSuccess))) {
+                                err = "prefill: EXL3 routing/peer transport readback failed"; return false;
+                            }
+                            // Run shared_expert() on m.cs IN PARALLEL with D2H DMA on d2h_s, peer launch, and CPU planning!
+                            if (defer_shared && !shared_expert()) return false;
+                            if (const cudaError_t se = cudaStreamSynchronize(d2h_s); se != cudaSuccess) {
+                                err = std::string("prefill: EXL3 routing/peer transport readback sync failed: ") +
+                                      cudaGetErrorString(se);
+                                return false;
+                            }
+                        } else {
+                            if (defer_shared && !shared_expert()) return false;
+                            if (epf && (cudaEventRecord(epf->ev, m.cs) != cudaSuccess ||
+                                        cudaStreamWaitEvent(epf->xs, epf->ev, 0) != cudaSuccess ||
+                                        cudaMemcpyAsync(epf->host_x16, m.mixed_h, (size_t) T * N * sizeof(uint16_t),
+                                                        cudaMemcpyDeviceToHost, epf->xs) != cudaSuccess ||
+                                        cudaMemcpyAsync(epf->host_w, m.w, tk * sizeof(float),
+                                                        cudaMemcpyDeviceToHost, epf->xs) != cudaSuccess)) {
                                 err = "prefill: EXL3 peer transport readback failed"; return false;
                             }
-                            epf->mask.assign((size_t) T * K, 0);
-                            epf->slot.resize((size_t) T * K);
+                            if (cudaMemcpyAsync(ids_ptr, m.ids, tk * sizeof(int32_t),
+                                                cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
+                                cudaStreamSynchronize(m.cs) != cudaSuccess ||
+                                (epf && cudaStreamSynchronize(epf->xs) != cudaSuccess)) {
+                                err = "prefill: EXL3 routing readback failed"; return false;
+                            }
+                        }
+                        int32_t* slot_ptr = nullptr;
+                        if (m.exl3_slot_pinned && m.exl3_pinned_cap >= tk) {
+                            slot_ptr = m.exl3_slot_pinned;
+                        }
+                        bool use_peer = false;
+                        if (epf) {
+                            epf->mask.assign(tk, 0);
+                            if (!slot_ptr) { epf->slot.resize(tk); slot_ptr = epf->slot.data(); }
                             const uint8_t* lay_owned = epf->owned + (size_t) l * epf->n_expert;
                             int64_t rows_peer = 0;
                             const int32_t skip_sentinel = (int32_t) (T * K);
                             for (int64_t i = 0; i < (int64_t) T * K; ++i) {
-                                epf->slot[(size_t) i] = (int32_t) i;
-                                const int32_t e = m.ids_host[(size_t) i];
+                                slot_ptr[(size_t) i] = (int32_t) i;
+                                const int32_t e = ids_ptr[(size_t) i];
                                 if (e >= 0 && e < epf->n_expert && lay_owned[e] && rows_peer < epf->rows_cap) {
                                     epf->mask[(size_t) i] = 1;
-                                    epf->slot[(size_t) i] = skip_sentinel;
+                                    slot_ptr[(size_t) i] = skip_sentinel;
                                     ++rows_peer;
                                 } else if (epf->strict_owned && e >= 0 && e < epf->n_expert && lay_owned[e]) {
-                                    // The resident peer complement: a peer-OWNED expert that stayed
-                                    // local (over the share cap) has no host bytes to stage.  The
-                                    // engine sizes the cap at chunk*K, so reaching here is a
-                                    // configuration drift - refuse it loudly, never stage.
                                     err = "prefill: a peer-owned expert stayed local past the peer share cap "
                                           "(" + std::to_string(epf->rows_cap) + " rows/layer) under the resident "
                                           "peer complement - raise the cap or unset STRATA_EXL3_RESIDENT=peer";
                                     return false;
                                 }
                             }
+                            if (slot_ptr == m.exl3_slot_pinned) m.exl3_ident_filled = 0;
                             epf->rows_peer = rows_peer;
                             epf->rows_local = (int64_t) T * K - rows_peer;
                             use_peer = rows_peer > 0;
                         }
                         if (use_peer) {
-                            if (cudaMemcpyAsync(m.slot_dev, epf->slot.data(), (size_t) T * K * sizeof(int32_t),
-                                                cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
-                                err = "prefill: EXL3 row map upload failed"; return false;
-                            }
-                            // The peer enqueues first: its compute overlaps the local share's
-                            // staging/FFN below (the host blocks inside run_device regardless).
-                            if (!epf->peer->launch_prefill((int64_t) l, epf->host_x16, T, m.ids_host.data(),
+                            // Launch peer FIRST before uploading slot_ptr on m.cs so Peer GPU 1 starts H2D immediately!
+                            if (!epf->peer->launch_prefill((int64_t) l, epf->host_x16, T, ids_ptr,
                                                            epf->mask.data(), epf->host_w, err)) {
                                 err = "prefill: EXL3 peer FFN failed at layer " + std::to_string(l) +
                                       " (" + err + ")"; return false;
                             }
-                            if (!exl3_experts_->run_device((int) l, m.mixed, m.ids_host.data(), (int) T, K,
+                            if (cudaMemcpyAsync(m.slot_dev, slot_ptr, tk * sizeof(int32_t),
+                                                cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
+                                err = "prefill: EXL3 row map upload failed"; return false;
+                            }
+                            if (!exl3_experts_->run_device((int) l, m.mixed, ids_ptr, (int) T, K,
                                                            m.Dm, m.cs, epf->mask.data())) {
                                 err = "prefill: EXL3 grouped FFN failed at layer " + std::to_string(l); return false;
                             }
@@ -3242,14 +3293,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             ++epf->layers;
                             epf->rows_total += epf->rows_peer;
                         } else {
-                            if (!exl3_experts_->run_device((int) l, m.mixed, m.ids_host.data(), (int) T, K, m.Dm, m.cs)) {
-                                err = "prefill: EXL3 grouped FFN failed at layer " + std::to_string(l); return false;
+                            int32_t* ident_src = nullptr;
+                            if (m.exl3_slot_pinned && m.exl3_pinned_cap >= tk) {
+                                ident_src = m.exl3_slot_pinned;
+                                for (size_t i = m.exl3_ident_filled; i < tk; ++i) ident_src[i] = (int32_t) i;
+                                if (tk > m.exl3_ident_filled) m.exl3_ident_filled = tk;
+                            } else {
+                                m.slot_host.resize(tk);
+                                for (size_t i = 0; i < tk; ++i) m.slot_host[i] = (int32_t) i;
+                                ident_src = m.slot_host.data();
                             }
-                            m.slot_host.resize((size_t) T * K);
-                            for (size_t i = 0; i < m.slot_host.size(); ++i) m.slot_host[i] = (int32_t) i;
-                            if (cudaMemcpyAsync(m.slot_dev, m.slot_host.data(), (size_t) T * K * sizeof(int32_t),
+                            if (cudaMemcpyAsync(m.slot_dev, ident_src, tk * sizeof(int32_t),
                                                 cudaMemcpyHostToDevice, m.cs) != cudaSuccess) {
                                 err = "prefill: EXL3 row map upload failed"; return false;
+                            }
+                            if (!exl3_experts_->run_device((int) l, m.mixed, ids_ptr, (int) T, K, m.Dm, m.cs)) {
+                                err = "prefill: EXL3 grouped FFN failed at layer " + std::to_string(l); return false;
                             }
                             moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, m.cs);
                         }

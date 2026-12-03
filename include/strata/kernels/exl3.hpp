@@ -309,7 +309,7 @@ bool exl3_moe_group_wmma(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
                          const uint16_t* x, const int* input_rows, float* out, void* stream,
                          Exl3MoeWorkspace& workspace);
 
-// Native Qwen K4 standalone peer prefill: postscale directly into the weighted
+// Native Qwen K3/K4 standalone peer prefill: postscale directly into the weighted
 // sum. Device pair[r] indexes weights and pair[r]/top_k indexes sum rows.
 // Caller proves distinct destination tokens within the group and queues groups
 // in order on one stream. False means nothing enqueued.
@@ -402,10 +402,11 @@ void exl3_pf_scatter_add(float* sum, const float* rows, const float* weights, co
 // input_rows and destinations contain total rows; callers guarantee indices are in bounds and
 // destinations are unique valid rows of out. Final postscale scatters directly to destinations.
 // All metadata is validated before the first upload/kernel. False means nothing was enqueued.
-// small_peer selects ONLY 1..15-row native K4 Qwen-shaped groups for peer prefill.
+// small_peer selects ONLY 1..15-row native K3/K4 Qwen-shaped groups for peer prefill.
 bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x,
                            const int* input_rows, const int* destinations, float* out, void* stream,
-                           Exl3MoeWorkspace& workspace, bool small_peer = false);
+                           Exl3MoeWorkspace& workspace, bool small_peer = false,
+                           const Exl3Group* device_groups = nullptr);
 
 // STRATA_EXL3_RECON_BATCH (the batched weight reconstruction, audit item C2): the reconstruct+BLAS
 // fallback's batched twin for the fractional/low-K experts every WMMA/RDNA kernel rejects (MiMo's

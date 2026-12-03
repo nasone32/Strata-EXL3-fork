@@ -783,15 +783,23 @@ environment variable, including `0`, still overrides a default):
 - **Rank-ordered peer placement (`STRATA_PEER_HOT=0`)**, contiguous Peer arena (`STRATA_EXL3_PEER_ARENA=1`
   when `STRATA_EXL3_PEER_PREFILL_BORROW` is off), lock-free inline `fd == -3` Direct-DMA staging,
   Primary FP16 D2H + F16C/AVX2 widening, and `STRATA_DF2_MIN_P=0.25` confidence windowing for DFlash2.
-- **Long-context serial prefill defaults:** `min(T, 2048)` DFlash2 tap cap, 64-row async WMMA
-  `Dflash2Drafter::context` aliasing idle `logits_`, half-size FP16 Peer prefill sums
-  (`STRATA_EXL3_PEER_PF_F16=1`), `STRATA_GDN_CONVL2=1`, `STRATA_GDN_HEAD=1`, `STRATA_GDN_PP=2`,
-  `STRATA_HC_NO_FLOAT_ATTN=1`, `STRATA_PF_QSA_SPLIT_NORM=1`, and OpenMP `PleTable::gather_batch`.
+- **Long-context serial prefill defaults:** 5-kernel fused WMMA MoE chain (`gather_h128_gate_up_f16`,
+  paired `gate+up` WMMA, `postscale_silu_down_in_f16`, `row_tiles=4` at `>=56` rows), 24-expert subgroup
+  batching with `(bits, frac, rows_desc)` wave/peer sorting, pinned `WaveHost` descriptors, 24-expert
+  sub-wave DMA pipelining, `shared_expert()` D2H overlap, K3+K4 `STRATA_EXL3_PEER_SMALL_BATCH` +
+  `STRATA_EXL3_PEER_DOWN_ACCUMULATE` + `STRATA_EXL3_PREFILL_INDEXED_BATCH`, `STRATA_HC_UPMIX=1`,
+  `STRATA_PF_HCDOWN=1`, `STRATA_PF_PAD=1`, `STRATA_GDN_CONVL2=1`, `STRATA_GDN_HEAD=1`, `STRATA_GDN_PP=2`,
+  `STRATA_HC_NO_FLOAT_ATTN=1`, `STRATA_PF_QSA_SPLIT_NORM=1`, `STRATA_EXL3_PEER_PF_F16=1`, 64-thread
+  `DirectFile` PLE `O_DIRECT` (`ple_inflight=512`, `ple_row_cache=4M`), and OpenMP `PleTable::gather_batch`.
 
-Measured on 1x and 2x RX 7900 XTX (`gfx1100`) + Ryzen 9 7950X (64K INT8 KV, 8K chunks, `RESIDENT=all`):
-- **3.05 bpw (MTP `--spec 4`):** `94.3 / 95.1 tok/s` CODE, `81.7 / 78.9 tok/s` PROSE, `1,501 tok/s`
-  PP8K on 2 GPUs; `77.8 / 77.4 tok/s` CODE, `68.3 / 64.8 tok/s` PROSE, `1,305 tok/s` PP8K on 1 GPU.
-- **4.05 bpw (2 GPUs):** `90.5 / 91.2 tok/s` CODE, `77.6 / 76.4 tok/s` PROSE, `1,539 tok/s` PP8K with
-  MTP; `88.0 / 91.7 tok/s` CODE, `71.8 / 76.1 tok/s` PROSE, `1,530 tok/s` PP8K with compressed EXL3 DFlash2.
-- **4.05 bpw (1 GPU, Band-8 + `CPU_HYBRID=3`):** `70.9 / 70.6 tok/s` CODE, `60.5 / 62.7 tok/s` PROSE,
-  `1,288 tok/s` PP8K (`+11.9%` CODE / `+11.8%` PROSE vs 1-GPU Band-8 without CPU help).
+Measured on 1x and 2x RX 7900 XTX (`gfx1100`) + Ryzen 9 7950X (64K INT8 KV, 8K chunks, `RESIDENT=all`, `--peer-p2p auto` on 2 GPUs):
+- **3.05 bpw (2 GPUs):** `111.5 / 113.1 tok/s` CODE, `95.4 / 92.3 tok/s` PROSE, `2,063 / 2,207 tok/s`
+  PP8K/PP16K with compressed EXL3 DFlash2; `105.3 / 106.8 tok/s` CODE, `90.7 / 96.2 tok/s` PROSE,
+  `2,088 / 2,225 tok/s` PP8K/PP16K with MTP (`--spec 4`).
+- **3.05 bpw (1 GPU, Band-8 + `CPU_HYBRID=3`):** `86.7 / 87.5 tok/s` CODE, `77.6 / 77.3 tok/s` PROSE,
+  `1,826 / 1,987 tok/s` PP8K/PP16K with MTP (`--spec 4`).
+- **4.05 bpw (2 GPUs):** `100.2 / 104.8 tok/s` CODE, `79.9 / 87.4 tok/s` PROSE, `2,108 / 2,281 tok/s`
+  PP8K/PP16K with compressed EXL3 DFlash2; `99.2 / 101.7 tok/s` CODE, `89.3 / 84.7 tok/s` PROSE,
+  `2,123 / 2,291 tok/s` PP8K/PP16K with MTP (`--spec 4`).
+- **4.05 bpw (1 GPU, Band-8 + `CPU_HYBRID=3`):** `71.6 / 71.4 tok/s` CODE, `63.2 / 62.4 tok/s` PROSE,
+  `1,814 / 1,967 tok/s` PP8K/PP16K (`64.2 / 63.8` CODE, `53.4 / 56.1` PROSE without CPU help).

@@ -74,6 +74,9 @@ def parser():
     p.add_argument("--expert-profile", help="optional measured expert placement profile")
     p.add_argument("--no-expert-profile", action="store_true")
     p.add_argument("--ple-file", default=os.environ.get("STRATA_EXL3_PLE_FILE"))
+    p.add_argument("--ple-io", choices=("direct", "mmap", "ram"),
+                   default=os.environ.get("STRATA_EXL3_PLE_IO", "direct"),
+                   help="Qwen n-gram table I/O mode (default: direct; mmap uses OS page cache)")
     p.add_argument("--mtp-dir", default=os.environ.get("STRATA_EXL3_MTP_DIR"))
     p.add_argument("--draft", choices=("mtp", "dflash2"), default="mtp",
                    help="drafter for the Qwen target: mtp (needs --mtp-dir; the default) or dflash2 "
@@ -223,7 +226,7 @@ def make_config(a):
         if ple is None or not ple.is_file():
             raise experts.Refused("Qwen's n-gram table is missing; download the complete quant "
                                   "or pass --ple-file")
-        args += ["--ple-exl3", str(ple), "--ple-io", "direct", "--expert-cache", a.expert_cache,
+        args += ["--ple-exl3", str(ple), "--ple-io", a.ple_io, "--expert-cache", a.expert_cache,
                  "--prefill", str(a.prefill), "--max-context", str(a.max_context), "--kv", "int8",
                  "--vram-reserve-mib", str(a.reserve)]
         if getattr(a, "qsa_indexer", None) is not None:

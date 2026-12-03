@@ -416,8 +416,8 @@ struct Options {
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
-    int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
-    int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
+    int64_t ple_row_cache = 4 << 20;   ///< bounded row cache (4M rows ~ 488 MiB); 0 disables
+    int ple_inflight = 512;   // the prompt path reads a chunk's rows at once: 64/256 under-fills fast PCIe 4.0 NVMe QD
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
@@ -3104,9 +3104,13 @@ int main(int argc, char** argv) {
         const auto defaults = strata::core::apply_exl3_fast_defaults(measured, native_serial);
         if (measured && is_band8 && o.batch <= 0 && o.layer_split.empty()) {
             for (const auto& [k, v] : {
-                     std::pair{"STRATA_GDN_CONVL2", "1"}, {"STRATA_GDN_HEAD", "1"},
+                     std::pair{"STRATA_EXL3_PF_SMALL_WMMA_SILU", "1"},
+                     {"STRATA_EXL3_PREFILL_INDEXED_BATCH", "1"},
+                     {"STRATA_GDN_CONVL2", "1"}, {"STRATA_GDN_HEAD", "1"},
                      {"STRATA_GDN_PP", "2"}, {"STRATA_HC_NO_FLOAT_ATTN", "1"},
-                     {"STRATA_PF_QSA_SPLIT_NORM", "1"}}) {
+                     {"STRATA_PF_QSA_SPLIT_NORM", "1"},
+                     {"STRATA_HC_UPMIX", "1"}, {"STRATA_PF_HCDOWN", "1"}, {"STRATA_PF_PAD", "1"},
+                     {"STRATA_EXL3_STAGE_INLINE", "2"}}) {
                 if (!strata::core::exl3_env(k)) setenv(k, v, 1);
             }
         }

@@ -1255,8 +1255,8 @@ bool real_geometry(int device) {
                 exl3_pf_small_wmma_silu_set(false);
             }
         }
-        if (bits == 4 && frac == 0) {
-            Matrix g2(4,2,rng,width,hidden), u2(4,2,rng,width,hidden), d2(4,2,rng,hidden,width);
+        if ((bits == 3 || bits == 4) && frac == 0) {
+            Matrix g2(bits,2,rng,width,hidden), u2(bits,2,rng,width,hidden), d2(bits,2,rng,hidden,width);
             constexpr int total = 53;
             const int lengths[] = {1, 15, 2, 9, 3, 12, 4, 7};
             Exl3Group groups[8];

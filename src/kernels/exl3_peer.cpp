@@ -1953,7 +1953,7 @@ bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64
         if (!defer_device)
             m.ws->reserve_group_scratch((int) max_tokens, in, ff, in, true);
         if (m.pf_batch && !defer_device)
-            m.ws->reserve_expert_batch(8, (int) std::min<int64_t>(4096, max_rows), in, ff, in);
+            m.ws->reserve_expert_batch(24, (int) std::min<int64_t>(4096, max_rows), in, ff, in);
     } catch (const Exl3WorkspaceOom& e) {
         if (vram_short) *vram_short = true;
         err = e.what();
@@ -2094,7 +2094,7 @@ bool Exl3Peer::prefill_ensure_device(std::string& err) {
             m.ws_pf->set_trellis_layout(m.trellis_layout);
             m.ws_pf->reserve_group_scratch((int) m.pf_tokens_cap, m.pf_in, m.pf_ff, m.pf_in, true);
             if (m.pf_batch)
-                m.ws_pf->reserve_expert_batch(8, (int) std::min<int64_t>(4096, m.pf_rows_cap),
+                m.ws_pf->reserve_expert_batch(24, (int) std::min<int64_t>(4096, m.pf_rows_cap),
                                               m.pf_in, m.pf_ff, m.pf_in);
             if (m.pf_recon)
                 m.ws_pf->reserve_recon_batch(m.pf_recon_max, (int) std::min<int64_t>(4096, m.pf_rows_cap),
@@ -2397,6 +2397,9 @@ bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens
     m.pf_batch_end.clear();
     int64_t total = 0;
     int groups = 0;
+    struct Cand { size_t plan_g; size_t slot; int taken; int bits; int frac; };
+    std::vector<Cand> cands;
+    cands.reserve(plan.experts.size());
     for (size_t g = 0; g < plan.experts.size(); ++g) {
         const int32_t e = plan.experts[g];
         size_t slot = SIZE_MAX;
@@ -2404,21 +2407,38 @@ bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens
         for (int r = plan.offsets[g]; r < plan.offsets[g + 1]; ++r) {
             const int dst = plan.destinations[(size_t) r];
             if (!peer_mask[dst]) continue;
-            if (m.pf_reuse_plan && taken == 0) {
+            if (taken == 0) {
                 const auto it = m.where.find({layer, e});
                 if (it != m.where.end()) slot = it->second;
+                if (slot == SIZE_MAX) {
+                    err = "exl3 peer: prefill mask routes expert " + std::to_string(e) +
+                          " (layer " + std::to_string(layer) + ") not resident on this tier";
+                    return false;
+                }
             }
-            if (m.pf_reuse_plan ? slot == SIZE_MAX : !has(layer, e)) {
-                err = "exl3 peer: prefill mask routes expert " + std::to_string(e) +
-                      " (layer " + std::to_string(layer) + ") not resident on this tier";
-                return false;
-            }
+            ++taken;
+        }
+        if (taken == 0) continue;
+        const auto& d = m.dev[slot];
+        cands.push_back(Cand{g, slot, taken, d.g.bits, d.g.frac});
+    }
+    if (m.pf_batch && !m.pf_recon && cands.size() > 1) {
+        std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+            if (a.bits != b.bits) return a.bits < b.bits;
+            if (a.frac != b.frac) return a.frac < b.frac;
+            return a.taken > b.taken;
+        });
+    }
+    for (const Cand& c : cands) {
+        int taken = 0;
+        for (int r = plan.offsets[c.plan_g]; r < plan.offsets[c.plan_g + 1]; ++r) {
+            const int dst = plan.destinations[(size_t) r];
+            if (!peer_mask[dst]) continue;
             out_ires[total + taken] = dst / m.pf_k;
             out_pair[total + taken] = dst;
             ++taken;
         }
-        if (taken == 0) continue;
-        const auto& d = m.dev[m.pf_reuse_plan ? slot : m.where.at({layer, e})];
+        const auto& d = m.dev[c.slot];
         out_grp[groups] = Exl3Group{d.g, d.u, d.d, 0, taken};
         m.pf_first.push_back((int) total);
         m.pf_rowsn.push_back(taken);
@@ -2503,9 +2523,10 @@ bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens
             int j = i, rows = 0;
             // one K per launch (the WMMA batch's stride/decode are per-(bits, frac)): a K2/K2.5
             // mix ends the run and the next K starts its own batch on the following pass
-            while (j < groups && j - i < 8 &&
+            while (j < groups && j - i < 24 &&
                    (m.pf_rowsn[(size_t) j] < 16) == small &&
                    (m.pf_rowsn[(size_t) j] >= 24) == (m.pf_rowsn[(size_t) i] >= 24) &&
+                   (m.pf_rowsn[(size_t) j] >= 56) == (m.pf_rowsn[(size_t) i] >= 56) &&
                    out_grp[j].gate.bits == out_grp[i].gate.bits &&
                    out_grp[j].gate.frac == out_grp[i].gate.frac &&
                    rows + m.pf_rowsn[(size_t) j] <= 4096) {
@@ -2631,7 +2652,8 @@ bool Exl3Peer::launch_prefill(int64_t layer, const uint16_t* x16, int64_t tokens
             if (j >= g + 2 &&
                 exl3_moe_expert_batch((const Exl3Group*) ((unsigned char*) m.pf_h_slab + m.pf_off[6]) + g,
                                       j - g, m.pf_d_x16, m.pf_d_ires + m.pf_first[(size_t) g],
-                                      m.pf_d_dest + m.pf_first[(size_t) g], m.pf_d_rows, m.stream, ws, small)) {
+                                      m.pf_d_dest + m.pf_first[(size_t) g], m.pf_d_rows, m.stream, ws, small,
+                                      m.pf_d_grp + g)) {
                 if (small) {
                     // Several experts can contribute to one token. Keep the
                     // standalone per-expert accumulation order and launches.

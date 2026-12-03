@@ -285,7 +285,7 @@ struct DirectFile::Impl {
             const ssize_t got = pread(fd, p.buffer, p.length, (off_t) p.offset);
             lk.lock();
             done.push_back(Completion{p.tag, got < 0 ? 0u : (uint32_t) got, got >= 0});
-            cv_done.notify_all();
+            cv_done.notify_one();
         }
     }
 
@@ -316,7 +316,7 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
-    const int n = io_threads(16);
+    const int n = io_threads(64);
     for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { strata::aux_cpus::pin_current_thread(); impl_->worker(); });
     return true;
 }

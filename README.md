@@ -255,12 +255,13 @@ was tested:
 
 ---
 
-## Measured Benchmarks (`gfx1100`, 2026-12-01)
+## Measured Benchmarks (`gfx1100`, 2026-12-03)
 
 Measured on **Linux, ROCm `core-7.14`, AMD Ryzen 9 7950X (16C/32T, AVX-512), 96 GB DDR5**,
 with **1× or 2× AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)** (GPU 0 headless PCIe 4.0 x16,
 GPU 1 desktop display behind chipset PCIe 4.0 x4). Greedy (`temperature=0, seed=1234`), startup
-excluded, no prompt/prefix cache reuse, plus fresh `8,192`-token 3-needle prefill (`PP8K`).
+excluded, no prompt/prefix cache reuse, plus fresh `8,192`-token (`PP8K`) and `16,384`-token
+(`PP16K`) 3-needle prefills (`3/3` needles verified on every run).
 
 ### Direct PCIe BAR1 P2P Decode Improvements (`--peer-p2p auto`, 2× RX 7900 XTX)
 
@@ -268,6 +269,8 @@ Startup hardware probe on this topology (`x16` root + chipset `x4`): **BAR1 RTT 
 
 | Model & Profile | Host Staging (`--peer-p2p off`) | **Direct BAR1 P2P (`--peer-p2p auto`)** | Speedup |
 | --- | ---: | ---: | ---: |
+| **Qwen3.8 `3.05 bpw` — 64K** (`168` main + `11,337` peer, MTP, CODE `no-think`) | 94.7 tok/s (`94.4 / 95.0`) | **106.1 tok/s (`105.3 / 106.8`)** | **+12.0%** |
+| **Qwen3.8 `3.05 bpw` — 64K** (`168` main + `11,337` peer, MTP, PROSE `no-think`) | 84.8 tok/s (`85.7 / 83.9`) | **93.5 tok/s (`90.7 / 96.2`)** | **+10.2%** |
 | **Qwen3.8 `4.05 bpw` — 64K** (`124` main + `8,400` peer, MTP, CODE `no-think`) | 83.2 tok/s (`87.1 / 79.3`) | **98.4 tok/s (`102.5 / 94.2`)** | **+18.2%** |
 | **Qwen3.8 `4.05 bpw` — 64K** (`124` main + `8,400` peer, MTP, PROSE `no-think`) | 74.2 tok/s (`75.0 / 73.3`) | **81.5 tok/s (`80.8 / 82.2`)** | **+9.9%** |
 | **Qwen3.8 `4.05 bpw` — 250K** (`101` main + `8,525` peer, MTP, CODE `no-think`) | 85.3 tok/s (`87.0 / 83.6`) | **94.7 tok/s (`96.3 / 93.1`)** | **+11.0%** |
@@ -278,16 +281,17 @@ Startup hardware probe on this topology (`x16` root + chipset `x4`): **BAR1 RTT 
 | **Hy4-Flash `3.08 bpw` — 250K** (`139` main + `215` peer/layer, DFly2 `auto`, CODE `thinking`) | 34.7 tok/s | **41.1 tok/s** | **+18.4%** |
 | **Hy4-Flash `3.08 bpw` — Fixed block 4** (token-exact, `HY4_ADAPT_SYNC=1`, PROSE) | 43.1 tok/s *(was 40.3)* | **45.6 tok/s** | **+5.7%** *(+13.1% vs prior host)* |
 
-### Qwen3.8-Flash-Next EXL3 Baseline Matrix (64K INT8 KV, 8K prefill chunks, `RESIDENT=all`)
+### Qwen3.8-Flash-Next EXL3 Matrix (64K INT8 KV, 8K prefill chunks, `RESIDENT=all`, `--peer-p2p auto` on 2 GPUs)
 
-| Setup | Drafter | CODE (`r1 / r2` tok/s) | PROSE (`r1 / r2` tok/s) | PP8K Prefill (tok/s) |
-| --- | --- | ---: | ---: | ---: |
-| **3.05 bpw — 2 GPUs** (`165` main + `11,200` peer) | MTP (`--spec 4`) | **94.3 / 95.1** | **81.7 / 78.9** | **1,501** |
-| **3.05 bpw — 1 GPU** (`165` main, peer off) | MTP (`--spec 4`) | **77.8 / 77.4** | **68.3 / 64.8** | **1,305** |
-| **4.05 bpw — 2 GPUs** (`126` main + `8,513` peer, `PEER_ARENA=1`) | MTP (`--spec 4`) | **91.8 / 89.9** | **77.2 / 79.0** | **1,558** |
-| **4.05 bpw — 2 GPUs** (`124` main + `8,400` peer) | EXL3 DFlash2 (`--spec 4`) | **88.0 / 91.7** | **71.8 / 76.1** | **1,530** |
-| **4.05 bpw — 1 GPU in-RAM Band-8 + CPU help** (`HYBRID=3`) | MTP (`--spec 4`) | **70.9 / 70.6** | **60.5 / 62.7** | **1,288** |
-| **4.05 bpw — 1 GPU in-RAM Band-8, GPU only** (`CPU_TIER=0`) | MTP (`--spec 4`) | 63.3 / 63.6 | 56.1 / 56.1 | 1,291 |
+| Setup | Drafter | CODE (`r1 / r2` tok/s) | PROSE (`r1 / r2` tok/s) | PP8K Prefill (tok/s) | PP16K Prefill (tok/s) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| **3.05 bpw — 2 GPUs** (`174` main + `11,337` peer) | EXL3 DFlash2 (`--spec 4`) | **111.5 / 113.1** | **95.4 / 92.3** | **2,063** | **2,207** |
+| **3.05 bpw — 2 GPUs** (`168` main + `11,337` peer) | MTP (`--spec 4`) | **105.3 / 106.8** | **90.7 / 96.2** | **2,088** | **2,225** |
+| **3.05 bpw — 1 GPU in-RAM Band-8 + CPU help** (`168` main, `HYBRID=3`) | MTP (`--spec 4`) | **86.7 / 87.5** | **77.6 / 77.3** | **1,826** | **1,987** |
+| **4.05 bpw — 2 GPUs** (`130` main + `8,525` peer) | EXL3 DFlash2 (`--spec 4`) | **100.2 / 104.8** | **79.9 / 87.4** | **2,108** | **2,281** |
+| **4.05 bpw — 2 GPUs** (`125` main + `8,525` peer) | MTP (`--spec 4`) | **99.2 / 101.7** | **89.3 / 84.7** | **2,123** | **2,291** |
+| **4.05 bpw — 1 GPU in-RAM Band-8 + CPU help** (`125` main, `HYBRID=3`) | MTP (`--spec 4`) | **71.6 / 71.4** | **63.2 / 62.4** | **1,814** | **1,967** |
+| **4.05 bpw — 1 GPU, GPU only** (`125` main, `--cpu off`) | MTP (`--spec 4`) | 64.2 / 63.8 | 53.4 / 56.1 | 1,829 | 1,973 |
 
 ### Tencent Hy4-Flash EXL3 (`3.08 bpw`, 32K context, 52 GiB Band-8 RAM arena, `--expert-adapt` on)
 

@@ -735,11 +735,23 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 #endif
     };
     hint(0, std::min(n, kWin));
+    uint64_t valid_rows = 0;
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
         const size_t e = std::min(n, w + kWin);
-        for (size_t i = w; i < e; ++i) read_row(rows[i], out + i * PLE_HEAD_DIM);
+#pragma omp parallel for schedule(static) reduction(+:valid_rows) if (e - w >= 256)
+        for (int64_t idx = (int64_t) w; idx < (int64_t) e; ++idx) {
+            const uint32_t row = rows[(size_t) idx];
+            float* dst = out + (size_t) idx * PLE_HEAD_DIM;
+            if (impl_->data == nullptr || row >= impl_->n_rows) {
+                std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+            } else {
+                impl_->decode(impl_->data + (size_t) row * impl_->rb, row, dst);
+                ++valid_rows;
+            }
+        }
     }
+    impl_->bytes_read += valid_rows * impl_->rb;
     return true;
 }
 
