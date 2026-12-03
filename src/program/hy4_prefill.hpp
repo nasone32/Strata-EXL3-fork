@@ -61,7 +61,8 @@ class PrefillEngine {
 public:
     PrefillEngine(hy4g::Engine& engine, int max_chunk, size_t total_prompt_plus_gen,
                   uint8_t* lent_dev, size_t lent_bytes, size_t main_reserve_bytes,
-                  int peer_device, size_t peer_reserve_bytes, bool band8_experts, bool fractional_experts);
+                  int peer_device, size_t peer_reserve_bytes, bool band8_experts, bool fractional_experts,
+                  bool avx2_swz2_experts = false);
     ~PrefillEngine();
     PrefillEngine(const PrefillEngine&) = delete;
     PrefillEngine& operator=(const PrefillEngine&) = delete;

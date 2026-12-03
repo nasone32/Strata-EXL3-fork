@@ -991,6 +991,7 @@ struct HipExl3Experts::Impl {
     int dev = -1;
     bool is_gfx11 = false;
     bool is_band8 = false;
+    bool is_arena_avx2_swz2 = false;
     bool rdna_pending = false;
     bool peer_zero_sdma = true;
     int mapped_meta_mode = 1;    // 0: hipMemcpyAsync, 1: GFX copy kernel, 2: direct mapped read
@@ -1309,27 +1310,31 @@ void HipExl3Experts::submit_fill(int layer, int slot, int expert, const uint8_t*
     // Copy the record into pinned staging using non-temporal stores when aligned so 2.55 MiB cold
     // expert trellises bypass CPU caches instead of evicting hot router/Engram state.
     uint8_t* stage_dst = d.ring + size_t(ring) * d.record;
-#if defined(__x86_64__) || defined(_M_X64)
-    if (((reinterpret_cast<uintptr_t>(stage_dst) & 15u) == 0u) && ((d.record & 63u) == 0u)) {
-        const uint8_t* src_p = record;
-        uint8_t* dst_p = stage_dst;
-        for (size_t off = 0; off < d.record; off += 64) {
-            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 0));
-            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 16));
-            const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 32));
-            const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 48));
-            _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 0), v0);
-            _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 16), v1);
-            _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 32), v2);
-            _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 48), v3);
-        }
-        _mm_sfence();
+    if (d.is_arena_avx2_swz2) {
+        copy_expert_record_for_gpu(stage_dst, record, d.layout, Dim / 16, Dim / 16, d.bits, true);
     } else {
-        std::memcpy(stage_dst, record, d.record);
-    }
+#if defined(__x86_64__) || defined(_M_X64)
+        if (((reinterpret_cast<uintptr_t>(stage_dst) & 15u) == 0u) && ((d.record & 63u) == 0u)) {
+            const uint8_t* src_p = record;
+            uint8_t* dst_p = stage_dst;
+            for (size_t off = 0; off < d.record; off += 64) {
+                const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 0));
+                const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 16));
+                const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 32));
+                const __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_p + off + 48));
+                _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 0), v0);
+                _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 16), v1);
+                _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 32), v2);
+                _mm_stream_si128(reinterpret_cast<__m128i*>(dst_p + off + 48), v3);
+            }
+            _mm_sfence();
+        } else {
+            std::memcpy(stage_dst, record, d.record);
+        }
 #else
-    std::memcpy(stage_dst, record, d.record);
+        std::memcpy(stage_dst, record, d.record);
 #endif
+    }
     d.ring_busy[ring] = true;
     d.owner[index] = expert;
     d.state[index] = 1;
@@ -1508,11 +1513,21 @@ double HipExl3Experts::restore_tail(
                 srcs[j] = get_record(ctx, valid[base + j].layer, valid[base + j].expert);
                 if (!srcs[j]) throw std::runtime_error("Hy4 EXL3 experts: null expert record in restore_tail()");
                 if (j > 0 && srcs[j] == srcs[0]) distinct_ptrs = false;
-                if (!distinct_ptrs) std::memcpy(stage_base + j * d.record, srcs[j], d.record);
+                if (!distinct_ptrs)
+                    copy_expert_record_for_gpu(stage_base + j * d.record, srcs[j], d.layout,
+                                               Dim / 16, Dim / 16, d.bits, d.is_arena_avx2_swz2);
             }
             if (distinct_ptrs) {
                 if (cnt == 1) {
-                    std::memcpy(stage_base, srcs[0], d.record);
+                    copy_expert_record_for_gpu(stage_base, srcs[0], d.layout,
+                                               Dim / 16, Dim / 16, d.bits, d.is_arena_avx2_swz2);
+                } else if (d.is_arena_avx2_swz2) {
+#if defined(_OPENMP)
+#pragma omp parallel for schedule(static)
+#endif
+                    for (size_t j = 0; j < cnt; ++j)
+                        copy_expert_record_for_gpu(stage_base + j * d.record, srcs[j], d.layout,
+                                                   Dim / 16, Dim / 16, d.bits, true);
                 } else {
                     constexpr size_t kSlice = 256u << 10;
                     const size_t sp = (d.record + kSlice - 1u) / kSlice;
@@ -1530,7 +1545,8 @@ double HipExl3Experts::restore_tail(
             } else if (cnt > 1) {
                 // Re-stage slot 0 too since non-distinct scratch buffer overwrote srcs[0] during probing
                 const uint8_t* s0 = get_record(ctx, valid[base].layer, valid[base].expert);
-                std::memcpy(stage_base, s0, d.record);
+                copy_expert_record_for_gpu(stage_base, s0, d.layout,
+                                           Dim / 16, Dim / 16, d.bits, d.is_arena_avx2_swz2);
             }
 
             // Coalesce contiguous rank-major device addresses into single bulk hipMemcpyAsync transfers
@@ -1750,6 +1766,12 @@ void HipExl3Experts::set_band8(bool on) {
     impl->is_band8 = on;
 }
 bool HipExl3Experts::is_band8() const { return impl->is_band8; }
+
+void HipExl3Experts::set_arena_avx2_swz2(bool on) {
+    if (impl->chain_pending) throw std::runtime_error("Hy4 EXL3 experts: set_arena_avx2_swz2() while a chain is in flight");
+    impl->is_arena_avx2_swz2 = on;
+}
+bool HipExl3Experts::is_arena_avx2_swz2() const { return impl->is_arena_avx2_swz2; }
 
 void HipExl3Experts::enqueue_device(const DeviceExpert* routes, const int* rows, const int* dst_slots,
                                     const float* x_dev, size_t x_stride, int tokens, int count, float clamp,

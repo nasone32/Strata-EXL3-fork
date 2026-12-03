@@ -188,6 +188,7 @@ struct RecordLayout {
     size_t trellis[3]{}, suh[3]{}, svh[3]{};
     int bits = 3;
     int frac = 0;
+    bool avx2_swz2 = false;
 };
 
 // GPU-resident DFly2 drafter layer and model descriptors (5 layers, 44 trellis linears + 5 planar Q8_0 kv_b).

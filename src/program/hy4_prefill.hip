@@ -420,6 +420,7 @@ struct PrefillEngine::Impl {
     int max_chunk = 0;
     int peer_dev = -1;
     bool band8 = false;
+    bool avx2_swz2 = false;
     bool frac = false;
     hy4x::RecordParts rec_layout{};
     size_t scores_stride = 16384;
@@ -505,8 +506,9 @@ struct PrefillEngine::Impl {
 
     Impl(hy4g::Engine& eng, int mc, size_t total_rows,
          uint8_t* lent_dev, size_t lent_bytes, size_t main_reserve,
-         int pdev, size_t peer_reserve, bool b8, bool fractional_experts)
-        : engine(eng), max_chunk(std::clamp(mc, 1, kMaxChunk)), peer_dev(pdev), band8(b8), frac(fractional_experts) {
+         int pdev, size_t peer_reserve, bool b8, bool fractional_experts, bool swz2)
+        : engine(eng), max_chunk(std::clamp(mc, 1, kMaxChunk)), peer_dev(pdev), band8(b8), avx2_swz2(swz2),
+          frac(fractional_experts) {
         bind = engine.bind_prefill(total_rows);
         if (!supported(bind.device))
             throw std::runtime_error("Hy4 Prefill: device " + std::to_string(bind.device) + " is not RDNA3/RDNA4 WMMA");
@@ -551,7 +553,8 @@ struct PrefillEngine::Impl {
                 ws_main = own_main;
             }
 
-            stager.init(rec_layout.bytes);
+            stager.init(rec_layout.bytes, rec_layout.trellis, rec_layout.suh, rec_layout.svh,
+                        uint32_t(F / 16), 3, avx2_swz2);
 
             for (int pass = 0; pass < 2; ++pass) {
                 size_t hcur = 0;
@@ -1656,10 +1659,12 @@ struct PrefillEngine::Impl {
 
 PrefillEngine::PrefillEngine(hy4g::Engine& engine, int max_chunk, size_t total_prompt_plus_gen,
                              uint8_t* lent_dev, size_t lent_bytes, size_t main_reserve_bytes,
-                             int peer_device, size_t peer_reserve_bytes, bool band8_experts, bool fractional_experts)
+                             int peer_device, size_t peer_reserve_bytes, bool band8_experts, bool fractional_experts,
+                             bool avx2_swz2_experts)
     : impl(std::make_unique<Impl>(engine, max_chunk, total_prompt_plus_gen,
                                   lent_dev, lent_bytes, main_reserve_bytes,
-                                  peer_device, peer_reserve_bytes, band8_experts, fractional_experts)) {}
+                                  peer_device, peer_reserve_bytes, band8_experts, fractional_experts,
+                                  avx2_swz2_experts)) {}
 
 PrefillEngine::~PrefillEngine() = default;
 

@@ -151,7 +151,8 @@ class Hy4ChatTemplate:
 
 def _tail_log_to_stderr(log_path: Path, stop_evt: threading.Event) -> None:
     pos = 0
-    while not stop_evt.is_set():
+    while True:
+        stopping = stop_evt.is_set()
         try:
             if log_path.exists():
                 with log_path.open("r", encoding="utf-8", errors="replace") as fh:
@@ -163,6 +164,8 @@ def _tail_log_to_stderr(log_path: Path, stop_evt: threading.Event) -> None:
                     sys.stderr.flush()
         except OSError:
             pass
+        if stopping:
+            break
         stop_evt.wait(0.25)
 
 
@@ -440,9 +443,10 @@ def main() -> int:
     except KeyboardInterrupt:
         print("\n[hy4-serve] shutting down ...", flush=True)
     finally:
-        stop_tail.set()
         httpd.shutdown()
         engine.close()
+        stop_tail.set()
+        tail_thread.join(timeout=1.0)
     return 0
 
 

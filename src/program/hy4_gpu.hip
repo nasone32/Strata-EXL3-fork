@@ -10,6 +10,7 @@
 #include <hip/hip_fp16.h>
 #include <hip/hip_runtime.h>
 
+#include "strata/core/exl3_band8_permute.hpp"
 #include "strata/kernels/cpu/exl3.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
@@ -2659,7 +2660,21 @@ int Engine::stage_scratch(const void* const* records, int count) {
     const int first = d.scratch_cursor;
     for (int i = 0; i < count; ++i) {
         const int slot = (first + i) % kScratchExperts;
-        std::memcpy(d.scratch_h + size_t(slot) * d.record, records[size_t(i)], d.record);
+        uint8_t* dst_rec = d.scratch_h + size_t(slot) * d.record;
+        const auto* src_rec = static_cast<const uint8_t*>(records[size_t(i)]);
+        if (d.rec.avx2_swz2) {
+            constexpr size_t scale_n = size_t(F) * sizeof(uint16_t);
+            for (int p = 0; p < 3; ++p) {
+                strata::exl3_avx2_swz2_unpermute(
+                    reinterpret_cast<const uint16_t*>(src_rec + d.rec.trellis[size_t(p)]),
+                    reinterpret_cast<uint16_t*>(dst_rec + d.rec.trellis[size_t(p)]),
+                    uint32_t(F / 16), uint32_t(F / 16), d.rec.bits);
+                std::memcpy(dst_rec + d.rec.suh[size_t(p)], src_rec + d.rec.suh[size_t(p)], scale_n);
+                std::memcpy(dst_rec + d.rec.svh[size_t(p)], src_rec + d.rec.svh[size_t(p)], scale_n);
+            }
+        } else {
+            std::memcpy(dst_rec, src_rec, d.record);
+        }
     }
     hipStream_t dst_st = d.doorbell_active ? d.moe_st : d.main;
     for (int i = 0; i < count;) {

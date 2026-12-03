@@ -139,6 +139,7 @@ public:
     void stage_arena(bool release_file_pages, bool enable_band8 = true);
     bool arena_staged() const;
     bool arena_band8() const;
+    bool arena_avx2_swz2() const;
     // Expert `e` of MoE layer `il` as a record (expert_record_bytes() long); throws when not staged.
     const uint8_t* expert_record(int il, int e) const;
     size_t arena_bytes() const;
@@ -164,9 +165,12 @@ size_t expert_record_bytes(const TrellisLinear& gate, const TrellisLinear& up, c
 // Where each of the nine parts sits in a record.
 struct RecordParts { size_t trellis[3], suh[3], svh[3]; size_t bytes; };
 RecordParts expert_record_layout(const TrellisLinear& gate, const TrellisLinear& up, const TrellisLinear& down);
-// Copy one expert's three linears into `dst` as a record.
+// Copy one expert's three linears into `dst` as a record (unpermuting Avx2Swz2 -> Native for GPU consumers).
 void gather_expert_record(uint8_t* dst, const TrellisLinear& gate, const TrellisLinear& up,
                           const TrellisLinear& down);
+// Copy an owned-arena expert record into `dst` for GPU upload/staging, unpermuting Avx2Swz2 -> Native when active.
+void copy_expert_record_for_gpu(uint8_t* dst, const uint8_t* src, const RecordParts& p,
+                                int ki, int nj, int bits, bool avx2_swz2);
 
 // Output tiles per task of the chunked reconstruction below: 512 outputs, so a row is 1 KiB.
 constexpr int kReconstructChunk = 32;

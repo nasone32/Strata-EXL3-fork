@@ -27,6 +27,8 @@
 #include <thread>
 #include <vector>
 
+#include "strata/core/exl3_band8_permute.hpp"
+
 namespace strata::hy4p::detail {
 
 constexpr int kColdWaveSlots = 32;
@@ -126,8 +128,19 @@ public:
     PrefillStager(const PrefillStager&) = delete;
     PrefillStager& operator=(const PrefillStager&) = delete;
 
-    void init(size_t rec_bytes) {
+    void init(size_t rec_bytes, const size_t trellis_off[3] = nullptr, const size_t suh_off[3] = nullptr,
+              const size_t svh_off[3] = nullptr, uint32_t tiles = 96, int bits = 3, bool avx2_swz2 = false) {
         rec_bytes_ = rec_bytes;
+        avx2_swz2_ = avx2_swz2 && trellis_off && suh_off && svh_off;
+        tiles_ = tiles;
+        bits_ = bits;
+        if (avx2_swz2_) {
+            for (int p = 0; p < 3; ++p) {
+                trellis_off_[size_t(p)] = trellis_off[p];
+                suh_off_[size_t(p)] = suh_off[p];
+                svh_off_[size_t(p)] = svh_off[p];
+            }
+        }
         const size_t ring_bytes = size_t(kStagerRing) * rec_bytes_;
         if (hipHostMalloc(reinterpret_cast<void**>(&ring_), ring_bytes, hipHostMallocDefault) != hipSuccess)
             throw std::runtime_error("Hy4 Prefill: failed to allocate pinned stager ring");
@@ -381,7 +394,20 @@ private:
                     stager_cpu_relax();
                 }
                 if (!abort_.load(std::memory_order_acquire)) {
-                    stager_nt_copy(slot_ptr(jb.rslot), jb.src, rec_bytes_);
+                    uint8_t* dst_rec = slot_ptr(jb.rslot);
+                    if (avx2_swz2_) {
+                        const size_t scale_n = size_t(tiles_) * 16 * sizeof(uint16_t);
+                        for (int p = 0; p < 3; ++p) {
+                            strata::exl3_avx2_swz2_unpermute(
+                                reinterpret_cast<const uint16_t*>(jb.src + trellis_off_[size_t(p)]),
+                                reinterpret_cast<uint16_t*>(dst_rec + trellis_off_[size_t(p)]),
+                                tiles_, tiles_, bits_);
+                            std::memcpy(dst_rec + suh_off_[size_t(p)], jb.src + suh_off_[size_t(p)], scale_n);
+                            std::memcpy(dst_rec + svh_off_[size_t(p)], jb.src + svh_off_[size_t(p)], scale_n);
+                        }
+                    } else {
+                        stager_nt_copy(dst_rec, jb.src, rec_bytes_);
+                    }
                     job_ready_[size_t(j)].store(1, std::memory_order_release);
                 }
                 active_.fetch_sub(1, std::memory_order_acq_rel);
@@ -390,6 +416,10 @@ private:
     }
 
     size_t rec_bytes_ = 0;
+    bool avx2_swz2_ = false;
+    uint32_t tiles_ = 96;
+    int bits_ = 3;
+    size_t trellis_off_[3]{}, suh_off_[3]{}, svh_off_[3]{};
     uint8_t* ring_ = nullptr;
     std::array<hipEvent_t, kStagerRing> slot_ev_{};
     std::array<std::atomic<uint8_t>, kStagerRing> slot_busy_{};

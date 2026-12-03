@@ -243,22 +243,27 @@ Download [`r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw`](https://huggingfac
 
 ---
 
-## Step 6: Automatic In-RAM Band-8 Expert Packing (No Disk Pack Needed!)
+## Step 6: Automatic CPU-ISA In-RAM Expert Packing (No Disk Pack Needed!)
 
-Band-8 packing permutes routed-expert trellis tiles in memory so AVX-512BW CPU workers and
-RDNA3/RDNA4 GPUs read the exact same physical RAM copy with zero runtime repacking and
-**zero extra files on disk**:
+The engines automatically inspect CPUID (`AVX-512BW` vs `AVX2`) at startup and permute
+routed-expert trellis tiles in memory with **zero extra files on disk**:
 
 - **Hy4-Flash (1 or 2 GPUs):** `--expert-arena` (enabled by default) stages all
-  20,992 routed experts in RAM. The 3.08 bpw checkpoint uses Band-8 (~25 s cold SSD,
-  ~4 s warm); the 3.56 bpw checkpoint uses Native tile order for its K3.5 experts.
-  On both checkpoints, `--expert-adapt` (enabled by default; `--no-expert-adapt` opts out)
-  dynamically adapts the profile-seeded VRAM caches during generation.
-- **Qwen3.8-Flash-Next on 1 GPU + AVX-512BW CPU:** `run-peer.sh` and
-  `examples/qwen-exl3-1gpu.sh` automatically enable fast 16-thread **in-RAM Band-8 packing**
-  (`--repack-in-memory`, ~15 s at ~3.8 GiB/s for 56.7 GiB Qwen 4.05 bpw) when `--resident all`
-  and `--cpu on` are active on RDNA3/RDNA4 + AVX-512BW, giving ~`+12%` higher decode speed
-  with no disk pack file (`--no-repack-in-memory` opts out).
+  20,992 routed experts in RAM. On the `3.08 bpw` checkpoint, **AVX-512BW CPUs (Zen 4/5)**
+  stage `Band-8` (`resident Band-8 RAM arena`), while **AVX2 CPUs without AVX-512BW (Zen 2/3)**
+  automatically stage `AVX2-Swz2` group-2 planar tiles (`resident AVX2-Swz2 RAM arena`,
+  `2.2×–2.6×` faster cold-RAM K3 CPU expert throughput with `0 MiB` extra RAM, unpermuting
+  on the fly during GPU cache fills); the `3.56 bpw` checkpoint uses Native tile order for
+  its half-rate K3.5 experts. On both checkpoints, `--expert-adapt` (enabled by default;
+  `--no-expert-adapt` opts out) dynamically adapts the profile-seeded VRAM caches during generation.
+  *(Tip for 1-GPU setups with a display attached on Linux ROCm: `free VRAM` already subtracts
+  open desktop memory, so `--reserve 800 --kv q8_0` is usually plenty of headroom; on 6-core
+  AVX2 DDR4 CPUs, also compare `--no-draft` vs DFly2 since 1-token serial decode touches half
+  as many cold experts in RAM per step.)*
+- **Qwen3.8-Flash-Next on 1 GPU:** `run-peer.sh` and `examples/qwen-exl3-1gpu.sh`
+  automatically enable fast 16-thread **in-RAM Band-8 packing** (`--repack-in-memory`) on
+  **AVX-512BW** CPUs, and automatically enable `avx2_swz2` with a bounded `2048 MiB` repack
+  cache on **AVX2** CPUs.
 - **Qwen3.8-Flash-Next on 2 GPUs:** Keep native unrepacked weights with `--cpu off`
   (`examples/qwen-exl3-2gpu-peer.sh` does this automatically).
 

@@ -3334,7 +3334,8 @@ struct Exl3CpuMoe::Impl
         // SWIZZLE / STRATA_EXL3_CPU_CACHE_MIB) - those gate OPTIONAL conversions of native
         // bytes, not the physical format the caller declared.  No LRU lookup, no repack, no
         // allocation, nothing to pin: the caller owns the bytes for the service's lifetime.
-        if (src[0]->layout == Exl3CpuTrellisLayout::Band8)
+        if (src[0]->layout == Exl3CpuTrellisLayout::Band8 ||
+            src[0]->layout == Exl3CpuTrellisLayout::Avx2Swz2)
         {
             for (int p = 0; p < 3; ++p)
             {
@@ -3508,28 +3509,46 @@ void Exl3CpuMoe::add_layer(int layer, const Exl3CpuMatrix* gates, const Exl3CpuM
     {
         const Exl3CpuMatrix* trio[3] = { &L.gates[(size_t) e], &L.ups[(size_t) e], &L.downs[(size_t) e] };
         int band8 = 0;
+        int avx2_swz2 = 0;
         for (const Exl3CpuMatrix* m : trio)
         {
             const int layout = static_cast<int>(m->layout);
             if (layout < static_cast<int>(Exl3CpuTrellisLayout::Native) ||
-                layout > static_cast<int>(Exl3CpuTrellisLayout::Band8))
+                layout > static_cast<int>(Exl3CpuTrellisLayout::Avx2Swz2))
                 throw std::runtime_error("exl3 cpu: unknown trellis layout " + std::to_string(layout));
             band8 += m->layout == Exl3CpuTrellisLayout::Band8 ? 1 : 0;
+            avx2_swz2 += m->layout == Exl3CpuTrellisLayout::Avx2Swz2 ? 1 : 0;
         }
-        if (band8 == 0) continue;
-        if (band8 != 3)
-            throw std::runtime_error("exl3 cpu: band-8 layout must cover gate, up AND down of expert " +
-                                     std::to_string(e) + " (mixed-layout expert refused, not partially reinterpreted)");
-        if (g_isa < Isa::Bw)
-            throw std::runtime_error("exl3 cpu: band-8 trellis needs the AVX-512BW band kernels; this CPU/tier cannot read it");
-        for (const Exl3CpuMatrix* m : trio)
+        if (band8 == 0 && avx2_swz2 == 0) continue;
+        if (band8 > 0)
         {
-            if (m->bits == 8)
-                throw std::runtime_error("exl3 cpu: K8 trellis has no band layout (the dword kernel reads native only)");
-            const int half_bits = 2 * m->bits + m->hb;   // K2/K2.5/K3/K4 = 4/5/6/8
-            if (half_bits != 4 && half_bits != 5 && half_bits != 6 && half_bits != 8)
-                throw std::runtime_error("exl3 cpu: band-8 layout is enabled for K2/K2.5/K3/K4 only (got K" +
-                                         std::to_string(0.5 * half_bits) + ")");
+            if (band8 != 3)
+                throw std::runtime_error("exl3 cpu: band-8 layout must cover gate, up AND down of expert " +
+                                         std::to_string(e) + " (mixed-layout expert refused, not partially reinterpreted)");
+            if (g_isa < Isa::Bw)
+                throw std::runtime_error("exl3 cpu: band-8 trellis needs the AVX-512BW band kernels; this CPU/tier cannot read it");
+            for (const Exl3CpuMatrix* m : trio)
+            {
+                if (m->bits == 8)
+                    throw std::runtime_error("exl3 cpu: K8 trellis has no band layout (the dword kernel reads native only)");
+                const int half_bits = 2 * m->bits + m->hb;   // K2/K2.5/K3/K4 = 4/5/6/8
+                if (half_bits != 4 && half_bits != 5 && half_bits != 6 && half_bits != 8)
+                    throw std::runtime_error("exl3 cpu: band-8 layout is enabled for K2/K2.5/K3/K4 only (got K" +
+                                             std::to_string(0.5 * half_bits) + ")");
+            }
+        }
+        else
+        {
+            if (avx2_swz2 != 3)
+                throw std::runtime_error("exl3 cpu: avx2-swz2 layout must cover gate, up AND down of expert " +
+                                         std::to_string(e) + " (mixed-layout expert refused, not partially reinterpreted)");
+            if (g_isa != Isa::Avx2)
+                throw std::runtime_error("exl3 cpu: avx2-swz2 trellis requires the AVX2 tier; this CPU/tier cannot read it");
+            for (const Exl3CpuMatrix* m : trio)
+            {
+                if (m->hb != 0 || m->bits < 1 || m->bits > 8)
+                    throw std::runtime_error("exl3 cpu: avx2-swz2 layout requires integer rates K1..K8");
+            }
         }
     }
     L.hidden = L.ups[0].k;
@@ -3569,6 +3588,11 @@ bool Exl3CpuMoe::band8_supported()
     // same way (STRATA_EXL3_CPU_MAX_ISA caps it), so a preflight answer cannot drift from
     // the registration check.
     return detect_isa() >= Isa::Bw;
+}
+
+bool Exl3CpuMoe::avx2_swz2_supported()
+{
+    return detect_isa() == Isa::Avx2;
 }
 
 void Exl3CpuMoe::set_threads(int threads)

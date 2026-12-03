@@ -976,6 +976,40 @@ bool exl3_expert_self_test(int device) {
             }
             std::cerr << "Hy4 EXL3 check: Band-8 tile layout on four synthetic K3 experts (grouped multi-row): "
                       << "0 differing bits from Native on device and CPU tier\n";
+
+            // Avx2Swz2 arena layout check: gather_expert and submit_fill unpermute back to exact Native
+            // bytes on GPU, and under Isa::Avx2 the CPU tier streams Avx2Swz2 directly with 0 MiB repack cache.
+            std::array<Raw, Count> ag = gate, au = up, ad = down;
+            std::array<hy4x::TrellisLinear, Count> a_gates, a_ups, a_downs;
+            for (int i = 0; i < Count; ++i) {
+                strata::exl3_avx2_swz2_permute(gate[size_t(i)].trellis.data(), ag[size_t(i)].trellis.data(), N, N, 3);
+                strata::exl3_avx2_swz2_permute(up[size_t(i)].trellis.data(), au[size_t(i)].trellis.data(), N, N, 3);
+                strata::exl3_avx2_swz2_permute(down[size_t(i)].trellis.data(), ad[size_t(i)].trellis.data(), N, N, 3);
+                a_gates[size_t(i)] = {ag[size_t(i)].trellis.data(), ag[size_t(i)].suh.data(), ag[size_t(i)].svh.data(),
+                                      N, N, 3, 2, F, 0, true};
+                a_ups[size_t(i)] = {au[size_t(i)].trellis.data(), au[size_t(i)].suh.data(), au[size_t(i)].svh.data(),
+                                    N, N, 3, 2, F, 0, true};
+                a_downs[size_t(i)] = {ad[size_t(i)].trellis.data(), ad[size_t(i)].suh.data(), ad[size_t(i)].svh.data(),
+                                      N, N, 3, 2, F, 0, true};
+            }
+            std::vector<uint8_t> unperm_bytes(size_t(Count) * one), swz2_arena_bytes(size_t(Count) * one);
+            for (int i = 0; i < Count; ++i) {
+                hy4x::HipExl3Experts::gather_expert(unperm_bytes.data() + size_t(i) * one,
+                                                    a_gates[size_t(i)], a_ups[size_t(i)], a_downs[size_t(i)]);
+                auto sg = a_gates[size_t(i)], su_m = a_ups[size_t(i)], sd = a_downs[size_t(i)];
+                sg.avx2_swz2 = su_m.avx2_swz2 = sd.avx2_swz2 = false;
+                hy4x::HipExl3Experts::gather_expert(swz2_arena_bytes.data() + size_t(i) * one, sg, su_m, sd);
+            }
+            require(unperm_bytes == bytes, "Avx2Swz2 gather_expert differs from Native bytes");
+            hy4x::HipExl3Experts a2_cache(device, 2048u << 20);
+            a2_cache.set_arena_avx2_swz2(true);
+            a2_cache.reserve_cache(size_t(Count) * one);
+            a2_cache.configure_slots(1, Count, one, 3);
+            for (int i = 0; i < Count; ++i) a2_cache.submit_fill(0, i, ids[i], swz2_arena_bytes.data() + size_t(i) * one);
+            std::vector<std::pair<int, int>> landed_a2;
+            a2_cache.drain_fills(landed_a2);
+            require(int(landed_a2.size()) == Count && a2_cache.verify_bytes(0, ids[0], bytes.data()),
+                    "Avx2Swz2 submit_fill on GPU differs from Native bytes");
         }
 
         std::cout << "Hy4 EXL3 expert self-test: upload, scalar chain, CPU tier, Band-8 and regrouping checks passed\n";
@@ -1918,7 +1952,12 @@ private:
         const auto loaded = std::chrono::steady_clock::now();
         std::cerr << "Hy4 EXL3: " << dir << ": " << NL << " layers, " << moe * E
                   << " routed experts (" << double(expert_trellis_bytes) / (1ull << 30)
-                  << " GiB of trellis, " << (pack->arena_staged() ? "resident RAM arena" : "file-backed")
+                  << " GiB of trellis, "
+                  << (pack->arena_staged()
+                          ? (pack->arena_band8() ? "resident Band-8 RAM arena"
+                                                 : (pack->arena_avx2_swz2() ? "resident AVX2-Swz2 RAM arena"
+                                                                            : "resident RAM arena"))
+                          : "file-backed")
                   << ") on the CPU tier with "
                   << omp_get_max_threads() << " threads and a " << placement.expert_ram_mib
                   << " MiB repack cache; dense trellis " << (pack->trellis_bytes() >> 20) << " MiB and BF16 matrices "
@@ -1992,6 +2031,7 @@ private:
                 expert_dev[size_t(d)]->set_stats(&profiler.experts);
             }
             expert_dev[size_t(d)]->set_band8(pack.arena_band8());
+            expert_dev[size_t(d)]->set_arena_avx2_swz2(pack.arena_avx2_swz2());
             free_at_admission[size_t(d)] = expert_dev[size_t(d)]->free_bytes();
         }
         peer_p2p_active_ = false;
@@ -2976,12 +3016,13 @@ private:
                                     {layout.trellis[0], layout.trellis[1], layout.trellis[2]},
                                     {layout.suh[0], layout.suh[1], layout.suh[2]},
                                     {layout.svh[0], layout.svh[1], layout.svh[2]},
-                                    sample.gate.bits, sample.gate.frac});
+                                    sample.gate.bits, sample.gate.frac, pack.arena_avx2_swz2()});
         }
         // Main GPU's expert runner (for cached experts and/or scratch-streamed cold misses).
         expert_dev[0] = std::make_unique<hy4x::HipExl3Experts>(placement.gpu, main_reserve_bytes());
         expert_dev[0]->set_stats(&profiler.experts);
         expert_dev[0]->set_band8(pack.arena_band8());
+        expert_dev[0]->set_arena_avx2_swz2(pack.arena_avx2_swz2());
         std::cerr << "Hy4 GPU: resident forward on device " << placement.gpu << ": " << (gpu->device_bytes() >> 20)
                   << " MiB of weights and scratch (kv_b and the Engram projections planar Q8_0, routers FP16, KV "
                   << (placement.kv_q8 ? "q8_0 + Hadamard, FP16 RoPE" : "fp16") << "), "
@@ -3255,7 +3296,8 @@ private:
         const int peer_ord = (expert_dev[1] && expert_slots[1] > 0) ? placement.peer : -1;
         auto pf = std::make_unique<hy4p::PrefillEngine>(
             *gpu, max_c, history.size() + prompt.size() + 64,
-            lent_ptr, lent_bytes, reserve0, peer_ord, peer_reserve_bytes(), exl3->arena_band8(), frac);
+            lent_ptr, lent_bytes, reserve0, peer_ord, peer_reserve_bytes(),
+            exl3->arena_band8(), frac, exl3->arena_avx2_swz2());
 
         const size_t main_free_pf = gpu->free_bytes();
         const size_t peer_free_pf = (peer_ord >= 0 && expert_dev[1]) ? expert_dev[1]->free_bytes() : 0;

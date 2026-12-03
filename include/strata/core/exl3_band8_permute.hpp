@@ -34,4 +34,87 @@ inline void exl3_band8_permute(const uint16_t* src, uint16_t* dst, uint32_t ki, 
     }
 }
 
+/// Integer rates K in 1..8 (frac == 0) supported by the AVX2 group-2 + planar-dword kernel
+/// (`avx2_swz2` in `src/kernels/cpu/exl3_moe.cpp`). Half-integer rates stay Native on AVX2.
+inline bool exl3_avx2_swz2_verified_rate(int bits, int frac) {
+    return frac == 0 && bits >= 1 && bits <= 8;
+}
+
+namespace detail {
+
+template <int Bits>
+inline void avx2_swz2_permute_fixed(const uint32_t* src32, uint32_t* dst32, uint32_t ki, uint32_t nj) {
+    constexpr size_t wd = size_t(8 * Bits);
+    for (uint32_t kt = 0; kt < ki; ++kt) {
+        for (uint32_t nt = 0; nt < nj; ++nt) {
+            const uint32_t* s = src32 + (size_t(kt) * nj + nt) * wd;
+            uint32_t* d = dst32 + ((size_t(nt >> 1) * ki * 2 + size_t(kt) * 2 + size_t(nt & 1)) * wd);
+            for (int w = 0; w < int(wd); ++w)
+                d[8 * (w % Bits) + w / Bits] = s[w];
+        }
+    }
+}
+
+template <int Bits>
+inline void avx2_swz2_unpermute_fixed(const uint32_t* src32, uint32_t* dst32, uint32_t ki, uint32_t nj) {
+    constexpr size_t wd = size_t(8 * Bits);
+    for (uint32_t kt = 0; kt < ki; ++kt) {
+        for (uint32_t nt = 0; nt < nj; ++nt) {
+            const uint32_t* s = src32 + ((size_t(nt >> 1) * ki * 2 + size_t(kt) * 2 + size_t(nt & 1)) * wd);
+            uint32_t* d = dst32 + (size_t(kt) * nj + nt) * wd;
+            for (int w = 0; w < int(wd); ++w)
+                d[w] = s[8 * (w % Bits) + w / Bits];
+        }
+    }
+}
+
+}  // namespace detail
+
+/// Native -> AVX2 group-2 + planar-dword layout (`avx2_swz2`): tile (kt, nt) moves to
+/// (((nt/2)*ki + kt)*2 + nt%2), and dword `w` within each 8*bits-dword tile moves to
+/// `8 * (w % bits) + w / bits`. Pure bijection of unchanged byte size.
+inline void exl3_avx2_swz2_permute(const uint16_t* src, uint16_t* dst, uint32_t ki, uint32_t nj,
+                                   int bits) {
+    const auto* src32 = reinterpret_cast<const uint32_t*>(src);
+    auto* dst32 = reinterpret_cast<uint32_t*>(dst);
+    switch (bits) {
+        case 2: detail::avx2_swz2_permute_fixed<2>(src32, dst32, ki, nj); return;
+        case 3: detail::avx2_swz2_permute_fixed<3>(src32, dst32, ki, nj); return;
+        case 4: detail::avx2_swz2_permute_fixed<4>(src32, dst32, ki, nj); return;
+        default: break;
+    }
+    const size_t wd = size_t(8 * bits);
+    for (uint32_t kt = 0; kt < ki; ++kt) {
+        for (uint32_t nt = 0; nt < nj; ++nt) {
+            const uint32_t* s = src32 + (size_t(kt) * nj + nt) * wd;
+            uint32_t* d = dst32 + ((size_t(nt >> 1) * ki * 2 + size_t(kt) * 2 + size_t(nt & 1)) * wd);
+            for (int w = 0; w < int(wd); ++w)
+                d[8 * (w % bits) + w / bits] = s[w];
+        }
+    }
+}
+
+/// Exact inverse (`Avx2Swz2 -> Native`), writing `dst` sequentially in native `(kt, nt)` order
+/// for host->GPU staging copies.
+inline void exl3_avx2_swz2_unpermute(const uint16_t* src, uint16_t* dst, uint32_t ki, uint32_t nj,
+                                     int bits) {
+    const auto* src32 = reinterpret_cast<const uint32_t*>(src);
+    auto* dst32 = reinterpret_cast<uint32_t*>(dst);
+    switch (bits) {
+        case 2: detail::avx2_swz2_unpermute_fixed<2>(src32, dst32, ki, nj); return;
+        case 3: detail::avx2_swz2_unpermute_fixed<3>(src32, dst32, ki, nj); return;
+        case 4: detail::avx2_swz2_unpermute_fixed<4>(src32, dst32, ki, nj); return;
+        default: break;
+    }
+    const size_t wd = size_t(8 * bits);
+    for (uint32_t kt = 0; kt < ki; ++kt) {
+        for (uint32_t nt = 0; nt < nj; ++nt) {
+            const uint32_t* s = src32 + ((size_t(nt >> 1) * ki * 2 + size_t(kt) * 2 + size_t(nt & 1)) * wd);
+            uint32_t* d = dst32 + (size_t(kt) * nj + nt) * wd;
+            for (int w = 0; w < int(wd); ++w)
+                d[w] = s[8 * (w % bits) + w / bits];
+        }
+    }
+}
+
 }  // namespace strata

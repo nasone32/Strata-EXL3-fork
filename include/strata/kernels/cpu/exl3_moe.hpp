@@ -37,6 +37,7 @@ namespace strata::kernels::cpu {
 enum class Exl3CpuTrellisLayout {
     Native = 0,
     Band8 = 1,
+    Avx2Swz2 = 2,
 };
 
 /// One quantized matrix of one expert projection.  `trellis` points at the projection's
@@ -75,6 +76,11 @@ public:
     /// that are about to spend minutes building a packed cache use this to refuse a machine
     /// that could only fail later, at add_layer time.
     static bool band8_supported();
+
+    /// True when THIS process's resolved CPU tier is the AVX2 tier (`Isa::Avx2`), which streams
+    /// caller-packed `Avx2Swz2` (group-2 + planar dword transpose) trellises directly without
+    /// allocating a second repack cache in RAM.
+    static bool avx2_swz2_supported();
 
     Exl3CpuMoe();
     ~Exl3CpuMoe();

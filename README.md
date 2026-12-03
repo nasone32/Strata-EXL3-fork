@@ -222,19 +222,23 @@ a lower-RAM flag based on your machine's free memory (`free -h`):
 
 ---
 
-## Automatic In-RAM Band-8 Expert Packing (Zero Disk Files Needed)
+## Automatic CPU-ISA In-RAM Expert Packing (Zero Disk Files Needed)
 
-Band-8 packing is a lossless, size-preserving tile permutation of the routed experts'
-trellis planes so AVX-512BW CPU workers and RDNA3/RDNA4 GPUs read the **exact same
-physical memory copy** with zero runtime repacking:
+At startup, the engines automatically detect the host CPU's vector ISA and permute routed
+expert trellises in RAM with **zero extra RAM overhead and zero disk files**:
 
 - **Tencent Hy4-Flash EXL3:** `--expert-arena` (enabled by default) stages all 20,992
-  routed experts in RAM. The 3.08 bpw checkpoint uses Band-8 (~25 s cold SSD, ~4 s warm);
-  the 3.56 bpw checkpoint uses Native tile order for its K3.5 experts.
-- **Qwen3.8-Flash-Next EXL3 (1 GPU + CPU help):** Enabled automatically on 1-GPU launches
-  (`--repack-in-memory` when AVX-512BW + RDNA3/RDNA4 + `--resident all` are active;
+  routed experts in RAM. For the `3.08 bpw` checkpoint, **AVX-512BW CPUs (Zen 4/5)** stage
+  **`Band-8`** (`resident Band-8 RAM arena`), while **AVX2 CPUs without AVX-512BW (Zen 2/3,
+  DDR4 systems)** automatically stage **`AVX2-Swz2`** (group-2 + planar dword transpose,
+  `resident AVX2-Swz2 RAM arena`, measured `2.24×–2.63×` faster cold-RAM K3 CPU expert
+  throughput on 6 cores with `0 MiB` extra repack cache, unpermuting on the fly when staging
+  slots to GPU); the `3.56 bpw` checkpoint uses Native tile order for its half-rate K3.5 experts.
+- **Qwen3.8-Flash-Next EXL3 (1 GPU + CPU help):** Enabled automatically on 1-GPU launches:
+  on **AVX-512BW** (`--repack-in-memory` when AVX-512BW + RDNA3/RDNA4 + `--resident all` are active;
   measured **15.0 s at 3.78 GiB/s** for all 56.72 GiB of Qwen 4.05 bpw across 16 threads,
-  giving `+11.9%` CODE / `+11.8%` PROSE decode throughput with **zero extra disk files**).
+  giving `+11.9%` CODE / `+11.8%` PROSE decode throughput), and on **AVX2** CPUs `run_exl3.py`
+  automatically enables `avx2_swz2` with a bounded `2048 MiB` LRU repack cache.
   Pass `--no-repack-in-memory` to opt out, and keep native weights (`--cpu off`) on 2-GPU Qwen.
 
 ---

@@ -136,6 +136,10 @@ public:
     // experts on this cache (must match the layout of records passed to upload / submit_fill / enqueue_device).
     void set_band8(bool on);
     bool is_band8() const;
+    // When the host RAM arena holds `Avx2Swz2` records (AVX2-only CPUs), `submit_fill` and `restore_tail`
+    // unpermute records back to Native on the fly while copying into pinned DMA staging.
+    void set_arena_avx2_swz2(bool on);
+    bool is_arena_avx2_swz2() const;
 
     // Enqueue a device-resident chain onto `compute_stream` (hipStream_t): reads `x_dev` directly on
     // this device and scatters unweighted FP32 rows to `parts_dev + dst_slots[r] * kDim` on this device,

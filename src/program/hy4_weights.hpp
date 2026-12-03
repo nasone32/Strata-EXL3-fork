@@ -50,6 +50,7 @@ struct TrellisLinear {
     int cb = 2;
     int out = 0;        // logical outputs, <= nj * 16
     int frac = 0;       // half-integer bitrate: 8 extra words per tile
+    bool avx2_swz2 = false; // true when trellis is stored in AVX2 group-2 + planar-dword arena order
     int words() const { return 16 * bits + 8 * frac; }
     int in() const { return ki * 16; }
 };

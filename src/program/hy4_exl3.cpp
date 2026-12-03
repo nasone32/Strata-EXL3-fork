@@ -346,6 +346,7 @@ struct Checkpoint::Impl {
     std::unique_ptr<uint8_t[]> arena;
     size_t arena_bytes = 0, arena_record = 0;
     bool arena_band8 = false;
+    bool arena_avx2_swz2 = false;
     std::vector<int> arena_layer;            // decoder layer -> its index among the MoE layers (-1: dense)
     std::string arena_report;
 
@@ -517,9 +518,31 @@ void gather_expert_record(uint8_t* dst, const TrellisLinear& gate, const Trellis
     const TrellisLinear* parts[3] = {&gate, &up, &down};
     for (int i = 0; i < 3; ++i) {
         const TrellisLinear& L = *parts[size_t(i)];
-        std::memcpy(dst + p.trellis[size_t(i)], L.trellis, part_trellis_bytes(L));
+        if (L.avx2_swz2) {
+            strata::exl3_avx2_swz2_unpermute(L.trellis, reinterpret_cast<uint16_t*>(dst + p.trellis[size_t(i)]),
+                                             uint32_t(L.ki), uint32_t(L.nj), L.bits);
+        } else {
+            std::memcpy(dst + p.trellis[size_t(i)], L.trellis, part_trellis_bytes(L));
+        }
         std::memcpy(dst + p.suh[size_t(i)], L.suh, part_suh_bytes(L));
         std::memcpy(dst + p.svh[size_t(i)], L.svh, part_svh_bytes(L));
+    }
+}
+
+void copy_expert_record_for_gpu(uint8_t* dst, const uint8_t* src, const RecordParts& p,
+                                int ki, int nj, int bits, bool avx2_swz2) {
+    if (!avx2_swz2) {
+        std::memcpy(dst, src, p.bytes);
+        return;
+    }
+    const size_t suh_n = size_t(ki) * 16 * sizeof(uint16_t);
+    const size_t svh_n = size_t(nj) * 16 * sizeof(uint16_t);
+    for (int i = 0; i < 3; ++i) {
+        strata::exl3_avx2_swz2_unpermute(reinterpret_cast<const uint16_t*>(src + p.trellis[size_t(i)]),
+                                         reinterpret_cast<uint16_t*>(dst + p.trellis[size_t(i)]),
+                                         uint32_t(ki), uint32_t(nj), bits);
+        std::memcpy(dst + p.suh[size_t(i)], src + p.suh[size_t(i)], suh_n);
+        std::memcpy(dst + p.svh[size_t(i)], src + p.svh[size_t(i)], svh_n);
     }
 }
 
@@ -956,7 +979,8 @@ Checkpoint::Expert Checkpoint::expert(int il, int e) const {
     const auto& mats = impl->expert_mats.at(size_t(il));
     need(e >= 0 && e < impl->cfg.n_experts, "expert index out of range");
     const auto pick = [&](const kernels::cpu::Exl3CpuMatrix& m) {
-        return TrellisLinear{m.trellis, m.suh, m.svh, m.k / 16, m.n / 16, m.bits, impl->expert_cb.at(size_t(il)), m.n, m.hb};
+        return TrellisLinear{m.trellis, m.suh, m.svh, m.k / 16, m.n / 16, m.bits, impl->expert_cb.at(size_t(il)),
+                             m.n, m.hb, m.layout == kernels::cpu::Exl3CpuTrellisLayout::Avx2Swz2};
     };
     return {pick(mats[0][size_t(e)]), pick(mats[1][size_t(e)]), pick(mats[2][size_t(e)])};
 }
@@ -1047,6 +1071,11 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
                               first[0][0].hb};
     const bool use_band8 = enable_band8 && kernels::cpu::Exl3CpuMoe::band8_supported() &&
                            strata::exl3_band8_verified_rate(probe.bits, probe.frac) && (probe.nj % 8 == 0);
+    const char* env_avx2_swz = std::getenv("HY4_ARENA_AVX2_SWZ2");
+    const bool allow_avx2_swz = !(env_avx2_swz && std::strcmp(env_avx2_swz, "0") == 0);
+    const bool use_avx2_swz2 = !use_band8 && enable_band8 && allow_avx2_swz &&
+                               kernels::cpu::Exl3CpuMoe::avx2_swz2_supported() &&
+                               strata::exl3_avx2_swz2_verified_rate(probe.bits, probe.frac) && (probe.nj % 2 == 0);
     const RecordParts layout = expert_record_layout(probe, probe, probe);
     const size_t suh_n = part_suh_bytes(probe), svh_n = part_svh_bytes(probe), trellis_n = part_trellis_bytes(probe);
     const size_t count = moe.size() * size_t(c.n_experts), total = count * layout.bytes;
@@ -1064,6 +1093,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
     d.arena_bytes = total;
     d.arena_record = layout.bytes;
     d.arena_band8 = use_band8;
+    d.arena_avx2_swz2 = use_avx2_swz2;
 
     // Where the nine parts of every expert are in the files, asked of the accessor on this thread
     // only (it opens a shard the first time a tensor of it is named, which is not thread safe).
@@ -1127,7 +1157,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
         const auto& mats = d.expert_mats[size_t(moe[m])];
         size_t layer_differing = 0;
         const auto layer_at = std::chrono::steady_clock::now();
-        if (use_band8) {
+        if (use_band8 || use_avx2_swz2) {
             const size_t tile_words = size_t(probe.words());
             #pragma omp parallel for schedule(dynamic, 1) reduction(+:layer_differing)
             for (int e = 0; e < c.n_experts; ++e) {
@@ -1149,9 +1179,14 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
                         layer_differing += std::memcmp(record + layout.suh[size_t(p)], matrix.suh, suh_n) != 0;
                         layer_differing += std::memcmp(record + layout.svh[size_t(p)], matrix.svh, svh_n) != 0;
                         layer_differing += std::memcmp(raw_trellis.data(), matrix.trellis, trellis_n) != 0;
-                        strata::exl3_band8_permute(raw_trellis.data(),
-                                                   reinterpret_cast<uint16_t*>(record + layout.trellis[size_t(p)]),
-                                                   uint32_t(probe.ki), uint32_t(probe.nj), tile_words);
+                        auto* dst_tr = reinterpret_cast<uint16_t*>(record + layout.trellis[size_t(p)]);
+                        if (use_band8) {
+                            strata::exl3_band8_permute(raw_trellis.data(), dst_tr,
+                                                       uint32_t(probe.ki), uint32_t(probe.nj), tile_words);
+                        } else {
+                            strata::exl3_avx2_swz2_permute(raw_trellis.data(), dst_tr,
+                                                           uint32_t(probe.ki), uint32_t(probe.nj), probe.bits);
+                        }
                     }
                 } catch (...) {
                     errors[size_t(thread)] = std::current_exception();
@@ -1264,17 +1299,20 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
                 matrix.suh = reinterpret_cast<const uint16_t*>(record + layout.suh[size_t(p)]);
                 matrix.svh = reinterpret_cast<const uint16_t*>(record + layout.svh[size_t(p)]);
                 if (use_band8) matrix.layout = kernels::cpu::Exl3CpuTrellisLayout::Band8;
+                else if (use_avx2_swz2) matrix.layout = kernels::cpu::Exl3CpuTrellisLayout::Avx2Swz2;
             }
         }
     }
     const double total_s = seconds();
     std::ostringstream out;
     out << "staged " << count << " experts (" << (total >> 30) << " GiB"
-        << (use_band8 ? ", Band8 tile layout" : ", Native tile layout")
+        << (use_band8 ? ", Band8 tile layout" : (use_avx2_swz2 ? ", Avx2Swz2 planar tile layout" : ", Native tile layout"))
         << ") with " << errors.size() << " threads, one "
         << "layer at a time, in " << stage_seconds << " s (" << (double(total) / stage_seconds / (1ull << 30))
         << " GiB/s); every byte verified against the files"
-        << (use_band8 ? " in L2 before Band8 permutation; " : (" in " + std::to_string(verify_seconds) + " s; "));
+        << (use_band8 ? " in L2 before Band8 permutation; "
+                      : (use_avx2_swz2 ? " in L2 before Avx2Swz2 permutation; "
+                                       : (" in " + std::to_string(verify_seconds) + " s; ")));
     if (release_file_pages)
         out << (advised >> 30) << " GiB of whole file pages advised away (MADV_DONTNEED, then POSIX_FADV_DONTNEED) in "
             << release_seconds << " s - an advisory count: what is resident afterwards is measured in the run's "
@@ -1290,6 +1328,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
 
 bool Checkpoint::arena_staged() const { return impl->arena != nullptr; }
 bool Checkpoint::arena_band8() const { return impl->arena_band8; }
+bool Checkpoint::arena_avx2_swz2() const { return impl->arena_avx2_swz2; }
 
 const uint8_t* Checkpoint::expert_record(int il, int e) const {
     need(impl->arena && impl->arena_layer.at(size_t(il)) >= 0 && e >= 0 && e < impl->cfg.n_experts,
@@ -1553,6 +1592,36 @@ bool self_test() {
                 bad += v != lut[w];
             }
             need(bad == 0, "the mul1 codebook decode differs from the reference table");
+        }
+        // Avx2Swz2 permute/unpermute bijection across K2/K3/K4/K5 and bitwise CPU parity under Isa::Avx2.
+        for (const int bits : {2, 3, 4, 5}) {
+            constexpr int D = 256, T = D / 16;
+            const size_t words = size_t(T) * T * 16 * size_t(bits);
+            std::vector<uint16_t> orig(words), swz(words), back(words), su(D, 0x3c00), sv(D, 0x3c00);
+            for (size_t i = 0; i < words; ++i) orig[i] = uint16_t(next());
+            strata::exl3_avx2_swz2_permute(orig.data(), swz.data(), T, T, bits);
+            strata::exl3_avx2_swz2_unpermute(swz.data(), back.data(), T, T, bits);
+            need(orig == back, "Avx2Swz2 permute/unpermute round-trip differs at K" + std::to_string(bits));
+            if (kernels::cpu::Exl3CpuMoe::avx2_swz2_supported()) {
+                kernels::cpu::Exl3CpuMatrix nat{orig.data(), su.data(), sv.data(), D, D, bits, 0,
+                                                kernels::cpu::Exl3CpuTrellisLayout::Native};
+                kernels::cpu::Exl3CpuMatrix pkd{swz.data(), su.data(), sv.data(), D, D, bits, 0,
+                                                kernels::cpu::Exl3CpuTrellisLayout::Avx2Swz2};
+                kernels::cpu::Exl3CpuMoe m_nat, m_pkd;
+                m_nat.set_cache_budget(0);
+                m_pkd.set_cache_budget(0);
+                m_nat.add_layer(0, &nat, &nat, &nat, 1);
+                m_pkd.add_layer(0, &pkd, &pkd, &pkd, 1);
+                m_nat.set_activation_limit(0, 7.f);
+                m_pkd.set_activation_limit(0, 7.f);
+                std::vector<float> xin(D), y_nat(D, -1.f), y_pkd(D, -2.f);
+                for (int i = 0; i < D; ++i) xin[size_t(i)] = float(int(next() % 513) - 256) / 64.f;
+                const int ids0 = 0, tok0 = 0, row0 = 0;
+                m_nat.run_rows(0, xin.data(), D, &ids0, &tok0, &row0, 1, y_nat.data(), D);
+                m_pkd.run_rows(0, xin.data(), D, &ids0, &tok0, &row0, 1, y_pkd.data(), D);
+                need(std::memcmp(y_nat.data(), y_pkd.data(), size_t(D) * sizeof(float)) == 0,
+                     "Avx2Swz2 CPU tier differs from Native at K" + std::to_string(bits));
+            }
         }
         std::cout << "Hy4 Flash: EXL3 loader JSON, ring, kv_b split and mul1 decode tests passed\n";
         return true;

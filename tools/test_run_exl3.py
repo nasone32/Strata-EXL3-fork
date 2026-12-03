@@ -76,6 +76,16 @@ class Launch(unittest.TestCase):
         self.assertEqual(c['env']['STRATA_AUX_CPUS'], 'off')
         self.assertEqual(c['env']['STRATA_EXL3_CPU_HYBRID_PEER'], '1')
 
+    def test_cpu_isa_autodetect(self):
+        with patch.object(run.experts, 'probe_avx512bw', return_value=True):
+            bw = self.config()['env']
+        self.assertEqual(bw['STRATA_EXL3_CPU_SWIZZLE'], '0')
+        self.assertEqual(bw['STRATA_EXL3_CPU_CACHE_MIB'], '0')
+        with patch.object(run.experts, 'probe_avx512bw', return_value=False):
+            avx2 = self.config()['env']
+        self.assertEqual(avx2['STRATA_EXL3_CPU_SWIZZLE'], '1')
+        self.assertEqual(avx2['STRATA_EXL3_CPU_CACHE_MIB'], '2048')
+
     def test_explicit_zero(self):
         with patch.dict(os.environ, {'STRATA_EXL3_CPU_TIER': '0', 'STRATA_EXL3_RESIDENT': '0'}):
             c = self.config()
