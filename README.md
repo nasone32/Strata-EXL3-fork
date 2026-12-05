@@ -305,6 +305,11 @@ by default, and **you decide** whether to pass a lower-RAM flag based on `free -
     GPU DFly2 drafter in VRAM while serving routed experts on the CPU).
 - **16 GB GPUs (e.g. RX 7800 XT, RX 9070, RX 9070 XT):**
   - Default `32K`–`64K` context works directly; `--expert-cache auto` fills the remaining VRAM.
+- **Tip for low-VRAM 1-GPU setups (`--cpu on` vs `--cpu off`):** `--cpu on` (1-GPU default) runs on
+  both **AVX-512BW (Zen 4/5)** and **older AVX2 Zen CPUs (Zen 2/3, e.g. Ryzen 5800X)** via runtime
+  ISA dispatch (`avx2_swz2`). On 8–16 GB cards where many experts miss VRAM per token, DDR4/CPU
+  bandwidth vs PCIe speed determines which path wins — if decode speed feels low, benchmark **`--cpu off`**
+  against `--cpu on` and keep whichever is faster on your PC.
 
 ---
 
