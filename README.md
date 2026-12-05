@@ -255,7 +255,7 @@ was tested:
 
 ---
 
-## Measured Benchmarks (`gfx1100`, 2026-12-03)
+## Measured Benchmarks (`gfx1100`, 2026-12-05)
 
 Measured on **Linux, ROCm `core-7.14`, AMD Ryzen 9 7950X (16C/32T, AVX-512), 96 GB DDR5**,
 with **1× or 2× AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)** (GPU 0 headless PCIe 4.0 x16,
@@ -285,13 +285,13 @@ Startup hardware probe on this topology (`x16` root + chipset `x4`): **BAR1 RTT 
 
 | Setup | Drafter | CODE (`r1 / r2` tok/s) | PROSE (`r1 / r2` tok/s) | PP8K Prefill (tok/s) | PP16K Prefill (tok/s) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| **3.05 bpw — 2 GPUs** (`174` main + `11,337` peer) | EXL3 DFlash2 (`--spec 4`) | **111.5 / 113.1** | **95.4 / 92.3** | **2,063** | **2,207** |
-| **3.05 bpw — 2 GPUs** (`168` main + `11,337` peer) | MTP (`--spec 4`) | **105.3 / 106.8** | **90.7 / 96.2** | **2,088** | **2,225** |
-| **3.05 bpw — 1 GPU in-RAM Band-8 + CPU help** (`168` main, `HYBRID=3`) | MTP (`--spec 4`) | **86.7 / 87.5** | **77.6 / 77.3** | **1,826** | **1,987** |
-| **4.05 bpw — 2 GPUs** (`130` main + `8,525` peer) | EXL3 DFlash2 (`--spec 4`) | **100.2 / 104.8** | **79.9 / 87.4** | **2,108** | **2,281** |
-| **4.05 bpw — 2 GPUs** (`125` main + `8,525` peer) | MTP (`--spec 4`) | **99.2 / 101.7** | **89.3 / 84.7** | **2,123** | **2,291** |
-| **4.05 bpw — 1 GPU in-RAM Band-8 + CPU help** (`125` main, `HYBRID=3`) | MTP (`--spec 4`) | **71.6 / 71.4** | **63.2 / 62.4** | **1,814** | **1,967** |
-| **4.05 bpw — 1 GPU, GPU only** (`125` main, `--cpu off`) | MTP (`--spec 4`) | 64.2 / 63.8 | 53.4 / 56.1 | 1,829 | 1,973 |
+| **3.05 bpw — 2 GPUs** (`174` main + `11,337` peer) | EXL3 DFlash2 (`--spec 4`) | **111.5 / 113.1** | **95.4 / 92.3** | **2,170** | **2,344** |
+| **3.05 bpw — 2 GPUs** (`168` main + `11,337` peer) | MTP (`--spec 4`) | **105.3 / 106.8** | **90.7 / 96.2** | **2,178** | **2,350** |
+| **3.05 bpw — 1 GPU in-RAM Band-8 + CPU help** (`168` main, `HYBRID=3`) | MTP (`--spec 4`) | **86.7 / 87.5** | **77.6 / 77.3** | **1,968** | **2,158** |
+| **4.05 bpw — 2 GPUs** (`130` main + `8,489` peer) | EXL3 DFlash2 (`--spec 4`) | **100.2 / 104.8** | **79.9 / 87.4** | **2,192** | **2,394** |
+| **4.05 bpw — 2 GPUs** (`125` main + `8,489` peer) | MTP (`--spec 4`) | **99.2 / 101.7** | **89.3 / 84.7** | **2,234** | **2,432** |
+| **4.05 bpw — 1 GPU in-RAM Band-8 + CPU help** (`125` main, `HYBRID=3`) | MTP (`--spec 4`) | **71.6 / 71.4** | **63.2 / 62.4** | **1,919** | **2,089** |
+| **4.05 bpw — 1 GPU, GPU only** (`125` main, `--cpu off`) | MTP (`--spec 4`) | 64.2 / 63.8 | 53.4 / 56.1 | 1,925 | 2,102 |
 
 ### Tencent Hy4-Flash EXL3 (`3.08 bpw`, 32K context, 52 GiB Band-8 RAM arena, `--expert-adapt` on)
 
@@ -320,5 +320,6 @@ Strata and its original backends: [Niko1221/Strata](https://github.com/Niko1221/
 EXL3 integration & batched prefill/windows: [Ryutaku/Strata](https://github.com/Ryutaku/Strata).
 EXL3 format & Qwen quants: [turboderp](https://huggingface.co/turboderp);
 compressed EXL3 DFlash2 re-encode: [r0b0tlab](https://huggingface.co/r0b0tlab);
-Hy4-Flash EXL3 quant: [0xBakeer](https://huggingface.co/0xBakeer); MiMo quant: vcruz305.
+Hy4-Flash EXL3 quant: [0xBakeer](https://huggingface.co/0xBakeer); MiMo quant: vcruz305;
+RDNA3/RDNA4 `rmtile` prefill performance optimizations (`s_setprio`, `v_perm_b32`, scalar SRD, register residency): [adelj88/rmtile](https://github.com/adelj88/rmtile) ([u/No-Assist-4041](https://www.reddit.com/user/No-Assist-4041/) on Reddit).
 See [LICENSE](LICENSE) and each model's license.

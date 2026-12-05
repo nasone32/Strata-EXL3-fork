@@ -601,7 +601,10 @@ Credits: the EXL3 format and trellis decode are turboderp's ExLlamaV3 (MIT); Yxm
 brought EXL3 to Strata and Ryutaku added the batched prefill, verifier windows, MTP and CUDA fixes
 this path builds on; the matrix-core technique (trellis decoded into `v_wmma_f32_16x16x16_f16`
 fragments, LDS-staged A tiles, K=32 mma pairing) is nasone32's llama.cpp EXL3 fork (MIT), adapted
-here to Strata's per-(expert-group, tile) calls.
+here to Strata's per-(expert-group, tile) calls; the RDNA3 prefill optimizations (`s_setprio` WMMA
+priority bracketing, `v_perm_b32` `0x64646464` int8 unpack, CTA scalar SRD `raw_buffer_load_b128`,
+and zero-scratch register residency checks) are adapted from [adelj88/rmtile](https://github.com/adelj88/rmtile)
+([u/No-Assist-4041](https://www.reddit.com/user/No-Assist-4041/) on Reddit, MIT).
 
 ## DFlash2 speculative drafting from a compressed EXL3 drafter
 
@@ -784,7 +787,11 @@ environment variable, including `0`, still overrides a default):
   when `STRATA_EXL3_PEER_PREFILL_BORROW` is off), lock-free inline `fd == -3` Direct-DMA staging,
   Primary FP16 D2H + F16C/AVX2 widening, and `STRATA_DF2_MIN_P=0.25` confidence windowing for DFlash2.
 - **Long-context serial prefill defaults:** 5-kernel fused WMMA MoE chain (`gather_h128_gate_up_f16`,
-  paired `gate+up` WMMA, `postscale_silu_down_in_f16`, `row_tiles=4` at `>=56` rows), 24-expert subgroup
+  paired `gate+up` WMMA, `postscale_silu_down_in_f16`, `row_tiles=4` at `>=56` rows, zero-scratch
+  descriptor pointers, `stg_slots=12` 32-bank conflict-free 128-bit LDS + CTA scalar SRD `raw_buffer_load_b128`
+  + single-WMMA `s_setprio(1)` + VALU `DPP`/`v_permlanex16` butterflies), 4-CTA/WGP QSA `prompt_attn_wmma`
+  (`<=16 KiB` union LDS + `v_perm_b32` `0x64646464` int8 unpack + reverse causal grid + `s_setprio(1)`),
+  padded-stride 128-bit `Q8_0` `v_perm_b32` dequant (`dequant_q8_0_kernel`), 24-expert subgroup
   batching with `(bits, frac, rows_desc)` wave/peer sorting, pinned `WaveHost` descriptors, 24-expert
   sub-wave DMA pipelining, `shared_expert()` D2H overlap, K3+K4 `STRATA_EXL3_PEER_SMALL_BATCH` +
   `STRATA_EXL3_PEER_DOWN_ACCUMULATE` + `STRATA_EXL3_PREFILL_INDEXED_BATCH`, `STRATA_HC_UPMIX=1`,
@@ -793,13 +800,13 @@ environment variable, including `0`, still overrides a default):
   `DirectFile` PLE `O_DIRECT` (`ple_inflight=512`, `ple_row_cache=4M`), and OpenMP `PleTable::gather_batch`.
 
 Measured on 1x and 2x RX 7900 XTX (`gfx1100`) + Ryzen 9 7950X (64K INT8 KV, 8K chunks, `RESIDENT=all`, `--peer-p2p auto` on 2 GPUs):
-- **3.05 bpw (2 GPUs):** `111.5 / 113.1 tok/s` CODE, `95.4 / 92.3 tok/s` PROSE, `2,063 / 2,207 tok/s`
+- **3.05 bpw (2 GPUs):** `111.5 / 113.1 tok/s` CODE, `95.4 / 92.3 tok/s` PROSE, `2,170 / 2,344 tok/s`
   PP8K/PP16K with compressed EXL3 DFlash2; `105.3 / 106.8 tok/s` CODE, `90.7 / 96.2 tok/s` PROSE,
-  `2,088 / 2,225 tok/s` PP8K/PP16K with MTP (`--spec 4`).
+  `2,178 / 2,350 tok/s` PP8K/PP16K with MTP (`--spec 4`).
 - **3.05 bpw (1 GPU, Band-8 + `CPU_HYBRID=3`):** `86.7 / 87.5 tok/s` CODE, `77.6 / 77.3 tok/s` PROSE,
-  `1,826 / 1,987 tok/s` PP8K/PP16K with MTP (`--spec 4`).
-- **4.05 bpw (2 GPUs):** `100.2 / 104.8 tok/s` CODE, `79.9 / 87.4 tok/s` PROSE, `2,108 / 2,281 tok/s`
+  `1,968 / 2,158 tok/s` PP8K/PP16K with MTP (`--spec 4`).
+- **4.05 bpw (2 GPUs):** `100.2 / 104.8 tok/s` CODE, `79.9 / 87.4 tok/s` PROSE, `2,192 / 2,394 tok/s`
   PP8K/PP16K with compressed EXL3 DFlash2; `99.2 / 101.7 tok/s` CODE, `89.3 / 84.7 tok/s` PROSE,
-  `2,123 / 2,291 tok/s` PP8K/PP16K with MTP (`--spec 4`).
+  `2,234 / 2,432 tok/s` PP8K/PP16K with MTP (`--spec 4`).
 - **4.05 bpw (1 GPU, Band-8 + `CPU_HYBRID=3`):** `71.6 / 71.4 tok/s` CODE, `63.2 / 62.4 tok/s` PROSE,
-  `1,814 / 1,967 tok/s` PP8K/PP16K (`64.2 / 63.8` CODE, `53.4 / 56.1` PROSE without CPU help).
+  `1,919 / 2,089 tok/s` PP8K/PP16K (`64.2 / 63.8` CODE, `53.4 / 56.1` PROSE without CPU help).

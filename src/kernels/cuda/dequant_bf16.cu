@@ -282,17 +282,37 @@ bool dequant_wide_on() {
 }
 
 // Q8_0 with four threads per block, 8 values each: the warp reads 8 consecutive blocks and writes 512 consecutive
-// bytes (a thread per block wrote 2-byte values 64 bytes apart: ~110 GB/s, a quarter of a prompt projection's time)
+// bytes (or 8-value 16-byte-aligned pieces per row when `ld > cols`, such as `STRATA_PF_PAD`'s `K + 64` stride).
+// On RDNA3/RDNA4, FP16 output uses rmtile's branchless `v_perm_b32` + `0x64646464` bias unpack (exact IEEE FP16).
 template <typename T>
 __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
-                                    int64_t groups_per_row, T* __restrict__ out) {
+                                    int64_t groups_per_row, int64_t ld, T* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= rows * groups_per_row * 4) return;
     const int64_t g = i >> 2, r = g / groups_per_row, gi = g % groups_per_row;
     const int piece = (int) (i & 3);
     const uint8_t* b = blocks + (row0 + r) * row_bytes + gi * 34;
-    const float d = h2f(b);
     const uint16_t* q = (const uint16_t*) (b + 2 + 8 * piece);   // blocks are 2-byte aligned
+    uint4* o = (uint4*) (out + r * ld + gi * 32 + 8 * piece);
+#if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__)) && __has_builtin(__builtin_amdgcn_perm)
+    if constexpr (sizeof(T) == 2 && __is_same(T, H16)) {
+        using half_pair = _Float16 __attribute__((ext_vector_type(2)));
+        const uint16_t d_bits = *reinterpret_cast<const uint16_t*>(b);
+        const _Float16 d_h = __builtin_bit_cast(_Float16, d_bits);
+        const half_pair d_pair = {d_h, d_h};
+        const half_pair bias = {_Float16(1152.0f), _Float16(1152.0f)};
+        const uint32_t w0 = ((uint32_t) q[0] | ((uint32_t) q[1] << 16)) ^ 0x80808080u;
+        const uint32_t w1 = ((uint32_t) q[2] | ((uint32_t) q[3] << 16)) ^ 0x80808080u;
+        const half_pair p0 = (__builtin_bit_cast(half_pair, __builtin_amdgcn_perm(0x64646464u, w0, 0x04010400u)) - bias) * d_pair;
+        const half_pair p1 = (__builtin_bit_cast(half_pair, __builtin_amdgcn_perm(0x64646464u, w0, 0x04030402u)) - bias) * d_pair;
+        const half_pair p2 = (__builtin_bit_cast(half_pair, __builtin_amdgcn_perm(0x64646464u, w1, 0x04010400u)) - bias) * d_pair;
+        const half_pair p3 = (__builtin_bit_cast(half_pair, __builtin_amdgcn_perm(0x64646464u, w1, 0x04030402u)) - bias) * d_pair;
+        *o = make_uint4(__builtin_bit_cast(uint32_t, p0), __builtin_bit_cast(uint32_t, p1),
+                        __builtin_bit_cast(uint32_t, p2), __builtin_bit_cast(uint32_t, p3));
+        return;
+    }
+#endif
+    const float d = h2f(b);
     __align__(16) T v[8];
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -300,7 +320,6 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
         put(v, 2 * k, (float) (int8_t) (w & 0xFF) * d);
         put(v, 2 * k + 1, (float) (int8_t) (w >> 8) * d);
     }
-    uint4* o = (uint4*) (out + g * 32 + 8 * piece);
 #pragma unroll
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
@@ -336,9 +355,14 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
-    if (type == 8 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
-        (reinterpret_cast<uintptr_t>(out) & 15) == 0) {   // contiguous rows only (the kernel writes out + g * 32)
-        dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);
+    static const bool q8_ld_fast = [] {
+        const char* v = std::getenv("STRATA_RMTILE_Q8_DEQUANT");
+        return !(v && v[0] == '0');
+    }();
+    if (type == 8 && (ld == cols || (q8_ld_fast && ((size_t) ld * sizeof(T)) % 16 == 0)) &&
+        (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
+        (reinterpret_cast<uintptr_t>(out) & 15) == 0) {
+        dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, ld, out);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;

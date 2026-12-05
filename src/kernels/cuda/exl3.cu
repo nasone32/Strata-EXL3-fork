@@ -2009,15 +2009,7 @@ __global__ void postscale_grouped_kernel(const float* __restrict__ z, const Exl3
             for (int i = 0; i < 4; ++i) rv[i] += zp[lane + 32 * i];
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float v = rv[i];
-#pragma unroll
-            for (int step = 1; step < 32; step <<= 1) {
-                const float d = __shfl_xor_sync(0xffffffffu, v, step);
-                v = (lane & step) ? d - v : v + d;
-            }
-            rv[i] = v;
-        }
+        for (int i = 0; i < 4; ++i) rv[i] = rdna_native::had32_diff(rv[i], lane);
         const float a0 = rv[0] + rv[1], a1 = rv[0] - rv[1], a2 = rv[2] + rv[3], a3 = rv[2] - rv[3];
         uint16_t* dst = y + r * n + base;
         dst[lane] = __half_as_ushort(__float2half_rn((a0 + a2) * 0.08838834764831845f * svh[0]));
@@ -4217,13 +4209,80 @@ __device__ __forceinline__ void exl3_decode_mul1(const uint32_t* ptr, int offset
 // then spans TWO band8 groups (8 contiguous subtiles each, one per 128 columns), never one 256-wide
 // run; valid only when nj % 8 (the host's band8_matrix_valid gate).  Band8=false is byte-identical
 // to the shipped kernel: both pointer expressions keep the original spelling.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+struct Exl3SrdHandle {
+    const void* base;
+    unsigned span_bytes;
+};
+__device__ __forceinline__ unsigned exl3_srd_u32(unsigned v) {
+    return static_cast<unsigned>(__builtin_amdgcn_readfirstlane(static_cast<int>(v)));
+}
+__device__ __forceinline__ const void* exl3_srd_ptr(const void* p) {
+    const unsigned long long a = reinterpret_cast<unsigned long long>(p);
+    const unsigned lo = exl3_srd_u32(static_cast<unsigned>(a));
+    const unsigned hi = exl3_srd_u32(static_cast<unsigned>(a >> 32));
+    return reinterpret_cast<const void*>((static_cast<unsigned long long>(hi) << 32) | lo);
+}
+__device__ __forceinline__ Exl3SrdHandle exl3_make_srd(const void* row0, int valid_rows, int ld_elems, int k_elems) {
+    const unsigned span = valid_rows > 0
+        ? static_cast<unsigned>(((size_t)(valid_rows - 1) * (size_t) ld_elems + (size_t) k_elems) * 2u)
+        : 0u;
+    return Exl3SrdHandle{exl3_srd_ptr(row0), exl3_srd_u32(span)};
+}
+__device__ __forceinline__ uint4 exl3_srd_load_b128(Exl3SrdHandle h, int byte_offset) {
+    const auto raw = __builtin_amdgcn_raw_buffer_load_b128(
+        __builtin_amdgcn_make_buffer_rsrc(const_cast<void*>(h.base), 0, h.span_bytes, 0x31004000),
+        byte_offset, 0, 0);
+    uint4 out;
+    __builtin_memcpy(&out, &raw, 16);
+    return out;
+}
+#endif
+
+template <int STEP>
+__device__ __forceinline__ float exl3_xor_f32(float v) {
+#if defined(STRATA_WMMA_GFX11) && (defined(__GFX11__) || defined(__GFX12__))
+    return rdna_native::xor_f32<STEP>(v);
+#else
+    return __shfl_xor_sync(0xffffffffu, v, STEP);
+#endif
+}
+
+__device__ __forceinline__ float exl3_had32_diff(float v, int lane) {
+    float d;
+    d = exl3_xor_f32<1>(v);  v = (lane & 1)  ? d - v : v + d;
+    d = exl3_xor_f32<2>(v);  v = (lane & 2)  ? d - v : v + d;
+    d = exl3_xor_f32<4>(v);  v = (lane & 4)  ? d - v : v + d;
+    d = exl3_xor_f32<8>(v);  v = (lane & 8)  ? d - v : v + d;
+    d = exl3_xor_f32<16>(v); v = (lane & 16) ? d - v : v + d;
+    return v;
+}
+
+__device__ __forceinline__ void exl3_had32_in4(float& h0, float& h1, float& h2, float& h3, int lane) {
+    auto step = [&](auto s_tag) {
+        constexpr int M = decltype(s_tag)::value;
+        const float p0 = exl3_xor_f32<M>(h0), p1 = exl3_xor_f32<M>(h1);
+        const float p2 = exl3_xor_f32<M>(h2), p3 = exl3_xor_f32<M>(h3);
+        const bool neg = (lane & M) != 0;
+        h0 = (neg ? -h0 : h0) + p0;
+        h1 = (neg ? -h1 : h1) + p1;
+        h2 = (neg ? -h2 : h2) + p2;
+        h3 = (neg ? -h3 : h3) + p3;
+    };
+    step(std::integral_constant<int, 1>{});
+    step(std::integral_constant<int, 2>{});
+    step(std::integral_constant<int, 4>{});
+    step(std::integral_constant<int, 8>{});
+    step(std::integral_constant<int, 16>{});
+}
+
 template <int bits, int row_tiles, bool batched = false, int stg_slots = 8, bool Band8 = false,
           bool gate_up_pair = false>
 __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __restrict__ input16,
                                                           const uint16_t* __restrict__ trellis,
                                                           float* __restrict__ output,
                                                           int rows, int in_features, int out_features,
-                                                          const Exl3Group* groups = nullptr, int projection = 0,
+                                                          const Exl3Group* __restrict__ groups = nullptr, int projection = 0,
                                                           int frac = 0,
                                                           const uint16_t* __restrict__ input16_up = nullptr,
                                                           float* __restrict__ output_up = nullptr,
@@ -4231,24 +4290,24 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
     if constexpr (gate_up_pair) {
         const int proj = (int) (blockIdx.z & 1u);
         if constexpr (batched) {
-            const Exl3Group group = groups[blockIdx.z >> 1];
-            const Exl3Mat m = proj == 0 ? group.gate : group.up;
-            input16 = (proj == 0 ? input16 : input16_up) + (size_t) group.first * in_features;
-            output = (proj == 0 ? output : output_up) + (size_t) group.first * out_features;
-            trellis = m.trellis;
-            rows = group.rows;
+            const Exl3Group* __restrict__ gp = groups + (blockIdx.z >> 1);
+            const int g_first = gp->first;
+            rows = gp->rows;
+            input16 = (proj == 0 ? input16 : input16_up) + (size_t) g_first * in_features;
+            output = (proj == 0 ? output : output_up) + (size_t) g_first * out_features;
+            trellis = proj == 0 ? gp->gate.trellis : gp->up.trellis;
         } else if (proj != 0) {
             input16 = input16_up;
             output = output_up;
             trellis = trellis_up;
         }
     } else if constexpr (batched) {
-        const Exl3Group group = groups[blockIdx.z];
-        const Exl3Mat m = projection == 0 ? group.gate : projection == 1 ? group.up : group.down;
-        input16 += (size_t) group.first * in_features;
-        output += (size_t) group.first * out_features;
-        trellis = m.trellis;
-        rows = group.rows;
+        const Exl3Group* __restrict__ gp = groups + blockIdx.z;
+        const int g_first = gp->first;
+        rows = gp->rows;
+        input16 += (size_t) g_first * in_features;
+        output += (size_t) g_first * out_features;
+        trellis = projection == 0 ? gp->gate.trellis : (projection == 1 ? gp->up.trellis : gp->down.trellis);
     }
     constexpr int warps = 16;
     constexpr int n_group_cols = warps * 16;   // 256 columns per pass
@@ -4257,9 +4316,9 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
     const int lo = lane & 15, hi = lane >> 4;
     const int rows_total = in_features / 16;
     const int n_groups = (out_features + n_group_cols - 1) / n_group_cols;
-    // stg_slots is 8 (shipped) or 9 (STRATA_EXL3_WMMA_STG_PAD; see the block comment above).  The
-    // pad dword is never written by the store loop (p < 8) and never read by the fragment loads.
-    __shared__ __half2 sh_a[k_chunk][16 * row_tiles][stg_slots];
+    // stg_slots is 8 (shipped) or 12 (STRATA_EXL3_WMMA_STG_PAD: 16-byte aligned + 8-half pad so 8-lane
+    // ds_read_b128 operand loads hit all 32 LDS banks conflict-free).
+    alignas(16) __shared__ __half2 sh_a[k_chunk][16 * row_tiles][stg_slots];
     using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
     using v8f32 = float __attribute__((ext_vector_type(8)));
     {   // blockIdx.y is the 256-column band (grid dim `bands`); each band grid-strides the row tiles.
@@ -4273,12 +4332,28 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
             for (int rt = 0; rt < row_tiles; ++rt) acc[rt] = {};
             for (int kc = 0; kc < rows_total; kc += k_chunk) {
                 const int kct = min(k_chunk, rows_total - kc);
-                for (int i = threadIdx.x; i < kct * 16 * row_tiles * 8; i += 512) {
-                    const int p = i & 7, m = (i >> 3) % (16 * row_tiles), k = i / (16 * row_tiles * 8);
-                    const int m_idx = m < match_count ? base_m + m : -1;
-                    const __half2 zero2 = __halves2half2(__float2half(0.0f), __float2half(0.0f));
-                    sh_a[k][m][p] = m_idx < 0 ? zero2 :
-                        *reinterpret_cast<const __half2*>(input16 + (size_t) m_idx * in_features + (kc + k) * 16 + p * 2);
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+                if constexpr (stg_slots % 4 == 0) {
+                    const Exl3SrdHandle srd_in = exl3_make_srd(
+                        input16 + (size_t) base_m * in_features + kc * 16, match_count, in_features, kct * 16);
+                    const int stride_bytes = in_features * 2;
+                    for (int i = threadIdx.x; i < kct * 16 * row_tiles * 2; i += 512) {
+                        const int p4 = i & 1;
+                        const int m = (i >> 1) % (16 * row_tiles);
+                        const int k = i / (16 * row_tiles * 2);
+                        const uint4 v = exl3_srd_load_b128(srd_in, m * stride_bytes + k * 32 + p4 * 16);
+                        *reinterpret_cast<uint4*>(&sh_a[k][m][p4 * 4]) = v;
+                    }
+                } else
+#endif
+                {
+                    for (int i = threadIdx.x; i < kct * 16 * row_tiles * 8; i += 512) {
+                        const int p = i & 7, m = (i >> 3) % (16 * row_tiles), k = i / (16 * row_tiles * 8);
+                        const int m_idx = m < match_count ? base_m + m : -1;
+                        const __half2 zero2 = __halves2half2(__float2half(0.0f), __float2half(0.0f));
+                        sh_a[k][m][p] = m_idx < 0 ? zero2 :
+                            *reinterpret_cast<const __half2*>(input16 + (size_t) m_idx * in_features + (kc + k) * 16 + p * 2);
+                    }
                 }
                 __syncthreads();
                 int k = 0;
@@ -4340,11 +4415,22 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
                                 __builtin_bit_cast(v8f16, ap4), __builtin_bit_cast(v8f16, bp4), acc[rt]);
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
                             v16f16 a;
-                            uint32_t* ap = reinterpret_cast<uint32_t*>(&a);
-                            #pragma unroll
-                            for (int pair = 0; pair < 8; ++pair)
-                                ap[pair] = __builtin_bit_cast(uint32_t, sh_a[k + step][m][pair]);
+                            if constexpr (stg_slots % 4 == 0) {
+                                const uint4 a0 = *reinterpret_cast<const uint4*>(&sh_a[k + step][m][0]);
+                                const uint4 a1 = *reinterpret_cast<const uint4*>(&sh_a[k + step][m][4]);
+                                const uint32_t aw[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                                a = __builtin_bit_cast(v16f16, aw);
+                            } else {
+                                uint32_t* ap = reinterpret_cast<uint32_t*>(&a);
+                                #pragma unroll
+                                for (int pair = 0; pair < 8; ++pair)
+                                    ap[pair] = __builtin_bit_cast(uint32_t, sh_a[k + step][m][pair]);
+                            }
+                            __builtin_amdgcn_sched_barrier(0);
+                            __builtin_amdgcn_s_setprio(1);
                             acc[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[rt]);
+                            __builtin_amdgcn_s_setprio(0);
+                            __builtin_amdgcn_sched_barrier(0);
 #else
                             (void) m;
                             __builtin_trap();   // the runtime gate never launches this on another arch
@@ -4398,10 +4484,21 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
                             __builtin_bit_cast(v8f16, ap4), __builtin_bit_cast(v8f16, bp4), acc[rt]);
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
                         v16f16 a;
-                        uint32_t* ap = reinterpret_cast<uint32_t*>(&a);
-                        #pragma unroll
-                        for (int pair = 0; pair < 8; ++pair) ap[pair] = __builtin_bit_cast(uint32_t, sh_a[k][m][pair]);
+                        if constexpr (stg_slots % 4 == 0) {
+                            const uint4 a0 = *reinterpret_cast<const uint4*>(&sh_a[k][m][0]);
+                            const uint4 a1 = *reinterpret_cast<const uint4*>(&sh_a[k][m][4]);
+                            const uint32_t aw[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
+                            a = __builtin_bit_cast(v16f16, aw);
+                        } else {
+                            uint32_t* ap = reinterpret_cast<uint32_t*>(&a);
+                            #pragma unroll
+                            for (int pair = 0; pair < 8; ++pair) ap[pair] = __builtin_bit_cast(uint32_t, sh_a[k][m][pair]);
+                        }
+                        __builtin_amdgcn_sched_barrier(0);
+                        __builtin_amdgcn_s_setprio(1);
                         acc[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[rt]);
+                        __builtin_amdgcn_s_setprio(0);
+                        __builtin_amdgcn_sched_barrier(0);
 #else
                         (void) m;
                         __builtin_trap();   // the runtime gate never launches this on another arch
@@ -4434,13 +4531,13 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
 template <bool batched = false>
 __global__ void gather_h128_f16_kernel(const uint16_t* __restrict__ x, const int* __restrict__ input_rows,
                                        const uint16_t* __restrict__ suh, uint16_t* __restrict__ out, int in_features,
-                                       const Exl3Group* groups = nullptr, int projection = 0) {
+                                       const Exl3Group* __restrict__ groups = nullptr, int projection = 0) {
     int route = blockIdx.y;
     if constexpr (batched) {
-        const Exl3Group group = groups[blockIdx.z];
-        if (route >= group.rows) return;
-        route += group.first;
-        suh = (projection == 0 ? group.gate : projection == 1 ? group.up : group.down).suh;
+        const Exl3Group* __restrict__ gp = groups + blockIdx.z;
+        if (route >= gp->rows) return;
+        route += gp->first;
+        suh = projection == 0 ? gp->gate.suh : (projection == 1 ? gp->up.suh : gp->down.suh);
     }
     const int lane = threadIdx.x;
     const uint16_t* src = x + (size_t) (input_rows ? input_rows[route] : route) * in_features;
@@ -4452,17 +4549,7 @@ __global__ void gather_h128_f16_kernel(const uint16_t* __restrict__ x, const int
     float h0 = v[0] + v[1], h1 = v[0] - v[1], h2 = v[2] + v[3], h3 = v[2] - v[3];
     float s0 = h0 + h2, d0 = h1 + h3, s1 = h0 - h2, d1 = h1 - h3;
     h0 = s0; h1 = d0; h2 = s1; h3 = d1;
-    #pragma unroll
-    for (int mask = 1; mask < 32; mask <<= 1) {
-        const float p0 = __shfl_xor_sync(0xffffffffu, h0, mask);
-        const float p1 = __shfl_xor_sync(0xffffffffu, h1, mask);
-        const float p2 = __shfl_xor_sync(0xffffffffu, h2, mask);
-        const float p3 = __shfl_xor_sync(0xffffffffu, h3, mask);
-        h0 = (lane & mask ? -h0 : h0) + p0;
-        h1 = (lane & mask ? -h1 : h1) + p1;
-        h2 = (lane & mask ? -h2 : h2) + p2;
-        h3 = (lane & mask ? -h3 : h3) + p3;
-    }
+    exl3_had32_in4(h0, h1, h2, h3, lane);
     dst[base + 0] = __half_as_ushort(__float2half_rn(h0 * 0.08838834764831845f));
     dst[base + 1] = __half_as_ushort(__float2half_rn(h1 * 0.08838834764831845f));
     dst[base + 2] = __half_as_ushort(__float2half_rn(h2 * 0.08838834764831845f));
@@ -4476,14 +4563,14 @@ __global__ void __launch_bounds__(32) gather_h128_gate_up_f16_kernel(
         const uint16_t* __restrict__ x, const int* __restrict__ input_rows,
         const uint16_t* __restrict__ suh_gate, const uint16_t* __restrict__ suh_up,
         uint16_t* __restrict__ out_gate, uint16_t* __restrict__ out_up, int in_features,
-        const Exl3Group* groups = nullptr) {
+        const Exl3Group* __restrict__ groups = nullptr) {
     int route = blockIdx.y;
     if constexpr (batched) {
-        const Exl3Group group = groups[blockIdx.z];
-        if (route >= group.rows) return;
-        route += group.first;
-        suh_gate = group.gate.suh;
-        suh_up = group.up.suh;
+        const Exl3Group* __restrict__ gp = groups + blockIdx.z;
+        if (route >= gp->rows) return;
+        route += gp->first;
+        suh_gate = gp->gate.suh;
+        suh_up = gp->up.suh;
     }
     const int lane = threadIdx.x;
     const uint16_t* src = x + (size_t) (input_rows ? input_rows[route] : route) * in_features;
@@ -4498,17 +4585,7 @@ __global__ void __launch_bounds__(32) gather_h128_gate_up_f16_kernel(
         float h0 = v0 + v1, h1 = v0 - v1, h2 = v2 + v3, h3 = v2 - v3;
         float s0 = h0 + h2, d0 = h1 + h3, s1 = h0 - h2, d1 = h1 - h3;
         h0 = s0; h1 = d0; h2 = s1; h3 = d1;
-        #pragma unroll
-        for (int mask = 1; mask < 32; mask <<= 1) {
-            const float p0 = __shfl_xor_sync(0xffffffffu, h0, mask);
-            const float p1 = __shfl_xor_sync(0xffffffffu, h1, mask);
-            const float p2 = __shfl_xor_sync(0xffffffffu, h2, mask);
-            const float p3 = __shfl_xor_sync(0xffffffffu, h3, mask);
-            h0 = (lane & mask ? -h0 : h0) + p0;
-            h1 = (lane & mask ? -h1 : h1) + p1;
-            h2 = (lane & mask ? -h2 : h2) + p2;
-            h3 = (lane & mask ? -h3 : h3) + p3;
-        }
+        exl3_had32_in4(h0, h1, h2, h3, lane);
         uint16_t* dst = out_base + (size_t) route * in_features + base;
         dst[0] = __half_as_ushort(__float2half_rn(h0 * 0.08838834764831845f));
         dst[1] = __half_as_ushort(__float2half_rn(h1 * 0.08838834764831845f));
@@ -4528,29 +4605,22 @@ __global__ void __launch_bounds__(32) postscale_silu_down_in_f16_kernel(
         const uint16_t* __restrict__ svh_gate, const uint16_t* __restrict__ svh_up,
         const uint16_t* __restrict__ suh_down,
         uint16_t* __restrict__ out_down_in, int ff,
-        const Exl3Group* groups = nullptr) {
+        const Exl3Group* __restrict__ groups = nullptr) {
     int r = blockIdx.y;
     if constexpr (batched) {
-        const Exl3Group group = groups[blockIdx.z];
-        if (r >= group.rows) return;
-        r += group.first;
-        svh_gate = group.gate.svh;
-        svh_up = group.up.svh;
-        suh_down = group.down.suh;
+        const Exl3Group* __restrict__ gp = groups + blockIdx.z;
+        if (r >= gp->rows) return;
+        r += gp->first;
+        svh_gate = gp->gate.svh;
+        svh_up = gp->up.svh;
+        suh_down = gp->down.suh;
     }
     const int lane = threadIdx.x, base = blockIdx.x * HAD;
     auto out_had = [&](const float* __restrict__ z, float (&h)[4]) {
         float rv[4];
         #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            float v = z[(size_t) r * ff + base + lane + 32 * i];
-            #pragma unroll
-            for (int step = 1; step < 32; step <<= 1) {
-                const float d = __shfl_xor_sync(0xffffffffu, v, step);
-                v = (lane & step) ? d - v : v + d;
-            }
-            rv[i] = v;
-        }
+        for (int i = 0; i < 4; ++i)
+            rv[i] = exl3_had32_diff(z[(size_t) r * ff + base + lane + 32 * i], lane);
         const float a0 = rv[0] + rv[1], a1 = rv[0] - rv[1], a2 = rv[2] + rv[3], a3 = rv[2] - rv[3];
         h[0] = a0 + a2; h[1] = a1 + a3; h[2] = a0 - a2; h[3] = a1 - a3;
     };
@@ -4579,17 +4649,7 @@ __global__ void __launch_bounds__(32) postscale_silu_down_in_f16_kernel(
     float h0 = v0 + v1, h1 = v0 - v1, h2 = v2 + v3, h3 = v2 - v3;
     float s0 = h0 + h2, d0 = h1 + h3, s1 = h0 - h2, d1 = h1 - h3;
     h0 = s0; h1 = d0; h2 = s1; h3 = d1;
-    #pragma unroll
-    for (int mask = 1; mask < 32; mask <<= 1) {
-        const float p0 = __shfl_xor_sync(0xffffffffu, h0, mask);
-        const float p1 = __shfl_xor_sync(0xffffffffu, h1, mask);
-        const float p2 = __shfl_xor_sync(0xffffffffu, h2, mask);
-        const float p3 = __shfl_xor_sync(0xffffffffu, h3, mask);
-        h0 = (lane & mask ? -h0 : h0) + p0;
-        h1 = (lane & mask ? -h1 : h1) + p1;
-        h2 = (lane & mask ? -h2 : h2) + p2;
-        h3 = (lane & mask ? -h3 : h3) + p3;
-    }
+    exl3_had32_in4(h0, h1, h2, h3, lane);
     uint16_t* dst = out_down_in + (size_t) r * ff + qbase;
     dst[0] = __half_as_ushort(__float2half_rn(h0 * 0.08838834764831845f));
     dst[1] = __half_as_ushort(__float2half_rn(h1 * 0.08838834764831845f));
@@ -4604,27 +4664,20 @@ template <bool batched = false, bool fuse_silu = false>
 __global__ void __launch_bounds__(32) postscale_rows_f16_kernel(
         const float* __restrict__ z, const uint16_t* __restrict__ svh,
         uint16_t* __restrict__ y, int n,
-        const Exl3Group* groups = nullptr, int projection = 0,
+        const Exl3Group* __restrict__ groups = nullptr, int projection = 0,
         const uint16_t* __restrict__ gate = nullptr) {
     int r = blockIdx.y;
     if constexpr (batched) {
-        const Exl3Group group = groups[blockIdx.z];
-        if (r >= group.rows) return;
-        r += group.first;
-        svh = (projection == 0 ? group.gate : group.up).svh;
+        const Exl3Group* __restrict__ gp = groups + blockIdx.z;
+        if (r >= gp->rows) return;
+        r += gp->first;
+        svh = projection == 0 ? gp->gate.svh : gp->up.svh;
     }
     const int lane = threadIdx.x, base = blockIdx.x * HAD;
     float rv[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float v = z[(size_t) r * n + base + lane + 32 * i];
-#pragma unroll
-        for (int step = 1; step < 32; step <<= 1) {
-            const float d = __shfl_xor_sync(0xffffffffu, v, step);
-            v = (lane & step) ? d - v : v + d;
-        }
-        rv[i] = v;
-    }
+    for (int i = 0; i < 4; ++i)
+        rv[i] = exl3_had32_diff(z[(size_t) r * n + base + lane + 32 * i], lane);
     const float a0 = rv[0] + rv[1], a1 = rv[0] - rv[1], a2 = rv[2] + rv[3], a3 = rv[2] - rv[3];
     const float h[4] = {a0 + a2, a1 + a3, a0 - a2, a1 - a3};
 #pragma unroll
@@ -4646,28 +4699,21 @@ template <bool batched = false, bool accumulate = false>
 __global__ void __launch_bounds__(32) postscale_rows_f32_kernel(
         const float* __restrict__ z, const uint16_t* __restrict__ svh,
         float* __restrict__ y, int n,
-        const Exl3Group* groups = nullptr, const int* destinations = nullptr,
+        const Exl3Group* __restrict__ groups = nullptr, const int* destinations = nullptr,
         const float* weights = nullptr, int top_k = 0) {
     static_assert(!(batched && accumulate));
     int r = blockIdx.y;
     if constexpr (batched) {
-        const Exl3Group group = groups[blockIdx.z];
-        if (r >= group.rows) return;
-        r += group.first;
-        svh = group.down.svh;
+        const Exl3Group* __restrict__ gp = groups + blockIdx.z;
+        if (r >= gp->rows) return;
+        r += gp->first;
+        svh = gp->down.svh;
     }
     const int lane = threadIdx.x, base = blockIdx.x * HAD;
     float rv[4];
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        float v = z[(size_t) r * n + base + lane + 32 * i];
-#pragma unroll
-        for (int step = 1; step < 32; step <<= 1) {
-            const float d = __shfl_xor_sync(0xffffffffu, v, step);
-            v = (lane & step) ? d - v : v + d;
-        }
-        rv[i] = v;
-    }
+    for (int i = 0; i < 4; ++i)
+        rv[i] = exl3_had32_diff(z[(size_t) r * n + base + lane + 32 * i], lane);
     const float a0 = rv[0] + rv[1], a1 = rv[0] - rv[1], a2 = rv[2] + rv[3], a3 = rv[2] - rv[3];
     const float h[4] = {a0 + a2, a1 + a3, a0 - a2, a1 - a3};
     if constexpr (accumulate) {
@@ -4792,7 +4838,7 @@ bool moe_group_wmma_impl(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
                     routed_wmma_kernel<B, 4, false, S, Band8><<<dim3(m_blocks, bands), 512, 0, st>>>(
                         slab, m.trellis, y, rows, in, outputs, nullptr, 0, frac);
             };
-            if (stg_pad) slots(std::integral_constant<int, 9>{});
+            if (stg_pad) slots(std::integral_constant<int, 12>{});
             else slots(std::integral_constant<int, 8>{});
         };
         switch (bits) {
@@ -4824,7 +4870,7 @@ bool moe_group_wmma_impl(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
                         slab, gate.trellis, y, rows, k, ff, nullptr, 0, gate.frac,
                         w.group_x.p, w.z.p, up.trellis);
             };
-            if (stg_pad) slots(std::integral_constant<int, 9>{});
+            if (stg_pad) slots(std::integral_constant<int, 12>{});
             else slots(std::integral_constant<int, 8>{});
         };
         switch (gate.bits) {
@@ -4983,21 +5029,21 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
                 constexpr bool B8 = decltype(b8)::value;
                 if (rt == 1) {
                     if (stg_pad)
-                        routed_wmma_kernel<bits, 1, true, 9, B8><<<grid, 512, 0, st>>>(
+                        routed_wmma_kernel<bits, 1, true, 12, B8><<<grid, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, d_groups, p, m.frac);
                     else
                         routed_wmma_kernel<bits, 1, true, 8, B8><<<grid, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, d_groups, p, m.frac);
                 } else if (rt == 2) {
                     if (stg_pad)
-                        routed_wmma_kernel<bits, 2, true, 9, B8><<<grid, 512, 0, st>>>(
+                        routed_wmma_kernel<bits, 2, true, 12, B8><<<grid, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, d_groups, p, m.frac);
                     else
                         routed_wmma_kernel<bits, 2, true, 8, B8><<<grid, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, d_groups, p, m.frac);
                 } else {
                     if (stg_pad)
-                        routed_wmma_kernel<bits, 4, true, 9, B8><<<grid, 512, 0, st>>>(
+                        routed_wmma_kernel<bits, 4, true, 12, B8><<<grid, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, d_groups, p, m.frac);
                     else
                         routed_wmma_kernel<bits, 4, true, 8, B8><<<grid, 512, 0, st>>>(
@@ -5023,7 +5069,7 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
                 constexpr bool B8 = decltype(b8)::value;
                 if (rt == 1) {
                     if (stg_pad)
-                        routed_wmma_kernel<bits, 1, true, 9, B8, true><<<grid_gu, 512, 0, st>>>(
+                        routed_wmma_kernel<bits, 1, true, 12, B8, true><<<grid_gu, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, k, ff, d_groups, 0, frac_gu,
                             w.group_x.p, w.z.p, nullptr);
                     else
@@ -5032,7 +5078,7 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
                             w.group_x.p, w.z.p, nullptr);
                 } else if (rt == 2) {
                     if (stg_pad)
-                        routed_wmma_kernel<bits, 2, true, 9, B8, true><<<grid_gu, 512, 0, st>>>(
+                        routed_wmma_kernel<bits, 2, true, 12, B8, true><<<grid_gu, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, k, ff, d_groups, 0, frac_gu,
                             w.group_x.p, w.z.p, nullptr);
                     else
@@ -5041,7 +5087,7 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
                             w.group_x.p, w.z.p, nullptr);
                 } else {
                     if (stg_pad)
-                        routed_wmma_kernel<bits, 4, true, 9, B8, true><<<grid_gu, 512, 0, st>>>(
+                        routed_wmma_kernel<bits, 4, true, 12, B8, true><<<grid_gu, 512, 0, st>>>(
                             w.wmma_x.p, nullptr, w.group_y.p, 0, k, ff, d_groups, 0, frac_gu,
                             w.group_x.p, w.z.p, nullptr);
                     else

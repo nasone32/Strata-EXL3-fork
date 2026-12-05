@@ -23,6 +23,31 @@
 namespace rdna_native {
 using HalfPair = _Float16 __attribute__((ext_vector_type(2)));
 
+// RDNA3/RDNA4 VALU butterfly lane exchange: 1-cycle DPP row_xmask for offsets 1..8 and
+// v_permlanex16 across half-waves for offset 16, keeping wave reductions off the LDS/DS pipe.
+template <int STEP>
+__device__ __forceinline__ float xor_f32(float v) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    const int x = __float_as_int(v);
+    if constexpr (STEP == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x160 + STEP, 0xf, 0xf, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, STEP);
+#endif
+}
+
+__device__ __forceinline__ float had32_diff(float v, int lane) {
+    float d;
+    d = xor_f32<1>(v);  v = (lane & 1)  ? d - v : v + d;
+    d = xor_f32<2>(v);  v = (lane & 2)  ? d - v : v + d;
+    d = xor_f32<4>(v);  v = (lane & 4)  ? d - v : v + d;
+    d = xor_f32<8>(v);  v = (lane & 8)  ? d - v : v + d;
+    d = xor_f32<16>(v); v = (lane & 16) ? d - v : v + d;
+    return v;
+}
+
 __device__ __forceinline__ float dot2(uint32_t a, uint32_t b, float c) {
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(HalfPair, a),
                                   __builtin_bit_cast(HalfPair, b), c, false);
@@ -130,12 +155,10 @@ __device__ __forceinline__ void unit(const Exl3Mat& m, const float* xh, float* o
                    __half2float(__ushort_as_half((uint16_t) x1)) + __half2float(__ushort_as_half(x1 >> 16));
         }
     }
-#pragma unroll
-    for (int delta = 1; delta <= 2; delta <<= 1) {
-        acc0 += __shfl_xor_sync(0xffffffffu, acc0, delta);
-        acc1 += __shfl_xor_sync(0xffffffffu, acc1, delta);
-        if constexpr (!Frac) sum += __shfl_xor_sync(0xffffffffu, sum, delta);
-    }
+    acc0 += xor_f32<1>(acc0); acc1 += xor_f32<1>(acc1);
+    if constexpr (!Frac) sum += xor_f32<1>(sum);
+    acc0 += xor_f32<2>(acc0); acc1 += xor_f32<2>(acc1);
+    if constexpr (!Frac) sum += xor_f32<2>(sum);
     if constexpr (!Frac) {
         acc0 = fmaf(acc0, 0.00676727294921875f, sum * -10.3828125f);
         acc1 = fmaf(acc1, 0.00676727294921875f, sum * -10.3828125f);
@@ -251,12 +274,7 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
                 } else {
                     v = dh2f(x_raw[row * x_stride + idx]) * dh2f(m.suh[idx]);
                 }
-#pragma unroll
-                for (int step = 1; step < 32; step <<= 1) {
-                    const float d = __shfl_xor_sync(0xffffffffu, v, step);
-                    v = (lane & step) ? d - v : v + d;
-                }
-                r[i] = v;
+                r[i] = had32_diff(v, lane);
             }
             const float a0 = r[0] + r[1], a1 = r[0] - r[1], a2 = r[2] + r[3], a3 = r[2] - r[3];
             const float outv[4] = {
@@ -385,14 +403,14 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         }
     }
 #pragma unroll
-    for (int delta = 1; delta <= 2; delta <<= 1) {
-#pragma unroll
-        for (int mm = 0; mm < MAX_ROWS; ++mm) {
-            if (mm >= rows) break;   // rows is uniform across the block: the shuffle mask holds
-            acc0[mm] += __shfl_xor_sync(0xffffffffu, acc0[mm], delta);
-            acc1[mm] += __shfl_xor_sync(0xffffffffu, acc1[mm], delta);
-            if constexpr (!Frac) xsum[mm] += __shfl_xor_sync(0xffffffffu, xsum[mm], delta);
-        }
+    for (int mm = 0; mm < MAX_ROWS; ++mm) {
+        if (mm >= rows) break;   // rows is uniform across the block: full wave32 executes
+        acc0[mm] += xor_f32<1>(acc0[mm]);
+        acc1[mm] += xor_f32<1>(acc1[mm]);
+        if constexpr (!Frac) xsum[mm] += xor_f32<1>(xsum[mm]);
+        acc0[mm] += xor_f32<2>(acc0[mm]);
+        acc1[mm] += xor_f32<2>(acc1[mm]);
+        if constexpr (!Frac) xsum[mm] += xor_f32<2>(xsum[mm]);
     }
     if constexpr (!Frac) {
         // unit's own integer-K epilogue: the dot2s accumulated the raw [0x6400+s] fp16 values

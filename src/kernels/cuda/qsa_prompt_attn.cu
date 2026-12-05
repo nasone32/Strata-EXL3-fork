@@ -1161,35 +1161,89 @@ constexpr int PA_KL = 8;
 typedef _Float16 wh8 __attribute__((ext_vector_type(PA_KL)));
 typedef float wf8 __attribute__((ext_vector_type(8)));
 constexpr int WCH = 32;          // cells per chunk (two 16-cell tiles)
-constexpr int WVS = 80;          // staged V row stride in bytes (64 codes, 16-byte aligned, banks spread)
+constexpr int WVS = 64;          // staged V row stride in bytes (16-byte aligned; all 16 lanes of a half-wave read
+                                 // consecutive bytes d+0..d+15 of the same cell row, so cell stride is invariant)
+// Compact <=16 KiB layout (~15.2 KiB vs 21.6 KiB): aliases `p` over `part[0]` (disjoint lifetimes) and stores only
+// the `G = 12` real query heads in `part`, raising RDNA3 WGP residency from 3 -> 4 CTAs/WGP (+33% active waves).
 struct alignas(16) SmemW {
-    float part[4][16][WCH + 1];  // q.k per dim group
-    float p[16][WCH + 1];
+    union {
+        float part[4][G][WCH + 1];  // q.k per dim group (6,336 B)
+        float p[16][WCH + 1];       // softmax probabilities (rows 12..15 zeroed; 2,112 B)
+    };
+    uint8_t v[4][WCH][WVS];      // per wave: the chunk's V codes of its group, one row per cell (8,192 B)
     float vs[4][WCH];            // V scale per (group, cell)
     int valid[WCH];              // the cell has a resident pool row
-    uint8_t v[4][WCH][WVS];      // per wave: the chunk's V codes of its group, one row per cell
     float qmax[4];
     float alpha[16];
     float lsum[16];
     float mrow[16];
 };
 
+template <int STEP>
+__device__ __forceinline__ float pa_xor_f32(float v) {
+#if STRATA_PA_WMMA
+    const int x = __float_as_int(v);
+    if constexpr (STEP == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x160 + STEP, 0xf, 0xf, false));
+#else
+    return __shfl_xor_sync(0xffffffffu, v, STEP);
+#endif
+}
+
+__device__ __forceinline__ float pa_warp_max32(float v) {
+    v = fmaxf(v, pa_xor_f32<16>(v));
+    v = fmaxf(v, pa_xor_f32<8>(v));
+    v = fmaxf(v, pa_xor_f32<4>(v));
+    v = fmaxf(v, pa_xor_f32<2>(v));
+    v = fmaxf(v, pa_xor_f32<1>(v));
+    return v;
+}
+
 __device__ __forceinline__ wf8 wmma_f16(wh8 a, wh8 b, wf8 c) {
 #if STRATA_PA_WMMA && STRATA_PA_GFX11
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    __builtin_amdgcn_sched_barrier(0);
+    __builtin_amdgcn_s_setprio(1);
+    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
+    __builtin_amdgcn_s_setprio(0);
+    __builtin_amdgcn_sched_barrier(0);
+    return c;
 #elif STRATA_PA_WMMA
-    return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    __builtin_amdgcn_sched_barrier(0);
+    __builtin_amdgcn_s_setprio(1);
+    c = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a, b, c);
+    __builtin_amdgcn_s_setprio(0);
+    __builtin_amdgcn_sched_barrier(0);
+    return c;
 #else
     __builtin_trap();
     return c;
 #endif
 }
 
+// rmtile branchless v_perm_b32 unpack: flips int8 sign bit (`^ 0x80808080`) and places bytes under
+// 0x64 (FP16 exponent of 1024), yielding exact FP16 `1152.0 + code`, then subtracts 1152.0 in packed half2.
 __device__ __forceinline__ wh8 i8_to_h(const uint32_t* x) {   // PA_KL codes, exact: |code| <= 128
+#if STRATA_PA_WMMA && __has_builtin(__builtin_amdgcn_perm)
+    using half_pair = _Float16 __attribute__((ext_vector_type(2)));
+    const half_pair bias = {_Float16(1152.0f), _Float16(1152.0f)};
+    uint32_t out_u[PA_KL / 2];
+#pragma unroll
+    for (int w = 0; w < PA_KL / 4; ++w) {
+        const uint32_t bw = x[w] ^ 0x80808080u;
+        const half_pair lo = __builtin_bit_cast(half_pair, __builtin_amdgcn_perm(0x64646464u, bw, 0x04010400u)) - bias;
+        const half_pair hi = __builtin_bit_cast(half_pair, __builtin_amdgcn_perm(0x64646464u, bw, 0x04030402u)) - bias;
+        out_u[2 * w]     = __builtin_bit_cast(uint32_t, lo);
+        out_u[2 * w + 1] = __builtin_bit_cast(uint32_t, hi);
+    }
+    return __builtin_bit_cast(wh8, out_u);
+#else
     wh8 h;
 #pragma unroll
     for (int i = 0; i < PA_KL; ++i) h[i] = (_Float16) (int) (int8_t) (x[i / 4] >> (8 * (i % 4)));
     return h;
+#endif
 }
 
 // SPLIT = true (default): q and p carried as FP16 hi + lo pairs (two WMMAs each: FP32-level). S23 (opt-in
@@ -1203,7 +1257,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
                                                                    float* __restrict__ attn, int cap) {
 #if STRATA_PA_WMMA
     __shared__ SmemW S;
-    const int qi = blockIdx.x, kvh = blockIdx.y;
+    // Schedule longest causal queries first (rmtile_mma reverse token-block order) so heavy 2048-cell queries
+    // start immediately and short prefix queries fill tail CUs at the end of the launch.
+    const int qi = (int) gridDim.x - 1 - (int) blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
     q += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
     attn += (size_t) qi * n_head * HD + (size_t) kvh * G * HD;
@@ -1215,10 +1271,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
 
     float qm = 0.0f;
     for (int i = t; i < G * HD; i += THREADS) qm = fmaxf(qm, fabsf(q[i]));
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) qm = fmaxf(qm, __shfl_xor_sync(0xffffffffu, qm, o));
+    qm = pa_warp_max32(qm);
     if (lane == 0) S.qmax[warp] = qm;
-    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; }
+    if (t < 16) { S.mrow[t] = -INFINITY; S.lsum[t] = 0.0f; S.alpha[t] = 0.0f; }
     __syncthreads();
     qm = fmaxf(fmaxf(S.qmax[0], S.qmax[1]), fmaxf(S.qmax[2], S.qmax[3]));
     int qe = 0;
@@ -1304,47 +1359,61 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
                 if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
             }
 #pragma unroll
-            for (int i = 0; i < 8; ++i) S.part[warp][PA_ROW(i, half)][nt * 16 + col] = s[i] * ksc;
+            for (int i = 0; i < 8; ++i) {
+                const int pr = PA_ROW(i, half);
+                if (pr < G) S.part[warp][pr][nt * 16 + col] = s[i] * ksc;
+            }
         }
         __syncthreads();
-        // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread
+        // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread.
+        // Read `part` before writing `p` (aliased union) with a barrier separating the read and write phases.
         {
             const int r = t >> 3, sub = t & 7;
             float x[4], mx = -INFINITY;
+            if (r < G) {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const int c = sub * 4 + j;
-                // past the selection, or a masked cell (non-resident page, as in the decode kernel): no weight
-                x[j] = S.valid[c] ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * qdown
-                                  : -INFINITY;
-                mx = fmaxf(mx, x[j]);
+                for (int j = 0; j < 4; ++j) {
+                    const int c = sub * 4 + j;
+                    x[j] = S.valid[c] ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * qdown
+                                      : -INFINITY;
+                    mx = fmaxf(mx, x[j]);
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) x[j] = -INFINITY;
             }
+            mx = fmaxf(mx, pa_xor_f32<1>(mx));
+            mx = fmaxf(mx, pa_xor_f32<2>(mx));
+            mx = fmaxf(mx, pa_xor_f32<4>(mx));
+            __syncthreads();
+            if (r < G) {
+                const float m_old = S.mrow[r];
+                const float m_new = fmaxf(m_old, mx);
+                float sum = 0.0f;
 #pragma unroll
-            for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-            const float m_old = S.mrow[r];
-            const float m_new = fmaxf(m_old, mx);
-            float sum = 0.0f;
+                for (int j = 0; j < 4; ++j) {
+                    const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
+                    S.p[r][sub * 4 + j] = e;
+                    sum += e;
+                }
+                sum += pa_xor_f32<1>(sum);
+                sum += pa_xor_f32<2>(sum);
+                sum += pa_xor_f32<4>(sum);
+                if (sub == 0) {
+                    const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
+                    S.alpha[r] = a;
+                    S.lsum[r] = fmaf(S.lsum[r], a, sum);
+                    S.mrow[r] = m_new;
+                }
+            } else {
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float e = x[j] == -INFINITY ? 0.0f : exp2f(x[j] - m_new);
-                S.p[r][sub * 4 + j] = e;
-                sum += e;
-            }
-#pragma unroll
-            for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-            if (sub == 0) {
-                const float a = m_old == -INFINITY ? 0.0f : exp2f(m_old - m_new);
-                S.alpha[r] = a;
-                S.lsum[r] = fmaf(S.lsum[r], a, sum);
-                S.mrow[r] = m_new;
+                for (int j = 0; j < 4; ++j) S.p[r][sub * 4 + j] = 0.0f;
             }
         }
         __syncthreads();
         // p.v over this wave's 64 dims: 4 tiles of 16 dims, 2 k-steps of 16 cells
         {
-            float vmax = S.vs[warp][lane];
-#pragma unroll
-            for (int o = 16; o > 0; o >>= 1) vmax = fmaxf(vmax, __shfl_xor_sync(0xffffffffu, vmax, o));
+            const float vmax = pa_warp_max32(S.vs[warp][lane]);
             const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
             wf8 tmp[4];
 #pragma unroll
@@ -1363,9 +1432,16 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const int d = j * 16 + col;
-                    wh8 b;
+                    uint32_t vx[PA_KL / 4];
 #pragma unroll
-                    for (int i = 0; i < PA_KL; ++i) b[i] = (_Float16) (int) (int8_t) S.v[warp][cb + i][d];
+                    for (int w = 0; w < PA_KL / 4; ++w) {
+                        const uint32_t b0 = S.v[warp][cb + 4 * w + 0][d];
+                        const uint32_t b1 = S.v[warp][cb + 4 * w + 1][d];
+                        const uint32_t b2 = S.v[warp][cb + 4 * w + 2][d];
+                        const uint32_t b3 = S.v[warp][cb + 4 * w + 3][d];
+                        vx[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                    }
+                    const wh8 b = i8_to_h(vx);
                     tmp[j] = wmma_f16(ah, b, tmp[j]);
                     if constexpr (SPLIT) tmp[j] = wmma_f16(al, b, tmp[j]);
                 }
