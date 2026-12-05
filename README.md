@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/media/exl3-logo.png" width="520" alt="Strata EXL3 AMD">
+</p>
+
 # Strata EXL3
 
 Run **Qwen4-35B-A3B EXL3**, **Qwen3.8-Flash-Next EXL3**, and **Tencent Hy4-Flash EXL3**
