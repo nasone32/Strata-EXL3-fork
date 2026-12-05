@@ -17,7 +17,9 @@ namespace strata {
 /// unverified halves like 3.5) is refused by every Band8 producer, never silently packed.
 inline bool exl3_band8_verified_rate(int bits, int frac) {
     return (bits == 2 && frac == 0) || (bits == 2 && frac == 1) ||
-           (bits == 3 && frac == 0) || (bits == 4 && frac == 0);
+           (bits == 3 && frac == 0) || (bits == 3 && frac == 1) ||
+           (bits == 4 && frac == 0) || (bits == 4 && frac == 1) ||
+           (bits == 5 && frac == 0);
 }
 
 /// Native -> band-8: tile (kt,nt) moves from ((kt*nj)+nt)*P to (((nt/8)*ki+kt)*8+nt%8)*P;

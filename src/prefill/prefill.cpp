@@ -119,8 +119,13 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-constexpr int64_t N = 2560, HC = 4, D = N * HC, LR = 320, K = 10, NE = 512;
-constexpr int64_t C = 10240, ZV = 6144, HV = 48;
+constexpr int64_t N = core::kCompiledGeometry.n_embd, HC = core::kCompiledGeometry.hc, D = N * HC,
+                  LR = core::kCompiledGeometry.hc_lr, K = core::kCompiledGeometry.n_expert_used,
+                  NE = core::kCompiledGeometry.n_expert;
+constexpr int64_t C = core::kCompiledGeometry.ssm_conv_channels, ZV = core::kCompiledGeometry.ssm_value_dim,
+                  HV = core::kCompiledGeometry.ssm_v_heads;
+constexpr int64_t NH = core::kCompiledGeometry.n_head, HD = core::kCompiledGeometry.head_dim,
+                  FF = core::kCompiledGeometry.n_ff;
 // plan v0.3 P6: staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) strata::kernels::cpu::expert_layout().max_blob; }
 constexpr int STAGE = 8;           // host->device expert staging ring (chunks below stream_all_min())
@@ -916,6 +921,14 @@ struct Prefill::Impl {
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
     int device = -1;
     float* hand[2] = {};
+    uint16_t* hand_bf16_src[2] = {};
+    uint16_t* hand_bf16_dst[2] = {};
+    cudaStream_t hand_stream = nullptr;
+    cudaEvent_t hand_src_ev[2] = {};
+    cudaEvent_t hand_p2p_ev[2] = {};
+    bool hand_p2p = false;
+    int64_t step_cap = 0;
+    bool epf_disabled = false;
     // C-4: the chunk's token ids on the device, for one batched embedding gather
     int32_t* tok_dev = nullptr;
     std::vector<int32_t> tok_host;
@@ -1004,6 +1017,17 @@ void Prefill::release() {
         if (impl_->ple_copied[b]) cudaEventDestroy(impl_->ple_copied[b]);
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
     }
+    if (impl_->device >= 0 && (impl_->hand_stream || impl_->hand_bf16_src[0] || impl_->hand_bf16_src[1] ||
+                               impl_->hand_bf16_dst[0] || impl_->hand_bf16_dst[1])) {
+        const core::OnDevice on_d(impl_->device);
+        if (impl_->hand_stream) { cudaStreamSynchronize(impl_->hand_stream); cudaStreamDestroy(impl_->hand_stream); }
+        for (int b = 0; b < 2; ++b) {
+            if (impl_->hand_src_ev[b]) cudaEventDestroy(impl_->hand_src_ev[b]);
+            if (impl_->hand_p2p_ev[b]) cudaEventDestroy(impl_->hand_p2p_ev[b]);
+            if (impl_->hand_bf16_src[b]) cudaFree(impl_->hand_bf16_src[b]);
+            if (impl_->hand_bf16_dst[b]) cudaFree(impl_->hand_bf16_dst[b]);
+        }
+    }
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->kv_released) cudaEventDestroy(impl_->kv_released);
@@ -1040,9 +1064,9 @@ uint64_t gdn_set_bytes(size_t T) {
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const strata::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 12288, ok); a.take<float>(T * ZV, ok);
-    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok);
-    a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * (2 * NH * HD), ok); a.take<float>(T * (NH * HD), ok);
+    a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * (NH * HD), ok);
+    a.take<uint16_t>(T * (NH * HD + (pf_pad() ? ZV_PAD : 0)), ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
@@ -1104,12 +1128,12 @@ bool fused_layout(size_t T, bool src) {
 // default): MMQ's, for T tokens.
 struct MoeBufs { size_t gu, h, xq, hq; };
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
-    if (!fused) return {T * K * 1280, T * K * 640, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), 640)};
+    if (!fused) return {T * K * (2 * FF), T * K * FF, mmq::q8_bytes((int64_t) (T * K), N), mmq::q8_bytes((int64_t) (T * K), FF)};
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1);   // MMQ's last small chunk
-    return {std::max<size_t>(ts * K * 1280, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
-            std::max<size_t>(ts * K * 640, (fused::act_bytes((int64_t) (T * K), 640) + 3) / 4),
+    return {std::max<size_t>(ts * K * (2 * FF), (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
+            std::max<size_t>(ts * K * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
-            mmq::q8_bytes((int64_t) (ts * K), 640)};
+            mmq::q8_bytes((int64_t) (ts * K), FF)};
 }
 uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     const MmqPlan& mp = mmq_plan();
@@ -1119,9 +1143,9 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     a.take<int32_t>(T * K, ok);
     if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
     a.take<float>(mb.gu, ok);
-    if (mp.fallback) a.take<uint16_t>(T * K * 640, ok);
-    a.take<float>(T * K * N, ok); a.take<float>(T * 640, ok);
-    a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
+    if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
+    a.take<float>(T * K * N, ok); a.take<float>(T * FF, ok);
+    a.take<float>(T * FF, ok); a.take<uint16_t>(T * FF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     if (mp.any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
@@ -1349,9 +1373,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
-        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 12288, ok);
-        m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
-        m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * (2 * NH * HD), ok);
+        m.q = b.take<float>(T * (NH * HD), ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
+        m.attn = b.take<float>(T * (NH * HD), ok); m.attn_h = b.take<uint16_t>(T * (NH * HD + (pf_pad() ? ZV_PAD : 0)), ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
         m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
@@ -1362,9 +1386,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MmqPlan& mp = mmq_plan();
         m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
-        m.Hh = mp.fallback ? c.take<uint16_t>(T * K * 640, ok) : nullptr;
+        m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
         m.Dm = c.take<float>(T * K * N, ok);
-        m.sgate = c.take<float>(T * 640, ok); m.sup = c.take<float>(T * 640, ok); m.sh_h = c.take<uint16_t>(T * 640, ok);
+        m.sgate = c.take<float>(T * FF, ok); m.sup = c.take<float>(T * FF, ok); m.sh_h = c.take<uint16_t>(T * FF, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
         if (mp.any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
@@ -1448,7 +1472,86 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
     return true;
 }
 
-int64_t Prefill::chunk() const { return impl_->T; }
+int64_t Prefill::chunk() const {
+    return impl_->step_cap > 0 ? std::min(impl_->T, impl_->step_cap) : impl_->T;
+}
+
+bool Prefill::reconfigure_stage(int64_t layer_begin, int64_t layer_end, Prefill* next, int64_t step_cap,
+                                bool peer_pf_on, std::string& err) {
+    if (!impl_ || !impl_->g) { err = "prefill: reconfigure_stage before init"; return false; }
+    Impl& m = *impl_;
+    const int64_t n_layers = m.g->n_layers;
+    const int64_t le = layer_end < 0 ? n_layers : layer_end;
+    if (layer_begin < 0 || layer_begin >= le || le > n_layers || (le < n_layers) != (next != nullptr)) {
+        err = "prefill: reconfigure_stage invalid layer range"; return false;
+    }
+    stage_lb_ = layer_begin;
+    stage_le_ = le;
+    next_ = next;
+    m.step_cap = step_cap > 0 ? step_cap : 0;
+    m.epf_disabled = !peer_pf_on;
+    if (next_ == nullptr) {
+        m.hand_p2p = false;
+        return true;
+    }
+    Impl& nm = *next_->impl_;
+    const int64_t cap = m.step_cap > 0 ? std::min(m.T_max, m.step_cap) : m.T_max;
+    static const bool allow_p2p_bf16 = [] {
+        const char* e = std::getenv("STRATA_PF_P2P_BF16");
+        return !(e && e[0] == '0');
+    }();
+    int can_p2p = 0;
+    if (allow_p2p_bf16 && m.device >= 0 && nm.device >= 0 && m.device != nm.device &&
+        cudaDeviceCanAccessPeer(&can_p2p, m.device, nm.device) == cudaSuccess && can_p2p) {
+        {
+            const core::OnDevice on0(m.device);
+            cudaError_t pe = cudaDeviceEnablePeerAccess(nm.device, 0);
+            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) can_p2p = 0;
+            (void) cudaGetLastError();
+            if (can_p2p && !m.hand_stream) {
+                if (cudaStreamCreateWithFlags(&m.hand_stream, cudaStreamNonBlocking) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    m.hand_stream = nullptr;
+                    can_p2p = 0;
+                }
+            }
+            for (int b = 0; can_p2p && b < 2; ++b) {
+                if (!m.hand_src_ev[b] && cudaEventCreateWithFlags(&m.hand_src_ev[b], cudaEventDisableTiming) != cudaSuccess) can_p2p = 0;
+                if (!m.hand_p2p_ev[b] && cudaEventCreateWithFlags(&m.hand_p2p_ev[b], cudaEventDisableTiming) != cudaSuccess) can_p2p = 0;
+                if (!m.hand_bf16_src[b] &&
+                    cudaMalloc((void**) &m.hand_bf16_src[b], (size_t) m.T_max * D * sizeof(uint16_t)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    m.hand_bf16_src[b] = nullptr;
+                    can_p2p = 0;
+                }
+            }
+        }
+        if (can_p2p) {
+            const core::OnDevice on1(nm.device);
+            for (int b = 0; b < 2; ++b) {
+                if (!nm.hand_bf16_dst[b] &&
+                    cudaMalloc((void**) &nm.hand_bf16_dst[b], (size_t) std::max(cap, nm.T_max) * D * sizeof(uint16_t)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    can_p2p = 0;
+                    break;
+                }
+            }
+        }
+        if (can_p2p) {
+            m.hand_p2p = true;
+            return true;
+        }
+    }
+    m.hand_p2p = false;
+    const core::OnDevice on0(m.device);
+    for (int b = 0; b < 2; ++b) {
+        if (!m.hand[b] && cudaHostAlloc((void**) &m.hand[b], (size_t) m.T_max * D * sizeof(float), cudaHostAllocPortable) != cudaSuccess) {
+            err = "prefill: failed to allocate pinned stage hand-off buffers";
+            return false;
+        }
+    }
+    return true;
+}
 
 bool Prefill::sync_streams(std::string& err) {
     Impl& m = *impl_;
@@ -1966,7 +2069,7 @@ bool Prefill::set_exl3_peer(kernels::Exl3Peer* peer, const uint8_t* owned, int64
               cudaEventCreateWithFlags(&epf->ev, cudaEventDisableTiming) == cudaSuccess &&
               cudaHostAlloc((void**) &epf->host_x16, (size_t) chunk * N * sizeof(uint16_t),
                             cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
-              cudaHostAlloc((void**) &epf->host_w, (size_t) chunk * 10 * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
+              cudaHostAlloc((void**) &epf->host_w, (size_t) chunk * K * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
     (void) cudaSetDevice(prev);
     if (!ok) {
         err = "prefill: the EXL3 peer share's mapped transport buffers did not allocate";
@@ -1974,7 +2077,7 @@ bool Prefill::set_exl3_peer(kernels::Exl3Peer* peer, const uint8_t* owned, int64
     }
     std::fprintf(stderr, "strata prefill: the EXL3 peer computes its experts' rows of each prompt chunk "
                          "(up to %lld of %lld routed rows per layer); activations and weights go through mapped host "
-                         "memory, one weighted sum per token back\n", (long long) epf->rows_cap, (long long) chunk * 10);
+                         "memory, one weighted sum per token back\n", (long long) epf->rows_cap, (long long) (chunk * K));
     m.epf = std::move(epf);
     return true;
 }
@@ -2249,7 +2352,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     // layer split: a prompt of one chunk runs the stages one after the other, so the next stage's GPU idles while
     // this one reads; it streams and computes a share of this stage's experts then (set_stage_helper), in the
     // place of a --peer-device peer, and gives the stage back its own buffers when the run ends
-    const bool single_chunk = hand_in_ == nullptr ? n <= m.T : single_chunk_;
+    const int64_t step_T = m.step_cap > 0 ? std::min(m.T, m.step_cap) : m.T;
+    const bool has_hand_in = hand_in_ != nullptr || hand_bf16_in_ != nullptr;
+    const bool single_chunk = !has_hand_in ? n <= step_T : single_chunk_;
     const bool helped = single_chunk && bind_stage_helper(n);
     if (helped) std::swap(m.pp, m.help_pp);
     struct HelpScope {
@@ -2285,8 +2390,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(m.T, n - c0);
+    auto ple_gather = [&m, &ss, tokens, n, prev0, step_T](int64_t c0, int buf, std::string& e) -> bool {
+        const int64_t T = std::min(step_T, n - c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -2302,17 +2407,24 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
 
-    for (int64_t c0 = 0; c0 < n; c0 += m.T) {
+    for (int64_t c0 = 0; c0 < n; c0 += step_T) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         if (std::getenv("STRATA_TRACE")) { std::fprintf(stderr, "strata trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
-        const int64_t T = std::min(m.T, n - c0), p0 = pos0 + c0;
+        const int64_t T = std::min(step_T, n - c0), p0 = pos0 + c0;
         core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);   // #251
         ++stats_.chunks;
         pt.mark(kPfStart, cs);
         const auto tsetup = Clock::now();
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
-        if (hand_in_ != nullptr) {
+        if (hand_bf16_in_ != nullptr) {
+            if (hand_p2p_wait_ev_ != nullptr &&
+                cudaStreamWaitEvent(m.cs, (cudaEvent_t) hand_p2p_wait_ev_, 0) != cudaSuccess) {
+                err = "prefill: P2P BF16 event wait failed";
+                return false;
+            }
+            unpack_bf16_r(hand_bf16_in_ + (size_t) c0 * D, m.R, T * D, m.cs);
+        } else if (hand_in_ != nullptr) {
             if (cudaMemcpyAsync(m.R, hand_in_ + (size_t) c0 * D, (size_t) T * D * 4, cudaMemcpyHostToDevice, m.cs) !=
                 cudaSuccess) {
                 err = "prefill: the layer split's hand-off upload failed";
@@ -2321,7 +2433,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         // C-4: the whole chunk's rows in one gather (the same per-element arithmetic as the per-token path, so the
         // same bits); a chunk with picture rows, or a token outside the table, takes the per-token path
-        bool batched = hand_in_ == nullptr && m.tok_dev != nullptr;
+        bool batched = !has_hand_in && m.tok_dev != nullptr;
         const core::NativeEmbed* nemb = core::native_embed();
         const core::WeightRef* wemb = nemb ? nullptr : m.wt->find("token_embd.weight");
         const bool raw_emb = wemb && wemb->data && !wemb->quantized() &&
@@ -2356,7 +2468,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                       (uint64_t) (wemb->ne0 / wemb->group_elems), m.emb, m.cs);
             }
         }
-        for (int64_t t = 0; hand_in_ == nullptr && !batched && t < T;) {
+        for (int64_t t = 0; !has_hand_in && !batched && t < T;) {
             const float* row = embd_rows ? embd_rows[p0 + t] : nullptr;
             if (row) {
                 // #1996: the picture's rows live in the caller's (pageable) memory.  A run of consecutive rows is
@@ -2384,7 +2496,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 ++t;
             }
         }
-        if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs);
+        if (!has_hand_in) gr_broadcast(m.emb, m.R, T, m.cs);
         // ---- the PLE rows of the whole chunk, one batched SSD request on a thread (see ple_gather).  A later chunk's
         // were read ahead during the previous chunk; the first chunk's are read beside layer 0 - they are needed from
         // layer 1 on, and gathering them here first left the GPU idle for the whole read (~0.4 s of a 32K prompt)
@@ -2412,13 +2524,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
-            if (c0 + m.T < n) {
+            if (c0 + step_T < n) {
                 // the other buffer's upload (a chunk ago) is done before the SSD thread refills it
                 if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + m.T, b = ple_buf ^ 1] {
+                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + step_T, b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
                     return ple_gather(c1, b, ple_next_err);
                 });
@@ -2922,10 +3034,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (fused_q_norm) split_q_norm(m.Qf, (const float*) wqn->data, m.q, T, EPS, m.cs);
                     else {
                         split_q(m.Qf, m.q, T, m.cs);
-                        rms_rows(m.q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
+                        rms_rows(m.q, (const float*) wqn->data, T * NH, HD, HD, EPS, m.cs);
                     }
-                    rope(m.q, T, 24, 256, 6144, p0, strata::kernels::rope_scaling(), m.cs);
-                    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
+                    rope(m.q, T, NH, HD, NH * HD, p0, strata::kernels::rope_scaling(), m.cs);
+                    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
                     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
                     rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), m.cs);
                     // the indexer appends, token by token; then scores + selection for many queries at once:
@@ -3063,13 +3175,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                                             m.attn, T, m.cs))
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                             const int64_t nb = std::min(m.attn_batch, T - t0);
-                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
+                            strata::kernels::qsa_decode_attn_batch(m.q + t0 * (NH * HD), pools, m.sel_ids + t0 * m.cap,
                                                                    m.steps_dev + t0 * strata::kernels::kStepCount, m.cap,
-                                                                   s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
+                                                                   s, m.attn_scratch, m.attn + t0 * (NH * HD), nb, m.cs);
                         }
-                    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
+                    if (st.kv_rot || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * NH, m.cs);
                     pt.mark(kPfQsa, cs);
-                    const int64_t ld_a = pf_pad() && wmma_pf && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? ZV + ZV_PAD : 0;
+                    const int64_t ld_a = pf_pad() && wmma_pf && T >= std::max<int64_t>(pf_switch_min_t(), 64) ? NH * HD + ZV_PAD : 0;
                     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs, ld_a);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err, 0, ld_a)) return false;
                     ++qsa_index;
@@ -3177,7 +3289,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 m.exl3_pinned_cap = 0;
                             }
                         }
-                        Exl3PeerPf* epf = m.epf.get();
+                        Exl3PeerPf* epf = m.epf_disabled ? nullptr : m.epf.get();
                         if (!epf && !m.exl3_d2h) {
                             if (cudaStreamCreateWithFlags(&m.exl3_d2h, cudaStreamNonBlocking) != cudaSuccess) {
                                 cudaGetLastError();
@@ -4460,6 +4572,38 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
         if (next_ != nullptr) {
+            if (m.hand_p2p && m.hand_stream != nullptr && m.hand_bf16_src[hand_buf_] != nullptr &&
+                next_->impl_->hand_bf16_dst[hand_buf_] != nullptr) {
+                uint16_t* src_bf16 = m.hand_bf16_src[hand_buf_];
+                uint16_t* dst_bf16 = next_->impl_->hand_bf16_dst[hand_buf_];
+                cudaEvent_t src_ev = m.hand_src_ev[hand_buf_];
+                cudaEvent_t p2p_ev = m.hand_p2p_ev[hand_buf_];
+                pack_bf16_r(m.R, src_bf16, T * D, m.cs);
+                if (cudaEventRecord(src_ev, m.cs) != cudaSuccess ||
+                    cudaStreamWaitEvent(m.hand_stream, src_ev, 0) != cudaSuccess ||
+                    cudaMemcpyPeerAsync(dst_bf16, next_->impl_->device, src_bf16, m.device,
+                                        (size_t) T * D * sizeof(uint16_t), m.hand_stream) != cudaSuccess ||
+                    cudaEventRecord(p2p_ev, m.hand_stream) != cudaSuccess) {
+                    err = std::string("prefill: P2P BF16 stage hand-off failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                if (on_stage_chunk) {
+                    if (cudaStreamSynchronize(m.cs) != cudaSuccess) { err = "prefill: stage chunk sync failed"; return false; }
+                    if (!on_stage_chunk(p0 + T, err)) return false;
+                }
+                if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+                next_err_.clear();
+                next_->hand_in_ = nullptr;
+                next_->hand_bf16_in_ = dst_bf16;
+                next_->hand_p2p_wait_ev_ = (void*) p2p_ev;
+                next_->single_chunk_ = single_chunk;
+                next_run_ = std::async(std::launch::async, [this, tokens, c0, T, p0] {
+                    strata::aux_cpus::pin_current_thread();
+                    return next_->run_impl(tokens + c0, T, p0, next_err_);
+                });
+                hand_buf_ ^= 1;
+                continue;
+            }
             // The current hand-off slot was used two chunks ago.
             float* h = m.hand[hand_buf_];
             if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, cudaMemcpyDeviceToHost, m.cs) != cudaSuccess ||
@@ -4472,6 +4616,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (on_stage_chunk && !on_stage_chunk(p0 + T, err)) return false;
             if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
             next_err_.clear();
+            next_->hand_bf16_in_ = nullptr;
             next_->hand_in_ = h;
             next_->single_chunk_ = single_chunk;
             next_run_ = std::async(std::launch::async, [this, tokens, c0, T, p0] {
@@ -4659,7 +4804,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     // replaces peer experts only between serial windows (never during a prompt), so per-chunk is
     // the freshest safe snapshot; without it the split could mask an expert the tier just dropped
     // and the peer would refuse the layer.
-    if (impl_ && impl_->epf) {
+    if (impl_ && impl_->epf && !impl_->epf_disabled) {
         // The peer-complement resident arena (strict_owned): a failed/closed tier means every
         // peer-owned expert would stay local and the primary would stage PROT_NONE arena pages.
         // Error the prompt BEFORE any chunk reads them - MiMo's refusal, not a fault.

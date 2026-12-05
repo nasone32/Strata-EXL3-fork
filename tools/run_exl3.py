@@ -13,15 +13,26 @@ import strata_experts as experts
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def _default_engine_bin() -> str:
+def _is_qwen4_moe(model_dir: Path) -> bool:
+    try:
+        cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
+        return cfg.get("model_type") == "qwen4_moe"
+    except Exception:
+        return False
+
+
+def _default_engine_bin(qwen4_moe: bool = False) -> str:
     env = os.environ.get("STRATA_EXL3_ENGINE")
     if env:
         return env
-    for rel in ("build-hip-exl3/strata", "build-qwen-exl3-hip/strata", "build/strata"):
+    rels = (("build-qwen4-exl3-hip/strata", "build-hip-exl3/strata", "build-qwen-exl3-hip/strata", "build/strata")
+            if qwen4_moe else
+            ("build-hip-exl3/strata", "build-qwen-exl3-hip/strata", "build/strata"))
+    for rel in rels:
         cand = ROOT / rel
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
-    return str(ROOT / "build-hip-exl3/strata")
+    return str(ROOT / ("build-qwen4-exl3-hip/strata" if qwen4_moe else "build-hip-exl3/strata"))
 
 
 def _default_rocm_lib_dirs() -> list[str]:
@@ -42,7 +53,7 @@ def parser():
                    help="local EXL3 directory (or STRATA_EXL3_MODEL)")
     p.add_argument("--tokenizer", default=os.environ.get("STRATA_EXL3_TOKENIZER"),
                    help="converted tokenizer directory; otherwise detected in the model")
-    p.add_argument("--engine-bin", default=_default_engine_bin())
+    p.add_argument("--engine-bin", default=None)
     p.add_argument("--engine-log", type=Path, help="append engine diagnostics to this file")
     p.add_argument("--gpu", default=os.environ.get("STRATA_EXL3_GPUS"),
                    help="physical GPU list, default 0 (0,1 when a peer is requested)")
@@ -52,6 +63,8 @@ def parser():
                    help="PCIe BAR1 peer-to-peer decode mode (default: engine auto probe)")
     p.add_argument("--enable-p2p", dest="peer_p2p", action="store_const", const="auto",
                    help="alias for --peer-p2p auto")
+    p.add_argument("--peer-prefill-pipe", action="store_true",
+                   help="experimental 2-GPU chunk pipeline prefill (clones upper layers onto peer GPU)")
     p.add_argument("--resident", choices=("all", "peer", "0"),
                    default=os.environ.get("STRATA_EXL3_RESIDENT", "all"))
     p.add_argument("--cpu", choices=("auto", "on", "off"), default="auto",
@@ -63,6 +76,10 @@ def parser():
     p.add_argument("--peer-slots", type=int, default=None,
                    help="Qwen peer cap; default fills the engine's free-VRAM budget")
     p.add_argument("--max-context", type=int, help="default: Qwen 65536, MiMo 16384")
+    p.add_argument("--kv", choices=("fp16", "f16", "int8", "q8_0", "q8", "q4_0", "k8v4"), default="int8",
+                   help="Qwen KV cache storage format (default: int8 / q8_0; f16/fp16 for 16-bit)")
+    p.add_argument("--kv-resident", type=int, default=None,
+                   help="Qwen KV streaming: resident cells per QSA layer in VRAM, full KV mirrored in RAM (e.g. 131072 for 1M fp16)")
     p.add_argument("--qsa-indexer", type=int, default=None,
                    help="Qwen QSA sparse-attention selection budget in cells/query (default: 2048; e.g. 4096)")
     p.add_argument("--prefill", type=int, help="default: Qwen 8192, MiMo 512")
@@ -78,13 +95,15 @@ def parser():
                    default=os.environ.get("STRATA_EXL3_PLE_IO", "direct"),
                    help="Qwen n-gram table I/O mode (default: direct; mmap uses OS page cache)")
     p.add_argument("--mtp-dir", default=os.environ.get("STRATA_EXL3_MTP_DIR"))
+    p.add_argument("--no-mtp", action="store_true",
+                   help="disable MTP speculative decoding even when bundled mtp.* weights or --mtp-dir exist")
     p.add_argument("--draft", choices=("mtp", "dflash2"), default="mtp",
-                   help="drafter for the Qwen target: mtp (needs --mtp-dir; the default) or dflash2 "
-                        "(the compressed-EXL3 DFlash2 drafter, needs --dflash2-dir; the MTP layer is "
-                        "then NOT loaded, even when --mtp-dir is also given - docs/EXL3.md)")
+                   help="drafter for the Qwen target: mtp (needs --mtp-dir or bundled mtp.* weights; default) "
+                        "or dflash2 (the compressed-EXL3 DFlash2 drafter, needs --dflash2-dir)")
     p.add_argument("--dflash2-dir", default=os.environ.get("STRATA_EXL3_DFLASH2_DIR"),
                    help="the DFlash2 drafter's model directory (config.json + model.safetensors)")
-    p.add_argument("--spec", type=int, default=4)
+    p.add_argument("--spec", type=int, default=None,
+                   help="speculative verify window size (default: 3 on Qwen4-35B MTP, 4 on Qwen3.8 / DFlash2)")
     p.add_argument("--spec-min-p", type=float, default=0.5)
     p.add_argument("--drafter", help="MiMo DFlash directory (optional)")
     p.add_argument("--experts", default=os.environ.get("STRATA_EXPERTS") or None,
@@ -141,13 +160,23 @@ def make_config(a):
     a.max_context = a.max_context or (16384 if a.family == "mimo" else 65536)
     a.prefill = a.prefill or (512 if a.family == "mimo" else 8192)
     if a.draft == "dflash2":
+        if a.spec is None:
+            a.spec = 4
         validate_dflash2(a)   # refuses --family mimo up front: the MiMo branch below never sees it
     if not a.model_dir:
         raise experts.Refused("--model-dir (or STRATA_EXL3_MODEL) is required")
     model = Path(a.model_dir).expanduser().resolve()
     if not model.is_dir():
         raise experts.Refused(f"model directory does not exist: {model}")
-    family, _ = experts.detect_family(str(model), experts.read_weight_map(str(model)))
+    qwen4_moe = _is_qwen4_moe(model)
+    if a.spec is None:
+        a.spec = 3 if (qwen4_moe and a.draft == "mtp") else 4
+    if getattr(a, "peer_prefill_pipe", False) and (a.family != "qwen" or a.peer_device is None):
+        raise experts.Refused("--peer-prefill-pipe requires --family qwen with --peer-device")
+    if not a.engine_bin:
+        a.engine_bin = _default_engine_bin(qwen4_moe=qwen4_moe)
+    wmap = experts.read_weight_map(str(model))
+    family, _ = experts.detect_family(str(model), wmap)
     want = "mimo_v2" if a.family == "mimo" else "qwen4exp"
     if family != want:
         raise experts.Refused(f"--family {a.family} does not match this model ({family})")
@@ -187,7 +216,7 @@ def make_config(a):
                  (t / "token_type.json").is_file() or not (model / "tokenizer.json").is_file())),
             None,
         )
-        if tokenizer is None and (model / "tokenizer.json").is_file() and (model / "merges.txt").is_file():
+        if tokenizer is None and (model / "tokenizer.json").is_file():
             if a.dry_run:
                 tokenizer = model / "tokenizer"
             else:
@@ -226,14 +255,21 @@ def make_config(a):
         if ple is None or not ple.is_file():
             raise experts.Refused("Qwen's n-gram table is missing; download the complete quant "
                                   "or pass --ple-file")
+        raw_kv = getattr(a, "kv", "int8")
+        kv_fmt = "fp16" if raw_kv == "f16" else ("int8" if raw_kv in ("q8_0", "q8") else raw_kv)
         args += ["--ple-exl3", str(ple), "--ple-io", a.ple_io, "--expert-cache", a.expert_cache,
-                 "--prefill", str(a.prefill), "--max-context", str(a.max_context), "--kv", "int8",
+                 "--prefill", str(a.prefill), "--max-context", str(a.max_context), "--kv", kv_fmt,
                  "--vram-reserve-mib", str(a.reserve)]
+        if getattr(a, "kv_resident", None) is not None:
+            if a.kv_resident < 0:
+                raise experts.Refused("--kv-resident must be >= 0")
+            args += ["--kv-resident", str(a.kv_resident)]
         if getattr(a, "qsa_indexer", None) is not None:
             if a.qsa_indexer < 256 or a.qsa_indexer > 16384 or (a.qsa_indexer % 4) != 0:
                 raise experts.Refused("--qsa-indexer must be a multiple of 4 in 256..16384 (e.g. 2048 or 4096)")
             args += ["--qsa-indexer", str(a.qsa_indexer)]
-        profile = Path(a.expert_profile).expanduser() if a.expert_profile else ROOT / "data/expert-profile.bin"
+        default_prof = ROOT / ("data/expert-profile-qwen4-35b.bin" if qwen4_moe else "data/expert-profile.bin")
+        profile = Path(a.expert_profile).expanduser() if a.expert_profile else default_prof
         if not a.no_expert_profile and profile.is_file():
             args += ["--expert-profile", str(profile)]
         elif a.expert_profile and not a.no_expert_profile:
@@ -256,9 +292,34 @@ def make_config(a):
             # engine clears an inherited --mtp itself, and no draft-vocabulary subset is read
             validate_dflash2(a)
             args += draft_args(a)
-        elif a.mtp_dir:
-            args += ["--mtp", str(Path(a.mtp_dir).expanduser()), "--spec", str(a.spec),
-                     "--spec-min-p", str(a.spec_min_p)]
+        elif not getattr(a, "no_mtp", False):
+            mtp_dir = a.mtp_dir
+            if not mtp_dir and qwen4_moe and a.spec >= 2:
+                local_rt = model / "mtp-rt"
+                cache_rt = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "strata" / f"mtp-{model.name}"
+                for cand in (local_rt, cache_rt):
+                    if (cand / "dense.txt").is_file() and (cand / "experts.bin").is_file():
+                        mtp_dir = str(cand)
+                        break
+                if not mtp_dir and "mtp.layers.0.mlp.experts.0.gate_proj.trellis" in wmap:
+                    target_rt = local_rt if os.access(model, os.W_OK) else cache_rt
+                    if a.dry_run:
+                        mtp_dir = str(target_rt)
+                    else:
+                        print(f"[run-exl3] building MTP runtime from bundled EXL3 tensors -> {target_rt} ...", flush=True)
+                        subprocess.run(
+                            [sys.executable, str(ROOT / "tools/exl3/mtp_exl3_to_rt.py"),
+                             "--model-dir", str(model), "--out", str(target_rt)],
+                            check=True,
+                        )
+                        mtp_dir = str(target_rt)
+            if mtp_dir:
+                args += ["--mtp", str(Path(mtp_dir).expanduser()), "--spec", str(a.spec),
+                         "--spec-min-p", str(a.spec_min_p)]
+            elif a.spec >= 1:
+                args += ["--spec", str(a.spec)]
+        elif a.spec >= 1:
+            args += ["--spec", "1"]
     else:
         if getattr(a, "qsa_indexer", None) is not None:
             raise experts.Refused("--qsa-indexer is only supported on --family qwen")
@@ -286,6 +347,9 @@ def make_config(a):
         args += ["--peer-device", str(a.peer_device)]
         if getattr(a, "peer_p2p", None) is not None and a.family == "qwen":
             args += ["--peer-p2p", a.peer_p2p]
+        if getattr(a, "peer_prefill_pipe", False) and a.family == "qwen":
+            args += ["--peer-prefill-pipe"]
+            env["STRATA_EXL3_PREFILL_BORROW"] = os.environ.get("STRATA_EXL3_PREFILL_BORROW", "0")
         if a.family == "qwen":
             args += ["--peer-reserve-mib", str(a.peer_reserve)]
             # The inherited engine's unset cap is only 256 experts. Let its
@@ -347,7 +411,13 @@ def main(argv=None):
                     mdir = Path(a.model_dir).expanduser().resolve()
                     wm = experts.read_weight_map(str(mdir))
                     if wm and all((mdir / s).is_file() for s in set(wm.values())):
-                        repack_mem = True
+                        try:
+                            fam, geom = experts.detect_family(str(mdir), wm)
+                            prefs, _ = experts.expert_prefixes(fam, geom)
+                            experts.payload_estimate(str(mdir), wm, prefs[:1] + prefs[-1:] + prefs[::max(1, len(prefs)//64)])
+                            repack_mem = True
+                        except experts.Refused:
+                            repack_mem = False
             return experts.cmd_launch(argparse.Namespace(
                 config=str(path), experts=a.experts, repack_in_memory=bool(repack_mem),
                 single_gpu=False, performance="baseline", server=None, python=sys.executable,

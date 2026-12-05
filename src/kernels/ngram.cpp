@@ -219,6 +219,7 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket ticket;
     bool pending = false;
     bool locked = false;
+    bool ram_loaded = false;
     uint32_t rows[PLE_N_HEADS] = {};
     uint8_t raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     static constexpr size_t kMaxPrefetch = 16;
@@ -228,11 +229,12 @@ struct PleTable::Impl {
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
-    // EXL3 n-gram table (`exl3_ngram_trellis`): rows are `1 + 160*K/16` uint16 ring words (word 0 = fp16
+    // EXL3 n-gram table (`exl3_ngram_trellis`): rows are `1 + PLE_HEAD_DIM*K/16` uint16 ring words (word 0 = fp16
     // scale), decoded with the mul1 codebook plus a per-head bias (docs/EXL3.md).
     bool exl3 = false;
     int ng_K = 0;
     uint32_t ng_dim = PLE_HEAD_DIM;
+    PleConsts consts = ple_artifact_consts();
     std::vector<uint16_t> mul1_lut;
     std::vector<float> head_bias;          // [n_heads * ng_dim]
     std::vector<int64_t> head_offsets;     // [n_heads], the running sums of the head vocab sizes
@@ -486,10 +488,21 @@ bool PleTable::open_exl3(const std::string& path, std::string& err, const PleIoO
     if ((int) dim != PLE_HEAD_DIM || n_heads != PLE_N_HEADS) { err = "EXL3 ngram: unexpected head geometry"; return false; }
     std::vector<uint16_t> hb_bits((size_t) n_heads * dim);
     std::vector<int64_t> ho_vals(n_heads);
+    std::vector<int64_t> hv_vals(n_heads);
+    int64_t lm_vals[NGRAM_SIZE] = {};
     if (!read_tensor(prefix + ".head_bias", hb_bits.data(), hb_bits.size() * 2) ||
         !read_tensor(prefix + ".head_offsets", ho_vals.data(), ho_vals.size() * 8)) {
         err = "EXL3 ngram: cannot read head metadata";
         return false;
+    }
+    if (read_tensor(prefix + ".head_vocab_sizes", hv_vals.data(), hv_vals.size() * 8)) {
+        for (int i = 0; i < PLE_N_HEADS; ++i) {
+            impl_->consts.vocab[i] = (uint64_t) hv_vals[(size_t) i];
+            impl_->consts.offset[i] = (uint64_t) ho_vals[(size_t) i];
+        }
+    }
+    if (read_tensor(prefix + ".layer_multipliers", lm_vals, sizeof lm_vals)) {
+        for (int i = 0; i < NGRAM_SIZE; ++i) impl_->consts.mult[i] = (uint64_t) lm_vals[i];
     }
     impl_->head_bias.resize(hb_bits.size());
     for (size_t i = 0; i < hb_bits.size(); ++i) impl_->head_bias[i] = f32_from_f16(hb_bits[i]);
@@ -525,6 +538,36 @@ bool PleTable::open_exl3(const std::string& path, std::string& err, const PleIoO
         impl_->map_size = (size_t) sb.st_size;
         impl_->data = impl_->map_base + data_start + minb;
         in.close();
+        if (io.lock && impl_->data != nullptr) {
+            const uint64_t need = total_rows * row_bytes;
+            const uint64_t page = 4096;
+            const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
+            const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
+            madvise((void*) a0, a1 - a0, MADV_WILLNEED);
+            {
+                constexpr uintptr_t kPiece = 64ull << 20;
+                const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
+                const unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+                std::atomic<uintptr_t> next{0};
+                auto touch = [&] {
+                    volatile uint8_t sink = 0;
+                    for (uintptr_t i; (i = next.fetch_add(1)) < pieces;)
+                        for (uintptr_t p = a0 + i * kPiece, e = std::min(a1, p + kPiece); p < e; p += page)
+                            sink = sink + *(const volatile uint8_t*) p;
+                    (void) sink;
+                };
+                std::vector<std::thread> pool;
+                for (unsigned t = 0; t < threads; ++t) pool.emplace_back(touch);
+                for (auto& t : pool) t.join();
+            }
+            if (mlock((const void*) a0, a1 - a0) == 0) {
+                impl_->locked = true;
+            } else {
+                std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
+                                     "but may be reclaimed\n", std::strerror(errno));
+            }
+            impl_->ram_loaded = true;
+        }
 #else
         err = "EXL3 ngram: Mmap mode is POSIX only; use Direct";
         close();
@@ -572,6 +615,7 @@ void PleTable::close() {
     impl_->reader.close();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
+    impl_->ram_loaded = false;
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
     impl_->file = nullptr;
@@ -590,6 +634,7 @@ void PleTable::close() {
     impl_->bytes_read = 0;
     impl_->exl3 = false;
     impl_->ng_K = 0;
+    impl_->consts = ple_artifact_consts();
     impl_->head_bias.clear();
     impl_->head_offsets.clear();
     impl_->mul1_lut.clear();
@@ -599,6 +644,7 @@ bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.
 bool PleTable::locked() const { return impl_->locked; }
 const char* PleTable::format() const { return impl_->exl3 ? "EXL3" : impl_->fmt->name; }
 PleIo PleTable::mode() const { return impl_->mode; }
+const PleConsts& PleTable::consts() const { return impl_->consts; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
@@ -700,9 +746,23 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         uint8_t* raw_ptr = impl_->batch_raw.data();
         const auto ticket = impl_->reader.issue(rows, n, raw_ptr);
         if (!impl_->reader.collect(ticket, err)) return false;
-#pragma omp parallel for schedule(static) if (n >= 256)
-        for (int64_t i = 0; i < (int64_t) n; ++i)
-            impl_->decode(raw_ptr + (size_t) i * impl_->rb, rows[(size_t) i], out + (size_t) i * PLE_HEAD_DIM);
+        if (n >= 1024) {
+            const unsigned nth = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> workers;
+            workers.reserve(nth - 1);
+            auto decode_slice = [&](size_t t_id) {
+                const size_t i0 = (n * t_id) / nth;
+                const size_t i1 = (n * (t_id + 1)) / nth;
+                for (size_t i = i0; i < i1; ++i)
+                    impl_->decode(raw_ptr + i * impl_->rb, rows[i], out + i * PLE_HEAD_DIM);
+            };
+            for (unsigned t = 1; t < nth; ++t) workers.emplace_back(decode_slice, t);
+            decode_slice(0);
+            for (auto& th : workers) th.join();
+        } else {
+            for (size_t i = 0; i < n; ++i)
+                impl_->decode(raw_ptr + i * impl_->rb, rows[i], out + i * PLE_HEAD_DIM);
+        }
         impl_->bytes_read += (uint64_t) n * impl_->rb;
         return true;
     }
@@ -714,7 +774,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch) return;
+        if (impl_->data == nullptr || !g_ple_prefetch || impl_->ram_loaded) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
@@ -734,15 +794,41 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
 #endif
     };
+    if (impl_->ram_loaded && n >= 1024) {
+        const unsigned nth = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+        std::vector<std::thread> workers;
+        workers.reserve(nth - 1);
+        std::atomic<uint64_t> valid_atomic{0};
+        auto decode_slice = [&](size_t t_id) {
+            const size_t i0 = (n * t_id) / nth;
+            const size_t i1 = (n * (t_id + 1)) / nth;
+            uint64_t lv = 0;
+            for (size_t idx = i0; idx < i1; ++idx) {
+                const uint32_t row = rows[idx];
+                float* dst = out + idx * PLE_HEAD_DIM;
+                if (impl_->data == nullptr || row >= impl_->n_rows) {
+                    std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                } else {
+                    impl_->decode(impl_->data + (size_t) row * impl_->rb, row, dst);
+                    ++lv;
+                }
+            }
+            valid_atomic.fetch_add(lv, std::memory_order_relaxed);
+        };
+        for (unsigned t = 1; t < nth; ++t) workers.emplace_back(decode_slice, t);
+        decode_slice(0);
+        for (auto& th : workers) th.join();
+        impl_->bytes_read += valid_atomic.load(std::memory_order_relaxed) * impl_->rb;
+        return true;
+    }
     hint(0, std::min(n, kWin));
     uint64_t valid_rows = 0;
     for (size_t w = 0; w < n; w += kWin) {
         if (w + kWin < n) hint(w + kWin, std::min(n, w + 2 * kWin));
         const size_t e = std::min(n, w + kWin);
-#pragma omp parallel for schedule(static) reduction(+:valid_rows) if (e - w >= 256)
-        for (int64_t idx = (int64_t) w; idx < (int64_t) e; ++idx) {
-            const uint32_t row = rows[(size_t) idx];
-            float* dst = out + (size_t) idx * PLE_HEAD_DIM;
+        for (size_t idx = w; idx < e; ++idx) {
+            const uint32_t row = rows[idx];
+            float* dst = out + idx * PLE_HEAD_DIM;
             if (impl_->data == nullptr || row >= impl_->n_rows) {
                 std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
             } else {

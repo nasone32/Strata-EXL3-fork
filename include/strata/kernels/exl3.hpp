@@ -468,4 +468,17 @@ void exl3_shared_expert(const float* x, const Exl3Mat* gate, const Exl3Mat* up, 
 // Pre-allocate the persistent GEMV workspace (call before graph capture; cudaMalloc is illegal in a capture).
 void exl3_gemv_reserve(int max_k, int max_n);
 
+// Zero-doorbell all-resident graph MoE (RDNA3/RDNA4 wave32, integer mul1 K2..K5):
+// plans groups of <=4 rows on the device from `d_layer_table` ([3 * 512] Exl3Mat: gate, up, down),
+// runs the 4-launch DualGU fdot2 grouped core on `stream`, and scatters FP16-rounded outputs as FP32
+// directly into `parts_out` ([n_tok * k, n_embd]). Capture-safe once `exl3_ar_reserve_workspace` ran.
+bool exl3_ar_device_supported();
+void exl3_ar_reserve_workspace(Exl3MoeWorkspace& workspace, int max_routes, int n_in, int max_ff, int n_out);
+void exl3_ar_launch_grouped(const Exl3Mat* d_layer_table, int layer_bits, int layer_frac, bool band8,
+                            const float* xm, const int32_t* ids, int n_tok, int k,
+                            int n_embd, int n_ff, uint16_t* d_x16,
+                            Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down,
+                            int* d_gfirst, int* d_grows, int* d_in_rows, int* d_dest,
+                            float* parts_out, void* stream, Exl3MoeWorkspace& workspace);
+
 }  // namespace strata::kernels

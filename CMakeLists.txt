@@ -21,6 +21,10 @@ if(STRATA_ENABLE_SYCL)
   return()
 endif()
 add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")
+option(STRATA_QWEN4_35B "Compile Strata trunk/kernels for Qwen4-35B-A3B (qwen4_moe: 2048/40/256/8)" OFF)
+if(STRATA_QWEN4_35B)
+  add_compile_definitions(STRATA_QWEN4_35B=1)
+endif()
 # issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
 # be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")

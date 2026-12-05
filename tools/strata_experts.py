@@ -98,7 +98,7 @@ MANIFEST_VERSION = 1
 MANIFEST_HEADER_BYTES = 80
 MANIFEST_RECORD_BYTES = 40
 RECORD_ALIGN = 256
-VERIFIED_RATES = {(2, 0), (2, 1), (3, 0), (4, 0)}
+VERIFIED_RATES = {(2, 0), (2, 1), (3, 0), (3, 1), (4, 0), (4, 1), (5, 0)}
 
 
 class Refused(Exception):

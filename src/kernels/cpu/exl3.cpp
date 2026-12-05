@@ -289,9 +289,38 @@ void exl3_ngram_decode_row(const uint16_t* ring, int K, const uint16_t* lut, int
     // word 0 is the fp16 scale; words 1.. hold the dim*K-bit ring.  Stream bits [p*K, (p+1)*K) are
     // the low K bits of position p's symbol; position i's 16-bit state stacks symbols i, i-1, ...
     const uint16_t* stream = ring + 1;
+    const float scale = h2f(ring[0]);
+    const int nsym = (15 + K) / K;
+    if (K >= 1 && K <= 8 && dim > 0 && dim <= 256) {
+        const uint32_t kmask = (1u << K) - 1u;
+        uint32_t syms[256];
+        for (int p = 0; p < dim; ++p) {
+            const int b0 = p * K;
+            const int w = b0 >> 4;
+            const int sh = b0 & 15;
+            uint32_t raw = stream[w];
+            if (sh + K > 16) raw |= (uint32_t) stream[w + 1] << 16;
+            syms[p] = (raw >> sh) & kmask;
+        }
+        uint32_t state = 0;
+        for (int k = dim - (nsym - 1); k < dim; ++k) {
+            const int idx = (k % dim + dim) % dim;
+            state = ((state << K) | syms[idx]) & 0xFFFFu;
+        }
+        if (bias) {
+            for (int i = 0; i < dim; ++i) {
+                state = ((state << K) | syms[i]) & 0xFFFFu;
+                out[i] = h2f(lut[state]) * scale + bias[i];
+            }
+        } else {
+            for (int i = 0; i < dim; ++i) {
+                state = ((state << K) | syms[i]) & 0xFFFFu;
+                out[i] = h2f(lut[state]) * scale;
+            }
+        }
+        return;
+    }
     int total_bits = dim * K;
-    float scale = h2f(ring[0]);
-    int nsym = (15 + K) / K;
     for (int i = 0; i < dim; ++i) {
         uint32_t state = 0;
         for (int j = 0; j < nsym; ++j) {

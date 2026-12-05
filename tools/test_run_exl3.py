@@ -146,6 +146,40 @@ class Launch(unittest.TestCase):
         with self.assertRaisesRegex(run.experts.Refused, 'tokenizer'):
             self.config()
 
+    def test_qwen4_35b_defaults_and_flags(self):
+        q4 = Path(self.tmp.name) / 'qwen4-35b'
+        make_qwen_model(q4)
+        (q4 / 'config.json').write_text(json.dumps({'model_type': 'qwen4_moe'}))
+        idx_json = json.loads((q4 / 'model.safetensors.index.json').read_text())
+        idx_json['weight_map']['mtp.layers.0.mlp.experts.0.gate_proj.trellis'] = 'model-00001-of-00001.safetensors'
+        (q4 / 'model.safetensors.index.json').write_text(json.dumps(idx_json))
+        (q4 / 'tokenizer').mkdir()
+        (q4 / 'tokenizer/vocab.json').write_text('{}')
+        (q4 / 'ngram_embedding.safetensors').touch()
+
+        c = run.make_config(run.parser().parse_args(['--model-dir', str(q4), '--dry-run']))
+        self.assertEqual(c['args'][c['args'].index('--spec') + 1], '3')
+        self.assertEqual(c['args'][c['args'].index('--mtp') + 1], str(q4 / 'mtp-rt'))
+        self.assertEqual(c['args'][c['args'].index('--ple-io') + 1], 'direct')
+        self.assertIn('expert-profile-qwen4-35b.bin', c['args'][c['args'].index('--expert-profile') + 1])
+
+        tuned = run.make_config(run.parser().parse_args(
+            ['--model-dir', str(q4), '--dry-run', '--spec', '4', '--kv', 'q8_0', '--kv-resident', '65536']))['args']
+        self.assertEqual(tuned[tuned.index('--spec') + 1], '4')
+        self.assertEqual(tuned[tuned.index('--kv') + 1], 'int8')
+        self.assertEqual(tuned[tuned.index('--kv-resident') + 1], '65536')
+
+        no_mtp = run.make_config(run.parser().parse_args(['--model-dir', str(q4), '--no-mtp']))['args']
+        self.assertNotIn('--mtp', no_mtp)
+        self.assertEqual(no_mtp[no_mtp.index('--spec') + 1], '1')
+
+        pipe = run.make_config(run.parser().parse_args(
+            ['--model-dir', str(q4), '--dry-run', '--peer-device', '1', '--peer-prefill-pipe']))
+        self.assertIn('--peer-prefill-pipe', pipe['args'])
+        self.assertEqual(pipe['env']['STRATA_EXL3_PREFILL_BORROW'], '0')
+        with self.assertRaises(run.experts.Refused):
+            run.make_config(run.parser().parse_args(['--model-dir', str(q4), '--peer-prefill-pipe']))
+
     def test_mimo(self):
         other = Path(self.tmp.name) / 'mimo'
         make_mimo_model(other)

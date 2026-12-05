@@ -1929,12 +1929,13 @@ bool Exl3Peer::enable_prefill(int64_t max_tokens, int k, int64_t n_expert, int64
     m.pf_ff = ff;
     const char* pb_env = std::getenv("STRATA_EXL3_PEER_BATCH");
     m.pf_batch = pb_env && pb_env[0] && pb_env[0] != '0';
+    const bool pf_qwen_geom = (in == 2560 && ff == 640) || (in == 2048 && ff == 512);
     const char* small = std::getenv("STRATA_EXL3_PEER_SMALL_BATCH");
-    m.pf_small_batch = m.pf_batch && in == 2560 && ff == 640 &&
+    m.pf_small_batch = m.pf_batch && pf_qwen_geom &&
                        m.trellis_layout == Exl3TrellisLayout::Native &&
                        small && small[0] == '1' && !small[1];
     const char* accum = std::getenv("STRATA_EXL3_PEER_DOWN_ACCUMULATE");
-    m.pf_down_accumulate = in == 2560 && ff == 640 &&
+    m.pf_down_accumulate = pf_qwen_geom &&
                            m.trellis_layout == Exl3TrellisLayout::Native &&
                            accum && accum[0] == '1' && !accum[1];
     const auto enabled = [](const char* name) {

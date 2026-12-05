@@ -1,20 +1,17 @@
 # AGENTS.md
 
-This fork runs **Qwen3.8-Flash-Next EXL3** (`3.05` / `4.05 bpw`, with MTP or compressed EXL3 DFlash2) and
-**Tencent Hy4-Flash EXL3** (`3.08` / `3.56 bpw`, with bundled GPU DFly2 and Hadamard-rotated `--kv q8_0`) — as well as
-upstream GGUF models — on a normal PC:
-one or two AMD RDNA3/RDNA4 graphics cards (or NVIDIA on upstream GGUF paths) plus system RAM. It has C++/HIP/CUDA
-engines (`strata` and `strata-hy4` in `src/`, `include/`), an OpenAI- and Anthropic-compatible Python server and web
-app (`serve/`, `tools/run_exl3.py`, `tools/serve_hy4.py`), and minimal launchers (`run-peer.sh`, `run-hy4.sh`,
-`run-hy4-peer.sh`, `examples/`).
+This fork runs **Qwen4-35B-A3B EXL3** (`3.05` / `4.5 bpw`, with bundled GPU MTP `--spec 3`, `1M` context RAM KV streaming, and optional 2-GPU pipeline prefill), **Qwen3.8-Flash-Next EXL3** (`3.05` / `4.05 bpw`, with MTP or compressed EXL3 DFlash2), and **Tencent Hy4-Flash EXL3** (`3.08` / `3.56 bpw`, with bundled GPU DFly2 and Hadamard-rotated `--kv q8_0`) — as well as upstream GGUF models — on a normal PC:
+one or two AMD RDNA3/RDNA4 graphics cards (or NVIDIA on upstream GGUF paths) plus system RAM. It has C++/HIP/CUDA engines (`strata` and `strata-hy4` in `src/`, `include/`), an OpenAI- and Anthropic-compatible Python server and web app (`serve/`, `tools/run_exl3.py`, `tools/serve_hy4.py`), and minimal launchers (`run-peer.sh`, `run-hy4.sh`, `run-hy4-peer.sh`, `examples/`).
 
 ## Installing Strata for a user
 
-- **For EXL3 on AMD ROCm (Qwen3.8-Flash-Next, Hy4-Flash, MiMo):** follow
+- **For EXL3 on AMD ROCm (Qwen4-35B-A3B, Qwen3.8-Flash-Next, Hy4-Flash, MiMo):** follow
   **[docs/AI_SETUP_EXL3_AMD.md](docs/AI_SETUP_EXL3_AMD.md)** — inspect the PC (`rocminfo`, `free -h`, `lscpu`), build
-  `strata` or `strata-hy4` for the user's exact `gfx11*` or `gfx12*` target, and start on `127.0.0.1:8085` with the
-  clean launchers (all kernel, prefill, automatic C++ PCIe BAR1 P2P `--peer-p2p auto`, online `--expert-adapt`, and
-  fast in-RAM Band-8 optimizations are enabled by default in C++ with zero disk repack files needed; encourage
+  `strata` (`-DSTRATA_QWEN4_35B=ON` into `build-qwen4-exl3-hip` for Qwen4-35B, or default into `build-hip-exl3` for
+  Qwen3.8) or `strata-hy4` for the user's exact `gfx11*` or `gfx12*` target, and start on `127.0.0.1:8085` with the
+  clean launchers (all kernel, prefill, automatic 100%-VRAM detection, overflow-only peer placement, automatic C++ PCIe
+  BAR1 P2P `--peer-p2p auto`, automatic long-context RAM KV streaming `--kv-resident 131072`, online `--expert-adapt`,
+  and fast in-RAM Band-8 optimizations are enabled by default in C++ with zero disk repack files needed; encourage
   `--kv q8_0` on Hy4 to save ~2.72 GiB VRAM at 500k context using Hadamard rotations).
 - **For upstream GGUF installs:** see [docs/INSTALL.md](docs/INSTALL.md) and [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
 - Never expose the server beyond `127.0.0.1` without `--api-key`. As an alternative to shell commands, Strata's MCP
@@ -26,7 +23,7 @@ app (`serve/`, `tools/run_exl3.py`, `tools/serve_hy4.py`), and minimal launchers
   the [paper](docs/paper/Strata-Paper.pdf).
 - AMD (HIP) build and validation: [docs/AMD_HIP.md](docs/AMD_HIP.md); multi-GPU: [docs/MULTI_GPU.md](docs/MULTI_GPU.md).
 - Setup's own tests run without a GPU or downloads: `python tools/test_setup_<name>.py` (for example
-  `tools/test_setup_amd.py`, `tools/test_setup_choices.py`).
+  `tools/test_setup_amd.py`, `tools/test_setup_choices.py`, `PYTHONPATH=tools python tools/test_run_exl3.py`).
 - Keep the docs' style: plain words, measured numbers with what they were measured on, no claims without a
   measurement.
 

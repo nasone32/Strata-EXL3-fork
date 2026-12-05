@@ -240,6 +240,12 @@ public:
     bool verify_graph_host_active() const;
     void verify_graph_check(int layer, const float* x, const int32_t* ids, int tokens, int k);
 
+    // Zero-doorbell all-resident HIP/CUDA graph execution when 100% of routed experts are in GPU VRAM.
+    bool enable_all_resident_graph(int max_tokens, int k);
+    bool refresh_all_resident_graph(void* stream = nullptr);
+    void launch_all_resident_graph(int layer, const float* xm, const int32_t* ids, int n_tok, int k,
+                                   float* parts_out, void* stream);
+
     // ---- Ownership exclusion (the peer tier's disjointness hook; policy lives outside) ----
     // A byte-per-(layer, expert) table: entries != 0 are owned by ANOTHER tier (the peer).  The
     // stream then (a) never ADMITS them into this cache (VRAM admit, warmup fill and the loan's

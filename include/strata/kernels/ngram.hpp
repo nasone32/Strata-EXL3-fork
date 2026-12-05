@@ -28,22 +28,31 @@
 namespace strata::kernels {
 
 // ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
+#if defined(STRATA_QWEN4_35B)
+inline constexpr int NG_N_EMBD = 2048;          // n_embd (Qwen4-35B-A3B)
+inline constexpr int PLE_HEAD_DIM = 128;        // 16 heads * 128 = 2048
+#else
 inline constexpr int NG_N_EMBD = 2560;          // n_embd
 inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+#endif
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
 inline constexpr int PLE_CONV_KERNEL = 4;       // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
 inline constexpr int NG_HC = 4;                 // hyper_connection.count
-inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
+inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240 (8192 on Qwen4-35B)
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
-// The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
-// 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
+// The table: [160, 320001536] IQ4_NL (or [128, 160003584] on Qwen4-35B).  ne0 is the FAST axis, so one row is
+// contiguous elements.  The head-slowest flatten then makes 16 rows exactly n_embd.
+#if defined(STRATA_QWEN4_35B)
+inline constexpr uint64_t PLE_TABLE_ROWS = 160003584ull;
+#else
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;
+#endif
 inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
 inline constexpr int PLE_ROW_BYTES_FP8 = PLE_HEAD_DIM;                   // 160: an F8_E4M3 row, one byte a value
 inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: a Q5_1 row (a Q5_K_M finetune)
@@ -225,6 +234,8 @@ public:
     /// One line of reader statistics (Direct mode), e.g. for --stats. Empty in Mmap mode.
     std::string io_report() const;
     PleIo mode() const;
+    /// Hash constants read from the opened table (EXL3 safetensors metadata tensors) or `ple_artifact_consts()`.
+    const PleConsts& consts() const;
 
 private:
     struct Impl;

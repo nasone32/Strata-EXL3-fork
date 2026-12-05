@@ -231,6 +231,29 @@ struct VerifyGraphBuffers {
     }
 };
 
+struct AllResidentGraphBuffers {
+    int max_tokens = 0, k = 0, max_ff = 0, n_experts = 0;
+    bool valid = false;
+    int last_active = -1;
+    std::vector<uint32_t> last_clock;
+    std::vector<int> cached_slot;
+    std::vector<int> layer_ff;
+    std::vector<int> layer_bits;
+    std::vector<int> layer_frac;
+    MappedBuffer<Exl3Mat> host_table;
+    StreamBuffer<Exl3Mat> device_table;
+    StreamBuffer<uint16_t> x16;
+    StreamBuffer<Exl3Mat> gate, up, down;
+    StreamBuffer<int> gfirst, grows, in_rows, dest;
+    Exl3MoeWorkspace workspace;
+    long long windows_launched = 0;
+    ~AllResidentGraphBuffers() {
+        if (windows_launched > 0)
+            std::fprintf(stderr, "strata EXL3 all-resident graph: %lld layer launches executed 100%% on-GPU (zero host callbacks)\n",
+                         windows_launched);
+    }
+};
+
 __global__ void decode_wait_kernel(const volatile uint32_t* done,
                                    const volatile uint32_t* abort, const uint32_t* skip, uint32_t ring) {
     if (*skip == ring) return; // all resident: GPU progress does not depend on host bookkeeping
@@ -405,6 +428,7 @@ struct Exl3ExpertStream::Impl {
     std::unique_ptr<Exl3MoeWorkspace> workspace;
     std::unique_ptr<MultiBuffers> multi;
     std::unique_ptr<VerifyGraphBuffers> verify_graph;
+    std::unique_ptr<AllResidentGraphBuffers> ar_graph;
     Exl3RoutePlan route_plan;
     std::mutex run_mu;
     int n_embd = 2560;
@@ -420,6 +444,7 @@ struct Exl3ExpertStream::Impl {
     }
     int max_k = 64;
     int cache = 0;                     // slots per layer; 0 = the per-token scratch
+    int max_layer_experts = 512;
     uint16_t* d_x = nullptr;
     float* d_input = nullptr;
     uint16_t* d_rows = nullptr;
@@ -439,15 +464,22 @@ struct Exl3ExpertStream::Impl {
     Blocks scratch;                    // cache == 0: `max_k` slots, every use overwrites them
     struct Layer : Blocks {
         strata::core::ExpertFrequency frequency;
-        std::vector<void*> allocs;         // one block per (projection, plane), `cache` slots in it
+        std::vector<void*> allocs;         // one block per (projection, plane), `cap` slots in it
         std::unordered_map<int, int> at;   // expert -> slot
         std::vector<uint32_t> tick;        // per slot: the last use, for the LRU
+        int cap = 0;                       // allocated slot capacity of this layer
         int filled = 0;                    // slots handed out so far; the map's size does not track it after an eviction
         uint32_t clock = 0;
         std::vector<int> evicted;          // STRATA_EXL3_TIME: ids of the last 16 evictions, for churn accounting
         size_t evicted_at = 0;
     };
-    std::vector<Layer> layers;         // cache > 0: `cache` slots per layer, resident across tokens
+    std::vector<Layer> layers;         // cache > 0: resident slots per layer across tokens
+    int min_layer_cap = 0;
+    int layer_active(int l) const {
+        if (l < 0 || l >= (int) layers.size()) return active;
+        const int c = layers[(size_t) l].cap;
+        return loan.ranks > 0 ? std::max(0, c - loan.ranks) : c;
+    }
     bool frequency_policy = false;
     bool frequency_prefill = false;
     bool cache_statistics = false;
@@ -1317,7 +1349,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         impl_->expert_batch = v[0] != '0';   // opt-in (RDNA/WMMA batched group FFN, launcher-set)
     }
     if (const char* v = std::getenv("STRATA_EXL3_PREFILL_INDEXED_BATCH"))
-        impl_->prefill_indexed_batch = n_embd == 2560 && v[0] == '1' && !v[1];
+        impl_->prefill_indexed_batch = (n_embd == 2560 || n_embd == 2048) && v[0] == '1' && !v[1];
     // STRATA_EXL3_RECON_BATCH (opt-in, the C2 batched weight reconstruction for the frac/low-K
     // experts - the Qwen-side EXPERT_BATCH's fraternal twin for the reconstruct+BLAS arm).  The
     // subgroup cap defaults to 8 experts; STRATA_EXL3_RECON_BATCH_MAX overrides (1..16).
@@ -1650,6 +1682,17 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
     };
     {
         size_t per_slot = 0;
+        size_t max_layer_experts = 512;
+        if (layer_lo < layer_hi) {
+            const std::string stem0 = impl_->expert_prefix + std::to_string(layer_lo) + ".mlp.experts.";
+            size_t cnt = 0;
+            for (int e = 0; e < 512; ++e) {
+                if (!impl_->model->has(stem0 + std::to_string(e) + ".gate_proj")) break;
+                ++cnt;
+            }
+            if (cnt > 0) max_layer_experts = cnt;
+        }
+        impl_->max_layer_experts = (int) max_layer_experts;
         for (int l = layer_lo; l < layer_hi; ++l) {
             const std::string b = impl_->expert_prefix + std::to_string(l) + ".mlp.experts.0.";
             for (const char* p : {"gate_proj", "up_proj", "down_proj"}) {
@@ -1658,7 +1701,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             }
         }
         const auto fit_with = [&](size_t free, size_t keep) {
-            return (per_slot && free > keep) ? (int) std::min<size_t>((free - keep) / per_slot, 512) : 0;
+            return (per_slot && free > keep) ? (int) std::min<size_t>((free - keep) / per_slot, max_layer_experts) : 0;
         };
         const size_t loan_ranks = per_slot ? auto_loan_bytes / per_slot +
             (auto_loan_bytes % per_slot != 0) : 0;
@@ -1669,7 +1712,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             sizing_reserve = reserve;
             owned_fit = fit_with(free_b, reserve);
             if (slots < 0 && !variable_bits && impl_->arena_requested && loan_ranks > 0 &&
-                    auto_loan_bytes <= reserve &&
+                    owned_fit < (int) max_layer_experts && auto_loan_bytes <= reserve &&
                     (size_t) fit_with(free_b, reserve - auto_loan_bytes) > loan_ranks) {
                 sizing_reserve = reserve - auto_loan_bytes;
                 impl_->auto_loan_sizing = true;
@@ -1680,18 +1723,51 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
                          (double) free_b / 1073741824.0, slots);
         }
         impl_->cache = slots > 0 ? slots : 0;
+        std::vector<int> per_layer_cap((size_t) n_layers, impl_->cache);
+        impl_->min_layer_cap = impl_->cache;
+        const char* ff_env = std::getenv("STRATA_EXL3_FRONT_FULL_MID");
+        const int front_mid = (ff_env && std::atoi(ff_env) > layer_lo && std::atoi(ff_env) < layer_hi && !impl_->arena_requested)
+            ? std::atoi(ff_env) : 0;
+        if (front_mid > 0 && impl_->cache > 0 && impl_->cache < (int) max_layer_experts && slots_per_layer < 0) {
+            size_t front_per_slot = 0, back_per_slot = 0;
+            for (int l = layer_lo; l < layer_hi; ++l) {
+                const std::string b = impl_->expert_prefix + std::to_string(l) + ".mlp.experts.0.";
+                size_t lb = 0;
+                for (const char* p : {"gate_proj", "up_proj", "down_proj"}) {
+                    Exl3Linear L = impl_->capacity(b + p);
+                    lb += (size_t) L.ki * L.nj * (2 * L.words()) + (size_t) (L.in() + L.out()) * 2;
+                }
+                if (l < front_mid) front_per_slot += lb;
+                else back_per_slot += lb;
+            }
+            size_t free_b = 0, total_b = 0;
+            (void) cudaMemGetInfo(&free_b, &total_b);
+            const size_t full_front_b = front_per_slot * max_layer_experts;
+            if (free_b > sizing_reserve + full_front_b && back_per_slot > 0) {
+                const int back_fit = (int) std::min<size_t>((free_b - sizing_reserve - full_front_b) / back_per_slot, max_layer_experts);
+                if (back_fit >= (int) (max_layer_experts / 2)) {
+                    for (int l = layer_lo; l < front_mid; ++l) per_layer_cap[(size_t) l] = (int) max_layer_experts;
+                    for (int l = front_mid; l < layer_hi; ++l) per_layer_cap[(size_t) l] = back_fit;
+                    impl_->cache = (int) max_layer_experts;
+                    impl_->min_layer_cap = back_fit;
+                    std::fprintf(stderr, "strata generate: EXL3 asymmetric stage-0-complete cache: %d slots/layer on [0,%d) + %d slots/layer on [%d,%d)\n",
+                                 (int) max_layer_experts, front_mid, back_fit, front_mid, layer_hi);
+                }
+            }
+        }
+        impl_->layers.resize((size_t) n_layers);
+        for (int l = layer_lo; l < layer_hi; ++l) impl_->layers[(size_t) l].cap = per_layer_cap[(size_t) l];
         if (impl_->pipe_stage && impl_->cache > 0) {
             // STRATA_EXL3_PIPE: create the slots' last-reader events now and, when the cache was
             // auto-sized, give their bytes back from the slot count (a re-probe of the free VRAM):
             // the pipelined arm runs under the SAME total VRAM budget as the default one, not on
             // top of it.  With an explicit --expert-cache the count is the operator's call and the
             // event bytes (~1 MiB total) are simply reported by the A/B's vram_free_mib.
-            impl_->layers.resize((size_t) n_layers);
             size_t free_before = 0, free_after = 0, total_b = 0;
             (void) cudaMemGetInfo(&free_before, &total_b);
-            for (int l = layer_lo; l < layer_hi; ++l) make_used(impl_->layers[(size_t) l], (size_t) impl_->cache);
+            for (int l = layer_lo; l < layer_hi; ++l) make_used(impl_->layers[(size_t) l], (size_t) impl_->layers[(size_t) l].cap);
             (void) cudaMemGetInfo(&free_after, &total_b);
-            if (slots_per_layer < 0 && per_slot > 0 && free_before > free_after &&
+            if (slots_per_layer < 0 && per_slot > 0 && free_before > free_after && impl_->min_layer_cap == impl_->cache &&
                 (free_after > reserve_device_bytes || impl_->auto_loan_sizing)) {
                 owned_fit = std::min(owned_fit, fit_with(free_after, reserve_device_bytes));
                 int fit = std::min(fit_with(free_after, sizing_reserve), impl_->cache);
@@ -1704,6 +1780,8 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
                     std::fprintf(stderr, "strata generate: EXL3 expert slot events cost %.1f MiB -> %d slots/layer\n",
                                  (double) (free_before - free_after) / 1048576.0, fit);
                     impl_->cache = fit;
+                    impl_->min_layer_cap = fit;
+                    for (int l = layer_lo; l < layer_hi; ++l) impl_->layers[(size_t) l].cap = fit;
                 }
             }
         }
@@ -1790,7 +1868,9 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         impl_->layers.resize((size_t) n_layers);
         for (int l = layer_lo; l < layer_hi; ++l) {
             Impl::Layer& L = impl_->layers[(size_t) l];
-            L.tick.assign((size_t) impl_->cache, 0);
+            const int l_cap = L.cap > 0 ? L.cap : impl_->cache;
+            L.cap = l_cap;
+            L.tick.assign((size_t) l_cap, 0);
             const std::string b = impl_->expert_prefix + std::to_string(l) + ".mlp.experts.0.";
             std::vector<Impl::Slot>* vs[3] = { &L.g, &L.u, &L.d };
             std::vector<Exl3Mat>* ms[3] = { &L.gm, &L.um, &L.dm };
@@ -1801,14 +1881,14 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
                 const size_t suhb = (size_t) S.in() * 2, svhb = (size_t) S.out() * 2;
                 uint16_t *tr = nullptr, *suh = nullptr, *svh = nullptr;
                 if (!arena_layout) {
-                    alloc(&tr, trb * (size_t) impl_->cache);
-                    alloc(&suh, suhb * (size_t) impl_->cache);
-                    alloc(&svh, svhb * (size_t) impl_->cache);
+                    alloc(&tr, trb * (size_t) l_cap);
+                    alloc(&suh, suhb * (size_t) l_cap);
+                    alloc(&svh, svhb * (size_t) l_cap);
                     L.allocs.push_back(tr); L.allocs.push_back(suh); L.allocs.push_back(svh);
                 }
-                vs[i]->resize((size_t) impl_->cache);
-                ms[i]->resize((size_t) impl_->cache);
-                for (int s = 0; s < impl_->cache; ++s) {
+                vs[i]->resize((size_t) l_cap);
+                ms[i]->resize((size_t) l_cap);
+                for (int s = 0; s < l_cap; ++s) {
                     Impl::Slot& sl = (*vs[i])[(size_t) s];
                     if (arena_layout) {
                         const auto& off = arena_layout->offsets[(size_t) (l - layer_lo)];
@@ -1858,7 +1938,7 @@ bool Exl3ExpertStream::loan_dense_invariant() const {
     if (impl_->cache <= 0) return true;
     for (int l = impl_->layer_lo; l < impl_->layer_hi; ++l) {
         const Impl::Layer& L = impl_->layers[(size_t) l];
-        if (L.filled < 0 || L.filled > impl_->active || L.at.size() != (size_t) L.filled) return false;
+        if (L.filled < 0 || L.filled > impl_->layer_active(l) || L.at.size() != (size_t) L.filled) return false;
         std::vector<uint8_t> seen((size_t) L.filled, 0);
         for (const auto& kv : L.at) {
             if (kv.second < 0 || kv.second >= L.filled || seen[(size_t) kv.second]) return false;
@@ -2008,7 +2088,7 @@ bool Exl3ExpertStream::warmup_fill(const std::vector<std::pair<int32_t, int32_t>
         for (int l = impl_->layer_lo; l < impl_->layer_hi; ++l) {
             Impl::Layer& lay = impl_->layers[(size_t) l];
             impl_->cur_layer = l;
-            const int active = impl_->active;
+            const int active = impl_->layer_active(l);
             for (const int e : bucket[(size_t) l]) {
                 if (lay.filled >= active) break;
                 if (lay.at.count(e) != 0) continue;                  // a duplicate rank or a resident
@@ -2225,6 +2305,19 @@ bool Exl3ExpertStream::restore_tail() {
                 next_restored[(size_t) li].push_back(rp->expert);
                 ++slot;
             }
+            if (impl_->cache >= impl_->max_layer_experts && slot < impl_->cache) {
+                for (int e = 0; e < impl_->max_layer_experts && slot < impl_->cache; ++e) {
+                    if (next_at[(size_t) li].count(e) != 0) continue;
+                    if (impl_->admission_excluded((int64_t) l, e)) continue;
+                    impl_->cur_layer = l;
+                    impl_->prepare_expert(L, slot, e);
+                    next_at[(size_t) li][e] = slot;
+                    next_filled[(size_t) li] = slot + 1;
+                    places.push_back({l, e, slot});
+                    next_restored[(size_t) li].push_back(e);
+                    ++slot;
+                }
+            }
         }
         impl_->stage_parallel();
         if (cudaStreamSynchronize(impl_->work_stream) != cudaSuccess)
@@ -2386,13 +2479,14 @@ void Exl3ExpertStream::refresh_verify_graph(void* stream, int window_tokens) {
         std::fill_n(table, 3 * 512, Exl3Mat{});
         // With a smaller active cache, preserve the existing bounded host waves. A hit
         // snapshot is used only when a whole window's distinct experts fits beside its hits.
-        if (impl_->active < need) continue;
+        const int lay_act = impl_->layer_active(l);
+        if (lay_act < need) continue;
         const auto& c = impl_->layers[l];
         int rates = 0;
         bool eligible = v.decode_ready && strata::core::exl3_flag("STRATA_EXL3_RDNA_NATIVE", nullptr, false);
         for (const auto& entry : c.at) {
             const int e = entry.first, s = entry.second;
-            if (s < 0 || s >= impl_->active || impl_->owned_elsewhere(l, e)) continue;
+            if (s < 0 || s >= lay_act || impl_->owned_elsewhere(l, e)) continue;
             table[e] = c.gm[s]; table[512 + e] = c.um[s]; table[1024 + e] = c.dm[s];
             for (const auto* m : {&c.gm[s], &c.um[s], &c.dm[s]}) {
                 eligible &= m->bits == 2 && m->cb == 2;
@@ -2497,6 +2591,133 @@ bool Exl3ExpertStream::verify_graph_begin_host(int layer) {
 void Exl3ExpertStream::verify_graph_end_host(int) { impl_->verify_graph->host_active = false; }
 bool Exl3ExpertStream::verify_graph_host_active() const {
     return impl_->verify_graph && impl_->verify_graph->host_active;
+}
+
+bool Exl3ExpertStream::enable_all_resident_graph(int max_tokens, int k) {
+    const std::lock_guard<std::mutex> lock(impl_->run_mu);
+    if (impl_->ar_graph) return refresh_all_resident_graph(nullptr);
+    if (!exl3_ar_device_supported() || max_tokens < 1 || max_tokens > 8 || k < 1 || max_tokens * k > 128)
+        return false;
+    if (impl_->cache <= 0 || impl_->min_layer_cap < impl_->max_layer_experts || impl_->cpu_tier ||
+        impl_->own_table != nullptr || impl_->pending_table != nullptr)
+        return false;
+    const bool b8 = impl_->layout == Exl3TrellisLayout::Band8;
+    auto ar = std::make_unique<AllResidentGraphBuffers>();
+    ar->max_tokens = max_tokens;
+    ar->k = k;
+    ar->n_experts = impl_->max_layer_experts;
+    ar->layer_ff.assign((size_t) impl_->n_layers, 0);
+    ar->layer_bits.assign((size_t) impl_->n_layers, 0);
+    ar->layer_frac.assign((size_t) impl_->n_layers, 0);
+    for (int l = impl_->layer_lo; l < impl_->layer_hi; ++l) {
+        const auto g0 = impl_->model->linear(impl_->expert_base(l, 0) + "gate_proj");
+        const auto u0 = impl_->model->linear(impl_->expert_base(l, 0) + "up_proj");
+        const auto d0 = impl_->model->linear(impl_->expert_base(l, 0) + "down_proj");
+        if (g0.cb != 2 || u0.cb != 2 || d0.cb != 2 ||
+            (g0.frac != 0 && g0.frac != 1) || g0.frac != u0.frac || g0.frac != d0.frac ||
+            g0.bits != u0.bits || g0.bits != d0.bits ||
+            g0.bits < 2 || g0.bits > (g0.frac ? (b8 ? 3 : 4) : 5))
+            return false;
+        ar->layer_ff[(size_t) l] = g0.out();
+        ar->layer_bits[(size_t) l] = g0.bits;
+        ar->layer_frac[(size_t) l] = g0.frac;
+        ar->max_ff = std::max(ar->max_ff, g0.out());
+    }
+    const int max_routes = max_tokens * k;
+    ar->last_clock.assign((size_t) impl_->n_layers, UINT32_MAX);
+    ar->cached_slot.assign((size_t) impl_->n_layers * 512, -1);
+    ar->host_table.allocate((size_t) impl_->n_layers * 3 * 512);
+    ar->device_table.reserve((size_t) impl_->n_layers * 3 * 512);
+    ar->x16.reserve((size_t) max_tokens * (size_t) impl_->n_embd);
+    ar->gate.reserve((size_t) max_routes);
+    ar->up.reserve((size_t) max_routes);
+    ar->down.reserve((size_t) max_routes);
+    ar->gfirst.reserve((size_t) max_routes);
+    ar->grows.reserve((size_t) max_routes);
+    ar->in_rows.reserve((size_t) max_routes);
+    ar->dest.reserve((size_t) max_routes);
+    ar->workspace.set_trellis_layout(impl_->layout);
+    exl3_ar_reserve_workspace(ar->workspace, max_routes, impl_->n_embd, ar->max_ff, impl_->n_embd);
+    impl_->ar_graph = std::move(ar);
+    (void) refresh_all_resident_graph(nullptr);
+    std::fprintf(stderr, "strata EXL3: 100%% VRAM all-resident DualGU graph armed (T<=%d, k=%d, %d experts/layer)\n",
+                 max_tokens, k, impl_->max_layer_experts);
+    return true;
+}
+
+bool Exl3ExpertStream::refresh_all_resident_graph(void* stream) {
+    if (!impl_->ar_graph) return false;
+    auto& ar = *impl_->ar_graph;
+    if (impl_->active < ar.n_experts || impl_->cpu_tier ||
+        impl_->own_table != nullptr || impl_->pending_table != nullptr) {
+        ar.valid = false;
+        ar.last_active = -1;
+        return false;
+    }
+    if (ar.valid && ar.last_active == impl_->active) {
+        bool clocks_same = true;
+        for (int l = impl_->layer_lo; l < impl_->layer_hi; ++l) {
+            if (impl_->layers[(size_t) l].clock != ar.last_clock[(size_t) l] ||
+                impl_->layers[(size_t) l].filled < ar.n_experts) {
+                clocks_same = false;
+                break;
+            }
+        }
+        if (clocks_same) return true;
+    }
+    bool dirty = !ar.valid;
+    for (int l = impl_->layer_lo; l < impl_->layer_hi; ++l) {
+        const auto& c = impl_->layers[(size_t) l];
+        if (c.filled < ar.n_experts) { ar.valid = false; ar.last_active = -1; return false; }
+        Exl3Mat* tbl = ar.host_table.host + (size_t) l * 3 * 512;
+        for (int e = 0; e < ar.n_experts; ++e) {
+            const auto it = c.at.find(e);
+            if (it == c.at.end() || it->second < 0 || it->second >= impl_->active || impl_->owned_elsewhere(l, e)) {
+                ar.valid = false;
+                ar.last_active = -1;
+                return false;
+            }
+            const int s = it->second;
+            if (ar.cached_slot[(size_t) l * 512 + e] != s) {
+                ar.cached_slot[(size_t) l * 512 + e] = s;
+                tbl[e] = c.gm[(size_t) s];
+                tbl[512 + e] = c.um[(size_t) s];
+                tbl[1024 + e] = c.dm[(size_t) s];
+                dirty = true;
+            }
+        }
+        ar.last_clock[(size_t) l] = c.clock;
+    }
+    if (dirty) {
+        const size_t bytes = (size_t) impl_->n_layers * 3 * 512 * sizeof(Exl3Mat);
+        const cudaError_t ce = stream
+            ? cudaMemcpyAsync(ar.device_table.p, ar.host_table.host, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream)
+            : cudaMemcpy(ar.device_table.p, ar.host_table.host, bytes, cudaMemcpyHostToDevice);
+        if (ce != cudaSuccess) {
+            ar.valid = false;
+            ar.last_active = -1;
+            return false;
+        }
+    }
+    ar.last_active = impl_->active;
+    ar.valid = true;
+    return true;
+}
+
+void Exl3ExpertStream::launch_all_resident_graph(int layer, const float* xm, const int32_t* ids,
+                                                 int n_tok, int k, float* parts_out, void* stream) {
+    auto& ar = *impl_->ar_graph;
+    ++ar.windows_launched;
+    exl3_ar_launch_grouped(
+        ar.device_table.p + (size_t) layer * 3 * 512,
+        ar.layer_bits[(size_t) layer],
+        ar.layer_frac[(size_t) layer],
+        impl_->layout == Exl3TrellisLayout::Band8,
+        xm, ids, n_tok, k,
+        impl_->n_embd, ar.layer_ff[(size_t) layer],
+        ar.x16.p, ar.gate.p, ar.up.p, ar.down.p,
+        ar.gfirst.p, ar.grows.p, ar.in_rows.p, ar.dest.p,
+        parts_out, stream, ar.workspace);
 }
 
 void Exl3ExpertStream::verify_graph_check(int layer, const float* x, const int32_t* ids, int tokens, int k) {
@@ -2761,7 +2982,8 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
     // expert out of the mmap and uploads it into the least recently used slot of this layer.
     // `active` (not `cache`): while a loan is open only the prefix is routable/evictable; k above
     // it takes the scratch, never a lent rank.
-    const int active = impl_->active;
+    const int active = (impl_->cache > 0 && layer >= 0 && layer < (int) impl_->layers.size())
+        ? impl_->layer_active(layer) : impl_->active;
     std::vector<Exl3Mat> gm, um, dm;                 // the no-split path (no cache): one list of k
     std::vector<Exl3Mat> hg, hu, hd, mg, mu, md;     // the split path: resident rows and miss rows
     std::vector<int> hrow, mrow;
@@ -3196,7 +3418,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
         if (cache && !verify_graph_host_active()) impl_->observe_frequency(layer, ids, tokens * k, tokens);
         // A loan's lent tail is outside every scan below: waves, fills and evictions only ever see
         // the active prefix, so staging never targets a rank the borrower owns.
-        const int active = impl_->active;
+        const int active = cache ? impl_->layer_active(layer) : impl_->active;
         if (cache && !cache->at.empty()) {
             const auto prof_t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             std::vector<uint8_t> resident(plan.experts.size());
@@ -3362,7 +3584,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             const int ff = impl_->model->linear(impl_->expert_prefix + std::to_string(layer) +
                                                 ".mlp.experts.0.gate_proj").out();
             impl_->workspace->reserve(std::max(1, std::min(15, max_group_rows)), n, ff, n, true);
-            if (indexed_batch && ff == 640)
+            if (indexed_batch && (ff == 640 || ff == 512))
                 impl_->workspace->reserve_runtime_scratch(std::min(tile, indexed_batch_rows), n, ff, n);
             if (max_group_rows >= 16) {
                 impl_->workspace->reserve(max_group_rows, n, ff, n, false);
@@ -4117,10 +4339,12 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         const auto& a = gates[g-first];
                         const auto& b = ups[g-first];
                         const auto& d = downs[g-first];
-                        if (a.ki != 160 || a.nj != 40 || b.ki != 160 || b.nj != 40 ||
-                            d.ki != 40 || d.nj != 160) return false;
+                        const bool qwen_dims = (a.ki == 160 && a.nj == 40 && b.ki == 160 && b.nj == 40 && d.ki == 40 && d.nj == 160) ||
+                                               (a.ki == 128 && a.nj == 32 && b.ki == 128 && b.nj == 32 && d.ki == 32 && d.nj == 128);
+                        if (!qwen_dims) return false;
                         for (const auto* m : {&a, &b, &d})
-                            if ((m->bits != 3 && m->bits != 4) || m->frac || m->cb != 2 ||
+                            if ((m->bits < 3 || m->bits > 5) ||
+                                (m->frac != 0 && (m->frac != 1 || m->bits > 4)) || m->cb != 2 ||
                                 m->layout != ref_lay ||
                                 (m->layout != Exl3TrellisLayout::Native &&
                                  m->layout != Exl3TrellisLayout::Band8)) return false;

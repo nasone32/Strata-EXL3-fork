@@ -122,7 +122,13 @@ def main() -> int:
         if sp:
             special_ids[tok] = i
 
-    merges = [ln for ln in (hf / "merges.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if (hf / "merges.txt").is_file():
+        merges = [ln for ln in (hf / "merges.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    else:
+        raw_merges = tj.get("model", {}).get("merges") or []
+        if not raw_merges:
+            raise SystemExit(f"neither {hf / 'merges.txt'} nor tokenizer.json model.merges is present")
+        merges = [" ".join(m) if isinstance(m, list) else str(m) for m in raw_merges]
 
     # The embedding has `vocab_size` rows but the tokenizer defines fewer; the tail is untrained
     # padding.  The engine's Tokenizer requires unique tokens, so name them uniquely (never emitted,
@@ -186,6 +192,33 @@ def main() -> int:
     # text embedded in tokenizer_config.json differs only by a blank line), else that embedded one
     tpl = hf / "chat_template.jinja"
     text = tpl.read_text(encoding="utf-8") if tpl.exists() else tcfg.get("chat_template")
+    if not text and cfg.get("model_type") == "qwen4_moe":
+        text = (
+            "{%- macro render_content(content) -%}\n"
+            "{%- if content is string -%}{{- content -}}\n"
+            "{%- elif content is iterable and content is not mapping -%}\n"
+            "{%- for item in content -%}{%- if 'text' in item -%}{{- item.text -}}{%- endif -%}{%- endfor -%}\n"
+            "{%- endif -%}\n"
+            "{%- endmacro -%}\n"
+            "{%- set eff = 'off' if (enable_thinking is defined and enable_thinking is false) else (reasoning_effort|default('high')) -%}\n"
+            "{%- if eff == 'medium' -%}{%- set eff = 'high' -%}{%- endif -%}\n"
+            "{{- '<|im_start|>system\\nReasoning effort is set to ' ~ eff ~ '.<|im_end|>\\n' -}}\n"
+            "{%- for message in messages -%}\n"
+            "{%- set role = 'system' if message.role == 'developer' else message.role -%}\n"
+            "{%- set content = render_content(message.content) -%}\n"
+            "{%- if role == 'system' or role == 'user' -%}\n"
+            "{{- '<|im_start|>' ~ role ~ '\\n' ~ content ~ '<|im_end|>\\n' -}}\n"
+            "{%- elif role == 'tool' -%}\n"
+            "{{- '<|im_start|>tool\\n' ~ content ~ '\\n<|im_end|>\\n' -}}\n"
+            "{%- elif role == 'assistant' -%}\n"
+            "{%- set rc = (message.reasoning_content|default(''))|trim -%}\n"
+            "{{- '<|im_start|>assistant\\n<think>' ~ rc ~ '</think>' ~ (content|trim) ~ '<|im_end|>\\n' -}}\n"
+            "{%- endif -%}\n"
+            "{%- endfor -%}\n"
+            "{%- if add_generation_prompt -%}\n"
+            "{{- '<|im_start|>assistant\\n<think>' ~ ('</think>' if eff == 'off' else '') -}}\n"
+            "{%- endif -%}\n"
+        )
     if text:
         (out / "chat_template.jinja").write_text(text, encoding="utf-8", newline="\n")
 

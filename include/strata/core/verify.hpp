@@ -103,6 +103,13 @@ struct VerifyPeerP2P {
                          float* parts_out, void* stream) = nullptr;
 };
 
+struct VerifyExl3AllResident {
+    void* user = nullptr;
+    bool (*ready)(void* user, void* stream) = nullptr;
+    void (*launch)(void* user, int layer, const float* xm, const int32_t* ids,
+                   int n_tok, int k, float* parts_out, void* stream) = nullptr;
+};
+
 struct VerifyHits {
     // PoolMultiFn returns routed FFN rows (e.g. EXL3); an external_graph provider may
     // instead keep its primary hit rows on the device and ask the pool only for misses.
@@ -110,6 +117,7 @@ struct VerifyHits {
     bool external_experts = false;
     VerifyExternalGraph external_graph;
     VerifyPeerP2P peer_p2p;
+    VerifyExl3AllResident exl3_ar;
     const int32_t* d_res = nullptr;      ///< device [n_layers * n_expert] slot or -1
     const int32_t* h_res = nullptr;      ///< host [n_layers * n_expert] slot or -1 (when all >= 0 in stage: zero-doorbell)
     const uint8_t* cache_base = nullptr; ///< slot 0 of the VRAM expert arena

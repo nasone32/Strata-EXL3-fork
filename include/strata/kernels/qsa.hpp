@@ -110,8 +110,13 @@ struct QsaShapes {
 /// The real artifact's geometry, so no caller transcribes it by hand.
 inline QsaShapes qsa_real_shapes() {
     QsaShapes s;
-    s.n_head = 24; s.n_head_kv = 2; s.head_dim = 256; s.n_rot = 64;
-    s.idx_n_head = 4; s.idx_dim = 128; s.idx_block = 4;
+    s.n_head = strata::core::kCompiledGeometry.n_head;
+    s.n_head_kv = strata::core::kCompiledGeometry.n_head_kv;
+    s.head_dim = strata::core::kCompiledGeometry.head_dim;
+    s.n_rot = strata::core::kCompiledGeometry.n_rot;
+    s.idx_n_head = strata::core::kCompiledGeometry.idx_q_heads;
+    s.idx_dim = strata::core::kCompiledGeometry.idx_key_dim;
+    s.idx_block = strata::core::kCompiledGeometry.idx_block;
     s.idx_top_k = strata::core::kCompiledGeometry.idx_top_k;
     // one page = one indexer block (4 cells): the granule KV streaming keeps resident (kv_stream.hpp). The readers
     // resolve a row per cell anyway, so the page size costs them nothing (measured: identical output and speed).

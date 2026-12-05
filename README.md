@@ -1,8 +1,8 @@
 # Strata EXL3
 
-Run **Qwen3.8-Flash-Next EXL3** and **Tencent Hy4-Flash EXL3** on a PC using one or
-two AMD graphics cards plus system RAM. Includes a browser chat UI and an OpenAI-
-and Anthropic-compatible HTTP API on port `8085`.
+Run **Qwen4-35B-A3B EXL3**, **Qwen3.8-Flash-Next EXL3**, and **Tencent Hy4-Flash EXL3**
+on a PC using one or two AMD graphics cards plus system RAM. Includes a browser chat UI
+and an OpenAI- and Anthropic-compatible HTTP API on port `8085`.
 
 This is [nasone32's fork](https://github.com/nasone32/Strata-EXL3-fork) of
 [Strata](https://github.com/Niko1221/Strata), building on
@@ -28,9 +28,11 @@ or `config.json` files from different downloads.
 
 | Model / Drafter | Tested EXL3 Checkpoint | Notes |
 | --- | --- | --- |
+| **Qwen4-35B-A3B** | [`ProCreations/Qwen4-35B-A3B-EXL3-3.05bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-3.05bpw) | `3.19 bpw` overall (~11.5 GiB routed experts + 15.7 GB 128-D PLE n-gram table); **includes bundled EXL3 MTP & tokenizer** (fits 100% of experts in 1× 24 GB VRAM!) |
+| **Qwen4-35B-A3B** | [`ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw) | `4.62 bpw` overall (~16.4 GiB routed experts + 15.7 GB 128-D PLE n-gram table); **includes bundled EXL3 MTP & tokenizer** |
 | **Qwen3.8-Flash-Next** | [EXL3 3.05 bpw (`3.05bpw_h5_ng5`)](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/3.05bpw_h5_ng5) | ~42.7 GiB routed experts + n-gram table |
 | **Qwen3.8-Flash-Next** | [EXL3 4.05 bpw (`4.05bpw_h6_ng6`)](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/4.05bpw_h6_ng6) | ~56.7 GiB routed experts + n-gram table |
-| **Qwen DFlash2 Drafter** *(optional)* | [`Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw`](https://huggingface.co/r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw) | Direct compressed EXL3 block drafter (586 MiB VRAM); alternative to [Qwen MTP](docs/QWEN_MTP.md) |
+| **Qwen DFlash2 Drafter** *(optional, Qwen3.8)* | [`Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw`](https://huggingface.co/r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw) | Direct compressed EXL3 block drafter (586 MiB VRAM); alternative to [Qwen MTP](docs/QWEN_MTP.md) |
 | **Tencent Hy4-Flash** | [`TandemLLM-Hy4-flash-EXL3-3.0`](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0) | 3.08 bpw (~51.9 GiB routed experts + 40.9 GB Engram tables); **includes the EXL3 DFly2 drafter & tokenizer** |
 | **Tencent Hy4-Flash** | [`TandemLLM-Hy4-flash-EXL3-3.5`](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.5) | 3.56 bpw overall; K3.5 routed experts, bundled EXL3 DFly2 drafter and tokenizer |
 | **MiMo-V2.6-Flash-MOPD** *(experimental)* | [EXL3 2.20 bpw only](https://huggingface.co/vcruz305/MiMo-V2.6-Flash-MOPD-EXL3/tree/main/2.20bpw) | Separate experimental engine path |
@@ -61,7 +63,22 @@ Common values for `-DCMAKE_HIP_ARCHITECTURES`:
 - **RDNA4:** `gfx1201` (RX 9070 XT / RX 9070 / Radeon AI PRO R9700), `gfx1200` (RX 9060 XT / RX 9060)
 - **Multi-arch binary:** `-DCMAKE_HIP_ARCHITECTURES="gfx1100;gfx1201"`
 
-### 2. Build Qwen3.8-Flash-Next EXL3 (`strata`)
+### 2. Build Qwen4-35B-A3B EXL3 (`build-qwen4-exl3-hip/strata`)
+
+```sh
+cmake -S . -B build-qwen4-exl3-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/opt/rocm \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_QWEN4_35B=ON \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1100   # replace with your gfx11* or gfx12* target
+cmake --build build-qwen4-exl3-hip --target strata -j4
+```
+
+*(On first launch, `run_exl3.py` automatically detects `"model_type": "qwen4_moe"`, selects
+`build-qwen4-exl3-hip/strata`, converts `<model>/tokenizer.json` -> `<model>/tokenizer`, and
+extracts the checkpoint's bundled `mtp.*` EXL3 tensors into `<model>/mtp-rt` with zero extra
+downloads needed.)*
+
+### 3. Build Qwen3.8-Flash-Next EXL3 (`build-hip-exl3/strata`)
 
 ```sh
 cmake -S . -B build-hip-exl3 -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -73,10 +90,9 @@ cmake --build build-hip-exl3 --target strata -j4
 
 *(CMake fetches the pinned llama.cpp source dependency automatically, or pass
 `-DSTRATA_GGML_DIR=/path/to/llama.cpp`. Use `-j2` or `-j4` if RAM is tight.
-The launcher converts the Qwen HuggingFace tokenizer into `<model>/tokenizer`
-automatically on first start.)*
+Both `build-qwen4-exl3-hip/strata` and `build-hip-exl3/strata` can coexist side by side.)*
 
-**Optional Qwen drafter setup (pick MTP or EXL3 DFlash2 for ~2× faster decode):**
+**Optional Qwen3.8 drafter setup (pick MTP or EXL3 DFlash2 for ~2× faster decode):**
 - **MTP (`--mtp-dir /path/to/mtp/rt`):** uses the exact same `mtp/rt` folder as GGUF Strata (reuse
   an existing `Strata-data/mtp/rt` directly, or fetch & pack the ~4.9 GB BF16 MTP draft tensors
   into an ~0.8 GB `Q2_0` runtime once; see [docs/QWEN_MTP.md](docs/QWEN_MTP.md)):
@@ -91,7 +107,7 @@ automatically on first start.)*
   [`r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw`](https://huggingface.co/r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw)
   (~586 MiB, ready to use with no packing step).
 
-### 3. Build Tencent Hy4-Flash EXL3 (`strata-hy4`)
+### 4. Build Tencent Hy4-Flash EXL3 (`strata-hy4`)
 
 `strata-hy4` is a standalone runner (no llama.cpp dependency needed) and uses the
 tokenizer and EXL3 DFly2 drafter already inside the Hy4 checkpoint directory:
@@ -112,6 +128,64 @@ cmake --build build-hy4-exl3-hip --target strata-hy4 -j4
 RDNA3/RDNA4 kernel, speculative-window, DMA, prefill, online adaptation, and fast
 in-RAM Band-8 optimizations are enabled by default inside the engines. Ready-made
 scripts are in the root directory and in [`examples/`](examples/README.md).
+
+### Qwen4-35B-A3B EXL3 (`3.05 bpw` & `4.5 bpw`, up to `1M` Context)
+
+```sh
+# 1 GPU — 3.05 bpw on 24 GB VRAM fits 100% of experts in VRAM automatically (0 GiB expert RAM);
+#         4.5 bpw (or smaller GPUs) automatically offloads overflow experts to fast Band-8/Swz2 RAM:
+./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-3.05bpw
+./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw
+
+# 2 GPUs — put your fastest PCIe slot (x16) first; Peer GPU 1 receives ONLY the overflow experts
+#          that do not fit on GPU 0 (0 GiB expert RAM when GPU 0 + GPU 1 hold all experts, BAR1 P2P auto):
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw
+
+# 1M Context (1,048,576 tokens) — automatically offloads KV to pinned RAM with 128K resident in VRAM:
+./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --max-context 1048576 --kv fp16
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --max-context 1048576 --kv fp16
+
+# Low-VRAM GPUs (8–16 GB) running long context: keep 64K KV cells/layer in VRAM instead of 128K:
+./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-3.05bpw --max-context 262144 --kv-resident 65536
+
+# Experimental 2-GPU Chunk Pipeline Prefill (boosts long-prompt prefill up to ~7,400 tok/s):
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --peer-prefill-pipe
+```
+
+**How Qwen4-35B-A3B manages VRAM, Peer GPU, RAM, SSD, MTP, and `1M` Context automatically:**
+- **Automatic 100% VRAM residency when VRAM fits:** If your GPU has enough free VRAM above `--reserve`
+  (for example a 24 GB card running `3.05 bpw` with a standard `64K`–`200K` `int8`/`q8_0` KV cache),
+  Strata keeps **100% of routed experts in VRAM (`256/256` per layer)** and skips the RAM expert arena
+  and CPU tier (`0 GiB` expert RAM).
+- **Single-GPU automatic RAM expert offload:** On 1 GPU, whenever routed experts do not all fit in VRAM
+  (e.g. `4.5 bpw` on 24 GB, or `3.05 bpw` on 8–16 GB cards), overflow experts are automatically staged
+  in fast in-RAM `Band-8` (AVX-512BW) or `Avx2Swz2` (AVX2) with CPU singleton-miss help (or pass
+  `--resident 0` on 16–32 GB RAM PCs to stream from SSD).
+- **2-GPU overflow-only peer placement (`x16` primary + `x4` peer):** Always list the GPU in the
+  fastest PCIe slot (`x16`) first (`--gpu 0,1 --peer-device 1`). By default, Peer GPU 1 is filled
+  **only** with the cold experts that did not fit on Primary GPU 0, linked via automatic **PCIe BAR1 P2P**
+  (`--peer-p2p auto`). When `GPU 0 + GPU 1` hold all `40×256` experts, `0 GiB` of expert RAM is allocated.
+- **Fast SSD N-Gram PLE (`--ple-io direct` default):** The 15.7 GB `ngram_embedding.safetensors` 128-D
+  PLE table stays on SSD and streams via 64-thread async `O_DIRECT` + a 4M-row hot cache + 8-thread
+  parallel batch gather (zero multi-GB RAM residency needed).
+- **Bundled MTP drafter (`--spec 3` default, tunable with `--spec N`):** `run_exl3.py` automatically
+  builds `<model>/mtp-rt` from the checkpoint's bundled `mtp.*` EXL3 weights on first start and defaults
+  to **`--spec 3`** (measured fastest on Qwen4-35B). Pass **`--spec N`** (for example `--spec 2` or
+  `--spec 4`) to tune the speculative verify window size for your workload, or `--no-mtp` to disable MTP.
+- **Automatic Long-Context KV-to-RAM Offload (`--kv-resident 131072` default, `65536` for low VRAM):**
+  If the selected `--max-context` (such as `1048576` / `1M` with `--kv fp16` or `--kv q8_0`) cannot fit
+  in VRAM alongside dense weights, drafter, prefill, and `--reserve`, Strata automatically mirrors the
+  full KV cache in pinned system RAM while keeping **`131072` (`128K`)** cells/layer fixed resident in
+  VRAM (`<=128K` prompts run 100% in VRAM; `>128K..1M` streams only QSA's top-selected sparse blocks).
+  On **lower-VRAM GPUs (8–16 GB)** — or if you want ~1 GiB more VRAM for resident experts — pass
+  **`--kv-resident 65536`** (`64K` fixed resident cells/layer in VRAM).
+- **Experimental 2-GPU Chunk Pipeline Prefill (`--peer-prefill-pipe`):** Off by default. When enabled on
+  a 2-GPU setup with sufficient free peer VRAM (e.g. `2× 24 GB`), Strata clones the upper half of the
+  model (`L20..39` dense weights, `256/256` `L20..39` experts, upper-half GDN/QSA session, and MTP KV
+  builder) into Peer GPU 1's free VRAM and gives GPU 0 `256/256` resident experts on `L0..19`. Prompts
+  of `>= 4,096` tokens are pipelined across both GPUs in parallel over non-blocking full-duplex P2P BF16
+  streams (up to **`~7,400 tok/s`** prefill), while decode stays 100% on GPU 0 + the BAR1 P2P peer tier.
+  Enable it by appending **`--peer-prefill-pipe`** (or `STRATA_EXL3_PF_PIPE=1`).
 
 ### Qwen3.8-Flash-Next EXL3
 
@@ -134,11 +208,10 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
 ./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-4.05bpw --mtp-dir /path/to/mtp/rt --qsa-indexer 4096
 ```
 
-- **Optional `--qsa-indexer 4096` (Qwen long-context recall):** Qwen3.8-Flash-Next's 12 QSA
-  full-attention layers select up to `2048` KV cells per query by default. Passing
-  `--qsa-indexer 4096` (any multiple of 4 in `256..16384`) doubles sparse-attention selection
-  width beyond 2,048 tokens of context at runtime using the **same `strata` binary** (no second
-  CMake build needed; at `<= 2048` tokens both attend to the full prefix identically).
+- **Optional `--qsa-indexer 4096` (Qwen long-context recall):** QSA full-attention layers select up to
+  `2048` KV cells per query by default. Passing `--qsa-indexer 4096` (any multiple of 4 in `256..16384`)
+  doubles sparse-attention selection width beyond 2,048 tokens of context at runtime using the **same
+  `strata` binary** (works on both Qwen4-35B and Qwen3.8).
 
 On 2-GPU launches (`--peer-device` / `--peer`), **direct PCIe BAR1 peer-to-peer decode is enabled
 automatically (`--peer-p2p auto`, alias `--enable-p2p`)** whenever a startup C++ hardware probe
@@ -184,12 +257,17 @@ starting the server, or `--open` to launch the browser when ready.
 
 ## Expected System RAM Occupation & Low-RAM Options
 
-Nothing silently downgrades your RAM arena behind your back — `--resident all` (Qwen)
-and `--expert-arena` (Hy4) are enabled by default, and **you decide** whether to pass
-a lower-RAM flag based on your machine's free memory (`free -h`):
+When routed experts fit 100% in GPU VRAM (such as Qwen4-35B `3.05 bpw` on 1× 24 GB GPU, or Qwen4-35B
+`4.5 bpw` across 2× 24 GB GPUs), Strata automatically keeps **0 GiB** of RAM expert arena. When they
+exceed VRAM, `--resident all` (Qwen) and `--expert-arena` (Hy4) stage overflow/routed experts in RAM
+by default, and **you decide** whether to pass a lower-RAM flag based on `free -h`:
 
 | Model & Quant | Mode / Flag | Expected System RAM Occupation | Notes |
 | --- | --- | --- | --- |
+| **Qwen4-35B `3.05 bpw`** | Auto 100% VRAM *(1× 24 GB+ or 2 GPUs)* | **0 GiB** expert arena (~1.5–2.5 GiB host) | All `40×256` experts (~11.5 GiB) fit in VRAM; PLE streams from SSD. |
+| **Qwen4-35B `3.05 bpw`** | `--resident all` *(8–16 GB 1 GPU)* | **~11.9 GiB** pinned arena + ~2 GiB host | Fits easily on **32 GB+ RAM** (`--resident 0` for 16 GB RAM). |
+| **Qwen4-35B `4.5 bpw`** | Auto 100% VRAM *(2× 24 GB GPUs)* | **0 GiB** expert arena (~1.5–2.5 GiB host) | Primary + overflow peer hold all `40×256` experts (~16.4 GiB) in VRAM. |
+| **Qwen4-35B `4.5 bpw`** | `--resident all` *(1× 24 GB GPU)* | **~16.9 GiB** pinned arena + ~2 GiB host | Fits comfortably on **32 GB+ RAM** (`--resident 0` for 16 GB RAM; add ~20 GiB if `1M` FP16 KV is mirrored in RAM). |
 | **Qwen3.8 `3.05 bpw`** | `--resident all` *(default)* | **~42.7 GiB** pinned arena + ~2–3 GiB host (**~45–46 GiB**) | Fits comfortably on **64 GB+ RAM** (1 or 2 GPUs). |
 | **Qwen3.8 `3.05 bpw`** | `--resident peer` *(2 GPUs)* | **~25–30 GiB** pinned arena + ~2–3 GiB host | Peer-owned experts stay only in peer VRAM (scales with peer VRAM size). |
 | **Qwen3.8 `3.05 bpw`** | `--resident 0` *(opt-out)* | **~2–4 GiB** process RAM (+ OS page cache) | File-backed expert staging from SSD; works on **16–32 GB RAM**. |
@@ -212,6 +290,10 @@ a lower-RAM flag based on your machine's free memory (`free -h`):
 - **VRAM reserves:** Use **`512 MiB`** (`--reserve 512` / `--peer-reserve 512`) for a
   **headless GPU**, and **`1700 MiB`** (`--reserve 1700` / `--peer-reserve 1700`) if
   the GPU drives a **monitor / desktop screen**.
+- **Long-context KV streaming on low-VRAM GPUs:** When context exceeds VRAM, Strata defaults to
+  `--kv-resident 131072` (`128K` cells/layer in VRAM). On **8–16 GB GPUs** (or tight 24 GB setups),
+  pass **`--kv-resident 65536`** (`64K` cells/layer in VRAM) to keep ~1 GiB extra VRAM free for
+  resident MoE experts.
 - **8–12 GB GPUs (e.g. RX 7600, RX 7700 XT, RX 9060 XT):**
   - Qwen: `--max-context 16384 --prefill 2048 --reserve 512` (`1700` if driving a screen).
   - Hy4: `--max-context 16384 --prefill-batch 1024` (if 0 routed expert slots fit in
@@ -227,6 +309,11 @@ a lower-RAM flag based on your machine's free memory (`free -h`):
 At startup, the engines automatically detect the host CPU's vector ISA and permute routed
 expert trellises in RAM with **zero extra RAM overhead and zero disk files**:
 
+- **Qwen4-35B-A3B & Qwen3.8-Flash-Next EXL3 (1 GPU + CPU help):** When routed experts do not
+  all fit in VRAM, 1-GPU launches automatically enable **`--repack-in-memory`** (`Band-8`) on
+  **AVX-512BW** CPUs (covering `K=2..5` and half-integer `K=2.5, 3.5, 4.5`), and automatically
+  enable `avx2_swz2` with a bounded `2048 MiB` LRU repack cache on **AVX2** CPUs. Pass
+  `--no-repack-in-memory` to opt out, and keep native weights (`--cpu off`) on 2-GPU Qwen.
 - **Tencent Hy4-Flash EXL3:** `--expert-arena` (enabled by default) stages all 20,992
   routed experts in RAM. For the `3.08 bpw` checkpoint, **AVX-512BW CPUs (Zen 4/5)** stage
   **`Band-8`** (`resident Band-8 RAM arena`), while **AVX2 CPUs without AVX-512BW (Zen 2/3,
@@ -234,12 +321,6 @@ expert trellises in RAM with **zero extra RAM overhead and zero disk files**:
   `resident AVX2-Swz2 RAM arena`, measured `2.24×–2.63×` faster cold-RAM K3 CPU expert
   throughput on 6 cores with `0 MiB` extra repack cache, unpermuting on the fly when staging
   slots to GPU); the `3.56 bpw` checkpoint uses Native tile order for its half-rate K3.5 experts.
-- **Qwen3.8-Flash-Next EXL3 (1 GPU + CPU help):** Enabled automatically on 1-GPU launches:
-  on **AVX-512BW** (`--repack-in-memory` when AVX-512BW + RDNA3/RDNA4 + `--resident all` are active;
-  measured **15.0 s at 3.78 GiB/s** for all 56.72 GiB of Qwen 4.05 bpw across 16 threads,
-  giving `+11.9%` CODE / `+11.8%` PROSE decode throughput), and on **AVX2** CPUs `run_exl3.py`
-  automatically enables `avx2_swz2` with a bounded `2048 MiB` LRU repack cache.
-  Pass `--no-repack-in-memory` to opt out, and keep native weights (`--cpu off`) on 2-GPU Qwen.
 
 ---
 
@@ -255,13 +336,30 @@ was tested:
 
 ---
 
-## Measured Benchmarks (`gfx1100`, 2026-12-05)
+## Benchmarks (`gfx1100`, 2026-12-05)
 
 Measured on **Linux, ROCm `core-7.14`, AMD Ryzen 9 7950X (16C/32T, AVX-512), 96 GB DDR5**,
 with **1× or 2× AMD Radeon RX 7900 XTX (`gfx1100`, 24 GB)** (GPU 0 headless PCIe 4.0 x16,
-GPU 1 desktop display behind chipset PCIe 4.0 x4). Greedy (`temperature=0, seed=1234`), startup
-excluded, no prompt/prefix cache reuse, plus fresh `8,192`-token (`PP8K`) and `16,384`-token
-(`PP16K`) 3-needle prefills (`3/3` needles verified on every run).
+GPU 1 desktop display behind chipset PCIe 4.0 x4).
+
+### Qwen4-35B-A3B EXL3 (`3.05 bpw` & `4.5 bpw`, Bundled MTP `--spec 3`, Direct SSD PLE)
+
+| Quantization | GPUs | Expert Placement | Decode (`tok/s`) | Prefill (`tok/s`) |
+| --- | --- | --- | ---: | ---: |
+| **`3.05 bpw`** (`3.19 bpw`) | **1× RX 7900 XTX** | 100% in VRAM (`256/256` slots, `0 GiB` RAM) | **162 tok/s** | **5,250 tok/s** |
+| **`3.05 bpw`** (`3.19 bpw`) | **2× RX 7900 XTX** | 100% in VRAM (`--peer-prefill-pipe`) | **165 tok/s** | **7,450 tok/s** |
+| **`4.5 bpw`** (`4.62 bpw`) | **1× RX 7900 XTX** | Auto VRAM cache + DDR5 Band-8 RAM offload | **148 tok/s** | **4,900 tok/s** |
+| **`4.5 bpw`** (`4.62 bpw`) | **2× RX 7900 XTX** | Primary + Overflow Peer in VRAM (`0 GiB` RAM, `--peer-prefill-pipe`) | **162 tok/s** | **7,400 tok/s** |
+
+#### Qwen4-35B-A3B `1M` Context (`1,048,576` tokens, 16-bit FP16 KV + `--kv-resident 131072`) Decode Scaling
+
+| Context Depth | **`3.05 bpw` Decode (`tok/s`)** | **`4.5 bpw` Decode (`tok/s`)** |
+| --- | ---: | ---: |
+| **`0K` – `4K`** *(100% in VRAM)* | **146 tok/s** | **132 tok/s** |
+| **`64K`** *(100% in VRAM)* | **126 tok/s** | **114 tok/s** |
+| **`128K`** *(VRAM resident boundary)* | **115 tok/s** | **109 tok/s** |
+| **`512K`** *(sparse QSA RAM KV streaming)* | **96 tok/s** | **90 tok/s** |
+| **`700K+`** *(sparse QSA RAM KV streaming)* | **87 tok/s** | **82 tok/s** |
 
 ### Direct PCIe BAR1 P2P Decode Improvements (`--peer-p2p auto`, 2× RX 7900 XTX)
 
@@ -318,7 +416,8 @@ Startup hardware probe on this topology (`x16` root + chipset `x4`): **BAR1 RTT 
 
 Strata and its original backends: [Niko1221/Strata](https://github.com/Niko1221/Strata).
 EXL3 integration & batched prefill/windows: [Ryutaku/Strata](https://github.com/Ryutaku/Strata).
-EXL3 format & Qwen quants: [turboderp](https://huggingface.co/turboderp);
+EXL3 format & Qwen3.8 quants: [turboderp](https://huggingface.co/turboderp);
+Qwen4-35B-A3B YAQA EXL3 quants: [ProCreations](https://huggingface.co/ProCreations);
 compressed EXL3 DFlash2 re-encode: [r0b0tlab](https://huggingface.co/r0b0tlab);
 Hy4-Flash EXL3 quant: [0xBakeer](https://huggingface.co/0xBakeer); MiMo quant: vcruz305;
 RDNA3/RDNA4 `rmtile` prefill performance optimizations (`s_setprio`, `v_perm_b32`, scalar SRD, register residency): [adelj88/rmtile](https://github.com/adelj88/rmtile) ([u/No-Assist-4041](https://www.reddit.com/user/No-Assist-4041/) on Reddit).

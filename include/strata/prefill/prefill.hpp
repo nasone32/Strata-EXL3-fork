@@ -218,6 +218,13 @@ public:
         stage_lb_ = layer_begin; stage_le_ = layer_end; next_ = next;
     }
 
+    /// Reconfigure an ALREADY-initialized Prefill path between full-model local prefill (`next == nullptr`)
+    /// and a 2-GPU prefill-only pipeline split (`next != nullptr`), optionally capping chunk size to `step_cap`
+    /// (`0` = full `chunk()`) and toggling EXL3 peer MoE offload (`peer_pf_on`). Allocates P2P BF16 or pinned
+    /// host hand-off buffers lazily on first pipeline activation. Both stages must be idle.
+    bool reconfigure_stage(int64_t layer_begin, int64_t layer_end, Prefill* next, int64_t step_cap,
+                           bool peer_pf_on, std::string& err);
+
     /// LAYER SPLIT: `helper` is another stage's prompt path (another GPU).  A prompt of one chunk runs the stages one
     /// after the other, so while this stage reads it the helper's GPU idles: it then streams a share of this stage's
     /// non-resident experts over its own PCIe link into its own (lent) prompt buffers, computes their rows, and sends
@@ -261,6 +268,8 @@ private:
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     bool bind_stage_helper(int64_t T);  // binds the helper's buffers for a one-chunk prompt of T tokens
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
+    const uint16_t* hand_bf16_in_ = nullptr; ///< P2P BF16 device hand-off rows on this stage's GPU
+    void* hand_p2p_wait_ev_ = nullptr;  ///< cross-device event marking P2P BF16 hand-off completion
 
     std::string next_err_;
     std::future<bool> next_run_;

@@ -595,12 +595,12 @@ bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_
     (void) stream;
     Impl& im = *impl_;
     try {
+        const ModelGeometry g;
         int device = -1;
-        if (layer_lo < 0 || layer_lo >= layer_hi || layer_hi > 48 || !im.dev_allocs.empty() ||
+        if (layer_lo < 0 || layer_lo >= layer_hi || layer_hi > (int) g.n_layers || !im.dev_allocs.empty() ||
             cudaGetDevice(&device) != cudaSuccess || device != im.device) {
             err = "exl3: invalid layer range, repeated build or device mismatch"; return false;
         }
-        const ModelGeometry g;
         // ---- size the non-EXL3 arena by walking the roles once (all staged tensors), then upload.
         struct Staged { const RoleSpec* r; std::string hf, engine; };
         std::vector<Staged> staged;
@@ -721,7 +721,7 @@ bool Exl3Pack::build(WeightTable& wt, std::string& err, void* stream, int layer_
         }
 
         // ---- validate against the engine's own shape contract
-        if (layer_lo == 0 && layer_hi == 48) {
+        if (layer_lo == 0 && layer_hi == (int) g.n_layers) {
             if (!check_all(wt, g, err)) return false;
         } else for (int layer = layer_lo; layer < layer_hi; ++layer)
             if (!check_layer(wt, g, layer, err)) return false;

@@ -137,6 +137,9 @@ void kv_append(const float* K, const float* V, int64_t T, int64_t pos0, const in
 /// fp32 -> fp16 bits and fp32 -> bf16, n elements (the two activation images of the prompt GEMMs).
 void to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo = nullptr);
+/// Unconditional IEEE-754 BF16 round-to-nearest-even pack/unpack (independent of set_act_f16, used for P2P stage handoff).
+void pack_bf16_r(const float* x, uint16_t* y, int64_t n, void* stream);
+void unpack_bf16_r(const uint16_t* x, float* y, int64_t n, void* stream);
 /// y = fp32(fp16(x)): what an FP16 store of x would read back (the FP16 indexer-key experiment)
 void round_f16(const float* x, float* y, int64_t n, void* stream);
 /// Expert blob -> FP16 (Q2_0 values are exact in FP16).

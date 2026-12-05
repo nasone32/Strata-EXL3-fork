@@ -233,8 +233,8 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
                                     const uint16_t* __restrict__ x_up = nullptr,
                                     const Exl3Mat* __restrict__ gmats_up = nullptr,
                                     int total_routes = 0) {
-    static_assert(KBits >= 2 && KBits <= 5, "the native grouped core decodes integer K2..K5 (plus K2.5 via Frac)");
-    static_assert(!Frac || KBits == 2, "the half-integer arm exists only at K2.5");
+    static_assert(KBits >= 2 && KBits <= 5, "the native grouped core decodes integer K2..K5 (plus K2.5..K4.5 via Frac)");
+    static_assert(!Frac || (KBits >= 2 && KBits <= 4), "the half-integer arm covers K2.5, K3.5, K4.5");
     static_assert(!DualGU || (Fused && !FusedSilu), "DualGU requires Fused=true and FusedSilu=false");
     const int g = DualGU ? (int(blockIdx.z) >> 1) : int(blockIdx.z);
     const bool is_up = DualGU && ((int(blockIdx.z) & 1) != 0);
@@ -303,7 +303,7 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         }
         __syncthreads();
     }
-    constexpr int words = Frac ? 20 : (8 * KBits);
+    constexpr int words = Frac ? (8 * KBits + 4) : (8 * KBits);
     const auto* tr = reinterpret_cast<const uint32_t*>(m.trellis);
     uint32_t pf0[4], pf1[4], pf2[4], pf3[4];
     auto load = [&](int kt, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
@@ -314,9 +314,13 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
             tw = tr + (size_t) blockIdx.x * m.ki * 8 * words + wave * words + (size_t) kt * 8 * words;
         else tw = tr + ((size_t) kt * m.nj + nt) * words;
         if constexpr (Frac) {
-            const int fst = lane * 20 + 642, last = fst + 8;
-            a = tw[((fst - 16) >> 5) % 20]; b = tw[((last - 1) >> 5) % 20];
-            c = tw[((fst - 6) >> 5) % 20]; d = tw[((last + 9) >> 5) % 20];
+            constexpr int ring = 32 * words;
+            const int fst0 = lane * words + KBits + ring;
+            const int end0 = lane * words + (4 * KBits + 2) + ring;
+            const int fst1 = end0 + KBits;
+            const int end1 = end0 + (4 * KBits + 2);
+            a = tw[((fst0 - 16) >> 5) % words]; b = tw[((end0 - 1) >> 5) % words];
+            c = tw[((fst1 - 16) >> 5) % words]; d = tw[((end1 - 1) >> 5) % words];
         } else if constexpr (KBits >= 3) {
             // the two runs' span dwords (earlier dword first; the ring wraps mod words)
             const int bf0 = KBits * (8 * lane + 1) - 16 + words * 32;
@@ -361,16 +365,17 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
                 windows[q*4+3] = runs[q] & 0xffffu;
             }
         } else {
-            const int end0 = lane * 20 + 650, end1 = end0 + 10;
+            const int end0 = lane * words + (4 * KBits + 2) + 32 * words;
+            const int end1 = end0 + (4 * KBits + 2);
             const int shift0 = (((end0 - 1) >> 5) + 1) * 32 - end0;
             const int shift1 = (((end1 - 1) >> 5) + 1) * 32 - end1;
             const uint32_t runs[2] = {__builtin_amdgcn_alignbit(a, b, shift0),
                                       __builtin_amdgcn_alignbit(c, d, shift1)};
 #pragma unroll
             for (int q = 0; q < 2; ++q) {
-                windows[q*4] = (runs[q] >> 8) & 0xffffu;
-                windows[q*4+1] = (runs[q] >> 5) & 0xffffu;
-                windows[q*4+2] = (runs[q] >> 3) & 0xffffu;
+                windows[q*4] = (runs[q] >> (3 * KBits + 2)) & 0xffffu;
+                windows[q*4+1] = (runs[q] >> (2 * KBits + 1)) & 0xffffu;
+                windows[q*4+2] = (runs[q] >> (KBits + 1)) & 0xffffu;
                 windows[q*4+3] = runs[q] & 0xffffu;
             }
         }

@@ -627,8 +627,8 @@ bool band8_matrix_valid(const Exl3Mat& m) {
         m.trellis && m.suh && m.svh && ((uintptr_t) m.trellis % 4 == 0) &&
         m.ki > 0 && m.ki <= INT32_MAX / 16 && m.nj > 0 && m.nj <= INT32_MAX / 16 &&
         m.ki % 8 == 0 && m.nj % 8 == 0 && m.cb == 2 &&
-        ((m.bits == 2 && (m.frac == 0 || m.frac == 1)) ||
-         ((m.bits == 3 || m.bits == 4) && m.frac == 0));
+        (((m.bits == 2 || m.bits == 3) && (m.frac == 0 || m.frac == 1)) ||
+         ((m.bits == 4 || m.bits == 5) && m.frac == 0));
 }
 // Host-side layout dispatch helper: runs `body` with std::true_type/std::false_type so the
 // kernel template's Band8 instantiation is selected ON THE HOST at the launch site - the
@@ -1997,6 +1997,7 @@ __global__ void postscale_grouped_kernel(const float* __restrict__ z, const Exl3
     const int g = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int base = blockIdx.x * HAD;
     const int first = gfirst[g], rows = grows[g];
+    if (rows <= 0 || !gmats[g].svh) return;
     float svh[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) svh[i] = dh2f(gmats[g].svh[base + lane + 32 * i]);
@@ -2021,6 +2022,7 @@ __global__ void postscale_grouped_kernel(const float* __restrict__ z, const Exl3
     __shared__ float b[HAD];
     int g = blockIdx.y, t = threadIdx.x, idx = blockIdx.x * HAD + t;
     const int first = gfirst[g], rows = grows[g];
+    if (rows <= 0 || !gmats[g].svh) return;
     const float svh = dh2f(gmats[g].svh[idx]);
     for (int m = 0; m < rows; ++m) {
         float value = z[(long) (first + m) * parts * n + idx];
@@ -2050,6 +2052,7 @@ __global__ __launch_bounds__(128) void postscale_swiglu_had_grouped_kernel(
     const int g = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int base = blockIdx.x * HAD;
     const int first = gfirst[g], rows = grows[g];
+    if (rows <= 0 || !gmats_gate[g].svh) return;
     const float* z_gate = z_gu;
     const float* z_up = z_gu + (size_t) total_routes * parts * ff;
     float svh_g[4], svh_u[4], suh_d[4];
@@ -2881,6 +2884,8 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
                     if (rate_gu & 4) launch_gu(r_tag, std::false_type{}, std::integral_constant<int, 3>{});
                     if (rate_gu & 8) launch_gu(r_tag, std::false_type{}, std::integral_constant<int, 4>{});
                     if (rate_gu & 16) launch_gu(r_tag, std::false_type{}, std::integral_constant<int, 5>{});
+                    if (rate_gu & 32) launch_gu(r_tag, std::true_type{}, std::integral_constant<int, 3>{});
+                    if (rate_gu & 64) launch_gu(r_tag, std::true_type{}, std::integral_constant<int, 4>{});
                 };
                 if (width == 1) by_rate_gu(std::integral_constant<int, 1>{});
                 else if (width == 2) by_rate_gu(std::integral_constant<int, 2>{});
@@ -2904,6 +2909,8 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
                     if (rate_d & 4) launch_d(r_tag, std::false_type{}, std::integral_constant<int, 3>{});
                     if (rate_d & 8) launch_d(r_tag, std::false_type{}, std::integral_constant<int, 4>{});
                     if (rate_d & 16) launch_d(r_tag, std::false_type{}, std::integral_constant<int, 5>{});
+                    if (rate_d & 32) launch_d(r_tag, std::true_type{}, std::integral_constant<int, 3>{});
+                    if (rate_d & 64) launch_d(r_tag, std::true_type{}, std::integral_constant<int, 4>{});
                 };
                 if (width == 1) by_rate_d(std::integral_constant<int, 1>{});
                 else if (width == 2) by_rate_d(std::integral_constant<int, 2>{});
@@ -2937,6 +2944,8 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
                     if (rate & 4) by_silu(r_tag, std::false_type{}, std::integral_constant<int, 3>{});
                     if (rate & 8) by_silu(r_tag, std::false_type{}, std::integral_constant<int, 4>{});
                     if (rate & 16) by_silu(r_tag, std::false_type{}, std::integral_constant<int, 5>{});
+                    if (rate & 32) by_silu(r_tag, std::true_type{}, std::integral_constant<int, 3>{});
+                    if (rate & 64) by_silu(r_tag, std::true_type{}, std::integral_constant<int, 4>{});
                 };
                 if (width == 1) by_rate(std::integral_constant<int, 1>{});
                 else if (width == 2) by_rate(std::integral_constant<int, 2>{});
@@ -2984,6 +2993,16 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
                 if (width == 1) launch(std::integral_constant<int, 1>{}, std::false_type{}, std::integral_constant<int, 5>{});
                 else if (width == 2) launch(std::integral_constant<int, 2>{}, std::false_type{}, std::integral_constant<int, 5>{});
                 else launch(std::integral_constant<int, 4>{}, std::false_type{}, std::integral_constant<int, 5>{});
+            }
+            if (rate & 32) {
+                if (width == 1) launch(std::integral_constant<int, 1>{}, std::true_type{}, std::integral_constant<int, 3>{});
+                else if (width == 2) launch(std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 3>{});
+                else launch(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 3>{});
+            }
+            if (rate & 64) {
+                if (width == 1) launch(std::integral_constant<int, 1>{}, std::true_type{}, std::integral_constant<int, 4>{});
+                else if (width == 2) launch(std::integral_constant<int, 2>{}, std::true_type{}, std::integral_constant<int, 4>{});
+                else launch(std::integral_constant<int, 4>{}, std::true_type{}, std::integral_constant<int, 4>{});
             }
             postscale_grouped_kernel<<<dim3(outputs / HAD, groups), HAD, 0, st>>>(
                 w.partials.p, mats, d_gfirst, d_grows, out16, outputs, ps);
@@ -3170,10 +3189,12 @@ bool exl3_native_grouped_plan(const Exl3Mat* gate, const Exl3Mat* up, const Exl3
         for (int b = 0; b < 3; ++b) {
             const Exl3Mat& m = *trio[b];
             if (m.cb != 2 || (m.frac != 0 && m.frac != 1) ||
-                (m.frac ? m.bits != 2 : (m.bits < 2 || m.bits > max_kbits)))
+                (m.frac ? (m.bits < 2 || m.bits > 4) : (m.bits < 2 || m.bits > max_kbits)))
                 return commit(false);
-            // rate bits: 1 = K2 integer, 2 = K2.5, 4 = K3, 8 = K4, 16 = K5 (opt-in)
-            local_rates[b] |= m.frac ? 2 : (m.bits == 2 ? 1 : m.bits == 3 ? 4 : m.bits == 4 ? 8 : 16);
+            // rate bits: 1=K2, 2=K2.5, 4=K3, 8=K4, 16=K5, 32=K3.5, 64=K4.5
+            local_rates[b] |= m.frac
+                ? (m.bits == 2 ? 2 : (m.bits == 3 ? 32 : 64))
+                : (m.bits == 2 ? 1 : m.bits == 3 ? 4 : m.bits == 4 ? 8 : 16);
         }
     }
     // Shared-memory feasibility, per projection, BEFORE anything launches: the fp16
@@ -4938,11 +4959,13 @@ bool exl3_moe_group_wmma_accumulate(const Exl3Mat& gate, const Exl3Mat& up, cons
                                    int rows, const uint16_t* x, const int* input_rows, float* sum,
                                    const float* weights, const int32_t* pair, int top_k,
                                    void* stream, Exl3MoeWorkspace& workspace) {
-    if (!weights || !pair || top_k <= 0 || gate.ki != 160 || gate.nj != 40 || down.nj != 160)
+    const bool geom_ok = (gate.ki == 160 && gate.nj == 40 && down.nj == 160) ||
+                         (gate.ki == 128 && gate.nj == 32 && down.nj == 128);
+    if (!weights || !pair || top_k <= 0 || !geom_ok)
         return false;
     for (const auto* m : {&gate, &up, &down})
         if (m->layout != Exl3TrellisLayout::Native || m->cb != 2 ||
-            (m->bits != 3 && m->bits != 4) || m->frac != 0) return false;
+            (m->bits < 3 || m->bits > 5) || (m->frac < 0 || m->frac > 1)) return false;
     return moe_group_wmma_impl<false, false, true>(gate, up, down, rows, x, input_rows, sum, stream,
                                                  workspace, weights, pair, top_k);
 }
@@ -4987,7 +5010,7 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
             const Exl3Mat& m = p == 0 ? g.gate : p == 1 ? g.up : g.down;
             const Exl3Mat& ref = p == 0 ? groups[0].gate : p == 1 ? groups[0].up : groups[0].down;
             if (m.layout != layout || (band8 && !band8_matrix_valid(m))) return false;
-            if (small_peer && ((m.bits != 3 && m.bits != 4) || m.frac != 0)) return false;
+            if (small_peer && ((m.bits < 3 || m.bits > 5) || m.frac != 0)) return false;
             // one (bits, frac) per batch: the trellis stride is a kernel argument - a K2/K2.5 mix
             // splits into two launches upstream (the builders stop a run at the boundary)
             if (!m.trellis || !m.suh || !m.svh || m.cb != 2 || m.bits < 2 || m.bits > 6 ||
@@ -5002,7 +5025,8 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
     }
     auto& w = workspace.implementation();
     const int k = groups[0].gate.ki * 16, ff = groups[0].gate.nj * 16, n = groups[0].down.nj * 16;
-    if (small_peer && (k != 2560 || ff != 640 || n != 2560)) return false;
+    if (small_peer && !((k == 2560 && ff == 640 && n == 2560) || (k == 2048 && ff == 512 && n == 2048)))
+        return false;
     if ((!device_groups && w.expert_groups.capacity < (size_t) count) ||
         !workspace.group_tile_fits(rows, k, ff, n, true)) {
         if (small_peer) return false;
@@ -5888,6 +5912,229 @@ void exl3_dense_gemv_pair_multi(int slot, const float* x, long x_stride,
     (void) fuse_swiglu; (void) frac;
     std::fprintf(stderr, "exl3_dense_gemv_pair_multi: this build has no gfx11 kernels\n");
     std::abort();
+#endif
+}
+
+namespace {
+
+#if defined(STRATA_WMMA_GFX11)
+__global__ __launch_bounds__(256) void exl3_ar_plan_x16_kernel(
+        const Exl3Mat* __restrict__ d_layer_table,
+        const float* __restrict__ xm,
+        const int32_t* __restrict__ ids,
+        int n_tok, int k, int n_embd, int max_width,
+        uint16_t* __restrict__ d_x16,
+        Exl3Mat* __restrict__ d_gate,
+        Exl3Mat* __restrict__ d_up,
+        Exl3Mat* __restrict__ d_down,
+        int* __restrict__ d_gfirst,
+        int* __restrict__ d_grows,
+        int* __restrict__ d_in_rows,
+        int* __restrict__ d_dest) {
+    const int tid = threadIdx.x;
+    const int n4 = (n_tok * n_embd) >> 2;
+    const float4* src4 = reinterpret_cast<const float4*>(xm);
+    uint2* dst2 = reinterpret_cast<uint2*>(d_x16);
+    for (int i = tid; i < n4; i += 256) {
+        const float4 f = src4[i];
+        const __half2 h0 = __floats2half2_rn(f.x, f.y);
+        const __half2 h1 = __floats2half2_rn(f.z, f.w);
+        dst2[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                             *reinterpret_cast<const uint32_t*>(&h1));
+    }
+
+    __shared__ int s_ids[128], s_geid[128], s_gfirst[128], s_grows[128], s_in_rows[128], s_dest[128];
+    __shared__ uint8_t s_done[128];
+    __shared__ int s_ngroups;
+
+    const int routes = n_tok * k;
+    if (tid < routes) {
+        s_ids[tid] = ids[tid];
+        s_done[tid] = 0;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        int ng = 0, out_r = 0;
+        for (int i = 0; i < routes; ++i) {
+            if (s_done[i]) continue;
+            const int eid = s_ids[i];
+            int cur_first = out_r, cur_cnt = 0;
+            for (int j = i; j < routes; ++j) {
+                if (!s_done[j] && s_ids[j] == eid) {
+                    s_done[j] = 1;
+                    if (cur_cnt == max_width) {
+                        s_geid[ng] = eid;
+                        s_gfirst[ng] = cur_first;
+                        s_grows[ng] = cur_cnt;
+                        ++ng;
+                        cur_first = out_r;
+                        cur_cnt = 0;
+                    }
+                    s_in_rows[out_r] = j / k;
+                    s_dest[out_r] = j;
+                    ++out_r;
+                    ++cur_cnt;
+                }
+            }
+            s_geid[ng] = eid;
+            s_gfirst[ng] = cur_first;
+            s_grows[ng] = cur_cnt;
+            ++ng;
+        }
+        s_ngroups = ng;
+    }
+    __syncthreads();
+
+    const int ng = s_ngroups;
+    if (tid < routes) {
+        d_in_rows[tid] = s_in_rows[tid];
+        d_dest[tid] = s_dest[tid];
+        d_gfirst[tid] = tid < ng ? s_gfirst[tid] : 0;
+        d_grows[tid] = tid < ng ? s_grows[tid] : 0;
+    }
+
+    static_assert(sizeof(Exl3Mat) == 3 * sizeof(uint4), "Exl3Mat must be 48 bytes (3 x uint4)");
+    const int total_u4 = routes * 9;
+    const int per_proj = routes * 3;
+    for (int q = tid; q < total_u4; q += 256) {
+        const int p = q / per_proj;
+        const int rem = q - p * per_proj;
+        const int g = rem / 3;
+        const int u = rem - g * 3;
+        Exl3Mat* dst_m = (p == 0 ? d_gate : (p == 1 ? d_up : d_down)) + g;
+        if (g < ng) {
+            const int eid = s_geid[g];
+            const Exl3Mat* src_m = d_layer_table + (size_t) p * 512 + (eid & 511);
+            reinterpret_cast<uint4*>(dst_m)[u] = reinterpret_cast<const uint4*>(src_m)[u];
+        } else {
+            reinterpret_cast<uint4*>(dst_m)[u] = make_uint4(0, 0, 0, 0);
+        }
+    }
+}
+
+__global__ __launch_bounds__(128) void postscale_grouped_scatter_f32_kernel(
+        const float* __restrict__ z, const Exl3Mat* __restrict__ gmats,
+        const int* __restrict__ gfirst, const int* __restrict__ grows,
+        const int* __restrict__ dest_rows, float* __restrict__ parts_out,
+        int n, int parts) {
+    const int g = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int base = blockIdx.x * HAD;
+    const int first = gfirst[g], rows = grows[g];
+    if (rows <= 0 || !gmats[g].svh) return;
+    float svh[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) svh[i] = dh2f(gmats[g].svh[base + lane + 32 * i]);
+    for (int m = wave; m < rows; m += 4) {
+        const long r = first + m;
+        float rv[4] = {0.f, 0.f, 0.f, 0.f};
+        for (int p = 0; p < parts; ++p) {
+            const float* zp = z + (r * parts + p) * n + base;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) rv[i] += zp[lane + 32 * i];
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) rv[i] = rdna_native::had32_diff(rv[i], lane);
+        const float a0 = rv[0] + rv[1], a1 = rv[0] - rv[1], a2 = rv[2] + rv[3], a3 = rv[2] - rv[3];
+        float* dst = parts_out + (size_t) dest_rows[r] * (size_t) n + base;
+        dst[lane] = __half2float(__float2half_rn((a0 + a2) * 0.08838834764831845f * svh[0]));
+        dst[lane + 32] = __half2float(__float2half_rn((a1 + a3) * 0.08838834764831845f * svh[1]));
+        dst[lane + 64] = __half2float(__float2half_rn((a0 - a2) * 0.08838834764831845f * svh[2]));
+        dst[lane + 96] = __half2float(__float2half_rn((a1 - a3) * 0.08838834764831845f * svh[3]));
+    }
+}
+#endif
+
+}  // namespace
+
+bool exl3_ar_device_supported() {
+#if !defined(STRATA_WMMA_GFX11)
+    return false;
+#else
+    int dev = -1;
+    hipDeviceProp_t prop{};
+    return hipGetDevice(&dev) == hipSuccess && hipGetDeviceProperties(&prop, dev) == hipSuccess &&
+           gfx_arch_is_rdna34_wmma(prop.gcnArchName);
+#endif
+}
+
+void exl3_ar_reserve_workspace(Exl3MoeWorkspace& workspace, int max_routes, int n_in, int max_ff, int n_out) {
+    workspace.reserve_runtime_scratch(max_routes, n_in, max_ff, n_out);
+    auto& w = workspace.implementation();
+    const size_t max_ps = 16;
+    w.partials.reserve(2 * (size_t) max_routes * max_ps * (size_t) std::max(max_ff, n_out));
+    w.xh.reserve((size_t) max_routes * (size_t) std::max(n_in, max_ff));
+}
+
+void exl3_ar_launch_grouped(const Exl3Mat* d_layer_table, int layer_bits, int layer_frac, bool band8,
+                            const float* xm, const int32_t* ids, int n_tok, int k,
+                            int n_embd, int n_ff, uint16_t* d_x16,
+                            Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down,
+                            int* d_gfirst, int* d_grows, int* d_in_rows, int* d_dest,
+                            float* parts_out, void* stream, Exl3MoeWorkspace& workspace) {
+#if !defined(STRATA_WMMA_GFX11)
+    (void) d_layer_table; (void) layer_bits; (void) layer_frac; (void) band8; (void) xm; (void) ids;
+    (void) n_tok; (void) k; (void) n_embd; (void) n_ff; (void) d_x16;
+    (void) d_gate; (void) d_up; (void) d_down; (void) d_gfirst; (void) d_grows;
+    (void) d_in_rows; (void) d_dest; (void) parts_out; (void) stream; (void) workspace;
+    std::abort();
+#else
+    cudaStream_t st = (cudaStream_t) stream;
+    const int routes = n_tok * k;
+    const int width = n_tok <= 2 ? n_tok : 4;
+    exl3_ar_plan_x16_kernel<<<1, 256, 0, st>>>(
+        d_layer_table, xm, ids, n_tok, k, n_embd, width,
+        d_x16, d_gate, d_up, d_down, d_gfirst, d_grows, d_in_rows, d_dest);
+
+    const int64_t cap = native_gemv_split_cap();
+    const int64_t gy_g = std::max<int64_t>(1, std::min<int64_t>((n_embd / 16 + 15) / 16, cap));
+    const int64_t gy_d = std::max<int64_t>(1, std::min<int64_t>((n_ff / 16 + 15) / 16, cap));
+    const int est_groups = std::max(k, (routes * 2 + 2) / 3);
+    const int ps_g = std::max(1, (int) native_grouped_parts(n_ff, gy_g, n_embd / 16, width, est_groups, 0));
+    const int ps_d = std::max(1, (int) native_grouped_parts(n_embd, gy_d, n_ff / 16, width, est_groups, 0));
+
+    auto& w = workspace.implementation();
+    const size_t smem_gu = (size_t) native_grouped_widest(n_embd / 16, ps_g) * width * 2;
+    const dim3 grid_gu(n_ff / 128, ps_g, 2 * routes);
+    const size_t smem_d = (size_t) native_grouped_widest(n_ff / 16, ps_d) * width * 2;
+    const dim3 grid_d(n_embd / 128, ps_d, routes);
+
+    auto dispatch = [&]<bool F, int R, int KB, bool B8>() {
+        rdna_native::gemv_grouped<F, R, true, false, KB, B8, true><<<grid_gu, 256, smem_gu, st>>>(
+            nullptr, d_gate, d_gfirst, d_grows, w.partials.p, d_x16, n_embd, d_in_rows,
+            nullptr, d_up, routes);
+        postscale_swiglu_had_grouped_kernel<<<dim3(n_ff / HAD, routes), HAD, 0, st>>>(
+            w.partials.p, routes, d_gate, d_up, d_down, d_gfirst, d_grows, w.xh.p, n_ff, ps_g);
+        rdna_native::gemv_grouped<F, R, false, false, KB, B8, false><<<grid_d, 256, smem_d, st>>>(
+            w.xh.p, d_down, d_gfirst, d_grows, w.partials.p);
+        postscale_grouped_scatter_f32_kernel<<<dim3(n_embd / HAD, routes), HAD, 0, st>>>(
+            w.partials.p, d_down, d_gfirst, d_grows, d_dest, parts_out, n_embd, ps_d);
+    };
+
+    auto by_kb = [&]<int R, bool B8>() {
+        if (layer_frac != 0) {
+            if (layer_bits == 2) dispatch.template operator()<true, R, 2, B8>();
+            else if (layer_bits == 3) dispatch.template operator()<true, R, 3, B8>();
+            else if (!B8 && layer_bits == 4) dispatch.template operator()<true, R, 4, false>();
+            else std::abort();
+        } else {
+            if (layer_bits == 2) dispatch.template operator()<false, R, 2, B8>();
+            else if (layer_bits == 3) dispatch.template operator()<false, R, 3, B8>();
+            else if (layer_bits == 4) dispatch.template operator()<false, R, 4, B8>();
+            else if (layer_bits == 5) dispatch.template operator()<false, R, 5, B8>();
+            else std::abort();
+        }
+    };
+
+    if (band8) {
+        if (width == 1) by_kb.template operator()<1, true>();
+        else if (width == 2) by_kb.template operator()<2, true>();
+        else by_kb.template operator()<4, true>();
+    } else {
+        if (width == 1) by_kb.template operator()<1, false>();
+        else if (width == 2) by_kb.template operator()<2, false>();
+        else by_kb.template operator()<4, false>();
+    }
 #endif
 }
 

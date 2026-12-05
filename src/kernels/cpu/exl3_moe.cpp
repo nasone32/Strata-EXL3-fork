@@ -2052,6 +2052,10 @@ void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m
                     case 3 * 4 + 1: vbmi_tiles<3, true, 2>(mat, in, tout, tn0, tn1, ks); return;
                     case 3 * 4 + 2: vbmi_tiles<3, true, 3>(mat, in, tout, tn0, tn1, ks); return;
                     case 3 * 4 + 3: vbmi_tiles<3, true, 4>(mat, in, tout, tn0, tn1, ks); return;
+                    case 4 * 4 + 0: vbmi_tiles<4, true, 1>(mat, in, tout, tn0, tn1, ks); return;
+                    case 4 * 4 + 1: vbmi_tiles<4, true, 2>(mat, in, tout, tn0, tn1, ks); return;
+                    case 4 * 4 + 2: vbmi_tiles<4, true, 3>(mat, in, tout, tn0, tn1, ks); return;
+                    case 4 * 4 + 3: vbmi_tiles<4, true, 4>(mat, in, tout, tn0, tn1, ks); return;
                 }
                 return;
             }
@@ -2112,6 +2116,10 @@ void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m
                     case 3 * 4 + 1: vnni_tiles<3, true, 2>(mat, in, tout, tn0, tn1); return;
                     case 3 * 4 + 2: vnni_tiles<3, true, 3>(mat, in, tout, tn0, tn1); return;
                     case 3 * 4 + 3: vnni_tiles<3, true, 4>(mat, in, tout, tn0, tn1); return;
+                    case 4 * 4 + 0: vnni_tiles<4, true, 1>(mat, in, tout, tn0, tn1); return;
+                    case 4 * 4 + 1: vnni_tiles<4, true, 2>(mat, in, tout, tn0, tn1); return;
+                    case 4 * 4 + 2: vnni_tiles<4, true, 3>(mat, in, tout, tn0, tn1); return;
+                    case 4 * 4 + 3: vnni_tiles<4, true, 4>(mat, in, tout, tn0, tn1); return;
                 }
                 return;
             }
@@ -2170,6 +2178,10 @@ void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m
                     case 3 * 4 + 1: bw_tiles<3, true, 2>(mat, in, tout, tn0, tn1); return;
                     case 3 * 4 + 2: bw_tiles<3, true, 3>(mat, in, tout, tn0, tn1); return;
                     case 3 * 4 + 3: bw_tiles<3, true, 4>(mat, in, tout, tn0, tn1); return;
+                    case 4 * 4 + 0: bw_tiles<4, true, 1>(mat, in, tout, tn0, tn1); return;
+                    case 4 * 4 + 1: bw_tiles<4, true, 2>(mat, in, tout, tn0, tn1); return;
+                    case 4 * 4 + 2: bw_tiles<4, true, 3>(mat, in, tout, tn0, tn1); return;
+                    case 4 * 4 + 3: bw_tiles<4, true, 4>(mat, in, tout, tn0, tn1); return;
                 }
                 return;
             }
@@ -2256,6 +2268,7 @@ void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m
                     case 1: avx2_tiles<1, true>(mat, in, tout, m, tn0, tn1); return;
                     case 2: avx2_tiles<2, true>(mat, in, tout, m, tn0, tn1); return;
                     case 3: avx2_tiles<3, true>(mat, in, tout, m, tn0, tn1); return;
+                    case 4: avx2_tiles<4, true>(mat, in, tout, m, tn0, tn1); return;
                 }
                 return;
             }
@@ -2280,6 +2293,7 @@ void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m
                     case 1: scalar_tiles<1, true>(mat, in, tout, m, tn0, tn1); return;
                     case 2: scalar_tiles<2, true>(mat, in, tout, m, tn0, tn1); return;
                     case 3: scalar_tiles<3, true>(mat, in, tout, m, tn0, tn1); return;
+                    case 4: scalar_tiles<4, true>(mat, in, tout, m, tn0, tn1); return;
                 }
                 return;
             }
@@ -3531,9 +3545,10 @@ void Exl3CpuMoe::add_layer(int layer, const Exl3CpuMatrix* gates, const Exl3CpuM
             {
                 if (m->bits == 8)
                     throw std::runtime_error("exl3 cpu: K8 trellis has no band layout (the dword kernel reads native only)");
-                const int half_bits = 2 * m->bits + m->hb;   // K2/K2.5/K3/K4 = 4/5/6/8
-                if (half_bits != 4 && half_bits != 5 && half_bits != 6 && half_bits != 8)
-                    throw std::runtime_error("exl3 cpu: band-8 layout is enabled for K2/K2.5/K3/K4 only (got K" +
+                const int half_bits = 2 * m->bits + m->hb;   // K2/K2.5/K3/K3.5/K4/K4.5/K5 = 4/5/6/7/8/9/10
+                if (half_bits != 4 && half_bits != 5 && half_bits != 6 && half_bits != 7 &&
+                    half_bits != 8 && half_bits != 9 && half_bits != 10)
+                    throw std::runtime_error("exl3 cpu: band-8 layout is enabled for K2..K5 only (got K" +
                                              std::to_string(0.5 * half_bits) + ")");
             }
         }
