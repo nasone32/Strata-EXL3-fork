@@ -157,14 +157,19 @@ If an integrated GPU (`gfx1036` on Ryzen 7000/9000 CPUs) appears as ROCm device 
   - On **8–12 GB** cards, lower context & prefill chunk size unless using `--kv-resident 65536`:
     - Qwen: `--max-context 16384 --prefill 2048 --reserve 512` (`1700` if driving a screen)
     - Hy4: `--max-context 16384 --prefill-batch 1024`
-  - **Benchmark `--cpu on` vs `--cpu off` on low-VRAM 1-GPU setups:** On 1 GPU, `--cpu on` is the
-    default and works on both **AVX-512BW CPUs (Zen 4/5)** and **older AVX2 Zen CPUs (Zen 2/3, e.g.
-    Ryzen 7 5800X / Ryzen 5000 & 3000 series)** via automatic runtime CPUID dispatch (`avx2_swz2` +
-    AVX2 half-rate kernels). However, when VRAM is tight (8–16 GB) and many experts miss VRAM per
-    step, whether CPU miss assistance (`--cpu on`) or pure async PCIe GPU streaming (`--cpu off`)
-    is faster depends on the PC's DDR4/DDR5 bandwidth vs PCIe link speed. **If a low-VRAM user sees
-    lower-than-expected decode speed, always benchmark both `--cpu on` and `--cpu off` and keep
-    whichever measures faster on their hardware.**
+  - **Smart Cold-CPU + Adaptive Hot-GPU Cache (`STRATA_EXL3_SMART_HYBRID=1`, default on) & `--cpu off` A/B:**
+    On 1 GPU, `--cpu on` (default) keeps **online GPU `LRU` cache adaptation active** while routing
+    cold / speculative-draft (`Draft #1/#2`) singleton misses to the CPU (`HYBRID=4` on AVX-512BW
+    Zen 4/5; `HYBRID=2` zero-thrash native AVX2 on Zen 2/3 such as Ryzen 5800X, avoiding any 2 GiB
+    repack-cache thrashing) and promoting hot / committed-Token-0 overflow misses into GPU VRAM via
+    direct arena DMA. On simulated 16 GB + monitor (`--reserve 1700` equivalent), this measured
+    `+10.6%` faster than `--cpu off` on AVX-512 (`123.4` vs `111.6 tok/s` mean on Qwen4 `4.5 bpw`)
+    and `+8.4%` faster on simulated AVX2 (`121.0 tok/s`). However, on slower dual-channel DDR4 or
+    8–12 GB setups with very high miss rates, **still benchmark both `--cpu on` and `--cpu off` and
+    keep whichever measures faster on that PC.**
+  - **When updating an existing checkout:** Always run `git pull` **and rebuild the C++ `strata`
+    binary** (`cmake --build build-qwen4-exl3-hip --target strata -j4` / `build-hip-exl3`) so C++
+    hybrid-cache and kernel improvements take effect alongside Python launcher updates.
 
 ---
 
@@ -250,12 +255,14 @@ The engines inspect CPUID (`AVX-512BW` vs `AVX2`) at startup and permute routed-
 trellis tiles in memory with **zero extra files on disk**:
 
 - **Qwen4-35B-A3B & Qwen3.8-Flash-Next on 1 GPU:** When routed experts do not all fit in VRAM,
-  1-GPU launches automatically enable fast 16-thread **in-RAM Band-8 packing** (`--repack-in-memory`)
-  on **AVX-512BW** CPUs (Zen 4/5), and automatically select **`avx2_swz2`** (`isa tier 1`, `2048 MiB`
-  repack cache + native AVX2 half-bit support) on **AVX2 CPUs such as Zen 2/3 (e.g. Ryzen 5800X)**
-  so `--cpu on` works out of the box on older Ryzen systems too. On low-VRAM 8–16 GB cards, always
-  benchmark **`--cpu on` vs `--cpu off`** (see Step 3.3). When all routed experts fit in GPU VRAM,
-  RAM packing and the CPU tier are skipped automatically.
+  1-GPU launches automatically enable fast 16-thread **in-RAM Band-8 packing** (`--repack-in-memory`,
+  `HYBRID=4` on Qwen4-35B / `HYBRID=3` on Qwen3.8) on **AVX-512BW** CPUs (Zen 4/5), and use
+  zero-thrash native **AVX2** kernels (`isa tier 1`, `HYBRID=2`, `SWIZZLE=0`, `0 MiB` repack cache +
+  native AVX2 half-bit support) on **AVX2 CPUs such as Zen 2/3 (e.g. Ryzen 5800X)** alongside
+  default-on `STRATA_EXL3_SMART_HYBRID=1` (cold/draft misses on CPU + hot misses promoted into the
+  adaptive GPU `LRU` cache). On low-VRAM 8–16 GB cards with slow DDR4, still benchmark **`--cpu on`
+  vs `--cpu off`** (see Step 3.3). When all routed experts fit in GPU VRAM, RAM packing and the CPU
+  tier are skipped automatically.
 - **Qwen4-35B-A3B & Qwen3.8-Flash-Next on 2 GPUs:** Keep native unrepacked weights with `--cpu off`
   (`examples/qwen4-35b-exl3-2gpu-peer.sh` and `examples/qwen-exl3-2gpu-peer.sh` do this automatically).
 - **Hy4-Flash (1 or 2 GPUs):** `--expert-arena` stages all 20,992 routed experts in RAM (`Band-8`

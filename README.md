@@ -304,12 +304,23 @@ by default, and **you decide** whether to pass a lower-RAM flag based on `free -
     VRAM above the reserve, `strata-hy4` still runs all 42 dense/MLA layers and the
     GPU DFly2 drafter in VRAM while serving routed experts on the CPU).
 - **16 GB GPUs (e.g. RX 7800 XT, RX 9070, RX 9070 XT):**
-  - Default `32K`–`64K` context works directly; `--expert-cache auto` fills the remaining VRAM.
-- **Tip for low-VRAM 1-GPU setups (`--cpu on` vs `--cpu off`):** `--cpu on` (1-GPU default) runs on
-  both **AVX-512BW (Zen 4/5)** and **older AVX2 Zen CPUs (Zen 2/3, e.g. Ryzen 5800X)** via runtime
-  ISA dispatch (`avx2_swz2`). On 8–16 GB cards where many experts miss VRAM per token, DDR4/CPU
-  bandwidth vs PCIe speed determines which path wins — if decode speed feels low, benchmark **`--cpu off`**
-  against `--cpu on` and keep whichever is faster on your PC.
+  - Default `32K`–`64K` context works directly; `--expert-cache auto` fills the remaining VRAM
+    (fitting ~`182/256` slots/layer on Qwen4-35B `3.05 bpw` and ~`123/256` slots/layer on `4.5 bpw`
+    even with `--reserve 1700` for an attached monitor).
+- **Frequency-aware Cold-CPU + Adaptive Hot-GPU Cache on 1 GPU (`--cpu on` vs `--cpu off`):**
+  - By default on 1 GPU when experts exceed VRAM, `STRATA_EXL3_SMART_HYBRID=1` combines **online
+    GPU `LRU` cache adaptation** with **cold-expert CPU help**: when a layer's singleton misses
+    stay within the CPU's hidden parallel budget (`4` on AVX-512, `2` on AVX2), the CPU computes
+    them in the shadow of the GPU hit pass with zero PCIe uploads; when misses exceed that budget
+    (a topic shift), the **coldest / speculative-draft (`Draft #1/#2`) misses** go to the CPU while
+    the **hottest / committed-Token-0 misses** promote into the GPU VRAM cache via direct arena DMA.
+  - Works out of the box on both **AVX-512BW (Zen 4/5)** and **older AVX2 Zen CPUs (Zen 2/3, e.g.
+    Ryzen 5800X)** with zero repack-cache thrashing (`SWIZZLE=0`, `HYBRID=2`). On slower DDR4
+    systems or 8–12 GB cards, benchmark **`--cpu off`** against `--cpu on` and keep whichever
+    measures faster on your PC.
+- **Updating an existing checkout:** Run `git pull` and rebuild `strata` (`cmake --build build-qwen4-exl3-hip --target strata -j4`
+  and/or `build-hip-exl3`) so the updated C++ engine and Python launcher take effect (`<model>/tokenizer`
+  auto-updates on next start).
 
 ---
 
@@ -318,11 +329,12 @@ by default, and **you decide** whether to pass a lower-RAM flag based on `free -
 At startup, the engines automatically detect the host CPU's vector ISA and permute routed
 expert trellises in RAM with **zero extra RAM overhead and zero disk files**:
 
-- **Qwen4-35B-A3B & Qwen3.8-Flash-Next EXL3 (1 GPU + CPU help):** When routed experts do not
-  all fit in VRAM, 1-GPU launches automatically enable **`--repack-in-memory`** (`Band-8`) on
-  **AVX-512BW** CPUs (covering `K=2..5` and half-integer `K=2.5, 3.5, 4.5`), and automatically
-  enable `avx2_swz2` with a bounded `2048 MiB` LRU repack cache on **AVX2** CPUs. Pass
-  `--no-repack-in-memory` to opt out, and keep native weights (`--cpu off`) on 2-GPU Qwen.
+- **Qwen4-35B-A3B & Qwen3.8-Flash-Next EXL3 (1 GPU + Smart Cold-CPU Hybrid):** When routed experts
+  do not all fit in VRAM, 1-GPU launches automatically enable **`--repack-in-memory`** (`Band-8`) on
+  **AVX-512BW** CPUs (covering `K=2..5` and half-integer `K=2.5, 3.5, 4.5`, with `HYBRID=4` on
+  Qwen4-35B and `HYBRID=3` on Qwen3.8), and use zero-thrash native **AVX2** kernels (`HYBRID=2`,
+  `0 MiB` repack cache) on **Zen 2/3 CPUs (e.g. Ryzen 5800X)**. Pass `--no-repack-in-memory` to opt
+  out, and keep native weights (`--cpu off`) on 2-GPU Qwen.
 - **Tencent Hy4-Flash EXL3:** `--expert-arena` (enabled by default) stages all 20,992
   routed experts in RAM. For the `3.08 bpw` checkpoint, **AVX-512BW CPUs (Zen 4/5)** stage
   **`Band-8`** (`resident Band-8 RAM arena`), while **AVX2 CPUs without AVX-512BW (Zen 2/3,
@@ -355,9 +367,11 @@ GPU 1 desktop display behind chipset PCIe 4.0 x4).
 
 | Quantization | GPUs | Expert Placement | Decode (`tok/s`) | Prefill (`tok/s`) |
 | --- | --- | --- | ---: | ---: |
-| **`3.05 bpw`** (`3.19 bpw`) | **1× RX 7900 XTX** | 100% in VRAM (`256/256` slots, `0 GiB` RAM) | **162 tok/s** | **5,250 tok/s** |
+| **`3.05 bpw`** (`3.19 bpw`) | **1× RX 7900 XTX (24 GB)** | 100% in VRAM (`256/256` slots, `0 GiB` RAM) | **162 tok/s** | **5,250 tok/s** |
+| **`3.05 bpw`** (`3.19 bpw`) | **1× 16 GB + Display** *(simulated `14.3 GiB` VRAM)* | `182/256` slots + Smart Cold-CPU Hybrid | **139 tok/s** | **4,700 tok/s** |
 | **`3.05 bpw`** (`3.19 bpw`) | **2× RX 7900 XTX** | 100% in VRAM (`--peer-prefill-pipe`) | **165 tok/s** | **7,450 tok/s** |
-| **`4.5 bpw`** (`4.62 bpw`) | **1× RX 7900 XTX** | Auto VRAM cache + DDR5 Band-8 RAM offload | **148 tok/s** | **4,900 tok/s** |
+| **`4.5 bpw`** (`4.62 bpw`) | **1× RX 7900 XTX (24 GB)** | Auto VRAM cache + Smart Cold-CPU Hybrid | **148 tok/s** | **4,900 tok/s** |
+| **`4.5 bpw`** (`4.62 bpw`) | **1× 16 GB + Display** *(simulated `14.3 GiB` VRAM)* | `123/256` slots + Smart Cold-CPU Hybrid | **125 tok/s** | **4,550 tok/s** |
 | **`4.5 bpw`** (`4.62 bpw`) | **2× RX 7900 XTX** | Primary + Overflow Peer in VRAM (`0 GiB` RAM, `--peer-prefill-pipe`) | **162 tok/s** | **7,400 tok/s** |
 
 #### Qwen4-35B-A3B `1M` Context (`1,048,576` tokens, 16-bit FP16 KV + `--kv-resident 131072`) Decode Scaling

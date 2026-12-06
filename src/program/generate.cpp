@@ -1210,6 +1210,9 @@ struct Exl3Drive {
                          const int32_t* peer_kind = nullptr) {
         const int routes = tokens * k;
         if (!cpu || cpu_hybrid_groups <= 0 || routes > (int) cpu_flag.size()) return 0;
+        float min_res_freq = 0.f;
+        const bool cold_adapt = !cpu_hybrid_peer && experts->cold_adapt_enabled();
+        if (cold_adapt) experts->observe_decode_window(layer, ids, tokens, k, &min_res_freq);
         if (cpu_hybrid_peer) {
             if (!peer_kind) return 0;
             for (int i = 0; i < routes; ++i) cpu_flag[(size_t) i] = peer_kind[i] == 2;
@@ -1222,17 +1225,49 @@ struct Exl3Drive {
         }
         if (!cpu_hybrid_peer && misses < cpu_hybrid_min_misses) return 0;
         int n = 0;
-        for (int i = 0; i < routes; ++i) {
-            bool take = cpu_flag[(size_t) i] != 0 && n < cpu_hybrid_groups;
-            if (take) {
+        if (cold_adapt) {
+            struct Cand { int route; int tok; float freq; };
+            std::array<Cand, 128> cands;
+            int nc = 0;
+            for (int i = 0; i < routes && nc < (int) cands.size(); ++i) {
+                if (!cpu_flag[(size_t) i]) continue;
                 int reuse = 0;
                 for (int j = 0; j < routes; ++j) reuse += ids[j] == ids[i];
-                take = reuse == 1;  // keep multirow weight reuse on GPU
+                if (reuse != 1) continue;   // keep multirow weight reuse on GPU
+                cands[(size_t) nc++] = Cand{i, i / k, experts->expert_frequency(layer, ids[i])};
             }
-            cpu_flag[(size_t) i] = take;
-            if (take) {
-                cpu_ids[(size_t) n] = ids[i]; cpu_tok[(size_t) n] = i / k;
+            // Only sort when singleton misses exceed cpu_hybrid_groups: when nc <= cpu_hybrid_groups,
+            // CPU hides all of them behind the GPU hit pass with zero PCIe upload; when nc > cpu_hybrid_groups
+            // (a stale layer), CPU takes the COLDEST / speculative-draft misses while GPU admits the
+            // HOTTEST / committed-token-0 misses into the VRAM cache!
+            if (nc > cpu_hybrid_groups) {
+                std::sort(cands.begin(), cands.begin() + nc, [](const Cand& a, const Cand& b) {
+                    if (a.freq != b.freq) return a.freq < b.freq;
+                    return a.tok > b.tok;
+                });
+            }
+            std::fill(cpu_flag.begin(), cpu_flag.begin() + routes, 0);
+            const int take_n = std::min(nc, cpu_hybrid_groups);
+            for (int ci = 0; ci < take_n; ++ci) {
+                const int i = cands[(size_t) ci].route;
+                cpu_flag[(size_t) i] = 1;
+                cpu_ids[(size_t) n] = ids[i];
+                cpu_tok[(size_t) n] = i / k;
                 cpu_row[(size_t) n++] = i;
+            }
+        } else {
+            for (int i = 0; i < routes; ++i) {
+                bool take = cpu_flag[(size_t) i] != 0 && n < cpu_hybrid_groups;
+                if (take) {
+                    int reuse = 0;
+                    for (int j = 0; j < routes; ++j) reuse += ids[j] == ids[i];
+                    take = reuse == 1;  // keep multirow weight reuse on GPU
+                }
+                cpu_flag[(size_t) i] = take;
+                if (take) {
+                    cpu_ids[(size_t) n] = ids[i]; cpu_tok[(size_t) n] = i / k;
+                    cpu_row[(size_t) n++] = i;
+                }
             }
         }
         if (n) {

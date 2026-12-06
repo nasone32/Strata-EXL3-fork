@@ -482,6 +482,13 @@ struct Exl3ExpertStream::Impl {
     }
     bool frequency_policy = false;
     bool frequency_prefill = false;
+    bool smart_hybrid = false;
+    bool cold_adapt = false;
+    bool cold_scratch = false;
+    float cold_init_freq = 1.5f;
+    int pre_observed_layer = -1;
+    long long cold_scratch_bypasses = 0;
+    long long hot_promotions = 0;
     bool cache_statistics = false;
     Exl3ExpertStream::CacheStats cache_statistics_value;
     uint32_t frequency_every = 32;
@@ -1316,9 +1323,19 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
     auto pending = std::make_unique<Impl>();
     impl_ = pending.get();
     impl_->cache_statistics = strata::core::exl3_flag("STRATA_EXL3_CACHE_STATS", nullptr, false);
+    impl_->smart_hybrid = strata::core::exl3_flag("STRATA_EXL3_SMART_HYBRID", nullptr, true);
+    impl_->cold_adapt = strata::core::exl3_flag("STRATA_EXL3_COLD_ADAPT", nullptr, false);
+    impl_->cold_scratch = strata::core::exl3_flag("STRATA_EXL3_COLD_SCRATCH", nullptr, impl_->cold_adapt);
+    if (impl_->cold_adapt) {
+        impl_->frequency_policy = true;
+        impl_->frequency_every = 128;
+        impl_->frequency_decay = 0.75f;
+        if (const char* cif = std::getenv("STRATA_EXL3_COLD_INIT_FREQ")) impl_->cold_init_freq = std::strtof(cif, nullptr);
+    }
     if (const char* policy = strata::core::exl3_env("STRATA_EXL3_CACHE_POLICY")) {
         if (std::string(policy) == "lfu") impl_->frequency_policy = true;
         else if (std::string(policy) != "lru") throw std::invalid_argument("exl3: CACHE_POLICY must be lru or lfu");
+        else if (!impl_->cold_adapt) impl_->frequency_policy = false;
     }
     if (impl_->frequency_policy) {
         impl_->frequency_prefill = strata::core::exl3_flag("STRATA_EXL3_CACHE_LFU_PREFILL", nullptr, false);
@@ -1631,6 +1648,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             }
     };
     if (impl_->pipe_stage) make_used(impl_->scratch, (size_t) mk);
+    if (impl_->cold_scratch && mk < 32) (void) impl_->grow_scratch(32, nullptr);
     // Verify graphs wait for this pool. Allocating on that callback would synchronise the device
     // behind the waiting graph, so reserve the whole 8-token, max-k window before any launch.
     int max_ff = 0;
@@ -1914,7 +1932,12 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
     (void) pending.release();
 }
 
-Exl3ExpertStream::~Exl3ExpertStream() { delete impl_; }
+Exl3ExpertStream::~Exl3ExpertStream() {
+    if (impl_ && impl_->cold_adapt && (impl_->hot_promotions > 0 || impl_->cold_scratch_bypasses > 0))
+        std::fprintf(stderr, "exl3 cold-adapt: %lld hot promotions admitted to VRAM, %lld cold misses bypassed via scratch\n",
+                     impl_->hot_promotions, impl_->cold_scratch_bypasses);
+    delete impl_;
+}
 
 int Exl3ExpertStream::slots_per_layer() const { return impl_->cache; }
 int Exl3ExpertStream::ram_slots_per_layer() const { return impl_->ram_slots; }
@@ -2111,6 +2134,11 @@ bool Exl3ExpertStream::warmup_fill(const std::vector<std::pair<int32_t, int32_t>
                 }
                 lay.at[e] = s;
                 lay.tick[(size_t) s] = ++lay.clock;
+                if (impl_->frequency_policy && impl_->cold_adapt && impl_->cold_init_freq > 0.f &&
+                    e >= 0 && e < (int) lay.frequency.count.size()) {
+                    const float r_frac = active > 1 ? float(active - 1 - s) / float(active - 1) : 0.f;
+                    lay.frequency.count[(size_t) e] = impl_->cold_init_freq * (1.0f + r_frac);
+                }
                 if (first.first < 0) { first = {l, e}; first_slot = s; }
                 // nine planes per expert: trellis ki*nj*2*words, suh ki*32, svh nj*32 bytes
                 for (const Exl3Mat* m : {&lay.gm[(size_t) s], &lay.um[(size_t) s], &lay.dm[(size_t) s]})
@@ -3194,6 +3222,54 @@ bool Exl3ExpertStream::run_multi(int layer, const float* x_f32, const int32_t* i
     return run_multi_impl(layer, x_f32, ids, tokens, k, out, stream, false, cpu_rows, false, nullptr, false);
 }
 
+bool Exl3ExpertStream::cold_adapt_enabled() const {
+    return impl_ != nullptr && (impl_->cold_adapt || impl_->smart_hybrid);
+}
+
+float Exl3ExpertStream::expert_frequency(int layer, int expert) const {
+    if (!impl_ || layer < 0 || layer >= (int) impl_->layers.size() || expert < 0 || expert >= 512) return 0.f;
+    return impl_->layers[(size_t) layer].frequency.count[(size_t) expert];
+}
+
+void Exl3ExpertStream::observe_decode_window(int layer, const int32_t* ids, int tokens, int k, float* min_res_freq) {
+    if (min_res_freq) *min_res_freq = 0.f;
+    if (!impl_ || (!impl_->frequency_policy && !impl_->smart_hybrid) || !ids || tokens <= 0 || k <= 0 ||
+        layer < impl_->layer_lo || layer >= impl_->layer_hi || layer >= (int) impl_->layers.size())
+        return;
+    const std::lock_guard<std::mutex> lock(impl_->run_mu);
+    Impl::Layer& lay = impl_->layers[(size_t) layer];
+    const uint32_t ev = impl_->smart_hybrid ? 64u : impl_->frequency_every;
+    const float dec = impl_->smart_hybrid ? 0.5f : impl_->frequency_decay;
+    if (++lay.frequency.windows % ev == 0)
+        for (auto& c : lay.frequency.count) c *= dec;
+    for (int t = 0; t < tokens; ++t) {
+        const float w = (t == 0) ? 1.0f : (t == 1 ? 0.5f : 0.25f);
+        for (int j = 0; j < k; ++j) {
+            const int e = ids[t * k + j];
+            if (e >= 0 && e < (int) lay.frequency.count.size()) lay.frequency.count[(size_t) e] += w;
+        }
+    }
+    impl_->pre_observed_layer = layer;
+    if (min_res_freq) {
+        if (impl_->smart_hybrid && !impl_->cold_adapt) {
+            static const float hot_th = [] {
+                const char* v = std::getenv("STRATA_EXL3_SMART_HOT_TH");
+                return v && v[0] ? std::strtof(v, nullptr) : 1.75f;
+            }();
+            *min_res_freq = hot_th;
+            return;
+        }
+        const int act = impl_->layer_active(layer);
+        if (lay.filled >= act && act > 0) {
+            float mn = 1e30f;
+            for (const auto& kv : lay.at)
+                if (kv.second >= 0 && kv.second < act)
+                    mn = std::min(mn, lay.frequency.count[(size_t) kv.first]);
+            *min_res_freq = mn < 1e29f ? mn : 0.f;
+        }
+    }
+}
+
 void Exl3ExpertStream::classify(int layer, const int32_t* ids, int tokens, int k, uint8_t* flags) const
 {
     // STRATA_EXL3_CPU_TIER's overlap helper: the refusal decision run()/run_multi would make
@@ -3414,8 +3490,24 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                          layer, tokens, k, plan.experts.size(), (int) small_m_on);
         impl_->cur_layer = layer;
         auto* cache = impl_->cache > 0 ? &impl_->layers[(size_t) layer] : nullptr;
-        const bool frequency_selection = impl_->frequency_policy && (tokens == 1 || impl_->frequency_prefill);
-        if (cache && !verify_graph_host_active()) impl_->observe_frequency(layer, ids, tokens * k, tokens);
+        const bool frequency_selection = impl_->frequency_policy && (!device_io || impl_->frequency_prefill);
+        if (cache && !verify_graph_host_active()) {
+            if (!device_io && impl_->pre_observed_layer == layer) {
+                impl_->pre_observed_layer = -1;
+            } else if (!device_io && impl_->cold_adapt) {
+                if (++cache->frequency.windows % impl_->frequency_every == 0)
+                    for (auto& c : cache->frequency.count) c *= impl_->frequency_decay;
+                for (int t = 0; t < tokens; ++t) {
+                    const float w = (t == 0) ? 1.0f : (t == 1 ? 0.5f : 0.25f);
+                    for (int j = 0; j < k; ++j) {
+                        const int e = ids[t * k + j];
+                        if (e >= 0 && e < (int) cache->frequency.count.size()) cache->frequency.count[(size_t) e] += w;
+                    }
+                }
+            } else {
+                impl_->observe_frequency(layer, ids, tokens * k, tokens);
+            }
+        }
         // A loan's lent tail is outside every scan below: waves, fills and evictions only ever see
         // the active prefix, so staging never targets a rank the borrower owns.
         const int active = cache ? impl_->layer_active(layer) : impl_->active;
@@ -3784,44 +3876,63 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 int slot = (int) (group - first);
                 Impl::Blocks* blocks = &impl_->scratch;
                 const bool own = cache != nullptr && impl_->admission_excluded(layer, expert);
+                bool used_cold_scratch = false;
                 if (cache && !own) {
                     blocks = cache;
                     const auto hit = cache->at.find(expert);
                     if (hit != cache->at.end()) {
                         slot = hit->second; ++impl_->hits;
                         if (want_split) group_hit[group - first] = 1;
+                        pinned[(size_t) slot] = 1;
+                        cache->tick[(size_t) slot] = ++cache->clock;
                     }
                     else {
                         ++impl_->misses;
                         if (timing && !cache->evicted.empty())
                             for (const int e : cache->evicted) if (e == expert) { ++impl_->churn_misses; break; }
-                        if (cache->filled < active) slot = cache->filled++;
-                        else {
+                        if (cache->filled < active) {
+                            slot = cache->filled++;
+                            impl_->prepare_expert(*cache, slot, expert, !skip_owned && !verify_graph_host_active());
+                            cache->at[expert] = slot;
+                            if (frequency_selection) score[slot] = cache->frequency.count[expert];
+                            pinned[(size_t) slot] = 1;
+                            cache->tick[(size_t) slot] = ++cache->clock;
+                        } else {
                             slot = -1;
                             for (int s = 0; s < active; ++s)
                                 if (!pinned[(size_t) s] && impl_->prefer_victim(*cache, score, s, slot))
                                     slot = s;
                             if (slot < 0) throw std::runtime_error("exl3: all expert slots pinned");
-                            for (auto it = cache->at.begin(); it != cache->at.end(); ++it)
-                                if (it->second == slot) {
-                                    if (timing) {
-                                        if (cache->evicted.empty()) cache->evicted.assign(16, -1);
-                                        cache->evicted[cache->evicted_at++ % cache->evicted.size()] = it->first;
-                                        ++impl_->evictions;
+                            const int grp_rows = plan.offsets[group + 1] - plan.offsets[group];
+                            const float miss_score = frequency_selection
+                                ? cache->frequency.count[expert] + (grp_rows >= 2 ? 0.75f : 0.f) : 0.f;
+                            if (!device_io && impl_->cold_scratch && frequency_selection &&
+                                miss_score < score[(size_t) slot] &&
+                                scratch_slot < (int) impl_->scratch.gm.size()) {
+                                blocks = &impl_->scratch;
+                                slot = scratch_slot++;
+                                used_cold_scratch = true;
+                                ++impl_->cold_scratch_bypasses;
+                                impl_->prepare_expert(impl_->scratch, slot, expert, !skip_owned && !verify_graph_host_active());
+                            } else {
+                                for (auto it = cache->at.begin(); it != cache->at.end(); ++it)
+                                    if (it->second == slot) {
+                                        if (timing) {
+                                            if (cache->evicted.empty()) cache->evicted.assign(16, -1);
+                                            cache->evicted[cache->evicted_at++ % cache->evicted.size()] = it->first;
+                                            ++impl_->evictions;
+                                        }
+                                        cache->at.erase(it); break;
                                     }
-                                    cache->at.erase(it); break;
-                                }
+                                impl_->prepare_expert(*cache, slot, expert, !skip_owned && !verify_graph_host_active());
+                                cache->at[expert] = slot;
+                                if (frequency_selection) score[slot] = cache->frequency.count[expert];
+                                pinned[(size_t) slot] = 1;
+                                cache->tick[(size_t) slot] = ++cache->clock;
+                                ++impl_->hot_promotions;
+                            }
                         }
-                        // The sparse HOST complement drains every wave before returning/reusing
-                        // slots. It has no in-flight previous-wave reader to wait on. The PIPE
-                        // events belong to device-IO prefill; replaying those stale records can
-                        // otherwise wait behind the verifier graph that is waiting for us.
-                        impl_->prepare_expert(*cache, slot, expert, !skip_owned && !verify_graph_host_active());
-                        cache->at[expert] = slot;
-                        if (frequency_selection) score[slot] = cache->frequency.count[expert];
                     }
-                    pinned[(size_t) slot] = 1;
-                    cache->tick[(size_t) slot] = ++cache->clock;
                 } else {
                     ++impl_->misses;
                     if (own) {
@@ -3834,7 +3945,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 downs.push_back(blocks->dm[(size_t) slot]);
                 if (pipeline) {
                     wave_slots[group - first] = slot;
-                    if (!wave_scratch.empty()) wave_scratch[group - first] = own ? 1 : 0;
+                    if (!wave_scratch.empty()) wave_scratch[group - first] = (own || used_cold_scratch) ? 1 : 0;
                 }
                 if (!group_job_end.empty()) group_job_end[group - first] = impl_->jobs.size();
             }

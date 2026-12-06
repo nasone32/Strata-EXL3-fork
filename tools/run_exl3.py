@@ -288,12 +288,9 @@ def make_config(a):
             for k, v in experts.QWEN_AUTO_CPU_FLAGS:
                 if k == cpu_key:
                     continue
-                if not avx512bw and k in ("STRATA_EXL3_CPU_CACHE_MIB", "STRATA_EXL3_CPU_SWIZZLE"):
-                    continue
+                if k == "STRATA_EXL3_CPU_HYBRID":
+                    v = "4" if (avx512bw and qwen4_moe) else ("2" if not avx512bw else v)
                 env[k] = os.environ.get(k, v)
-            if not avx512bw:
-                env["STRATA_EXL3_CPU_SWIZZLE"] = os.environ.get("STRATA_EXL3_CPU_SWIZZLE", "1")
-                env["STRATA_EXL3_CPU_CACHE_MIB"] = os.environ.get("STRATA_EXL3_CPU_CACHE_MIB", "2048")
             if a.peer_device is not None and a.resident != "peer":
                 env["STRATA_EXL3_CPU_HYBRID_PEER"] = os.environ.get("STRATA_EXL3_CPU_HYBRID_PEER", "1")
         if a.draft == "dflash2":

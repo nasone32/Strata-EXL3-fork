@@ -295,6 +295,9 @@ public:
     /// those rows, then call run/run_multi with the same buffer: the decisions recompute
     /// identically on one calling thread.  The refused rows are NOT written by the calls.
     void classify(int layer, const int32_t* ids, int tokens, int k, uint8_t* flags) const;
+    bool cold_adapt_enabled() const;
+    void observe_decode_window(int layer, const int32_t* ids, int tokens, int k, float* min_res_freq = nullptr);
+    float expert_frequency(int layer, int expert) const;
 
     size_t bytes() const;
     struct CacheStats { uint64_t staged_experts = 0, staged_bytes = 0; double stage_host_ms = 0; };
