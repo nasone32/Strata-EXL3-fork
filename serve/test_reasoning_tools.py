@@ -139,11 +139,15 @@ class QuotedThinkEnd(unittest.TestCase):
 
     def test_the_end_after_a_quote_still_ends_the_thinking(self):
         for thought in ('she said "yes"', "it is `x`", "it is 'x'"):
-            for width in (1, 100_000):
-                with self.subTest(thought=thought, width=width):
-                    evs = run(thought + "</think>\n\nanswer", width)
-                    self.assertEqual(joined(evs, "reasoning"), thought)
-                    self.assertEqual(joined(evs, "content"), "answer")
+            for sep in ("\n\n", ""):   # Qwen3.8 writes \n\n after </think>; Qwen4 writes tight </think>answer or </think><tool_call>
+                for width in (1, 7, 100_000):
+                    with self.subTest(thought=thought, sep=repr(sep), width=width):
+                        evs = run(thought + "</think>" + sep + "answer", width)
+                        self.assertEqual(joined(evs, "reasoning"), thought)
+                        self.assertEqual(joined(evs, "content"), "answer")
+                        evs_tc = run(thought + "</think>" + sep + CALL, width)
+                        self.assertEqual(joined(evs_tc, "reasoning"), thought)
+                        self.assertEqual(len([e for e in evs_tc if e.kind == "tool_call"]), 1)
 
     def test_an_output_that_ends_on_the_tag(self):
         for width in (1, 100_000):

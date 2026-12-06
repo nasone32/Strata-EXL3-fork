@@ -161,6 +161,8 @@ class Launch(unittest.TestCase):
         self.assertEqual(c['args'][c['args'].index('--spec') + 1], '3')
         self.assertEqual(c['args'][c['args'].index('--mtp') + 1], str(q4 / 'mtp-rt'))
         self.assertEqual(c['args'][c['args'].index('--ple-io') + 1], 'direct')
+        self.assertTrue(c.get('reasoning_close_retry'))
+        self.assertTrue(c.get('tool_call_recovery'))
         self.assertIn('expert-profile-qwen4-35b.bin', c['args'][c['args'].index('--expert-profile') + 1])
 
         tuned = run.make_config(run.parser().parse_args(

@@ -1102,15 +1102,28 @@ class OutputParser:
 
     def _quoted_think_end(self, i: int) -> bool | None:
         """#537: the `</think>` at self.buf[i] is the model quoting the tag while it thinks, not the end of the
-        thinking: written right after a quote or backtick and followed by anything but a line break, as in `</think>`
-        or "</think>...".  The end of the thinking is followed by a line break.  None while the character after the
-        tag has not arrived."""
+        thinking: written right after an OPENING quote or backtick and followed by anything but a line break, as in
+        `</think>` or "</think>...".  A closing quote/backtick right before `</think>` (e.g. Qwen4's tight
+        `check `foo`</think><tool_call>` with no newline around `</think>`) has balanced delimiters and ends thinking."""
         before = self.buf[i - 1] if i else self.line[-1:]
         if before not in ('"', "'", "`"):
             return False
+        snap = (self.fence, self.line, self.ticks)
+        self._track(self.buf[:i])
+        cur_fence, cur_line, cur_ticks = self.fence, self.line, self.ticks
+        self.fence, self.line, self.ticks = snap
+        if not cur_fence:
+            if before == "`" and (cur_ticks + cur_line.count("`")) % 2 == 0:
+                return False
+            if before == '"' and cur_line.count('"') % 2 == 0:
+                return False
+            if before == "'" and cur_line.count("'") >= 2 and cur_line.count("'") % 2 == 0:
+                return False
         after = self.buf[i + len(THINK_END):]
         if not after:
             return None
+        if after.startswith(self.call_start):
+            return False
         return after[0] not in "\r\n"
 
     def _release(self, deliver: bool) -> list[Event]:

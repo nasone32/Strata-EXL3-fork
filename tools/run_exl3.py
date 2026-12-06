@@ -210,9 +210,18 @@ def make_config(a):
     if a.tokenizer:
         tokenizer = Path(a.tokenizer).expanduser().resolve()
     else:
+        def _qwen4_tpl_current(tdir: Path) -> bool:
+            if not qwen4_moe or not (model / "tokenizer.json").is_file():
+                return True
+            ct = tdir / "chat_template.jinja"
+            if not ct.is_file():
+                return False
+            src = ct.read_text(encoding="utf-8", errors="ignore")
+            return "<tools>" in src and "message.tool_calls" in src
+
         tokenizer = next(
             (t for t in (model / "tokenizer", model)
-             if (t / "vocab.json").is_file() and (
+             if (t / "vocab.json").is_file() and _qwen4_tpl_current(t) and (
                  (t / "token_type.json").is_file() or not (model / "tokenizer.json").is_file())),
             None,
         )
@@ -365,6 +374,7 @@ def make_config(a):
     return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),
             "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer),
             "lib_dirs": _default_rocm_lib_dirs(),
+            **({"reasoning_close_retry": True, "tool_call_recovery": True} if qwen4_moe else {}),
             **({"model_name": model_name} if model_name else {}),
             **({"log": str(engine_log.expanduser().resolve())} if engine_log else {}),
             **({"arch": "mimo_v2"} if a.family == "mimo" else {}), "env": env, "args": args}
