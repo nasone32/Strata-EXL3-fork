@@ -690,7 +690,8 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     }
 }
 
-#if !defined(__HIPCC__)
+// compiled for every arch (campaign3, from 0.2.26): plain shared/atomic code, no sm_90 features;
+// the dispatch gates on reach > fit. Was #if !defined(__HIPCC__) (CUDA-only).
 // ---- a query with more blocks than the register kernel holds (contexts past 4 * 1024 * TK_PER cells): the register
 // kernel's threads, per-warp histograms and warp scans, with each key read from memory again on every pass.  A
 // histogram has no order, so on the four radix passes thread t reads blocks t, t + 1024, ...: a warp reads 32
@@ -807,7 +808,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         run_sel += __shfl_sync(0xffffffffu, ps, 31);
     }
 }
-#endif
+// (guard removed: see above the kernel)
 
 
 // Block scores with every key block read ONCE for all of a call's queries (block_scores_kernel's grid is
@@ -1130,6 +1131,17 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     if (!wmma_on || !sel_gfx12_device()) return false;
+    // STRATA_SELECT_ALT_MIN_TOKENS (upstream 0.2.26's quality gate, ported): below this many tokens of
+    // reach the warp scorer keeps its bitwise behavior; the arch table sets it for discrete RDNA3.
+    // Unset: no limit, the scorer runs at every depth.
+    static const int64_t alt_min_env = [] {
+        const char* v = std::getenv("STRATA_SELECT_ALT_MIN_TOKENS");
+        return v != nullptr && v[0] != 0 ? (int64_t) std::atoll(v) : -1;
+    }();
+    if (alt_min_env >= 0) {
+        const int64_t reach_all = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+        if (reach_all * R < alt_min_env) return false;
+    }
     {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const int64_t per = (int64_t) 4 * WITER * 16;
@@ -1345,22 +1357,20 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
         std::exit(1);
     }
-#if !defined(__HIPCC__)
-    // Turing prefill (the `counted` bound) above ~90K cells (22,528 blocks): the wide kernel, which reads the keys
-    // coalesced, instead of the register kernel's uncoalesced per-thread runs (PR #743: 131K, 1.03 -> 0.75 ms); the
-    // same ids.  STRATA_TOPK_STREAM=0 restores the register kernel there.
+    // campaign3 (ported from 0.2.26): past the register kernel's reach, or past the ~90K-cell band with a
+    // counted bound, the wide kernel reads the keys coalesced on every architecture, not just CUDA; the
+    // same ids.  STRATA_TOPK_STREAM=0 restores the register kernel in the band.
     static const bool turing_wide = [] {
         const char* v = std::getenv("STRATA_TOPK_STREAM");
         return v == nullptr || v[0] != '0';
     }();
-    if (reach > fit || (turing_wide && counted && reach > 22528))   // past the register kernel's reach, or Turing's band
+    if (reach > fit || (turing_wide && counted && reach > 22528)) {
         block_topk_wide_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    else
-#endif
-    if (reach <= (int64_t) TK_T * TK_PER)
+    } else if (reach <= (int64_t) TK_T * TK_PER) {
         block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    else
+    } else {
         block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }

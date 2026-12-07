@@ -29,6 +29,20 @@ std::vector<std::pair<std::string, std::string>> arch_default_env(const char* gc
         };
         return t;
     }
+    // Discrete RDNA3 (gfx1100-1103): the WMMA block scorer. Ported from 0.2.26's
+    // gfx11_discrete_wmma_env (SELECT_WMMA is the switch that carries the depth term; measured on
+    // gfx1100: select stage 118.7 -> 26.3 ms/token at a 262K prompt, block_scores_kernel 31.08 s ->
+    // block_scores_wmma_kernel 6.9 s over the same 10,240 dispatches). Not bitwise-identical to the
+    // warp scorer: about 10 of 2,051 selected cells flip at the cutoff for queries past ~5K tokens
+    // (0.2.26's gfx1151 Windows note). A setting you made wins; STRATA_SELECT_WMMA=0 opts out.
+    if (strata::kernels::gfx_arch_is(gcn_arch, "gfx1100") || strata::kernels::gfx_arch_is(gcn_arch, "gfx1101") ||
+        strata::kernels::gfx_arch_is(gcn_arch, "gfx1102") || strata::kernels::gfx_arch_is(gcn_arch, "gfx1103")) {
+        t = {{"STRATA_SELECT_WMMA", "1"},
+             // upstream's community threshold for the alternate scorer: below ~28K tokens the
+             // warp kernel keeps bitwise behavior and the alternate scorer gains little there.
+             {"STRATA_SELECT_ALT_MIN_TOKENS", "28672"}};
+        return t;
+    }
     if (!strata::kernels::gfx_arch_is_gfx1151(gcn_arch)) return t;
     const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
     if (off != nullptr && off[0] == '0') return t;
