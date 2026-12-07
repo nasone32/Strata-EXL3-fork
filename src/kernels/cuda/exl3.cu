@@ -627,8 +627,8 @@ bool band8_matrix_valid(const Exl3Mat& m) {
         m.trellis && m.suh && m.svh && ((uintptr_t) m.trellis % 4 == 0) &&
         m.ki > 0 && m.ki <= INT32_MAX / 16 && m.nj > 0 && m.nj <= INT32_MAX / 16 &&
         m.ki % 8 == 0 && m.nj % 8 == 0 && m.cb == 2 &&
-        (((m.bits == 2 || m.bits == 3) && (m.frac == 0 || m.frac == 1)) ||
-         ((m.bits == 4 || m.bits == 5) && m.frac == 0));
+        (((m.bits >= 2 && m.bits <= 4) && (m.frac == 0 || m.frac == 1)) ||
+         (m.bits == 5 && m.frac == 0));
 }
 // Host-side layout dispatch helper: runs `body` with std::true_type/std::false_type so the
 // kernel template's Band8 instantiation is selected ON THE HOST at the launch site - the

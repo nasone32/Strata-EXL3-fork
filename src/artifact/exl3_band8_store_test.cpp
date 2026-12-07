@@ -644,6 +644,50 @@ int main() {
             CHECK(!ram->direct_dma_pinned(second.trellis, 16),
                   "peer-complement arena is never direct-DMA eligible");
         }
+        for (const bool fast_load : {false, true}) {
+            // Userptr-free cap (max_gpu_register_bytes == 0, discrete RDNA4 / tight-RAM mode):
+            // all experts stay resident in RAM with 0 GPU userptr registrations, and
+            // direct_dma_pinned() answers false so the stream stages via cudaMallocHost.
+            strata::Exl3ResidentBacking::Options zero_reg = opt;
+            zero_reg.gpu_registered = true;
+            zero_reg.max_gpu_register_bytes = 0;
+            zero_reg.gpu_register_note = "gfx1201 userptr-free staging";
+            zero_reg.load_threads = fast_load ? 4 : 1;
+            zero_reg.fast_coalesced_load = fast_load;
+            auto ram0 = strata::Exl3ResidentBacking::create(fx.dir.string(), resident_groups, store);
+            Exl3Model m0(fx.dir.string(), ram0);
+            ram0->activate({}, zero_reg);
+            CHECK(locked == 0 && ram0->gpu_registered_bytes() == 0,
+                  "max_gpu_register_bytes=0 performs zero GPU userptr registrations");
+            CHECK(ram0->stats().resident_bytes == ram0->stats().virtual_bytes &&
+                  ram0->stats().locked_bytes == ram0->stats().virtual_bytes,
+                  "max_gpu_register_bytes=0 commits all experts in RAM");
+            CHECK(ram0->gpu_register_note() == "gfx1201 userptr-free staging",
+                  "gpu_register_note round-trips");
+            const auto l0 = m0.linear(resident_groups[0].projections[0]);
+            CHECK(!ram0->direct_dma_pinned(l0.trellis, 16),
+                  "max_gpu_register_bytes=0 keeps direct_dma_pinned off");
+
+            // Populate-before-register invariant: when lock(p, n) runs, physical pages in [p, p+n)
+            // already hold the loaded expert bytes (never an unpopulated zero range).
+            bool saw_nonzero_before_lock = true;
+            strata::Exl3ResidentBacking::Options check_pop = opt;
+            check_pop.gpu_registered = true;
+            check_pop.load_threads = fast_load ? 4 : 1;
+            check_pop.fast_coalesced_load = fast_load;
+            check_pop.lock = [&](void* p, size_t n, std::string&) {
+                const auto* bytes = static_cast<const uint8_t*>(p);
+                bool any_nz = false;
+                for (size_t i = 0; i < n && !any_nz; ++i) any_nz = (bytes[i] != 0);
+                if (!any_nz) saw_nonzero_before_lock = false;
+                locked += n;
+                return true;
+            };
+            auto ram_pop = strata::Exl3ResidentBacking::create(fx.dir.string(), resident_groups, store);
+            ram_pop->activate({}, check_pop);
+            CHECK(saw_nonzero_before_lock && ram_pop->gpu_registered_bytes() == ram_pop->stats().virtual_bytes,
+                  "lock() runs only after physical expert pages are populated");
+        }
         CHECK(locked == 0,"eligibility cases leave no locks outstanding");
     }
     {
@@ -832,8 +876,8 @@ int main() {
                             strata::Exl3ResidentRepack::ToBand8), "mul1");
         }
         {
-            const fs::path d = root / "repack-k5";
-            one_triple_dir(d, 80, true);   // K5: outside the verified set
+            const fs::path d = root / "repack-k6";
+            one_triple_dir(d, 96, true);   // K6: outside the verified set (K2..K5)
             std::vector<strata::Exl3ResidentBacking::Group> one{{0,0,
                 {"model.layers.0.mlp.experts.0.gate_proj",
                  "model.layers.0.mlp.experts.0.up_proj",
@@ -972,7 +1016,7 @@ int main() {
                                                            std::vector<std::string>{p}, opts);
                     (void)s, needle);
     };
-    bad_model("rate-k35", 56, true, false, 8, "verified set");     // K=3.5: unverified half rate
+    bad_model("rate-k55", 88, true, false, 8, "verified set");     // K=5.5: unverified half rate
     bad_model("rate-k8", 128, true, false, 8, "verified set");     // K=8
     bad_model("no-mul1", 32, false, false, 8, "mul1");
     bad_model("nj-not-8", 32, true, false, 4, "H128");             // nj=4 tiles: not bandable

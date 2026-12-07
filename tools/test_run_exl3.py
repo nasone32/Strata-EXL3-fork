@@ -33,6 +33,9 @@ class Launch(unittest.TestCase):
         self.assertEqual(c['gpu'], [0])
         self.assertEqual(c['env']['STRATA_EXL3_CPU_TIER'], '1')
         self.assertEqual(c['env']['STRATA_EXL3_RESIDENT'], 'all')
+        if os.name == 'posix' and os.uname().sysname == 'Linux':
+            self.assertEqual(c['env']['GPU_PINNED_MIN_XFER_SIZE'], '1048576')
+            self.assertEqual(c['env']['HSA_USERPTR_FOR_PAGED_MEM'], '0')
         self.assertNotIn('STRATA_QWEN_BAND8', c['env'])
         self.assertNotIn('STRATA_EXL3_RDNA', c['env'])  # the ENGINE selects its defaults
         self.assertNotIn('STRATA_EXL3_PEER_DEVICE_OUT', c['env'])

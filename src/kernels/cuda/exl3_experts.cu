@@ -864,6 +864,24 @@ struct Exl3ExpertStream::Impl {
     cudaEvent_t stage_done = nullptr;     // recorded on it, waited on the FFN's stream
     cudaEvent_t stage_sub_ev[kMaxStageSubs] = {}; // fine-grained 24-expert sub-wave upload events
 
+    static void copy_packed_expert(uint8_t* dst, const PackedExpert& packed, size_t total_bytes) {
+        size_t off = 0;
+        bool contig = packed.pieces[0] != nullptr;
+        for (size_t p = 0; contig && p < packed.pieces.size(); ++p) {
+            contig = (uintptr_t) packed.pieces[p] == (uintptr_t) packed.pieces[0] + off;
+            off += packed.bytes[p];
+        }
+        if (contig && off == total_bytes) {
+            std::memcpy(dst, packed.pieces[0], total_bytes);
+            return;
+        }
+        off = 0;
+        for (size_t p = 0; p < packed.pieces.size(); ++p) {
+            std::memcpy(dst + off, packed.pieces[p], packed.bytes[p]);
+            off += packed.bytes[p];
+        }
+    }
+
     bool staged(cudaError_t e) {
         if (e != cudaSuccess) stage_error.store((int) e, std::memory_order_relaxed);
         return e == cudaSuccess;
@@ -899,12 +917,7 @@ struct Exl3ExpertStream::Impl {
             // The same pinned pair used by RAM hits/pread also works for mmap sources.
             const void* host_src = j.ram_src != nullptr ? (const void*) j.ram_src : (const void*) j.src;
             if (j.fd == -2) {
-                const auto& packed = *(const PackedExpert*) j.src;
-                size_t off = 0;
-                for (size_t p = 0; p < packed.pieces.size(); ++p) {
-                    std::memcpy(stg.buf[b] + off, packed.pieces[p], packed.bytes[p]);
-                    off += packed.bytes[p];
-                }
+                copy_packed_expert(stg.buf[b], *(const PackedExpert*) j.src, j.bytes);
             } else std::memcpy(stg.buf[b], host_src, j.bytes);
             if (j.ram_dst != nullptr) std::memcpy(j.ram_dst, stg.buf[b], j.bytes);
             const std::lock_guard<std::mutex> lk(api_mu);
@@ -1171,15 +1184,24 @@ struct Exl3ExpertStream::Impl {
         stage_error.store(0, std::memory_order_relaxed);
         bool all_direct = stage_inline > 0;
         for (size_t i = 0; all_direct && i < jobs.size(); ++i) all_direct = (jobs[i].fd == -3);
-        const bool small_inline = (host_decode && stage_inline > 0 && jobs.size() <= (size_t)stage_inline) || all_direct;
+        const bool have_all_pinned = !stage.empty() &&
+            std::all_of(stage.begin(), stage.end(), [](const Stage& s) { return s.buf[0] && s.buf[1]; });
+        bool all_ram_packed = host_decode && stage_inline > 0 && have_all_pinned &&
+                              jobs.size() <= stage.size() * 2;
+        for (size_t i = 0; all_ram_packed && i < jobs.size(); ++i)
+            all_ram_packed = (jobs[i].fd == -2 || jobs[i].fd == -3);
+        const bool small_inline = (host_decode && stage_inline > 0 && jobs.size() <= (size_t)stage_inline) ||
+                                  all_direct || all_ram_packed;
         if (workers.empty() || small_inline) {
             // Every preceding wave joined all participating workers. No new generation is
-            // published here, so stage[0] and work_stream are exclusively ours (zero CV wake / mutex contention).
+            // published here, so stage[0..N-1] and work_stream are exclusively ours (zero CV wake / mutex contention).
             if (all_direct) {
                 for (const Job& j : jobs) {
                     if (j.wait != nullptr && !staged(cudaStreamWaitEvent(work_stream, j.wait, 0))) break;
                     if (!staged(cudaMemcpyAsync(j.dst, j.src, j.bytes, cudaMemcpyHostToDevice, work_stream))) break;
                 }
+            } else if (all_ram_packed && !stage.empty()) {
+                for (size_t i = 0; i < jobs.size(); ++i) stage_one(jobs[i], stage[i % stage.size()]);
             } else {
                 for (const Job& j : jobs) stage_one(j, stage[0]);
             }

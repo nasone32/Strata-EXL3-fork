@@ -37,6 +37,8 @@ struct Expert {
     size_t offset = 0, span = 0;
     enum State { GPU, Returning, RAM } state = GPU;
     bool locked = false;
+    bool gpu_pinned = false;
+    bool os_mlocked = false;
 };
 }
 
@@ -48,13 +50,14 @@ struct Exl3ResidentBacking::Impl {
     Exl3ResidentRepack repack = Exl3ResidentRepack::None;
     uint8_t* base = nullptr;
     size_t bytes = 0;
+    size_t mapped_bytes = 0;
     bool active = false;
     Options options;
     uint64_t reads = 0, read_bytes = 0, returned = 0, released = 0;
+    uint64_t registered_bytes = 0;
     // R1 prototype (STRATA_EXL3_RESIDENT_DIRECT_DMA) eligibility state - the backing's OWN
     // answer for bytes it committed, never a pointer-shape guess by a caller:
-    //   * `spans` are the committed (registered) ranges sorted by arena offset; create()
-    //     laid the experts end to end, so they tile the arena exactly;
+    //   * `spans` are the GPU-registered ranges sorted by arena offset;
     //   * `gpu_registered` is the registrar's own declaration (a trusted-caller assertion,
     //     see Options) - only the production CUDA registrar sets it;
     //   * `immutable_all` says the arena is the FULL, fully-committed, never-mutated set:
@@ -62,29 +65,42 @@ struct Exl3ResidentBacking::Impl {
     //     exchange mutates (prepare_return/release_to_gpu between drained windows), so it
     //     never qualifies; any mutation clears the flag and disarms eligibility for every
     //     LATER question.
-    // LIFETIME, stated plainly: clearing the flag protects FUTURE DMAs only.  A copy the
-    // stream enqueued before the mutation may still be draining when drop() runs; that is
-    // the pre-existing drained-window contract this class already documents ("mutations
-    // are ONLY between drained verifier windows, never from service jobs") and the same
-    // contract the expert stream's per-plane direct branch has always relied on for these
-    // identical arena bytes.  R1 adds no new exposure: it merges nine already-direct
-    // copies into one.
     bool gpu_registered = false;
     bool immutable_all = false;
-    std::vector<std::pair<uint64_t,uint64_t>> spans;   // (offset, bytes) of the committed experts
-    std::vector<std::pair<size_t,size_t>> bulk_locks;  // batched registration chunks when fast_coalesced_load is used
+    std::vector<std::pair<uint64_t,uint64_t>> spans;   // (offset, bytes) of GPU-registered spans
+    std::vector<std::pair<size_t,size_t>> bulk_locks;  // batched GPU-registered chunks when fast_coalesced_load is used
+    std::vector<std::pair<size_t,size_t>> mlock_chunks; // best-effort mlock chunks when GPU userptr registration is capped
 
     void lock(Expert& e) {
         std::string error;
-        if (!options.lock(base + e.offset, e.span, error))
-            throw std::runtime_error("resident EXL3: cannot lock expert RAM: " + error);
+        if (registered_bytes <= options.max_gpu_register_bytes &&
+            e.span <= options.max_gpu_register_bytes - registered_bytes) {
+            if (!options.lock(base + e.offset, e.span, error))
+                throw std::runtime_error("resident EXL3: cannot lock expert RAM: " + error);
+            e.gpu_pinned = true;
+            registered_bytes += e.span;
+        } else {
+            if (options.check_headroom && !options.check_headroom(0, error))
+                throw std::runtime_error("resident EXL3: cannot commit expert RAM: " + error);
+#if !defined(_WIN32)
+            if (::mlock(base + e.offset, e.span) == 0) e.os_mlocked = true;
+#endif
+        }
         e.locked = true;
     }
     void drop(Expert& e) {
-        if (!bulk_locks.empty())
+        if (!bulk_locks.empty() || !mlock_chunks.empty())
             throw std::runtime_error("resident EXL3: per-expert drop unsupported on bulk-locked full arena");
         immutable_all = false;   // an exchange mutation: direct DMA is disarmed from here on
-        if (e.locked) { options.unlock(base + e.offset, e.span); e.locked = false; }
+        if (e.gpu_pinned) {
+            options.unlock(base + e.offset, e.span);
+            e.gpu_pinned = false;
+            if (registered_bytes >= e.span) registered_bytes -= e.span;
+        }
+#if !defined(_WIN32)
+        if (e.os_mlocked) { (void)::munlock(base + e.offset, e.span); e.os_mlocked = false; }
+#endif
+        e.locked = false;
 #if !defined(_WIN32)
         if (madvise(base + e.offset, e.span, MADV_DONTNEED) != 0)
             throw std::runtime_error("resident EXL3: cannot release anonymous expert pages");
@@ -102,10 +118,12 @@ Exl3ResidentBacking::~Exl3ResidentBacking() {
         if (!m.bulk_locks.empty()) {
             for (const auto& [off, len] : m.bulk_locks) m.options.unlock(m.base + off, len);
         } else {
-            for (auto& [key, e] : m.experts) if (e.locked) m.options.unlock(m.base + e.offset, e.span);
+            for (auto& [key, e] : m.experts) if (e.gpu_pinned) m.options.unlock(m.base + e.offset, e.span);
         }
 #if !defined(_WIN32)
-        munmap(m.base, m.bytes);
+        for (const auto& [off, len] : m.mlock_chunks) (void)::munlock(m.base + off, len);
+        for (auto& [key, e] : m.experts) if (e.os_mlocked) (void)::munlock(m.base + e.offset, e.span);
+        munmap(m.base, m.mapped_bytes ? m.mapped_bytes : m.bytes);
 #endif
     }
 }
@@ -254,9 +272,30 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
             (256ull << 20) > options.available_bytes - need - options.headroom_bytes)
         throw std::runtime_error("resident EXL3: insufficient available RAM for resident weights + headroom + exchange");
     m.options = std::move(options);
-    void* base = mmap(nullptr,m.bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    constexpr size_t kHugeAlign = 2u << 20;
+    size_t map_len = m.bytes;
+    void* base = MAP_FAILED;
+    if (m.bytes > 0 && m.bytes <= SIZE_MAX - (kHugeAlign + 4096)) {
+        const size_t aligned_len = round_page(m.bytes);
+        const size_t padded = aligned_len + kHugeAlign;
+        void* raw = mmap(nullptr, padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (raw != MAP_FAILED) {
+            const uintptr_t s = reinterpret_cast<uintptr_t>(raw);
+            const uintptr_t a = (s + kHugeAlign - 1) & ~uintptr_t(kHugeAlign - 1);
+            if (a > s) (void) munmap(raw, a - s);
+            const uintptr_t e = a + aligned_len, re = s + padded;
+            if (re > e) (void) munmap(reinterpret_cast<void*>(e), re - e);
+            base = reinterpret_cast<void*>(a);
+            map_len = aligned_len;
+        }
+    }
+    if (base == MAP_FAILED) {
+        base = mmap(nullptr,m.bytes,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+        map_len = m.bytes;
+    }
     if (base == MAP_FAILED) throw std::runtime_error("resident EXL3: anonymous reservation failed");
     m.base = (uint8_t*)base;
+    m.mapped_bytes = map_len;
     std::set<std::pair<int,int>> skip(gpu.begin(),gpu.end());
     // Read via bounded, aligned O_DIRECT requests: no second 60–80 GiB file-cache
     // population beside pinned RAM. Never evict another process's file pages.
@@ -318,12 +357,15 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
             scratches.emplace_back(buf, &std::free);
         }
 
+        constexpr size_t kChunkExperts = 512;
+        const size_t n_chunks = (total_exp + kChunkExperts - 1) / kChunkExperts;
         std::mutex cv_mu;
         std::condition_variable cv;
-        std::atomic<size_t> allowed_end{0};
+        std::condition_variable done_cv;
+        std::vector<size_t> chunk_done(n_chunks, 0);
+        std::atomic<size_t> allowed_end{std::min(total_exp, 2 * kChunkExperts)};
         std::atomic<size_t> next_idx{0};
         std::atomic<size_t> completed{0};
-        std::atomic<bool> all_registered{false};
         std::atomic<bool> stop_flag{false};
         std::atomic<uint64_t> tot_reads{0}, tot_read_bytes{0};
         std::vector<std::exception_ptr> worker_err(static_cast<size_t>(n_workers));
@@ -390,14 +432,25 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                     }
                     e.state = Expert::RAM;
                     e.locked = true;
+                    {
+                        const size_t cid = cur / kChunkExperts;
+                        const size_t c_end = std::min(total_exp, (cid + 1) * kChunkExperts);
+                        const size_t c_len = c_end - cid * kChunkExperts;
+                        std::lock_guard<std::mutex> lk(cv_mu);
+                        if (++chunk_done[cid] == c_len) done_cv.notify_one();
+                    }
                     const size_t done_now = completed.fetch_add(1, std::memory_order_relaxed) + 1;
                     if (m.options.progress && (done_now % 2048 == 0 || done_now == total_exp))
                         m.options.progress(done_now, total_exp);
                 }
             } catch (...) {
-                worker_err[size_t(wid)] = std::current_exception();
-                stop_flag.store(true, std::memory_order_release);
+                {
+                    std::lock_guard<std::mutex> lk(cv_mu);
+                    worker_err[size_t(wid)] = std::current_exception();
+                    stop_flag.store(true, std::memory_order_release);
+                }
                 cv.notify_all();
+                done_cv.notify_all();
             }
             tot_reads.fetch_add(local_reads, std::memory_order_relaxed);
             tot_read_bytes.fetch_add(local_bytes, std::memory_order_relaxed);
@@ -407,30 +460,60 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
         pool.reserve(size_t(n_workers));
         for (int w = 0; w < n_workers; ++w) pool.emplace_back(worker_fn, w);
 
-        constexpr size_t kChunkExperts = 512;
         std::exception_ptr reg_err;
-        for (size_t b0 = 0; b0 < total_exp; b0 += kChunkExperts) {
-            if (stop_flag.load(std::memory_order_relaxed)) break;
+        for (size_t c = 0; c < n_chunks; ++c) {
+            const size_t b0 = c * kChunkExperts;
             const size_t b1 = std::min(total_exp, b0 + kChunkExperts);
+            const size_t c_len = b1 - b0;
+            {
+                std::unique_lock<std::mutex> lk(cv_mu);
+                done_cv.wait(lk, [&] {
+                    return stop_flag.load(std::memory_order_relaxed) || chunk_done[c] == c_len;
+                });
+            }
+            if (stop_flag.load(std::memory_order_relaxed)) break;
             const size_t chunk_off = exp_list[b0]->offset;
             size_t chunk_bytes = 0;
             for (size_t i = b0; i < b1; ++i) chunk_bytes = add(chunk_bytes, exp_list[i]->span);
             std::string lerr;
-            if (!m.options.lock(m.base + chunk_off, chunk_bytes, lerr)) {
-                reg_err = std::make_exception_ptr(
-                    std::runtime_error("resident EXL3: cannot lock expert RAM: " + lerr));
-                stop_flag.store(true, std::memory_order_release);
-                cv.notify_all();
-                break;
+            // All physical pages in [chunk_off, chunk_off + chunk_bytes) are now populated with
+            // immutable expert bytes: MemAvailable reflects real committed RAM and GPU userptr
+            // registration binds the final pages instead of unpopulated zero-page PTEs.
+            if (m.registered_bytes <= m.options.max_gpu_register_bytes &&
+                chunk_bytes <= m.options.max_gpu_register_bytes - m.registered_bytes) {
+                if (!m.options.lock(m.base + chunk_off, chunk_bytes, lerr)) {
+                    reg_err = std::make_exception_ptr(
+                        std::runtime_error("resident EXL3: cannot lock expert RAM: " + lerr));
+                    stop_flag.store(true, std::memory_order_release);
+                    cv.notify_all();
+                    break;
+                }
+                m.bulk_locks.emplace_back(chunk_off, chunk_bytes);
+                m.registered_bytes += chunk_bytes;
+                for (size_t i = b0; i < b1; ++i) exp_list[i]->gpu_pinned = true;
+            } else {
+                if (m.options.check_headroom && !m.options.check_headroom(0, lerr)) {
+                    reg_err = std::make_exception_ptr(
+                        std::runtime_error("resident EXL3: cannot commit expert RAM: " + lerr));
+                    stop_flag.store(true, std::memory_order_release);
+                    cv.notify_all();
+                    break;
+                }
+                if (::mlock(m.base + chunk_off, chunk_bytes) == 0)
+                    m.mlock_chunks.emplace_back(chunk_off, chunk_bytes);
             }
-            m.bulk_locks.emplace_back(chunk_off, chunk_bytes);
+            const size_t next_allow = std::min(total_exp, (c + 3) * kChunkExperts);
             {
                 std::lock_guard<std::mutex> lk(cv_mu);
-                allowed_end.store(b1, std::memory_order_release);
+                if (next_allow > allowed_end.load(std::memory_order_relaxed))
+                    allowed_end.store(next_allow, std::memory_order_release);
             }
             cv.notify_all();
         }
-        all_registered.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(cv_mu);
+            allowed_end.store(total_exp, std::memory_order_release);
+        }
         cv.notify_all();
         for (auto& th : pool) th.join();
 
@@ -443,7 +526,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
         for (const auto& [off, len] : m.bulk_locks)
             m.spans.emplace_back(static_cast<uint64_t>(off), static_cast<uint64_t>(len));
         std::sort(m.spans.begin(), m.spans.end());
-        m.gpu_registered = m.options.gpu_registered;
+        m.gpu_registered = m.options.gpu_registered && !m.spans.empty();
         m.immutable_all = true;
         return;
     }
@@ -484,7 +567,6 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
     size_t done = 0;
     for (auto& [key,e] : m.experts) {
         if (!skip.count(key)) {
-            m.lock(e); // commit/pin a bounded expert at a time, before writing
             if (!repack) {
                 size_t lo = SIZE_MAX, hi = 0;
                 bool one_file = true;
@@ -515,6 +597,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                             std::memcpy(dst,src,pl.bytes);
                     }
             }
+            m.lock(e); // commit/pin bounded expert after its physical RAM pages are populated
             e.state = Expert::RAM;
         } else if (mprotect(m.base+e.offset,e.span,PROT_NONE) != 0) {
             throw std::runtime_error("resident EXL3: cannot protect initial GPU-only expert pages");
@@ -523,13 +606,14 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
             m.options.progress(done,m.experts.size());
     }
     m.active = true;
-    // R1 eligibility: publish the committed spans (sorted by offset; they tile the arena)
-    // and arm the answer only for the FULL, fully-committed arena whose registrar really
-    // GPU-registered it. A peer-complement activation keeps gpu_only non-empty and never
-    // arms it; a later exchange mutation clears `immutable_all` in drop().
-    for (const auto& [key,e] : m.experts) m.spans.emplace_back((uint64_t) e.offset,(uint64_t) e.span);
+    // R1 eligibility: publish the GPU-registered spans (sorted by offset) and arm the answer
+    // only for the FULL, fully-committed arena whose registrar really GPU-registered them.
+    // A peer-complement activation keeps gpu_only non-empty and never arms it; a later exchange
+    // mutation clears `immutable_all` in drop().
+    for (const auto& [key,e] : m.experts)
+        if (e.gpu_pinned) m.spans.emplace_back((uint64_t) e.offset,(uint64_t) e.span);
     std::sort(m.spans.begin(), m.spans.end());
-    m.gpu_registered = m.options.gpu_registered;
+    m.gpu_registered = m.options.gpu_registered && !m.spans.empty();
     m.immutable_all = gpu.empty();
 #endif
 }
@@ -603,5 +687,11 @@ Exl3ResidentBacking::Stats Exl3ResidentBacking::stats() const {
         if (e.locked) s.locked_bytes += e.span;
     }
     return s;
+}
+uint64_t Exl3ResidentBacking::gpu_registered_bytes() const noexcept {
+    return impl_->registered_bytes;
+}
+std::string Exl3ResidentBacking::gpu_register_note() const {
+    return impl_->options.gpu_register_note;
 }
 } // namespace strata

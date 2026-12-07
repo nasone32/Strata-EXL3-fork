@@ -1161,7 +1161,7 @@ struct Engine {
                 for (int l = 0; l < g.n_layers; ++l) for (int e = 0; e < g.n_expert; ++e)
                     if (slots[(size_t)l*g.n_expert+e] >= 0) gpu.emplace_back(l,e);
             }
-            auto opts = K::exl3_resident_host_options();
+            auto opts = K::exl3_resident_host_options(resident_backing->required_bytes(gpu));
             const auto start = Clock::now();
             opts.progress = [start](size_t done,size_t total) {
                 std::fprintf(stderr,"strata-mimo: resident load %zu/%zu experts (%.1f s)\n",done,total,ms_since(start)/1000.0);

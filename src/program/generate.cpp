@@ -2610,13 +2610,18 @@ int main(int argc, char** argv) {
         }
     }
 #if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && !defined(_WIN32)
-    // AMD, a file-backed arena (STRATA_ARENA_MMAP): ROCclr copies a pageable source of 1 MiB or more by locking its
-    // pages in place (a GPU userptr), and keeps them - so every expert the VRAM fill copied from the mapped
-    // experts.bin stayed resident, the release of the VRAM-held ones was undone by the driver at once, and a
-    // 32 GB PC ran with ~0.3 GB free: the kernel swapped, and a turn's checkpoint took 25-80 s.  Above this size
-    // ROCclr stages through its own pinned buffers instead; decode is unchanged (49.06 vs 49.16 ms/window).
-    if (std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1')
-        setenv("GPU_PINNED_MIN_XFER_SIZE", "1000000", 0);   // MiB; an explicit setting wins
+    // AMD, a file-backed arena (STRATA_ARENA_MMAP) or EXL3 safetensors (--exl3): ROCclr copies a pageable/mmap source
+    // of 1 MiB or more by locking its pages in place (a GPU userptr), and keeps them - so dense/MTP shard pages stay
+    // pinned past release_host_pages(), eat the AMDGPU GTT window, and expose pageable/mmap VAs to zero-copy TCP reads.
+    // Above GPU_PINNED_MIN_XFER_SIZE (and with HSA_USERPTR_FOR_PAGED_MEM=0), ROCclr stages pageable transfers through
+    // its own kernel-pinned buffers instead; decode is unchanged.
+    bool want_staged_pageable = std::getenv("STRATA_ARENA_MMAP") && std::getenv("STRATA_ARENA_MMAP")[0] == '1';
+    for (int i = 1; !want_staged_pageable && i < argc; ++i)
+        want_staged_pageable = std::strcmp(argv[i], "--exl3") == 0;
+    if (want_staged_pageable) {
+        setenv("GPU_PINNED_MIN_XFER_SIZE", "1048576", 0);   // KiB/MiB ceiling; an explicit setting wins
+        setenv("HSA_USERPTR_FOR_PAGED_MEM", "0", 0);
+    }
 #endif
     // Load every CUDA kernel when the context is created, before the expert cache takes the free VRAM.  With the
     // default lazy loading, a kernel first used mid-prompt (MMQ for IQ3_XXS at 64K+ on a 12 GB card) found no VRAM
@@ -7271,7 +7276,7 @@ int main(int argc, char** argv) {
                                          "tier's residents will hold NO pinned RAM copy; activation "
                                          "follows its fill\n");
                 } else {
-                auto options = strata::kernels::exl3_resident_host_options();
+                auto options = strata::kernels::exl3_resident_host_options(exl3_resident->required_bytes({}));
                 const int load_thr = options.load_threads;
                 options.progress = [](size_t done,size_t total) {
                     std::fprintf(stderr,"strata generate: resident EXL3 load %zu/%zu experts\n",done,total);
@@ -7281,9 +7286,13 @@ int main(int argc, char** argv) {
                 const double res_s = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - res_t0).count();
                 const double gib = exl3_resident->stats().locked_bytes / 1073741824.0;
-                std::fprintf(stderr,"strata generate: resident EXL3 full arena: %.2f GiB locked in %.2f s "
+                const double reg_gib = exl3_resident->gpu_registered_bytes() / 1073741824.0;
+                const std::string reg_note = exl3_resident->gpu_register_note();
+                std::fprintf(stderr,"strata generate: resident EXL3 full arena: %.2f GiB committed (%.2f GiB GPU-registered%s%s) in %.2f s "
                                     "(%.2f GiB/s, %d threads); no runtime file tier%s%s\n",
-                                    gib, res_s, res_s > 0.0 ? (gib / res_s) : 0.0, load_thr,
+                                    gib, reg_gib,
+                                    reg_note.empty() ? "" : ": ", reg_note.c_str(),
+                                    res_s, res_s > 0.0 ? (gib / res_s) : 0.0, load_thr,
                                     qwen_band8_on && repack == strata::Exl3ResidentRepack::None
                                         ? "; packed band-8 source (CPU/GPU share one physical copy)" : "",
                                     repack == strata::Exl3ResidentRepack::ToBand8
@@ -7759,7 +7768,7 @@ int main(int argc, char** argv) {
                 peer_exl3->residency((int) g.n_layers, (int) g.n_expert, slots);
                 for (int l = 0; l < g.n_layers; ++l) for (int e = 0; e < g.n_expert; ++e)
                     if (slots[(size_t) l * g.n_expert + e] >= 0) gpu_only.emplace_back(l, e);
-                auto options = strata::kernels::exl3_resident_host_options();
+                auto options = strata::kernels::exl3_resident_host_options(exl3_resident->required_bytes(gpu_only));
                 const auto resident_t0 = std::chrono::steady_clock::now();
                 options.progress = [resident_t0](size_t done,size_t total) {
                     std::fprintf(stderr,"strata generate: resident EXL3 load %zu/%zu experts (%.1f s)\n",

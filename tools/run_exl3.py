@@ -245,6 +245,9 @@ def make_config(a):
         cpu = os.environ[cpu_key] != "0"
     env = {"HIP_VISIBLE_DEVICES": ",".join(map(str, gpus)),
            "STRATA_EXL3_RESIDENT": a.resident, cpu_key: "1" if cpu else "0"}
+    if sys.platform.startswith("linux"):
+        env["GPU_PINNED_MIN_XFER_SIZE"] = os.environ.get("GPU_PINNED_MIN_XFER_SIZE", "1048576")
+        env["HSA_USERPTR_FOR_PAGED_MEM"] = os.environ.get("HSA_USERPTR_FOR_PAGED_MEM", "0")
     workers = a.cpu_threads or int(os.environ.get(
         "STRATA_MIMO_CPU_WORKERS" if a.family == "mimo" else "STRATA_EXL3_CPU_THREADS",
         str(experts.cpu_worker_cap())))

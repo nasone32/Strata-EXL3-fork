@@ -47,6 +47,14 @@ public:
         // direct_dma_pinned() off for every other registrar (R1 prototype:
         // STRATA_EXL3_RESIDENT_DIRECT_DMA).
         bool gpu_registered = false;
+        // Upper bound on arena bytes registered with the GPU via `lock`/`unlock` for zero-copy
+        // async DMA (default: unlimited). Chunks/experts past this cap remain committed in the
+        // 2 MiB-aligned host arena (`direct_dma_pinned()` returns false for them so
+        // Exl3ExpertStream stages them through its kernel-allocated `cudaMallocHost` buffers,
+        // avoiding AMDGPU GTT overcommit and discrete RDNA4 userptr page faults).
+        uint64_t max_gpu_register_bytes = UINT64_MAX;
+        std::string gpu_register_note;
+        std::function<bool(size_t, std::string&)> check_headroom;
         bool direct_io = true;
         int load_threads = 1;
         bool fast_coalesced_load = false;
@@ -83,6 +91,8 @@ public:
     struct Stats { uint64_t virtual_bytes, resident_bytes, locked_bytes, file_reads,
                             file_bytes, returned, released; };
     Stats stats() const;
+    uint64_t gpu_registered_bytes() const noexcept;
+    std::string gpu_register_note() const;
 private:
     Exl3ResidentBacking();
     struct Impl;
