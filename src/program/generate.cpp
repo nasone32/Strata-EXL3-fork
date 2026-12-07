@@ -5510,11 +5510,21 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+            if (!o.exl3_dir.empty()) {
+                // Overlap streamed [0, p0) KV prefix H2D staging on its dedicated copy stream and DMA-copy
+                // newly appended chunk blocks back to pinned host RAM instead of kernel PCIe stores
+                // (measured on RX 7900 XTX at 524K streamed prefill: kv stage 6,161 ms -> 3 ms; =0 overrides win).
+                if (!strata::core::exl3_env("STRATA_KV_PREFETCH")) setenv("STRATA_KV_PREFETCH", "1", 1);
+                if (!strata::core::exl3_env("STRATA_KV_HOST_DMA")) setenv("STRATA_KV_HOST_DMA", "1", 1);
+            }
+#endif
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM\n",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt

@@ -98,18 +98,27 @@ int main() {
     unset("STRATA_EXL3_QFUSE"); unset("STRATA_EXL3_MMVQ_BUNCH"); unset("STRATA_EXL3_PF_GEMM");
 
     unset("STRATA_EXL3_RDNA"); unset("STRATA_EXL3_FUSE");
+    unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
     CHECK(apply_exl3_fast_defaults(false).empty());
     CHECK(std::getenv("STRATA_EXL3_RDNA") == nullptr);
+    CHECK(std::getenv("STRATA_SELECT_WMMA") == nullptr);
     put("STRATA_EXL3_WMMA", "0");
     put("STRATA_EXL3_PRIMARY_MULTIROW", "0");
     const auto fast = apply_exl3_fast_defaults(true);
     CHECK(!fast.empty());
     CHECK(std::string(std::getenv("STRATA_EXL3_RDNA")) == "1");
     CHECK(std::string(std::getenv("STRATA_EXL3_FUSE")) == "3");
+    CHECK(std::string(std::getenv("STRATA_SELECT_WMMA")) == "1");
+    CHECK(std::string(std::getenv("STRATA_SELECT_ALT_MIN_TOKENS")) == "28672");
     CHECK(std::string(std::getenv("STRATA_EXL3_WMMA")) == "0");
     CHECK(std::string(std::getenv("STRATA_EXL3_PRIMARY_MULTIROW")) == "0");
     CHECK(std::string(std::getenv("STRATA_EXL3_RESIDENT_DIRECT_DMA")) == "1");
     CHECK(apply_exl3_fast_defaults(true).empty());
+    put("STRATA_SELECT_WMMA", "0");
+    put("STRATA_SELECT_ALT_MIN_TOKENS", "0");
+    (void)apply_exl3_fast_defaults(true);
+    CHECK(std::string(std::getenv("STRATA_SELECT_WMMA")) == "0");
+    CHECK(std::string(std::getenv("STRATA_SELECT_ALT_MIN_TOKENS")) == "0");
     unset("STRATA_EXL3_PREFILL_INDEXED_BATCH");
     unset("STRATA_PF_QSA_SPLIT_NORM");
     unset("STRATA_EXL3_PEER_DEVICE_OUT");
