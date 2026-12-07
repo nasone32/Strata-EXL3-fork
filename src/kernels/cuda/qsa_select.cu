@@ -1131,7 +1131,9 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     }();
     if (!wmma_on || !sel_gfx12_device()) return false;
     // STRATA_SELECT_ALT_MIN_TOKENS (upstream 0.2.26's quality gate, ported): below this many tokens of
-    // reach the warp scorer keeps its bitwise behavior; the arch table sets it for discrete RDNA3.
+    // reach the warp scorer keeps its bitwise behavior. This PR ships no default and no table
+    // entry: set it alongside STRATA_SELECT_WMMA=1 (unset threshold = the scorer runs at every
+    // depth, which is what the gate exists to bound).
     // Unset: no limit, the scorer runs at every depth.
     static const int64_t alt_min_env = [] {
         const char* v = std::getenv("STRATA_SELECT_ALT_MIN_TOKENS");
