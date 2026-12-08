@@ -152,8 +152,13 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
 # Low-VRAM GPUs (8–16 GB) running long context: keep 64K KV cells/layer in VRAM instead of 128K:
 ./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-3.05bpw --max-context 262144 --kv-resident 65536
 
-# Experimental 2-GPU Chunk Pipeline Prefill (boosts long-prompt prefill up to ~7,400 tok/s):
+# Experimental 2-GPU Chunk Pipeline Prefill (boosts long-prompt prefill up to ~7,400 tok/s; not with --parallel, see below):
 ./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --peer-prefill-pipe
+
+# Several requests at once (an agent that runs sub-agents, several chats): --parallel N keeps up to N
+# conversations open and decodes them together. A request on its own keeps the fast single-request path. See below.
+./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-3.05bpw --parallel 2 --max-context 125000 --kv q4_0
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --parallel 4 --max-context 250000 --kv-resident 131072 --kv q8_0
 ```
 
 **How Qwen4-35B-A3B manages VRAM, Peer GPU, RAM, SSD, MTP, and `1M` Context automatically:**
@@ -161,8 +166,23 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
   (for example a 24 GB card running `3.05 bpw` with a standard `64K`–`200K` `int8`/`q8_0` KV cache),
   Strata keeps **100% of routed experts in VRAM (`256/256` per layer)** and skips the RAM expert arena
   and CPU tier (`0 GiB` expert RAM).
+- **One-GPU decode graph when all experts are in VRAM:** When the expert cache holds `256/256` experts of
+  every layer in one RDNA3/RDNA4 GPU (the engine log then says `100% VRAM all-resident DualGU graph
+  armed`), each decode step's experts are planned and run on the GPU from one recorded graph instead of
+  the host handing over layer after layer. On by default. On a 24 GB card this is the `3.05 bpw` default
+  launch, and the `4.5 bpw` default launch when the reserve leaves room for all experts (`64K` context:
+  `256/256` with `--reserve 512`, `243/256` with `--reserve 1700`, so no graph there). The tested Qwen3.8
+  setup used RAM for overflow experts and did not arm the graph. The graph also stays off with a peer
+  GPU or while a long prompt has borrowed expert cache space. Measured on one RX 7900 XTX, 2026-12-08,
+  against the previous build, default launches: `3.05 bpw`
+  chat decode `123.3 → 134.2 tok/s`, agent sessions `122.7 → 131.5 tok/s`; `4.5 bpw` chat decode
+  `123.0 → 135.9 tok/s`, agent sessions `118.7 → 130.9 tok/s`; prompt speed the same within `0.4 %`.
+  The graph rounds each expert's output to half precision before adding, so a greedy answer can pick
+  another word where two were nearly tied (`2` of `8` test prompts on each of `3.05 bpw` and `4.5 bpw`);
+  `STRATA_EXL3_AR_GRAPH=0` turns it off.
 - **Single-GPU automatic RAM expert offload:** On 1 GPU, whenever routed experts do not all fit in VRAM
-  (e.g. `4.5 bpw` on 24 GB, or `3.05 bpw` on 8–16 GB cards), overflow experts are automatically staged
+  (e.g. `4.5 bpw` on 24 GB with a `1700` MiB reserve, or `3.05 bpw` on 8–16 GB cards), overflow
+  experts are automatically staged
   in fast in-RAM `Band-8` (AVX-512BW) or `Avx2Swz2` (AVX2) with CPU singleton-miss help (or pass
   `--resident 0` on 16–32 GB RAM PCs to stream from SSD).
 - **2-GPU overflow-only peer placement (`x16` primary + `x4` peer):** Always list the GPU in the
@@ -190,6 +210,72 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
   of `>= 4,096` tokens are pipelined across both GPUs in parallel over non-blocking full-duplex P2P BF16
   streams (up to **`~7,400 tok/s`** prefill), while decode stays 100% on GPU 0 + the BAR1 P2P peer tier.
   Enable it by appending **`--peer-prefill-pipe`** (or `STRATA_EXL3_PF_PIPE=1`).
+
+#### Several Requests at Once (`--parallel N`)
+
+By default the server answers one request at a time and the others wait in a queue. With `--parallel N` it keeps
+up to N conversations open and decodes them in the same pass. Each one is a little slower than a request on its
+own; together they produce more. This is for coding agents that run sub-agents in the background and for anyone
+chatting in several windows at once. A request on its own keeps the fast single-request path, and the API is the
+same, so a client needs no setting beyond sending its requests at the same time.
+
+What to expect, measured on RX 7900 XTX (24 GB) with Qwen4-35B-A3B EXL3 on 2026-12-08 (`tok/s` = output tokens per
+second, the streams' rates added):
+
+| Server | One request alone | 2 at once | 4 at once |
+| --- | ---: | ---: | ---: |
+| 1 GPU, `3.05 bpw`, `--parallel 2 --max-context 125000 --kv q4_0` | 141.9 tok/s | 166.5 tok/s | — |
+| 1 GPU, `3.05 bpw`, `--parallel 4 --max-context 65536 --kv q4_0` | 141.9 tok/s | — | 184.4 tok/s |
+| 1 GPU, `4.5 bpw`, `--parallel 2 --max-context 65536 --kv q8_0` | 118.4 tok/s | 153.5 tok/s | — |
+| 2 GPUs, `4.5 bpw`, `--parallel 4 --max-context 250000 --kv-resident 131072 --kv q8_0` | 120 tok/s | 157 tok/s | 192 tok/s |
+
+With four requests at once each one gets roughly 43 to 55 tok/s, so nobody waits for the others to finish first.
+
+Things to know before turning it on:
+
+- **Every slot costs VRAM.** A slot is a whole extra conversation state, and its VRAM comes out of what the expert
+  cache would otherwise hold. At a `250K` context with `q8_0` KV and `128K` of it in VRAM, each slot took `1.72 GiB`
+  on the primary GPU. With four slots on 2 GPUs the primary held `100` of `256` experts per layer and the peer GPU
+  the other `156` (about `220` stay on the primary without slots); on 1 GPU with `4.5 bpw`, `64K` context and two
+  slots, `182` of `256` stayed in VRAM and the rest ran from RAM. The engine sizes the expert cache
+  after allocating the slots. On the primary GPU, its reserve budget is `--reserve` (at least `512 MiB`)
+  plus `384 MiB` for decode graphs without `--parallel`; with `--parallel` it uses `1,024 MiB` or
+  `--reserve`, whichever is larger.
+  Measured on a card that drives a display with `--reserve 1700`, `4.5 bpw`, `64K` context: `1,546 MiB` of
+  VRAM stayed free with everything loaded and two slots, against `1,702` to `1,946 MiB` without slots.
+  A shorter `--max-context` and `--kv q4_0` make slots cheaper. Ask only for as many slots as you really use
+  at the same time (a parent agent plus its sub-agents), and test the launch with `--dry-run` first.
+- **Prompts are read one at a time.** Each new conversation's first prompt is read on its own (about `1.5 s` per
+  `5,000` tokens on this GPU), so sub-agents that start together begin one after another. While a long prompt is
+  being read, the other slots keep decoding, only slower.
+- **A conversation keeps its context only while it has a slot.** With more conversations alive than slots, the
+  oldest one is dropped and reads its whole history again when it returns. The engine log says how many slots it
+  actually carved (`--batch: N slot sessions ...`). When other conversations start, the one that was running is
+  moved into a slot so it keeps its context: in an opencode run (parent, three sub-agents, then the parent again)
+  the parent's next request read `140` of its `7,064` tokens in `255 ms`, where it used to read `7,053` tokens in
+  `1,984 ms`.
+- **On 2 GPUs the direct GPU-to-GPU link (BAR1 P2P) is used with `--parallel` too.** Each window hands the
+  layer's data to the peer GPU directly instead of staging it through the CPU. Measured with one binary and the
+  same prompts, link off against link on: one request alone 113 to 119 against 119 to 121 tok/s (code-review
+  prompts) and 103 to 106 against 111 to 124 tok/s (essays); four requests at once 178 to 179 against 191 to 193
+  and 174 to 177 against 188 to 191 tok/s. Prefill was the same within its run-to-run spread. The engine prints
+  `P2P active` at start, or `P2P disabled (fallback to host)` with the reason; `--peer-p2p off` turns it off.
+- **Not supported together with `--parallel`:** `--peer-prefill-pipe`, `--resident peer`, `--draft dflash2`, and
+  models other than the Qwen EXL3 ones. The launcher refuses these combinations and names the flag. The pipeline
+  prefill is a question of VRAM: it keeps its own copy of the upper half of the model on the peer GPU, about
+  `15 GiB` at a `250K` context, and with `--parallel` the peer GPU already holds the experts the slot sessions
+  pushed off the primary GPU (`10.3 GiB` with four slots).
+- **MTP drafting stays on for every slot** (`--batch-mtp`, added automatically with `--parallel 2` or more when
+  MTP is active; `--no-batch-mtp` turns it off).
+- **Greedy answers can differ from a solo run.** On Qwen EXL3, processing several requests in one decode
+  step can change the output, including with the direct GPU link turned off.
+- **The model ID.** The server answers to any model name in a request and advertises `qwen3.8-flash-next` for the
+  Qwen EXL3 models unless you pass `--model-name`.
+
+To watch it work, open `http://127.0.0.1:8085` or read `http://127.0.0.1:8085/slots` (each slot: idle, reading or
+decoding) and `/metrics` (`live.slots` with each slot's `tok_s`, `hardware.tok_s` for all of them together). How the
+slots are used, and what they cost on other hardware, is in [docs/BATCHING.md](docs/BATCHING.md); the setup notes are
+in [docs/AI_SETUP_EXL3_AMD.md](docs/AI_SETUP_EXL3_AMD.md).
 
 ### Qwen3.8-Flash-Next EXL3
 

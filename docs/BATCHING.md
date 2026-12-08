@@ -138,6 +138,19 @@ about 10-25% speed per request on this card". `--parallel N` is honoured as aske
   engine copies its state back (50-60 ms for a short conversation) instead of reading the history again - also for
   a client that drops the reply's thinking from the history (the checkpoint matches up to the new turn). A new
   conversation takes an empty slot, else the one used longest ago.
+- **A conversation that ran alone is kept as well.** A request that finished on the solo path leaves its
+  conversation in the engine's main session only, and the next conversation's prompt read overwrote it: an agent
+  that came back after its sub-agents had run read its whole history again. Before a request of another
+  conversation reads its prompt, the server moves what the main session holds into a free slot - an admission of
+  those tokens (the engine reuses them from the main session) that ends at its second token, about 0.3 s for a
+  7,000-token context on a RX 7900 XTX - and the conversation's next turn continues from that slot. Measured in an
+  opencode run (a parent, three sub-agents, then the parent again, Qwen4-35B EXL3 4.5 bpw): the parent's second
+  request read 140 of its 7,064 prompt tokens in 255 ms, against 7,053 tokens in 1,984 ms without the move.
+  Nothing is moved for a request that continues the same conversation (it agrees with what is held up to the end of
+  that conversation's prompt, give or take 64 tokens: a chat template renders a finished reply otherwise than it was
+  generated), when a free slot already holds it, when no slot is free, or for a conversation under 512 tokens. The
+  copy is kept only if its admission produced the conversation's own last token, which is what makes the slot hold
+  exactly the conversation. `STRATA_PARALLEL_PARK=0` turns it off.
 - Slots are assigned so that consecutive requests land in different pipeline groups (`--batch-groups`).
 - A client that disconnects stops its slot (`BSTOP`); the others go on.
 
@@ -180,6 +193,9 @@ more varied workload the gain may be smaller (not measured). Upstream main runs 
 was not measured against an upstream binary.
 
 ## Exactness
+
+On Qwen4-35B EXL3, greedy answers in batch windows can differ from answers generated alone, even
+with the direct GPU link disabled. The token-for-token comparisons below are for GGUF.
 
 A batch row's arithmetic is the single-token window's, so with greedy decoding **every conversation of a batch
 produces exactly the tokens it produces alone** - verified token by token for 8 concurrent conversations of 150
