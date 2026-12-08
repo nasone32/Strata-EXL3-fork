@@ -2648,7 +2648,7 @@ bool Exl3ExpertStream::enable_all_resident_graph(int max_tokens, int k) {
     if (impl_->ar_graph) return refresh_all_resident_graph(nullptr);
     if (!exl3_ar_device_supported() || max_tokens < 1 || max_tokens > 8 || k < 1 || max_tokens * k > 128)
         return false;
-    if (impl_->cache <= 0 || impl_->min_layer_cap < impl_->max_layer_experts || impl_->cpu_tier ||
+    if (impl_->cache <= 0 || impl_->min_layer_cap < impl_->max_layer_experts ||
         impl_->own_table != nullptr || impl_->pending_table != nullptr)
         return false;
     const bool b8 = impl_->layout == Exl3TrellisLayout::Band8;
@@ -2698,7 +2698,7 @@ bool Exl3ExpertStream::enable_all_resident_graph(int max_tokens, int k) {
 bool Exl3ExpertStream::refresh_all_resident_graph(void* stream) {
     if (!impl_->ar_graph) return false;
     auto& ar = *impl_->ar_graph;
-    if (impl_->active < ar.n_experts || impl_->cpu_tier ||
+    if (impl_->active < ar.n_experts ||
         impl_->own_table != nullptr || impl_->pending_table != nullptr) {
         ar.valid = false;
         ar.last_active = -1;

@@ -269,6 +269,8 @@ def make_config(a):
     if sys.platform.startswith("linux"):
         env["GPU_PINNED_MIN_XFER_SIZE"] = os.environ.get("GPU_PINNED_MIN_XFER_SIZE", "1048576")
         env["HSA_USERPTR_FOR_PAGED_MEM"] = os.environ.get("HSA_USERPTR_FOR_PAGED_MEM", "0")
+    if os.environ.get("STRATA_EXL3_AR_GRAPH"):   # 0 turns the zero-doorbell expert graph off (on by default)
+        env["STRATA_EXL3_AR_GRAPH"] = os.environ["STRATA_EXL3_AR_GRAPH"]
     workers = a.cpu_threads or int(os.environ.get(
         "STRATA_MIMO_CPU_WORKERS" if a.family == "mimo" else "STRATA_EXL3_CPU_THREADS",
         str(experts.cpu_worker_cap())))

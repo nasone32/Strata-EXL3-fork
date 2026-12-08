@@ -1445,6 +1445,15 @@ void configure_exl3_verify_graph(strata::core::VerifyHits& vh,
     }
 }
 
+// The zero-doorbell graph: with every routed expert of every layer in VRAM, a decode window's experts are planned
+// and run on the GPU from one recorded graph - no host doorbell per layer.  On by default wherever it can be used
+// (one RDNA3/RDNA4 GPU without a peer tier; enable_all_resident_graph and its per-window refresh refuse every other
+// case, and a window that finds an expert not resident takes the doorbell path).  It used to be blocked by the CPU
+// tier's env switch (STRATA_EXL3_CPU_TIER, which the launcher sets) although the CPU tier has nothing to serve while
+// everything is resident.  Measured on Qwen4-35B 3.05 bpw, one RX 7900 XTX: decode 123.3 -> 135.2 tok/s (+10 %),
+// prompt speed unchanged.  The graph rounds each expert row to FP16 before the sum, where the doorbell path sums
+// FP32, so a greedy answer can pick another word at a near tie (2 of 8 prompts); STRATA_EXL3_AR_GRAPH=0 turns it
+// off.
 void configure_exl3_all_resident_graph(strata::core::VerifyHits& vh,
                                        strata::kernels::Exl3ExpertStream* experts,
                                        Exl3Drive& drive, int max_t, int k) {
