@@ -105,6 +105,12 @@ def parser():
     p.add_argument("--spec", type=int, default=None,
                    help="speculative verify window size (default: 3 on Qwen4-35B MTP, 4 on Qwen3.8 / DFlash2)")
     p.add_argument("--spec-min-p", type=float, default=0.5)
+    p.add_argument("--parallel", "--slots", "--batch", dest="parallel", type=int, default=None,
+                   help="concurrent request slots on Qwen (default: 1; >=2 enables batched slots + --batch-mtp)")
+    p.add_argument("--batch-mtp", dest="batch_mtp", action="store_true", default=None,
+                   help="verify 1 MTP draft token per slot in batched windows (default: auto on when --parallel >= 2 with MTP)")
+    p.add_argument("--no-batch-mtp", dest="batch_mtp", action="store_false",
+                   help="disable per-slot MTP drafting in batched windows")
     p.add_argument("--drafter", help="MiMo DFlash directory (optional)")
     p.add_argument("--experts", default=os.environ.get("STRATA_EXPERTS") or None,
                    help="(deprecated) legacy .strata-experts.json disk pack; prefer default in-RAM Band-8")
@@ -173,6 +179,21 @@ def make_config(a):
         a.spec = 3 if (qwen4_moe and a.draft == "mtp") else 4
     if getattr(a, "peer_prefill_pipe", False) and (a.family != "qwen" or a.peer_device is None):
         raise experts.Refused("--peer-prefill-pipe requires --family qwen with --peer-device")
+    parallel = getattr(a, "parallel", None)
+    batch_mtp_opt = getattr(a, "batch_mtp", None)
+    if parallel is not None and parallel < 1:
+        raise experts.Refused("--parallel/--slots/--batch must be >= 1")
+    if batch_mtp_opt is True and (parallel is None or parallel < 2):
+        raise experts.Refused("--batch-mtp requires --parallel 2 or higher")
+    if parallel is not None and parallel >= 2:
+        if a.family != "qwen":
+            raise experts.Refused("--parallel >= 2 is only supported on --family qwen")
+        if a.resident == "peer":
+            raise experts.Refused("--parallel >= 2 cannot combine with --resident peer (use default --resident all)")
+        if getattr(a, "peer_prefill_pipe", False):
+            raise experts.Refused("--parallel >= 2 cannot combine with --peer-prefill-pipe")
+        if a.draft == "dflash2":
+            raise experts.Refused("--parallel >= 2 is not supported with --draft dflash2 (use default MTP or --no-mtp)")
     if not a.engine_bin:
         a.engine_bin = _default_engine_bin(qwen4_moe=qwen4_moe)
     wmap = experts.read_weight_map(str(model))
@@ -296,6 +317,7 @@ def make_config(a):
                 env[k] = os.environ.get(k, v)
             if a.peer_device is not None and a.resident != "peer":
                 env["STRATA_EXL3_CPU_HYBRID_PEER"] = os.environ.get("STRATA_EXL3_CPU_HYBRID_PEER", "1")
+        mtp_active = False
         if a.draft == "dflash2":
             # the compressed-EXL3 DFlash2 drafter (docs/EXL3.md): the MTP layer is NOT loaded - the
             # engine clears an inherited --mtp itself, and no draft-vocabulary subset is read
@@ -325,10 +347,22 @@ def make_config(a):
             if mtp_dir:
                 args += ["--mtp", str(Path(mtp_dir).expanduser()), "--spec", str(a.spec),
                          "--spec-min-p", str(a.spec_min_p)]
+                mtp_active = a.spec >= 2
             elif a.spec >= 1:
                 args += ["--spec", str(a.spec)]
         elif a.spec >= 1:
             args += ["--spec", "1"]
+        if batch_mtp_opt is True and not mtp_active:
+            raise experts.Refused("--batch-mtp requires active MTP speculative decoding (--mtp-dir or bundled MTP with --spec >= 2)")
+        if parallel is not None and parallel >= 2:
+            env_bmtp = os.environ.get("STRATA_BATCH_MTP")
+            use_batch_mtp = (batch_mtp_opt is True) or (
+                batch_mtp_opt is None and mtp_active and (env_bmtp is None or env_bmtp not in ("", "0"))
+            )
+            if parallel > 8 and not use_batch_mtp:
+                raise experts.Refused("--parallel > 8 requires --batch-mtp (with MTP active); plain --parallel supports 2..8 slots")
+            if use_batch_mtp:
+                args += ["--batch-mtp"]
     else:
         if getattr(a, "qsa_indexer", None) is not None:
             raise experts.Refused("--qsa-indexer is only supported on --family qwen")
@@ -375,6 +409,7 @@ def make_config(a):
             "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer),
             "lib_dirs": _default_rocm_lib_dirs(),
             **({"reasoning_close_retry": True, "tool_call_recovery": True} if qwen4_moe else {}),
+            **({"parallel": parallel} if (parallel is not None and parallel >= 2) else {}),
             **({"model_name": model_name} if model_name else {}),
             **({"log": str(engine_log.expanduser().resolve())} if engine_log else {}),
             **({"arch": "mimo_v2"} if a.family == "mimo" else {}), "env": env, "args": args}

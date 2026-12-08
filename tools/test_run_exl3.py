@@ -187,6 +187,42 @@ class Launch(unittest.TestCase):
         with self.assertRaises(run.experts.Refused):
             run.make_config(run.parser().parse_args(['--model-dir', str(q4), '--peer-prefill-pipe']))
 
+        for alias in ('--parallel', '--slots', '--batch'):
+            par = run.make_config(run.parser().parse_args(['--model-dir', str(q4), '--dry-run', alias, '2']))
+            self.assertEqual(par['parallel'], 2)
+            self.assertIn('--batch-mtp', par['args'])
+            self.assertEqual(par['env']['STRATA_EXL3_RESIDENT'], 'all')
+            self.assertEqual(par['env']['STRATA_EXL3_CPU_TIER'], '1')
+
+        par_no_bmtp = run.make_config(run.parser().parse_args(
+            ['--model-dir', str(q4), '--dry-run', '--parallel', '2', '--no-batch-mtp']))
+        self.assertEqual(par_no_bmtp['parallel'], 2)
+        self.assertNotIn('--batch-mtp', par_no_bmtp['args'])
+
+        par1 = run.make_config(run.parser().parse_args(['--model-dir', str(q4), '--dry-run', '--parallel', '1']))
+        self.assertNotIn('parallel', par1)
+        self.assertNotIn('--batch-mtp', par1['args'])
+
+        par_peer = run.make_config(run.parser().parse_args([
+            '--model-dir', str(q4), '--dry-run', '--peer-device', '1', '--parallel', '4',
+            '--max-context', '250000', '--kv-resident', '131072', '--kv', 'q8_0']))
+        self.assertEqual(par_peer['parallel'], 4)
+        self.assertEqual(par_peer['gpu'], [0, 1])
+        self.assertIn('--peer-device', par_peer['args'])
+        self.assertIn('--batch-mtp', par_peer['args'])
+        self.assertEqual(par_peer['args'][par_peer['args'].index('--kv-resident') + 1], '131072')
+
+        for bad in (
+            ['--parallel', '0'],
+            ['--batch-mtp'],
+            ['--parallel', '2', '--peer-device', '1', '--resident', 'peer'],
+            ['--parallel', '2', '--peer-device', '1', '--peer-prefill-pipe'],
+            ['--parallel', '2', '--no-mtp', '--batch-mtp'],
+            ['--parallel', '9', '--no-batch-mtp'],
+        ):
+            with self.subTest(bad=bad), self.assertRaises(run.experts.Refused):
+                run.make_config(run.parser().parse_args(['--model-dir', str(q4), '--dry-run', *bad]))
+
     def test_mimo(self):
         other = Path(self.tmp.name) / 'mimo'
         make_mimo_model(other)

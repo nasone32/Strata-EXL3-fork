@@ -3170,9 +3170,9 @@ int main(int argc, char** argv) {
         if (!measured) (void) cudaGetLastError();
         const char* band8 = strata::core::exl3_env("STRATA_QWEN_BAND8");
         const bool is_band8 = band8 && std::strcmp(band8, "0") != 0;
-        const bool native_serial = o.batch <= 0 && o.layer_split.empty() && !is_band8;
+        const bool native_serial = o.layer_split.empty() && !is_band8;
         const auto defaults = strata::core::apply_exl3_fast_defaults(measured, native_serial);
-        if (measured && is_band8 && o.batch <= 0 && o.layer_split.empty()) {
+        if (measured && !native_serial && o.layer_split.empty()) {
             for (const auto& [k, v] : {
                      std::pair{"STRATA_EXL3_PF_SMALL_WMMA_SILU", "1"},
                      {"STRATA_EXL3_PREFILL_INDEXED_BATCH", "1"},
@@ -5481,7 +5481,8 @@ int main(int argc, char** argv) {
             !o.kv_resident_given && o.kv_resident == 0 && o.max_context > 65536) {
             size_t free_ss = 0, total_ss = 0;
             if (cudaMemGetInfo(&free_ss, &total_ss) == cudaSuccess) {
-                const uint64_t full_ss_b = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
+                const uint64_t n_sess = (uint64_t) (1 + (o.serve && o.batch >= 2 ? o.batch : 0));
+                const uint64_t full_ss_b = strata::core::session_bytes(g, o.max_context, K, 0, hi0) * n_sess;
                 const uint64_t drafter_mib = !o.mtp.empty() ? 1024 : (o.draft == "dflash2" ? 704 : 0);
                 const uint64_t keep_b = ((uint64_t) std::max<int64_t>(512, o.vram_reserve_mib) +
                                          (o.serve ? 384 : 0) + drafter_mib + 2048) << 20;
@@ -5489,7 +5490,7 @@ int main(int argc, char** argv) {
                     int64_t auto_res = o.max_context > 131072 ? 131072 : 65536;
                     strata::core::qsa_set_kv_resident(auto_res);
                     if (auto_res > 65536 &&
-                        strata::core::session_bytes(g, o.max_context, K, 0, hi0) + keep_b > (uint64_t) free_ss) {
+                        strata::core::session_bytes(g, o.max_context, K, 0, hi0) * n_sess + keep_b > (uint64_t) free_ss) {
                         auto_res = 65536;
                         strata::core::qsa_set_kv_resident(auto_res);
                     }
@@ -6967,10 +6968,14 @@ int main(int argc, char** argv) {
             (void) cudaGetDevice(&device);
             const int64_t requested = device == 0 ? o.vram_reserve_mib
                 : std::max<int64_t>(o.vram_reserve_mib, o.vram_reserve_later_mib);
-            // Account for verify-window HIP graph capture (~300-380 MiB) allocated after expert sizing
-            // so `--vram-reserve-mib 512` leaves >=512 MiB free at steady state without driver paging.
-            const int64_t graph_allowance = (device == 0 && o.serve) ? 384 : 0;
-            size_t reserve = (size_t) (std::max<int64_t>(512, requested) + graph_allowance) << 20;
+            // Account for verify-window HIP graph capture (~40-380 MiB, plus batch slot layouts under --batch)
+            // allocated after expert sizing so `--vram-reserve-mib 512` still leaves >=512 MiB free at steady state.
+            // Without --batch the reserve is the requested one plus the allowance, as before.  With --batch it is a
+            // floor instead - max(512 + allowance, requested): the slot sessions take their VRAM out of the expert
+            // cache, so a reserve above the floor is kept as asked and not raised a second time.
+            const int64_t graph_allowance = (device == 0 && o.serve) ? (o.batch > 0 ? 512 : 384) : 0;
+            size_t reserve = (size_t) ((o.batch > 0 ? std::max<int64_t>(512 + graph_allowance, requested)
+                                                     : std::max<int64_t>(512, requested) + graph_allowance) << 20);
             if (o.prefill_chunk > 0)
                 reserve += strata::prefill::Prefill::bytes_needed_owned(g, state, o.prefill_chunk, false, df2_n_taps);
             if (!o.mtp.empty() && head.loaded() && mtp.device() == device) {
@@ -6980,7 +6985,7 @@ int main(int argc, char** argv) {
             }
             return reserve;
         };
-        if (!multi_gpu && stages.empty() && o.batch == 0 &&
+        if (!multi_gpu && stages.empty() &&
             (exl3_slots < 0 || exl3_slots >= g.n_expert) &&
             !strata::core::exl3_flag("STRATA_EXL3_FORCE_RESIDENT", nullptr, false)) {
             try {
@@ -7086,14 +7091,9 @@ int main(int argc, char** argv) {
                 return 2;
             }
             if (multi_gpu || !stages.empty()) {
-                std::fprintf(stderr, "strata generate: the Qwen band-8 packed backing needs one stage/"
-                                     "sequence (a layer split is refused, not silently split between a packed "
+                std::fprintf(stderr, "strata generate: the Qwen band-8 packed backing needs one GPU stage "
+                                     "(a layer split is refused, not silently split between a packed "
                                      "primary and native stages)\n");
-                return 2;
-            }
-            if (o.batch > 0) {
-                std::fprintf(stderr, "strata generate: the Qwen band-8 packed backing is refused with "
-                                     "--batch (untested mode)\n");
                 return 2;
             }
             if (o.expert_ram_cache_given && o.expert_ram_cache_mib != 0) {
@@ -7224,9 +7224,9 @@ int main(int argc, char** argv) {
             // demands =all) are refused here, not half-supported.
             const bool resident_peer_mode = std::strcmp(res,"peer") == 0;
             bool resident_refused = std::strcmp(res,"all") != 0 && !resident_peer_mode;
-            if (multi_gpu || o.batch > 0 || (o.expert_ram_cache_given && o.expert_ram_cache_mib != 0))
+            if (multi_gpu || !stages.empty() || (o.expert_ram_cache_given && o.expert_ram_cache_mib != 0))
                 resident_refused = true;
-            if (resident_peer_mode && (!o.serve || o.peer_device < 1 || qwen_band8_on))
+            if (resident_peer_mode && (!o.serve || o.peer_device < 1 || o.batch > 0 || qwen_band8_on))
                 resident_refused = true;
             // STATIC hard requirements of =peer, checked HERE - before any arena load, peer
             // fill or prompt-path loan exists - so a refusal is a fast clean exit, never a
@@ -7239,7 +7239,7 @@ int main(int argc, char** argv) {
                 resident_refused = true;
             if (resident_refused) {
                 std::fprintf(stderr,"strata generate: Qwen EXL3 resident backing needs "
-                    "STRATA_EXL3_RESIDENT=all or =peer, one GPU stage and sequence (no layer split or --batch), "
+                    "STRATA_EXL3_RESIDENT=all or =peer, one GPU stage (no layer split), "
                     "--expert-ram-cache 0; =peer additionally needs the EXL3 peer tier "
                     "(--serve, --peer-device, serial - no --batch) with its PROMPT path on "
                     "(STRATA_EXL3_PEER_PREFILL, top-10 routing) and native weights "
@@ -7523,8 +7523,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --peer-device conflicts with STRATA_EXL3_PEER=0\n");
             return 1;
         }
-        if (o.batch > 0 || multi_gpu || !stages.empty()) {
-            std::fprintf(stderr, "strata generate: the EXL3 peer tier is refused with --batch or a layer "
+        if (multi_gpu || !stages.empty()) {
+            std::fprintf(stderr, "strata generate: the EXL3 peer tier is refused with a layer "
                          "split (untested modes are refused, not broadened)\n");
             return 2;
         }
@@ -7549,7 +7549,7 @@ int main(int argc, char** argv) {
         const char* loan_env = strata::core::exl3_env("STRATA_EXL3_PEER_PREFILL_BORROW");
         const bool peer_prefill = o.serve && K == g.n_expert_used &&
             strata::core::exl3_flag("STRATA_EXL3_PEER_PREFILL", nullptr, true);
-        peer_prompt_loan = peer_prefill && !exl3_resident_peer && !exl3_peer_all_in_vram &&
+        peer_prompt_loan = o.batch <= 0 && peer_prefill && !exl3_resident_peer && !exl3_peer_all_in_vram &&
             strata::core::exl3_flag("STRATA_EXL3_PEER_PREFILL_BORROW", nullptr, true) &&
             !strata::core::exl3_flag("STRATA_EXL3_PEER_ARENA", nullptr, false);
         if (peer_prompt_loan && loan_env && std::strcmp(loan_env, "1") && std::strcmp(loan_env, "auto")) {
@@ -9967,7 +9967,7 @@ int main(int argc, char** argv) {
         // guard) is therefore a HARD REQUIREMENT of that mode - an unarmed one is a loud
         // startup refusal, never a main-only fallback.
         if (strata::core::exl3_flag("STRATA_EXL3_PEER_PREFILL", nullptr, true)) {
-            if (peer_exl3 && peer_exl3->valid() && !multi_gpu && stages.empty() && o.batch == 0 && K == g.n_expert_used) {
+            if (peer_exl3 && peer_exl3->valid() && !multi_gpu && stages.empty() && K == g.n_expert_used) {
                 bool ok = peer_exl3->enable_prefill(o.prefill_chunk, (int) K, g.n_expert,
                                                     o.prefill_chunk * K, err, exl3_pf_defer);
                 if (ok) {
@@ -12903,6 +12903,11 @@ int main(int argc, char** argv) {
                     sl.x = y;
                     sl.p += 1;
                 }
+                if (sl.active && ss.ple.ready() && !bslot_ss.empty() && (size_t) b < bslot_ss[0].size()) {
+                    uint32_t pf_rows[strata::kernels::PLE_N_HEADS];
+                    strata::kernels::ngram_rows(&sl.x, bslot_ss[0][(size_t) b]->ple_prev, 1, ss.ple.consts, pf_rows);
+                    ss.ple.table->prefetch_rows(pf_rows);
+                }
                 if (batch_mtp && sl.active) {
                     // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
                     // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
@@ -12919,6 +12924,12 @@ int main(int argc, char** argv) {
                         return false;
                     }
                     sl.draft_ready = true;
+                    if (ss.ple.ready() && !bslot_ss.empty() && (size_t) b < bslot_ss[0].size()) {
+                        uint32_t pf_rows[strata::kernels::PLE_N_HEADS];
+                        const int32_t dprev[2] = {bslot_ss[0][(size_t) b]->ple_prev[1], sl.x};
+                        strata::kernels::ngram_rows(&sl.draft[0], dprev, 1, ss.ple.consts, pf_rows);
+                        ss.ple.table->prefetch_rows(pf_rows);
+                    }
                 }
             }
             std::fflush(stdout);
