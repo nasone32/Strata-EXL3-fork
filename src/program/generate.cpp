@@ -7849,8 +7849,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: P2P disabled (fallback to host): disabled by configuration (--peer-p2p off)\n");
         } else if (exl3_cpu || exl3_drive.cpu != nullptr || exl3_drive.cpu_hybrid_groups > 0) {
             std::fprintf(stderr, "strata generate: P2P disabled (fallback to host): CPU expert tier is active\n");
-        } else if (multi_gpu || !stages.empty() || o.batch > 0 || o.spec_split || vh_on ||
+        } else if (multi_gpu || !stages.empty() || o.spec_split || vh_on ||
                    !exl3_stream || !exl3_stream->window_complement_device_ready(strata::kernels::kVerifyMaxT, (int) K)) {
+            // (a layer split and the spec split run windows the peer tier's single in-flight hand-off does not
+            // serve; --batch windows do: the batch graph records the same latch, publish and join as a solo one)
             std::fprintf(stderr, "strata generate: P2P disabled (fallback to host): requires serial GPU verify windows\n");
         } else {
             int primary = 0;

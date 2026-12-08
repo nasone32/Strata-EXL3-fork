@@ -2985,7 +2985,9 @@ bool Verifier::wait_commit(std::string& err) {
 // ================================ BATCH WINDOWS (see init_slots) ================================
 
 bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& err) {
-    if (hits_.external_graph.user || hits_.peer_p2p.user) { err = "verify: external graph experts support one sequence"; return false; }
+    // (the peer P2P hooks are recorded into a batch window by the same code as into a solo one: its latch, each
+    // layer's publish and join; the host announces each window in run_slot_rows / batch_launch, as run() does)
+    if (hits_.external_graph.user) { err = "verify: external graph experts support one sequence"; return false; }
     const OnDevice on_device(device_);
     if (g_ == nullptr || ss_ == nullptr) { err = "verify: init_slots before init"; return false; }
     if (slots.empty()) {
@@ -3294,6 +3296,8 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     const bool do_ple = ss_->ple.ready() && ple_stage();
     uint32_t ple_rows[kVerifyMaxT * PLE_N_HEADS];
     if (!stage_batch(rows, S, 0, tokens, pos, err, do_ple ? ple_rows : nullptr)) return false;
+    if (hits_.peer_p2p.user && hits_.peer_p2p.begin_window)   // a new window for the peer tier, as run() announces it
+        hits_.peer_p2p.begin_window(hits_.peer_p2p.user, S);
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, 0)], cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
@@ -3366,6 +3370,10 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
         // the solo graph does. Reset both and supply this layer's routing weights.
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, l);
+        if (hits_.peer_p2p.failed && hits_.peer_p2p.failed(hits_.peer_p2p.user)) {
+            err = "verify batch: P2P expert dispatch failed" + released_note(release_gpu_waits(5000));
+            return false;
+        }
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -3475,6 +3483,8 @@ bool Verifier::batch_launch(int base, int S, const int32_t* tokens, const int64_
     int rows[8] = {};
     for (int t = 0; t < S && t < 8; ++t) rows[t] = base + t;
     if (!stage_batch(rows, S, base, tokens, pos, err)) return false;
+    if (hits_.peer_p2p.user && hits_.peer_p2p.begin_window)   // a new window for the peer tier, as run() announces it
+        hits_.peer_p2p.begin_window(hits_.peer_p2p.user, S);
     cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(rows, S, base)], cs_);
     if (le == cudaSuccess) le = cudaGraphLaunch(commit_bm_[bkey(rows, S, base)], cs_);   // right behind it: every row is kept
     if (le != cudaSuccess) { err = std::string("verify: batch launch: ") + cudaGetErrorString(le); return false; }
@@ -3531,6 +3541,11 @@ int Verifier::batch_poll(PoolMultiFn pool, void* user, std::string& err) {
         set_plan_slot(0);
         if (remote_opt_) remote_opt_->begin(h_w_, 0, S);
         if (pool != nullptr) pool(user, h_x_, h_ids_, S, ss_->k, h_ymiss_, lb_ + b_k_);
+        if (hits_.peer_p2p.failed && hits_.peer_p2p.failed(hits_.peer_p2p.user)) {
+            err = "verify batch: P2P expert dispatch failed" + released_note(release_gpu_waits(5000));
+            b_running_ = false;
+            return -1;
+        }
         if (remote_opt_) remote_opt_->end();
         progress_tick();
         std::atomic_thread_fence(std::memory_order_seq_cst);
