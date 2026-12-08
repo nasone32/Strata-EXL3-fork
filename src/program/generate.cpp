@@ -13195,6 +13195,13 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
+                // EXL3: an image request writes the one rotary-position table its rope kernels share, so a picture
+                // cannot be a slot that decodes beside the others (GGUF is unchanged)
+                if (bimg && !o.exl3_dir.empty()) {
+                    std::printf("ERR BGENI: image requests are not supported in batch slots on this engine\n");
+                    std::fflush(stdout);
+                    continue;
+                }
                 admit_slot = (int) b;
                 admit_max_new = mn;
                 line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
@@ -13574,6 +13581,28 @@ int main(int argc, char** argv) {
             const int64_t n = (int64_t) ids.size();
             req_imgs.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
+            if (n > o.max_context - 8 || max_new > o.max_context - n - 8) {
+                std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
+                            (long long) max_new, (long long) o.max_context);
+                continue;
+            }
+            bool bad = false;
+            for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
+            if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
+            if (geni && !o.exl3_dir.empty()) {
+                // EXL3's image path is the serial loop only: the position table is one per device and the prompt
+                // pipeline's peer stage has none; the DFlash2 drafter is not validated with picture rows
+                bool slots_live = false;
+                for (const BSlot& sl : bs) slots_live = slots_live || sl.active;
+                if (slots_live) {
+                    std::printf("ERR image requests need the batch slots idle on this engine (stop or wait for them)\n");
+                    continue;
+                }
+                if (use_df2) {
+                    std::printf("ERR image requests are not supported with --draft dflash2\n");
+                    continue;
+                }
+            }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -13590,16 +13619,24 @@ int main(int argc, char** argv) {
                     struct Img { int64_t n, nx, ny; size_t off; };
                     std::vector<Img> imgs;
                     img_rows.clear();
+                    // no record makes the engine read more rows than the prompt has picture cells (a file with more
+                    // is refused, below, as it always was)
+                    int64_t pads = 0;
+                    for (int64_t t : ids) pads += t == kImagePad ? 1 : 0;
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
                     if (!f) ve = "cannot open " + emb_path;
                     while (f && ve.empty()) {
                         int32_t hdr[5];
-                        const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
-                        if (got == 0) break;
-                        if (got != 5 || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
+                        const size_t got = std::fread(hdr, 1, sizeof hdr, f);
+                        if (got == 0 && std::feof(f)) break;
+                        if (got != sizeof hdr || hdr[0] != 0x31455653 || hdr[1] < 1 || hdr[2] < 1 || hdr[3] < 1 ||
                             (int64_t) hdr[2] * hdr[3] != hdr[1] || hdr[4] != (int32_t) g.n_embd) {
                             ve = "bad embeddings file (expected strata-vision records of width " +
                                  std::to_string((long long) g.n_embd) + ")";
+                            break;
+                        }
+                        if (hdr[1] > pads - (int64_t) img_rows.size() / (int64_t) g.n_embd) {
+                            ve = "the embeddings file has more image rows than the prompt has <|image_pad|> tokens";
                             break;
                         }
                         const size_t off = img_rows.size(), cnt = (size_t) hdr[1] * (size_t) hdr[4];
@@ -13667,14 +13704,6 @@ int main(int argc, char** argv) {
                 mrope_identity = !geni;
             }
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
-            if (n + max_new + 8 > o.max_context) {
-                std::printf("ERR prompt (%lld tokens) + max_new (%lld) exceeds the context (%lld)\n", (long long) n,
-                            (long long) max_new, (long long) o.max_context);
-                continue;
-            }
-            bool bad = false;
-            for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
-            if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
             std::array<uint64_t, 3> compact_before{}, full_before{};
@@ -14578,7 +14607,7 @@ int main(int argc, char** argv) {
                     return v != nullptr ? (int64_t) std::max(0, std::atoi(v)) : (int64_t) 8;
                 }();
                 auto run_sp_span = [&](int64_t p_from, int64_t p_len, std::string& se) -> bool {
-                    if (pf_pipe.active && p_len >= pf_pipe.min_prompt) {
+                    if (pf_pipe.active && !geni && p_len >= pf_pipe.min_prompt) {
                         const int64_t auto_step = p_len <= 16384 ? 4096 : 8192;
                         const int64_t step = pf_pipe.force_chunk > 0
                             ? std::min(pf_pipe.max_chunk, pf_pipe.force_chunk)

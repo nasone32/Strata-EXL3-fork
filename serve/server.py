@@ -952,6 +952,7 @@ class StrataEngine:
         self.main_len = 0
         self.main_fed = False      # ... and whether its reply fed the sessions at least one token (None: pictures)
         self.park_main_on = os.environ.get("STRATA_PARALLEL_PARK", "1") != "0"
+        self.batch_vision = bool(self.batch and "--exl3" in args and "--vision" in args)
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -963,6 +964,9 @@ class StrataEngine:
             self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
             self.ctl_epoch = 0                          # how often the control lines were taken
             self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
+            self.batch_text_running = 0
+            self.batch_images_waiting = 0
+            self.batch_image_running = False
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
         self._ctl_erred = False                         # #1059: the control lines ended on an ERR
         self._yielded = None                            # (slot, tokens read): the last request on them gave way
@@ -2027,16 +2031,78 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         if getattr(self, "batch", 0):
-            yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
+            if self.batch_vision:
+                yield from self._generate_batch_vision(ids, max_new, sampling, cancel, embeddings)
+            else:
+                yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
             return
+        yield from self._generate_solo(ids, max_new, sampling, cancel, embeddings)
+
+    def _generate_batch_vision(self, ids, max_new, sampling, cancel, embeddings):
+        """Drain existing text before a GENI; keep admitting text in parallel between images."""
+        image = bool(embeddings)
+        if image:
+            with self.slot_cv:
+                self.batch_images_waiting += 1
+                self.slot_cv.notify_all()
+        heartbeat = time.monotonic() + 10.0
+        try:
+            while not cancel.is_set():
+                with self.slot_cv:
+                    if not self.alive() and not getattr(self, "starting", False):
+                        raise EngineDied("the engine stopped while this request waited; it was not sent")
+                    if not self.batch_image_running:
+                        if image and not self.batch_text_running:
+                            self._reap_orphan_slots()
+                            if not any(self.slot_busy):
+                                self.batch_image_running = True
+                                break
+                        elif not image and not self.batch_images_waiting:
+                            self.batch_text_running += 1
+                            break
+                    self.slot_cv.wait(timeout=0.25)
+                if time.monotonic() >= heartbeat:
+                    heartbeat = time.monotonic() + 10.0
+                    yield None
+            else:
+                return
+        finally:
+            if image:
+                with self.slot_cv:
+                    self.batch_images_waiting -= 1
+                    self.slot_cv.notify_all()
+
+        try:
+            if not image:
+                yield from self.generate_batched(ids, max_new, sampling, cancel)
+            elif (yield from self._take_control(cancel, len(ids))):
+                try:
+                    if not cancel.is_set():
+                        # The solo session will hold image rows, so it cannot be parked as text.
+                        self.main_held, self.main_len, self.main_fed = [], 0, False
+                        yield from self._generate_solo(ids, max_new, sampling, cancel, embeddings)
+                finally:
+                    self.ctl.release()
+        finally:
+            with self.slot_cv:
+                if image:
+                    self.batch_image_running = False
+                else:
+                    self.batch_text_running -= 1
+                self.slot_cv.notify_all()
+
+    def _generate_solo(self, ids, max_new, sampling, cancel, embeddings):
+        proc, lines, can_stop = self.proc, self.lines, self.can_stop
+        if proc is None:
+            raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         try:
-            self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-            self.proc.stdin.flush()
+            proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
+            proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died (not the client)
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
@@ -2050,6 +2116,8 @@ class StrataEngine:
         stall_state: dict = {}
         try:
             while True:
+                if self.proc is not proc:
+                    raise EngineDied("the engine restarted during the request")
                 wait = 10.0
                 if allow > 0:
                     wait = min(wait, allow - (time.monotonic() - heard))
@@ -2058,8 +2126,10 @@ class StrataEngine:
                         raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
                                            "the request")
                 try:
-                    line = self.lines.get(timeout=min(wait, 0.5))
+                    line = lines.get(timeout=min(wait, 0.5))
                 except queue.Empty:
+                    if self.proc is not proc:
+                        raise EngineDied("the engine restarted during the request")
                     if cancel.is_set():
                         return
                     if stall_s > 0:
@@ -2114,24 +2184,26 @@ class StrataEngine:
                     done = True
                     raise ValueError(line[4:].strip())
         finally:
-            if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
-                if self.can_stop:
+            if not done and self.proc is proc:             # the consumer stopped early: stop this engine, drain to DONE
+                if can_stop:
                     try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
+                        proc.stdin.write("STOP\n")
+                        proc.stdin.flush()
                     except OSError:
                         pass
                 # #481: never an untimed wait here - it holds the request FIFO, and an engine that lost step never
                 # answers.  An engine that honours STOP gets the current allowance in all (a STOP during a prompt
                 # chunk is seen after it); an older one runs on to max_new, so each line only has to come in time.
                 heard = time.monotonic()
-                while True:
+                while self.proc is proc:
                     left = allow - (time.monotonic() - heard) if allow > 0 else None
                     try:
                         if left is not None and left <= 0:
                             raise queue.Empty
-                        line = self.lines.get(timeout=left)
+                        line = lines.get(timeout=left)
                     except queue.Empty:
+                        if self.proc is not proc:
+                            break
                         raise self._silent("the engine did not finish the request after it was stopped (STOP) "
                                            f"within {allow:.0f} s") from None
                     if line is None or line.startswith("ERR"):
@@ -2139,7 +2211,7 @@ class StrataEngine:
                     if line.startswith("DONE"):
                         self._parse_done(line)
                         break
-                    if not self.can_stop:
+                    if not can_stop:
                         heard = time.monotonic()
 
     def _activity(self) -> tuple[float, int] | None:
@@ -2370,9 +2442,11 @@ def vision_start_error(line: str, log=None) -> str:
 
 
 class Vision:
-    """The resident image encoder: `strata-vision` (llama.cpp mtmd + the mmproj file) reads `ENC <image> <out>`
-    lines and writes each image's embeddings; results are cached by the image's hash, so a conversation that
-    sends the same picture again (every turn, with most clients) encodes it once."""
+    """The resident image encoder reads `ENC <image> <out>` and writes the image's embeddings.
+
+    Both the GGUF and EXL3 encoders use this protocol. A conversation that sends the same picture
+    again (every turn, with most clients) reuses the result cached by the image's hash.
+    """
 
     @staticmethod
     def work_dir() -> Path:
@@ -2396,7 +2470,12 @@ class Vision:
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
         absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p   # the encoder runs in its own dir (#480)  # noqa: E731
-        args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
+        args = [absolute(cfg["exe"])]
+        if cfg.get("script"):
+            args.append(absolute(cfg["script"]))
+        else:
+            args += ["--mmproj", absolute(cfg["mmproj"])]
+        args += ["--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
         if cfg.get("threads"):
@@ -2407,6 +2486,7 @@ class Vision:
             args += ["--min-tokens", str(cfg["min_tokens"])]
         self.dir = self.work_dir()
         self.spawn = (args, log, env)                   # to start it again after an unload
+        self.report_format = bool(cfg.get("script"))
         self.proc = None
         self.stopped = True
         self.lock = threading.Lock()
@@ -2442,6 +2522,10 @@ class Vision:
                 pass
             raise RuntimeError(vision_start_error(line, self.spawn[1]))
         self.stopped = False
+        if self.report_format:
+            fields = line.strip().split(maxsplit=2)
+            if len(fields) == 3:
+                print(f"[strata] vision: {fields[2]}", flush=True)
 
     def _readline(self, timeout: float, what: str) -> str:
         """One line from the encoder, waiting at most `timeout` s (#1317).  On a timeout the encoder is killed, so the
@@ -6930,7 +7014,7 @@ def main() -> int:
                   "vision encoder unloaded; it starts with the model ...", flush=True)
             # relative paths are the config's cwd's, as for the engine below
             vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
-                        if k in ("exe", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
+                        if k in ("exe", "script", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
                     for k, v in cfg["vision"].items()}
             if vcfg.get("elastic") is True and cfg.get("vram_elastic") is not True:
                 print('[strata] the vision section\'s "elastic" needs "vram_elastic": true (the expert cache gives the '

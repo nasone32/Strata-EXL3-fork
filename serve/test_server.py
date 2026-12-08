@@ -1703,6 +1703,11 @@ class GpuChoice(unittest.TestCase):
         self.assertEqual(venv["CUDA_VISIBLE_DEVICES"], "2")
         self.assertEqual(venv["CUDA_DEVICE_ORDER"], "PCI_BUS_ID")
         self.assertEqual(env["CUDA_VISIBLE_DEVICES"], "0,1")
+        hip = {**cfg, "backend": "hip", "gpu": [1, 0],
+               "vision": {"exe": "v", "cuda_device": 0, "gpu": True}}
+        hip_env = child_env(hip)
+        self.assertEqual(vision_env(hip, hip_env)["HIP_VISIBLE_DEVICES"], "0")
+        self.assertEqual(hip_env["HIP_VISIBLE_DEVICES"], "1,0")
         plain = {"gpu": [0, 1], "vision": {"exe": "v"}}
         self.assertIs(vision_env(plain, env), env)          # no cuda_device: the engine's environment, unchanged
 
@@ -5158,12 +5163,12 @@ class PromptProgressBatch(unittest.TestCase):
 class VisionArgs(unittest.TestCase):
     """#767: vision.min_tokens reaches the encoder as --min-tokens (mtmd's image_min_tokens)."""
 
-    def args_for(self, cfg):
+    def args_for(self, cfg, ready="READY 4096\n"):
         import serve.server as server
         seen = []
 
         class Proc:
-            stdout = io.StringIO("READY 4096\n")
+            stdout = io.StringIO(ready)
             stdin = io.StringIO()
 
             def poll(self):
@@ -5181,7 +5186,15 @@ class VisionArgs(unittest.TestCase):
         base = self.args_for({"max_tokens": 300})
         self.assertNotIn("--min-tokens", base)
         self.assertEqual(self.args_for({"max_tokens": 1024, "min_tokens": 768})[-4:],
-                         ["--max-tokens", "1024", "--min-tokens", "768"])
+                          ["--max-tokens", "1024", "--min-tokens", "768"])
+
+    def test_native_vision_format_is_reported_at_launch(self):
+        for weight_format in ("EXL3 6-bit packed", "BF16"):
+            with self.subTest(weight_format=weight_format), mock.patch("builtins.print") as announce:
+                args = self.args_for({"exe": "python", "script": "/vision.py", "model": "/model", "gpu": True},
+                                     f"READY 2560 {weight_format} on HIP GPU 1\n")
+                self.assertEqual(args, ["python", "/vision.py", "--model", "/model", "--gpu"])
+                announce.assert_called_once_with(f"[strata] vision: {weight_format} on HIP GPU 1", flush=True)
 
 
 class VisionCacheEviction(unittest.TestCase):

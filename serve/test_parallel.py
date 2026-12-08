@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest import mock
 
@@ -98,8 +99,11 @@ while True:
             active[b][1] = 0
             stopped.add(b)
         continue
-    if line.startswith(("GEN ", "BGEN ")):
+    if line.startswith(("GEN ", "BGEN ", "GENI ")):
         f = line.split()
+        if f[0] == "GENI" and active:
+            print("ERR image requests need the batch slots idle", flush=True)
+            continue
         slot = int(f[1]) if f[0] == "BGEN" else None
         max_new = int(f[2] if f[0] == "BGEN" else f[1])
         ids = f[-1].split(",")
@@ -340,6 +344,53 @@ class ParallelService(unittest.TestCase):
         tb.start()
         ta.join(30); tb.join(30)
         return out
+
+    def test_images_drain_live_slots_and_hold_later_text(self):
+        self.start(2, more=("--exl3", "model", "--vision"))
+        eng = self.engine
+
+        def generate(text, embeddings=None):
+            return list(eng.generate(list(text.encode()), 64, {}, threading.Event(), embeddings))
+
+        def wait_until(predicate):
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                with eng.slot_cv:
+                    if predicate():
+                        return
+                time.sleep(0.01)
+            self.fail("expected the request to reach the batch scheduler")
+
+        with ThreadPoolExecutor(max_workers=4) as threads:
+            first = threads.submit(generate, "first LONGREPLY")
+            wait_until(lambda: eng.batch_text_running == 1)
+            second = threads.submit(generate, "second LONGREPLY")
+            wait_until(lambda: sum(eng.slot_busy) == 2)
+            picture = threads.submit(generate, "image question", "picture.sve")
+            wait_until(lambda: eng.batch_images_waiting == 1)
+            later = threads.submit(generate, "later text")
+            for result in (first, second, picture, later):
+                self.assertEqual(result.result(timeout=10)[-1], 257)
+        requests = self.log.read_text().splitlines()
+        self.assertIn("BGEN", " ".join(requests[:-2]))
+        self.assertEqual(requests[-2], "GENI None 14 0")
+        self.assertTrue(requests[-1].startswith("GEN "))
+
+    def test_cancelled_image_releases_gate_for_text(self):
+        self.start(2, more=("--exl3", "model", "--vision"))
+        eng = self.engine
+        cancelled = threading.Event()
+        with ThreadPoolExecutor(max_workers=1) as threads:
+            with eng.slot_cv:
+                eng.batch_text_running = 1  # the image cannot take the engine yet
+                pending = threads.submit(lambda: list(eng.generate([10], 2, {}, cancelled, "picture.sve")))
+                self.assertTrue(eng.slot_cv.wait_for(lambda: eng.batch_images_waiting == 1, timeout=5))
+            cancelled.set()
+            self.assertEqual(pending.result(timeout=5), [])
+        self.assertEqual(eng.batch_images_waiting, 0)
+        with eng.slot_cv:
+            eng.batch_text_running = 0
+        self.assertEqual(list(eng.generate([10], 2, {}, threading.Event())), [111, 107])
 
     def test_bgen_refused_by_the_engine_is_retried_not_a_400(self):
         """#1994: the engine refuses a BGEN ("no such free slot") although the server saw the slot free: the request

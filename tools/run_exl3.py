@@ -55,6 +55,10 @@ def parser():
                    help="converted tokenizer directory; otherwise detected in the model")
     p.add_argument("--engine-bin", default=None)
     p.add_argument("--engine-log", type=Path, help="append engine diagnostics to this file")
+    p.add_argument("--vision", choices=("yes", "no", "none", "cpu", "gpu", "peer"), default="no",
+                   help="Qwen images: cpu, gpu (primary; same as yes), or peer (default: no)")
+    p.add_argument("--vision-python", type=Path, help="Python with PyTorch for the EXL3 image encoder")
+    p.add_argument("--vision-tokens", type=int, help="maximum image tokens per picture (default: 1024)")
     p.add_argument("--gpu", default=os.environ.get("STRATA_EXL3_GPUS"),
                    help="physical GPU list, default 0 (0,1 when a peer is requested)")
     p.add_argument("--peer-device", type=int, default=os.environ.get("STRATA_EXL3_PEER_DEVICE"),
@@ -86,8 +90,8 @@ def parser():
     p.add_argument("--qwen-16k-peer", action="store_true",
                    help="native 4.05 bpw on 2×7900 XTX: 16384-token prefill, 7200 peer slots, prompt loan")
     p.add_argument("--expert-vram", type=float, help="MiMo: primary expert budget, GiB")
-    p.add_argument("--reserve", type=int, default=2048, help="primary VRAM reserve, MiB")
-    p.add_argument("--peer-reserve", type=int, default=4096, help="peer VRAM reserve, MiB")
+    p.add_argument("--reserve", type=int, default=2048, help="primary free-VRAM reserve, MiB (vision is counted separately)")
+    p.add_argument("--peer-reserve", type=int, default=4096, help="peer free-VRAM reserve, MiB (vision is counted separately)")
     p.add_argument("--expert-profile", help="optional measured expert placement profile")
     p.add_argument("--no-expert-profile", action="store_true")
     p.add_argument("--ple-file", default=os.environ.get("STRATA_EXL3_PLE_FILE"))
@@ -228,6 +232,34 @@ def make_config(a):
         raise experts.Refused("--peer-device must name a non-primary index in the visible --gpu list")
     if a.peer_device is None and len(gpus) != 1:
         raise experts.Refused("multiple GPUs need --peer-device; these launchers do not split layers")
+    vision = None
+    vision_mode = getattr(a, "vision", "no")
+    vision_tokens = getattr(a, "vision_tokens", None)
+    if vision_tokens is not None and vision_tokens < 1:
+        raise experts.Refused("--vision-tokens must be positive")
+    if vision_mode not in ("no", "none"):
+        if a.family != "qwen":
+            raise experts.Refused("--vision is only supported on Qwen EXL3")
+        if vision_mode == "peer" and a.peer_device is None:
+            raise experts.Refused("--vision peer requires --peer-device")
+        pipe = os.environ.get("STRATA_EXL3_PF_PIPE", "0")
+        if getattr(a, "peer_prefill_pipe", False) or (pipe and not pipe.startswith("0")):
+            raise experts.Refused("--vision cannot combine with the peer prefill pipeline")
+        if a.draft == "dflash2":
+            raise experts.Refused("--vision does not support --draft dflash2")
+        if not (any(name.startswith("model.visual.") for name in wmap) or
+                any(path.is_file() for path in model.glob("vision*.safetensors"))):
+            raise experts.Refused(f"no vision weights found in {model}")
+        use_gpu = vision_mode != "cpu"
+        python = (getattr(a, "vision_python", None) or Path(sys.executable)).expanduser().absolute()
+        if not a.dry_run and not os.access(python, os.X_OK):
+            raise experts.Refused(f"vision Python is not executable: {python}")
+        vision = {"exe": str(python), "script": str(ROOT / "tools" / "exl3" / "vision.py"),
+                  "model": str(model), "gpu": use_gpu}
+        if use_gpu:
+            vision["cuda_device"] = gpus[a.peer_device if vision_mode == "peer" else 0]
+        if vision_tokens is not None:
+            vision["max_tokens"] = vision_tokens
     if a.tokenizer:
         tokenizer = Path(a.tokenizer).expanduser().resolve()
     else:
@@ -405,6 +437,8 @@ def make_config(a):
             if a.peer_slots is not None:
                 raise experts.Refused("MiMo uses --expert-vram and STRATA_MIMO_PEER_RESERVE_MIB, not --peer-slots")
             env["STRATA_MIMO_PEER_RESERVE_MIB"] = str(a.peer_reserve)
+    if vision:
+        args.append("--vision")
     engine_log = getattr(a, "engine_log", None)
     model_name = getattr(a, "model_name", None)
     return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),
@@ -414,6 +448,7 @@ def make_config(a):
             **({"parallel": parallel} if (parallel is not None and parallel >= 2) else {}),
             **({"model_name": model_name} if model_name else {}),
             **({"log": str(engine_log.expanduser().resolve())} if engine_log else {}),
+            **({"vision": vision} if vision else {}),
             **({"arch": "mimo_v2"} if a.family == "mimo" else {}), "env": env, "args": args}
 
 

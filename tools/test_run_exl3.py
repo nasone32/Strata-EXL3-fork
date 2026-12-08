@@ -65,6 +65,29 @@ class Launch(unittest.TestCase):
         model_name = "qwen3.8-flash-next-exl3-4bpw"
         self.assertEqual(self.config("--model-name", model_name)["model_name"], model_name)
 
+    def test_vision_placement(self):
+        self.assertNotIn("vision", self.config())
+        with self.assertRaisesRegex(run.experts.Refused, "no vision weights"):
+            self.config("--vision", "cpu")
+        (self.model / "vision_k6.safetensors").touch()
+        for mode, device in (("cpu", None), ("gpu", 1), ("peer", 0), ("yes", 1)):
+            with self.subTest(mode=mode):
+                cfg = self.config("--gpu", "1,0", "--peer-device", "1", "--vision", mode,
+                                  "--vision-tokens", "144", "--reserve", "512", "--peer-reserve", "1700")
+                self.assertIn("--vision", cfg["args"])
+                self.assertEqual(cfg["vision"]["gpu"], device is not None)
+                self.assertEqual(cfg["vision"].get("cuda_device"), device)
+                self.assertEqual(cfg["vision"]["max_tokens"], 144)
+                self.assertEqual(cfg["env"]["HIP_VISIBLE_DEVICES"], "1,0")
+                args = cfg["args"]
+                self.assertEqual(args[args.index("--vram-reserve-mib") + 1], "512")
+                self.assertEqual(args[args.index("--peer-reserve-mib") + 1], "1700")
+        with self.assertRaisesRegex(run.experts.Refused, "requires --peer-device"):
+            self.config("--vision", "peer")
+        cfg = self.config("--vision", "peer", "--peer-device", "1", "--parallel", "4")
+        self.assertIn("--vision", cfg["args"])
+        self.assertEqual(cfg["parallel"], 4)
+
     def test_qsa_indexer_option(self):
         self.assertNotIn("--qsa-indexer", self.config()["args"])
         args = self.config("--qsa-indexer", "4096")["args"]
