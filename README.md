@@ -335,6 +335,11 @@ the launcher's environment, omit `--vision-python`. The standard Strata `.venv`
 does not install PyTorch. See [Set up the vision Python](docs/AI_SETUP_EXL3_AMD.md#set-up-the-vision-python)
 to check an existing environment or create one.
 
+If the GPU vision Python process uses a full CPU core while idle, see
+[GPU vision uses a CPU core while idle](docs/AI_SETUP_EXL3_AMD.md#gpu-vision-uses-a-cpu-core-while-idle).
+We reproduced this with one bundled ROCm runtime; a compatible system ROCm
+library resolved it on the tested machine.
+
 The GPU encoder loads and warms up before the text engine sizes its expert
 cache. `--reserve` and `--peer-reserve` still set free-VRAM headroom: **don't add
 the vision encoder's size to either flag**. With `--parallel`, text requests

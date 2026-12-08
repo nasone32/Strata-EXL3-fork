@@ -525,6 +525,33 @@ while the image is waiting or running queue behind it.
 `--peer-prefill-pipe` and `--draft dflash2` remain incompatible with vision.
 Ordinary peer expert offload and BAR1 transfers still work with `--vision peer`.
 
+#### GPU vision uses a CPU core while idle
+
+If the `tools/exl3/vision.py` process stays near 100% CPU with no requests
+running, its ROCm runtime may be spinning while waiting for GPU events. On an
+RX 7900 XTX (2026-12-08), we traced this to `AsyncEventsLoop` in the HSA library
+from the ROCm 7.14.1 wheel used by PyTorch `2.14.1+rocm7.14`. A tiny PyTorch
+matrix multiply reproduced it without Strata. The text engine used a different
+build of the HSA library from the system ROCm installation.
+
+On that machine, preloading the HSA library from system ROCm 7.14.0 pre3 dropped
+the idle vision process from about 100% to 0–1% CPU and produced identical
+embeddings for the same test image. This workaround is only for a matching
+system ROCm stack. Leave it out if the encoder already idles normally.
+
+To try it for the encoder alone, save this as `vision-python-system-rocm.sh`,
+using the paths for your ROCm library and PyTorch environment:
+
+```sh
+#!/bin/sh
+export LD_PRELOAD="/opt/rocm/lib/libhsa-runtime64.so.1${LD_PRELOAD:+:$LD_PRELOAD}"
+exec /path/to/rocm-venv/bin/python "$@"
+```
+
+Run `chmod +x vision-python-system-rocm.sh` and restart Strata with
+`--vision-python ./vision-python-system-rocm.sh`. Check that an image request
+works and the encoder returns to low CPU use when idle.
+
 ### Tencent Hy4-Flash EXL3
 
 ```sh
