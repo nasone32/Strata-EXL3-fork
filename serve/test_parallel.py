@@ -16,7 +16,7 @@ from pathlib import Path
 from unittest import mock
 
 from serve.frontend import ChatTemplate
-from serve.server import ByteTokenizer, Service, StrataEngine, engine_args, parallel_args, serve
+from serve.server import ByteTokenizer, EngineDied, Service, StrataEngine, engine_args, parallel_args, serve
 
 # The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
 # GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
@@ -632,6 +632,105 @@ class ParallelService(unittest.TestCase):
         slot = self.engine.slot_held.index(mine[0])
         self.assertEqual(self.engine.pick_slot(mine[0] + [10, 11]), slot)
         self.assertEqual(first["choices"][0]["message"]["content"], "ok, done.")
+
+    def test_a_conversation_that_ran_alone_is_kept_when_another_one_comes(self):
+        """A request that ran alone leaves its conversation in the main session only, and the next conversation's
+        prompt read overwrote it: the first one's next turn read its whole prompt again.  The conversation is moved
+        to a free slot before that read (an admission of what the main session holds, stopped at its second token)."""
+        self.start(2)
+        with mock.patch.object(self.engine, "PARK_MIN_TOKENS", 1), mock.patch.object(self.engine, "PARK_SLACK", 1):
+            # the first turn ends after 3 tokens (max_tokens): the parked copy then has a token to add before
+            # its own end (the fake engine's next token after a whole reply would be its stop token)
+            self.assertEqual(self.chat("conversation A, first turn", max_tokens=3)["choices"][0]["message"]["content"],
+                             "ok,")
+            held = list(self.engine.main_held)
+            self.assertTrue(bytes(x for x in held if x < 256).find(b"conversation A") >= 0, held)
+            self.chat("conversation B, another conversation")
+            # the engine's requests, in order: A alone, the move of A's held tokens into slot 0, B alone
+            self.assertEqual([x.split()[:2] for x in self.log.read_text().splitlines()],
+                             [["GEN", "None"], ["BGEN", "0"], ["GEN", "None"]])
+            # the slot holds exactly what the main session held: the copy was offered all but its last token and
+            # produced that token itself (the fake engine's next token of the reply: the ",")
+            parked = self.engine.slot_held[0]
+            self.assertEqual(parked, held)
+            self.assertFalse(any(self.engine.slot_busy))
+            self.assertEqual(self.engine.pick_slot(parked + [10, 11]), 0)      # A's next turn goes to that slot
+            self.assertEqual(self.engine.slot_held[1], [])
+            self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()], ["GEN", "BGEN", "GEN"])
+
+    def test_nothing_is_moved_for_the_conversation_itself_or_without_a_slot(self):
+        """The move happens for another conversation only: the same one coming back goes on with the main session,
+        whether its finished reply is rendered exactly as it was generated or a chat template changed its tail."""
+        e = StrataEngine("missing-executable", [], lazy=True)
+        e.slot_cv, e.slot_claims, e.slot_releasing = threading.Condition(), set(), set()
+        e.batch, e.slot_order, e.slot_busy = 2, [0, 1], [False, False]
+        e.slot_held, e.slot_used, e.slot_live = [[], []], [0.0, 0.0], [None, None]
+        e.park_main_on = True
+        sent = []
+        e._send = sent.append
+        cancel = threading.Event()
+        e.PARK_SLACK = 8                                          # a generation header's worth of tokens
+        e.gen = 1                                                 # the engine answers nothing continues (BADM <slot> 0)
+        e._control = lambda *a, **kw: iter(())
+        e._ctl_result = ("badm", False)                       # the engine answers nothing continues (BADM <slot> 0)
+        conversation = list(range(900)) + [5000, 5001, 5002]       # a prompt of 900 tokens, a reply of 3
+        for held, plen, fed, prompt in (
+                (conversation, 900, True, conversation + [6000, 6001]),                # its next turn, as generated
+                # ... the template changed the reply's first tokens (a closed think block), then the reply as fed
+                (conversation, 900, True, list(range(898)) + [9, 9] + [5000, 5001, 5002, 6000] + [7, 8]),
+                (list(range(80)), 60, True, list(range(40)) + [9] * 500),              # too short to be worth a move
+                (conversation, 900, False, list(range(500)) + [9] * 500),               # no reply token was fed
+                (conversation, 900, None, list(range(500)) + [9] * 500)):              # a reply with pictures
+            e.main_held, e.main_len, e.main_fed = held, plen, fed
+            e._park_main(prompt, cancel, "")
+            self.assertEqual((sent, e.main_held), ([], []), "nothing was sent and nothing is left to move")
+        # another conversation: an empty slot takes it; with none free (or switched off) nothing is moved.
+        # The second one shares the whole prompt (a system prompt) and says something else where the reply was
+        for other in ([91, 92, 93], list(range(500)) + [9] * 500, list(range(870)) + [6000, 6001] + [7, 8] * 300):
+            e.main_held, e.main_len, e.main_fed = conversation, 900, True
+            e.slot_busy, e.slot_held[1], e.slot_used = [False, False], [], [0.0, 0.0]
+            sent.clear()
+            e._park_main(other, cancel, "")
+            self.assertEqual([x.split()[:3] for x in sent], [["BGEN", "0", "2"]])   # the other empty slot, the longest unused
+            e.slot_busy = [False, False]
+        sent.clear()
+        # a free slot that already holds the conversation (an older copy, as a request that went back to the solo
+        # path leaves in its slot): nothing is moved for it, and it is the slot a new copy replaces
+        other = list(range(500)) + [9] * 500
+        e.slot_held[1] = conversation[:850]
+        e.main_held, e.main_len, e.main_fed = conversation, 900, True
+        e._park_main(other, cancel, "")
+        self.assertEqual(sent, [])
+        e.slot_held[1] = conversation[:500] + [7] * 100          # a sibling: the same start, then its own words
+        e.slot_held[0] = conversation[880:] + [7] * 100          # ... as is this: neither holds the conversation
+        e.main_held, e.main_len, e.main_fed = conversation, 900, True
+        sent.clear()
+        e._park_main(other, cancel, "")
+        self.assertEqual([x.split()[1] for x in sent], ["1"])   # over the copy of the same conversation, not slot 0
+        sent.clear()
+        e.main_held, e.main_len, e.main_fed = conversation, 900, True
+        e.slot_busy[0] = True
+        e._park_main(other, cancel, "")
+        self.assertEqual([x[:8] for x in sent], ["BGEN 1 2"])
+        self.assertTrue(sent[0].endswith(",".join(str(t) for t in conversation[:-1])))   # all it holds but the last token
+        self.assertEqual((e.slot_busy, e.slot_held[1], e.slot_used[1] > 0), ([True, False], [], True))
+        sent.clear()
+        e.main_held, e.main_len, e.main_fed = conversation, 900, True
+        e.slot_busy = [True, True]
+        e._park_main(other, cancel, "")
+        e.park_main_on = False
+        e.slot_busy = [False, False]
+        e.main_held, e.main_len, e.main_fed = conversation, 900, True
+        e._park_main(other, cancel, "")
+        self.assertEqual(sent, [])
+
+        e.park_main_on = True
+        e.main_held, e.main_len, e.main_fed = conversation, 900, True
+        with mock.patch.object(e, "_send", side_effect=EngineDied("engine exited")):
+            with self.assertRaises(EngineDied):
+                e._park_main(other, cancel, "")
+        self.assertFalse(any(e.slot_busy))
+        self.assertFalse(e.slot_claims)
 
     def test_a_failed_window_names_its_error(self):
         # #997 #890: a batch window fails while every request reads its own slot's lines, so no request reads the

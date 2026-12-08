@@ -300,6 +300,18 @@ class MockEngine:
             yield t
 
 
+def _first_difference(a: list[int], b: list[int], n: int) -> int:
+    """Where two token lists first differ within their first `n` tokens (`n`: nowhere).  A prompt can be a
+    hundred thousand tokens, so equal stretches are skipped with whole-slice comparisons."""
+    step = 4096
+    for lo in range(0, n, step):
+        hi = min(n, lo + step)
+        if a[lo:hi] != b[lo:hi]:
+            lo += next((i for i in range(hi - lo) if a[lo + i] != b[lo + i]), hi - lo)
+            return lo
+    return n
+
+
 class EngineDied(RuntimeError):
     """The engine process ended in the middle of a request (issue #27: on Linux, the out-of-memory killer)."""
 
@@ -932,6 +944,14 @@ class StrataEngine:
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
         self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
+        # what the main session holds since a request ran there alone: its prompt and every token fed (all but the
+        # last), the prompt's length and the last token.  Only the slots keep a conversation otherwise, so one more
+        # prompt read in the main session lost it and the conversation's next turn read its whole prompt again -
+        # see _park_main
+        self.main_held: list[int] = []
+        self.main_len = 0
+        self.main_fed = False      # ... and whether its reply fed the sessions at least one token (None: pictures)
+        self.park_main_on = os.environ.get("STRATA_PARALLEL_PARK", "1") != "0"
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -1477,6 +1497,136 @@ class StrataEngine:
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
+    PARK_MIN_TOKENS = 512    # a conversation that ran alone is moved to a slot only from this many tokens on
+    PARK_SLACK = 64          # ... unless the request agrees with it but for this many tokens at the end of its prompt
+    PARK_WAIT_S = 5.0        # ... and the parked copy's own end is waited for this long before a thread takes over
+
+    def _main_keeps(self, prompt: list[int], out: list[int]) -> None:
+        """A request ended on the solo path with these tokens: the main session holds its prompt and every token fed
+        (all but the last) until another conversation's read replaces it."""
+        self.main_held, self.main_len, self.main_fed = list(prompt) + out[:-1], len(prompt), len(out) > 1
+
+    def _slot_end(self, q: queue.Queue, seconds: float) -> bool | None:
+        """Wait up to `seconds` for a slot's BDONE, discarding its output.
+        Return True at BDONE, False on timeout, or None if the slot lost its state or the engine died."""
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            try:
+                line = q.get(timeout=max(0.05, min(1.0, end - time.monotonic())))
+            except queue.Empty:
+                continue
+            if line is None:                       # the engine is gone: its slots hold nothing
+                return None
+            if line.startswith("BDONE "):
+                if line.split()[3:4] == ["nonfinite"]:
+                    return None
+                return True
+        return False
+
+    def _same_conversation(self, prompt: list[int], held: list[int], plen: int) -> bool:
+        """True when `prompt` continues the conversation whose tokens the main session held (`held`: its prompt of
+        `plen` tokens and every token of its reply that was fed), or is an older state of it (a start of it): the
+        two agree up to the end of that prompt, give or take a few tokens.  As the engine's own resume does: a
+        chat template renders a finished reply otherwise than it was generated (its reasoning is left out), so
+        only the prompt is trusted.  A new conversation that shares the prompt (a system prompt, tools) and says
+        something short where the reply was is taken for this one: nothing is moved for it then."""
+        n = min(len(prompt), len(held))
+        shared = _first_difference(prompt, held, n)
+        # A shorter history must be a prefix. Template slack only applies near the end of the held prompt.
+        return shared == n or (plen > self.PARK_SLACK and shared >= plen - self.PARK_SLACK)
+
+    def _park_main(self, prompt: list[int], cancel, keys: str) -> None:
+        """The conversation the main session holds (a request that ran there alone) is moved into a free slot before
+        this request's prompt read overwrites it: its next turn then finds it there, as a conversation that ran in a
+        slot always did, and reads only what it adds.  The move is an admission of what the main session holds but
+        its last token (the engine reuses the rest from the main session); the copy is kept only if the admission
+        produced that very token - then the slot holds exactly the conversation, which is what the engine matches
+        a prompt's start against.  Nothing is moved when the request continues that very conversation (it goes on
+        using the main session), when a free slot holds it already, when no slot is free, or when the engine
+        refused: the conversation is then read again in full, as before.  The caller holds the control lines.
+        STRATA_PARALLEL_PARK=0 turns it off."""
+        held, plen, fed = self.main_held, self.main_len, self.main_fed
+        self.main_held, self.main_len, self.main_fed = [], 0, None   # this request's read replaces it
+        if (cancel.is_set() or not self.park_main_on or len(held) < self.PARK_MIN_TOKENS or self.batch < 2 or
+                getattr(self, "slot_gs", 0) or not fed):
+            return
+        if self._same_conversation(prompt, held, plen):
+            return
+        with self.slot_cv:
+            # a free slot holds it already (a request that went back to the solo path left it an older state)
+            if any(self.slot_held[b] and self._same_conversation(self.slot_held[b], held, plen)
+                   for b in range(self.batch) if not self.slot_busy[b]):
+                return
+            free = [b for b in self.slot_order if not self.slot_busy[b] and b not in self.slot_releasing]
+            if not free:
+                return
+            # an older copy of the same conversation, else an empty slot, else the one used longest ago: the
+            # conversations the other slots hold stay
+            slot = min(free, key=lambda b: (not (self.slot_held[b] and self._same_conversation(self.slot_held[b], held, plen)),
+                                            bool(self.slot_held[b]), self.slot_used[b]))
+            self.slot_busy[slot] = True
+            self.slot_claims.add(slot)
+
+        def free(parked: list[int] | None):
+            with self.slot_cv:
+                if self.gen != born:
+                    return
+                self.slot_live[slot] = None
+                self.slot_used[slot] = time.time()
+                if parked is not None:
+                    self.slot_held[slot] = parked
+                self.slot_busy[slot] = False
+                self.slot_claims.discard(slot)
+                self.slot_cv.notify_all()
+
+        born = self.gen
+        self._last_done = None
+        self.slot_held[slot] = []                  # the admission overwrites what the slot held
+        # all it holds but the last token it was fed: the engine reads that one and the admission produces the
+        # token after - the conversation's own last token when the model agrees with what it generated before
+        self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
+        self._ctl_erred = False
+        out: list[int] = []
+        try:
+            self._send(f"BGEN {slot} 2{keys} {','.join(str(int(t)) for t in held[:-1])}")
+            # Finish the internal admission before returning control to the response generator.
+            for _ in self._control(cancel, out.append):
+                pass
+        except ValueError:                         # the engine refused: nothing was read, nothing is parked
+            self._ctl_erred = False
+        except EngineDied:
+            free(None)
+            raise
+        # the slot holds, when it has ended, what the main session held and the token its admission fed it (the
+        # one after, its last, is never fed).  It is the conversation itself only if the admission produced the
+        # conversation's own last fed token; anything else is kept by nobody and matched by nothing
+        parked = held if out[:1] == held[-1:] else None
+        if self._ctl_result and self._ctl_result[1] and self.gen == born and self.alive():
+            q = self.slot_q[slot]
+            ended = self._slot_end(q, self.PARK_WAIT_S)
+            if ended is not False:
+                free(parked if ended else None)
+                return
+            releasing = self.slot_releasing
+            releasing.add(slot)                    # the rest of its lines free it (a restart replaces the engine's)
+
+            def wait():
+                ended = self._slot_end(q, 600.0)
+                with self.slot_cv:
+                    if self.gen != born:
+                        return
+                    if ended is True:
+                        self.slot_held[slot] = parked or []
+                    self.slot_live[slot] = None
+                    self.slot_used[slot] = time.time()
+                    releasing.discard(slot)
+                    self.slot_busy[slot] = False
+                    self.slot_claims.discard(slot)
+                    self.slot_cv.notify_all()
+            threading.Thread(target=wait, daemon=True).start()
+            return
+        free(None)
+
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
         - and when another request arrives meanwhile, this one is STOPped and continues in a batch slot (BGEN with
@@ -1507,6 +1657,9 @@ class StrataEngine:
         yields, solo_again, refused = 0, 0, 0
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
+            self._park_main(prompt, cancel, keys)
+            if cancel.is_set():
+                return
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
                     ok = yield from self._take_control(cancel, len(prompt))
@@ -1564,6 +1717,10 @@ class StrataEngine:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
+                            # ended here alone: the main session holds the prompt and every token fed (all but the
+                            # last) until another conversation's read replaces it (_park_main moves it to a slot)
+                            if not embeddings and not cancel.is_set() and finish in ("stop", "length") and out:
+                                self._main_keeps(prompt, out)
                             return
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
@@ -1676,6 +1833,8 @@ class StrataEngine:
                         continue
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     phase = "slot" if cont else "none"
+                    if cont:
+                        self.main_held, self.main_len, self.main_fed = [], 0, None   # it lives in its slot from here
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
@@ -1756,7 +1915,13 @@ class StrataEngine:
                     phase = "none"                      # #1059: it ended on the engine's ERR: no DONE to wait 300 s for
                 if phase == "solo":
                     self._send("STOP")
-                    self._drain_control("DONE", born=born)
+                    line = self._drain_control("DONE", born=born)
+                    # ended here (as at its stop token): the main session holds the prompt and every token fed (all
+                    # but the last) until another conversation's read replaces it (_park_main moves it to a slot)
+                    f = line.split() if line else []
+                    if (len(f) > 5 and f[5] in ("stop", "length") and out and not embeddings and
+                            not cancel.is_set() and self.gen == born):
+                        self._main_keeps(prompt, out)
                 elif phase == "admit":
                     line = self._drain_control("BADM", born=born)
                     if line and line.startswith("BADM ") and line.split()[2:3] == ["1"]:
