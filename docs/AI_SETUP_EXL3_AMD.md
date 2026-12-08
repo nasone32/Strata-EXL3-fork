@@ -414,6 +414,117 @@ Always test with `--dry-run` first, then start the server cleanly:
 ./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-exl3 --mtp-dir /path/to/mtp/rt
 ```
 
+### Images with Qwen4 and Qwen3.8 EXL3
+
+**Vision is optional and off by default.** If the user hasn't said whether they
+need image input, ask whether to enable it. For text-only serving, omit `--vision`
+and skip the vision Python setup.
+
+To enable images, add `--vision cpu` to encode in RAM, `--vision gpu` to use the
+main GPU, or `--vision peer` to use the GPU selected by `--peer-device`. As with
+Strata setup, `--vision yes` means `gpu`. `--vision-tokens N` caps each image at
+`N` tokens (default 1,024). Image requests use the same chat API.
+
+The encoder reads the model's own safetensors: Qwen4 bundles them in the text model's
+shards; Qwen3.8 can bundle them in its shards or ship a `vision_k6.safetensors` sidecar.
+On the GPU, EXL3 matrices stay packed and are decoded in sections during image
+encoding. Dense BF16 vision weights stay BF16. On the CPU, the encoder loads the
+weights as FP32. The launch log shows the format, device, and weight size.
+No converted model file is needed.
+
+#### Set up the vision Python
+
+The encoder needs PyTorch, NumPy and Pillow. The standard Strata `.venv` does not
+install PyTorch. `--vision-python /path/to/bin/python` selects the interpreter
+for the image encoder only. Omit it if the Python running Strata already passes
+the checks for the chosen vision mode.
+
+1. **Look for an existing environment first.** Try Strata's interpreter and any
+   existing PyTorch environments, such as a ROCm venv used by another local model
+   runner. Use the environment's `bin/python` path, not its resolved symlink.
+   For CPU vision, check imports and a CPU tensor operation:
+
+   ```bash
+   VISION_PYTHON=.venv/bin/python  # or /path/to/another/venv/bin/python
+   "$VISION_PYTHON" -c 'import torch, numpy, PIL; print(torch.ones(1).item())'
+   ```
+
+   For GPU or peer vision, verify that PyTorch is built for ROCm and can run a
+   small matrix multiply on the actual card. Replace `1` with the physical HIP
+   index of the card that will run vision (the first `--gpu` entry for `gpu`, or
+   the entry selected by `--peer-device` for `peer`):
+
+   ```bash
+   HIP_VISIBLE_DEVICES=1 "$VISION_PYTHON" - <<'PY'
+   import numpy, PIL, torch
+   assert torch.version.hip and torch.cuda.is_available(), "ROCm GPU not available"
+   x = torch.ones((16, 16), device="cuda:0", dtype=torch.float16)
+   print(torch.version.hip, torch.cuda.get_device_name(0), (x @ x)[0, 0].item())
+   PY
+   ```
+
+2. **If no suitable environment exists, set one up for the user.** Create a
+   separate venv under the user's home directory, keeping the server's `.venv`
+   for Strata. Use a Python version supported by the wheel.
+
+   ```bash
+   python3 -m venv "$HOME/.venvs/strata-vision"
+   VISION_PYTHON="$HOME/.venvs/strata-vision/bin/python"
+   ```
+
+   For CPU vision, install the CPU wheel:
+
+   ```bash
+   "$VISION_PYTHON" -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+   ```
+
+   For GPU or peer vision, use the wheel command from
+   [AMD's PyTorch on ROCm guide](https://rocm.docs.amd.com/projects/ai-ecosystem/en/latest/frameworks/pytorch/install.html)
+   or the [PyTorch installer](https://pytorch.org/get-started/locally/) (Linux, pip,
+   ROCm). Match the GPU's `gfx` target, Python version and ROCm stack. Run the
+   selected command with `"$VISION_PYTHON" -m pip`; the encoder only needs
+   `torch` from the PyTorch packages. A CPU or NVIDIA CUDA wheel cannot run this
+   GPU path.
+
+   ```bash
+   "$VISION_PYTHON" -m pip install numpy Pillow
+   ```
+
+3. **Verify and launch.** Run the appropriate check again, then pass
+   `--vision-python "$VISION_PYTHON"` to the launcher. Check the launch log for the
+   expected device and make one image request. This setup uses the model's existing
+   vision weights.
+
+For `--vision gpu` and `--vision peer`, Strata starts the encoder and warms it up
+at the full image-token cap before the text engine measures free VRAM on the
+selected card. The launch log reports the encoder's memory use and the free VRAM
+before text engine sizing. **Do not add projector memory to `--reserve` or
+`--peer-reserve`.** Those flags still request free headroom; any display VRAM
+already in use is separate.
+
+On an RX 7900 XTX with a Ryzen 9 7950X (2026-12-08), keeping the tower packed
+reduced PyTorch's VRAM reserve after a 1,024-token warm-up. Encoding times are
+the median of three uncached encodes of one 384 × 224 image (84 tokens);
+they exclude text generation.
+
+| Vision tower | Weights: unpacked FP16 → packed | PyTorch reserve: unpacked → packed | Encode time: unpacked → packed |
+|---|---:|---:|---:|
+| Qwen4 35B, 4.5 bpw text | 852 → 434 MiB | 1,234 → 970 MiB | 12 → 139 ms |
+| Qwen3.8 NEXT, 4.05 bpw text | 856 → 330 MiB | 1,240 → 882 MiB | 12 → 139 ms |
+
+```bash
+.venv/bin/python tools/run_exl3.py --model-dir /path/to/qwen4-exl3 \
+  --gpu 0,1 --peer-device 1 --reserve 512 --peer-reserve 1700 --parallel 4 --vision peer \
+  --vision-python /path/to/rocm-venv/bin/python
+```
+
+With `--parallel`, text requests still batch normally. An image request waits
+for the active text requests to finish, then gets the engine to itself because
+its rotary positions are shared by the engine's slots. Text requests arriving
+while the image is waiting or running queue behind it.
+`--peer-prefill-pipe` and `--draft dflash2` remain incompatible with vision.
+Ordinary peer expert offload and BAR1 transfers still work with `--vision peer`.
+
 ### Tencent Hy4-Flash EXL3
 
 ```sh

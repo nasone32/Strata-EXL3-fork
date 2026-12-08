@@ -312,6 +312,38 @@ Pass `--peer-p2p off` to force host staging or `--peer-p2p on` to force BAR1 P2P
 blocks P2P and you want to unlock it, enable **Above 4G Decoding / Resizable BAR** in BIOS and boot
 Linux with `amd_iommu=pt`. Full architecture and benchmark details: [docs/EXL3_PCIE_P2P.md](docs/EXL3_PCIE_P2P.md).
 
+### Vision on Qwen4 and Qwen3.8 EXL3
+
+**Vision is optional and off by default.** For text-only serving, omit `--vision`;
+you don't need PyTorch or `--vision-python`.
+
+To enable images, add `--vision cpu` to encode on the CPU, `--vision gpu` for
+the main GPU, or `--vision peer` for the GPU selected by `--peer-device`.
+`--vision yes` is an alias for `gpu`. `--vision-tokens N` caps each image at
+`N` tokens (default 1,024).
+
+```bash
+.venv/bin/python tools/run_exl3.py --model-dir /path/to/qwen4-or-qwen38-exl3 \
+  --gpu 0,1 --peer-device 1 --reserve 512 --peer-reserve 1700 \
+  --parallel 4 --vision peer --vision-python /path/to/rocm-venv/bin/python
+```
+
+The encoder uses the model's existing safetensors. EXL3 weights stay packed on
+the GPU, and dense BF16 weights stay BF16. The encoder Python needs PyTorch,
+NumPy and Pillow (ROCm PyTorch for either GPU mode). If those are installed in
+the launcher's environment, omit `--vision-python`. The standard Strata `.venv`
+does not install PyTorch. See [Set up the vision Python](docs/AI_SETUP_EXL3_AMD.md#set-up-the-vision-python)
+to check an existing environment or create one.
+
+The GPU encoder loads and warms up before the text engine sizes its expert
+cache. `--reserve` and `--peer-reserve` still set free-VRAM headroom: **don't add
+the vision encoder's size to either flag**. With `--parallel`, text requests
+still share the slots. An image request waits for the current text requests to
+finish and runs alone; queued text resumes afterward. Vision cannot be
+combined with `--peer-prefill-pipe` or `--draft dflash2`.
+See the [AI setup guide](docs/AI_SETUP_EXL3_AMD.md#images-with-qwen4-and-qwen38-exl3)
+for measured VRAM use and image encoding times.
+
 ### Tencent Hy4-Flash EXL3
 
 ```sh
