@@ -13596,8 +13596,11 @@ int main(int argc, char** argv) {
                             const auto mem = strata::core::sample_host_memory();
                             const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
                             if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
-                            why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                                  std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
+                            // The read is transient: the image is restored into the session pools and freed
+                            // (retained only while the floor holds, at the restore below), so the floor need
+                            // not hold during the read - only its peak must fit in the RAM free now.
+                            if (mem && mem->available >= need) return true;
+                            why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB needed, " +
                                   ram_note(mem) + ")";
                             return false;
                         };
@@ -14184,7 +14187,16 @@ int main(int argc, char** argv) {
                 cvec_cached = incoming->cvec;
                 resume = parked.tokens;
                 from_live = parked.live;
-                if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                // Retaining the restored K/V for the next park of this conversation keeps its bytes resident:
+                // skip it while RAM is below the floor (the image is freed just after, handing the RAM back).
+                bool retain_ok = std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr;
+                if (retain_ok) {
+                    const auto rmem = strata::core::sample_host_memory();
+                    retain_ok = strata::core::conversation_memory_admit(
+                        rmem ? std::optional<uint64_t>(rmem->available) : std::nullopt, 0,
+                        (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024);
+                }
+                if (retain_ok) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv));
