@@ -75,7 +75,7 @@ __device__ __forceinline__ void mf_tail_store(uint16_t* tail, int32_t* tag, long
 // warp-reduced dot), residual y = x - g*mu is encoded, and the gate rides in bit 15 of `d`.
 template <int BITS>
 __device__ __forceinline__ void manifold_store_warp(uint8_t* pool, long long row, const float* x8, bool is_value,
-                                                    const uint16_t* mean) {
+                                                    const uint16_t* mean, int lane) {
     float x[8];
     float local_yy = 0.0f;
 #pragma unroll
@@ -85,7 +85,7 @@ __device__ __forceinline__ void manifold_store_warp(uint8_t* pool, long long row
     }
     bool gate = false;
     if (mean != nullptr) {
-        const uint16_t* mbase = mean + (threadIdx.x) * 8;
+        const uint16_t* mbase = mean + lane * 8;
         float local_xmu = 0.0f;
         float local_mumu = 0.0f;
 #pragma unroll
@@ -107,7 +107,6 @@ __device__ __forceinline__ void manifold_store_warp(uint8_t* pool, long long row
     const float yy = mf_warp_sum(local_yy);
     const float sigma = sqrtf(yy * (1.0f / (float) kManifoldDim));
     const float inv_sigma = sigma > 0.0f ? (1.0f / sigma) : 0.0f;
-    const int lane = (int) threadIdx.x;
 
     float local_cy = 0.0f;
     float local_cc = 0.0f;
@@ -223,11 +222,11 @@ __global__ void kv_append_manifold_kernel(uint8_t* __restrict__ k_mf, uint8_t* _
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        manifold_store_warp<BITS>(is_v ? v_mf : k_mf, row, x8, is_v, mean);
+        manifold_store_warp<BITS>(is_v ? v_mf : k_mf, row, x8, is_v, mean, lane);
     }
     if (host.k_q4 != nullptr) {
         const long long hrow = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        manifold_store_warp<BITS>(is_v ? host.v_q4 : host.k_q4, hrow, x8, is_v, mean);
+        manifold_store_warp<BITS>(is_v ? host.v_q4 : host.k_q4, hrow, x8, is_v, mean, lane);
     }
 }
 
@@ -267,10 +266,10 @@ __global__ void kv_append_manifold_batch_kernel(uint8_t* __restrict__ k_mf, uint
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        manifold_store_warp<BITS>(is_v ? v_mf : k_mf, row, x8, is_v, mean);
+        manifold_store_warp<BITS>(is_v ? v_mf : k_mf, row, x8, is_v, mean, lane);
     }
-    if (host.k_q4 != nullptr) manifold_store_warp<BITS>(is_v ? host.v_q4 : host.k_q4, row_id, x8, is_v, mean);
-    if (stage.k_q4 != nullptr) manifold_store_warp<BITS>(is_v ? stage.v_q4 : stage.k_q4, row_id, x8, is_v, mean);
+    if (host.k_q4 != nullptr) manifold_store_warp<BITS>(is_v ? host.v_q4 : host.k_q4, row_id, x8, is_v, mean, lane);
+    if (stage.k_q4 != nullptr) manifold_store_warp<BITS>(is_v ? stage.v_q4 : stage.k_q4, row_id, x8, is_v, mean, lane);
 }
 
 // The FP16 block-DC mean of one committed block from the staging ring: one warp per (block, kv head, plane).
@@ -308,6 +307,104 @@ __global__ void mf_mean_kernel(const uint16_t* __restrict__ tail_k, const uint16
     for (int k = 0; k < 8; ++k)
         dst[k] = ok ? f16_from_f32(acc[k] / (float) n) : (uint16_t) 0;
     if (valid != nullptr && !is_v && h == 0 && lane == 0) valid[block] = 1;
+}
+
+// THE DEVICE-DRIVEN BLOCK FLUSH.  The eager path above decides on the HOST which blocks to flush; a CUDA graph
+// bakes those launches in, so a replayed verify/decode graph would never flush a new block.  This kernel reads
+// the commit position from the step buffer instead, so the same captured launch flushes the block that
+// completed at the replay's position.  Grid (K newest complete blocks, kv head, 2 planes), 256 threads.
+//
+// The ring holds two blocks, so K = 2 is every block that can still be recovered; older ones stay invalid.
+constexpr int kMfFlushCandidates = 2;
+
+// `step` is row 0 of the append's step rows: commit = step[kStepPos] + commit_bias (0 for a verify window,
+// whose row 0 sits at the committed length; +1 for a decode row, which is the last committed token).
+// `valid` is the device truth and is only published by mf_publish_kernel below, so no CTA of this launch can
+// mistake a sibling's flag for a finished block: valid[b] means every (head, plane) mean of b is final.
+template <int BITS>
+__global__ void mf_flush_kernel(uint8_t* __restrict__ k_mf, uint8_t* __restrict__ v_mf,
+                               const int32_t* __restrict__ table, const int32_t* __restrict__ step, int commit_bias,
+                               const uint8_t* __restrict__ valid, uint16_t* __restrict__ mean_k,
+                               uint16_t* __restrict__ mean_v, const uint16_t* __restrict__ tail_k,
+                               const uint16_t* __restrict__ tail_v, const int32_t* __restrict__ tag, int kv_heads,
+                               int head_dim, int page_size, KvHostPools host) {
+    const int64_t commit = (int64_t) __ldg(step + kStepPos) + commit_bias;
+    const int64_t b = commit / kManifoldBlock - 1 - (int64_t) blockIdx.x;
+    // n_kv is pos+1 for both biases and is never below the commit position: it bounds b by max_cells.
+    const int64_t n_kv = (int64_t) __ldg(step + kStepNKv);
+    if (b < 0 || (b + 1) * kManifoldBlock > n_kv) return;
+    if (__ldg(valid + b) != 0) return;
+    const int h = (int) blockIdx.y;
+    const bool is_v = blockIdx.z != 0;
+    const uint16_t* tail = is_v ? tail_v : tail_k;
+    uint16_t* mean = is_v ? mean_v : mean_k;
+    const int64_t p0 = b * kManifoldBlock;
+    const int slot0 = (int) (p0 % kManifoldTailSlots);
+    const int r0 = b == 0 ? kManifoldNumSinks : 0;   // the sinks are not part of block 0's statistics
+    // All-or-nothing: a block with any averaged row gone from the ring is not flushed (no mean, no valid).
+    __shared__ int s_ok;
+    if (threadIdx.x == 0) {
+        int ok = 1;
+        for (int r = r0; r < kManifoldBlock && ok != 0; ++r) {
+            const int slot = (slot0 + r) % kManifoldTailSlots;
+            ok = __ldg(tag + slot) == (int32_t) (p0 + r);
+        }
+        s_ok = ok;
+    }
+    __syncthreads();
+    if (s_ok == 0) return;
+    // One thread per dimension: 8 warps cover the 256 dims, each summing its own dim over the block's rows.
+    const int dim = (int) threadIdx.x;
+    float acc = 0.0f;
+    for (int r = r0; r < kManifoldBlock; ++r) {
+        const int slot = (slot0 + r) % kManifoldTailSlots;
+        acc += f32_from_f16(tail[((size_t) slot * kv_heads + h) * head_dim + dim]);
+    }
+    // Shared staging: the re-encode reads the mean through here after the barrier, never a stale global load.
+    __shared__ uint16_t s_mean[kManifoldDim];
+    const uint16_t mu = f16_from_f32(acc / (float) (kManifoldBlock - r0));
+    s_mean[dim] = mu;
+    mean[((size_t) b * kv_heads + h) * head_dim + dim] = mu;
+    __syncthreads();
+    // 8 warps x 8 rows: the same Lloyd-Max + gate + mirror store the row append uses, on the FP16 ring rows.
+    const int warp = (int) threadIdx.x >> 5;
+    const int lane = (int) threadIdx.x & 31;
+    uint8_t* pool = is_v ? v_mf : k_mf;
+    for (int j = 0; j < 8; ++j) {
+        const int r = warp * 8 + j;
+        const int64_t pos = p0 + r;
+        const int slot = (slot0 + r) % kManifoldTailSlots;
+        const uint16_t* row_src = tail + ((size_t) slot * kv_heads + h) * head_dim;
+        float x8[8];
+        mf_load8(reinterpret_cast<const float*>(row_src), lane, true, x8);
+        const long long page = (long long) table[pos / page_size];
+        const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        if (page >= 0) {
+            const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+            manifold_store_warp<BITS>(pool, row, x8, is_v, s_mean, lane);
+        }
+        if (host.k_q4 != nullptr)
+            manifold_store_warp<BITS>(is_v ? host.v_q4 : host.k_q4, row_id, x8, is_v, s_mean, lane);
+    }
+}
+
+// Publishes valid[b] for the candidate blocks mf_flush_kernel just finished, AFTER it: the flag means every
+// (head, plane) mean of b is final, which a CTA inside the flush kernel cannot know (its siblings may not have
+// run yet).  Same commit rule and the same all-or-nothing tag check; 64 threads, one ring row each.
+__global__ void mf_publish_kernel(const int32_t* __restrict__ step, int commit_bias, uint8_t* __restrict__ valid,
+                                 const int32_t* __restrict__ tag) {
+    const int64_t commit = (int64_t) __ldg(step + kStepPos) + commit_bias;
+    const int64_t b = commit / kManifoldBlock - 1 - (int64_t) blockIdx.x;
+    const int64_t n_kv = (int64_t) __ldg(step + kStepNKv);
+    if (b < 0 || (b + 1) * kManifoldBlock > n_kv) return;
+    if (__ldg(valid + b) != 0) return;
+    const int64_t p0 = b * kManifoldBlock;
+    const int slot0 = (int) (p0 % kManifoldTailSlots);
+    const int r = (int) threadIdx.x;
+    const int r0 = b == 0 ? kManifoldNumSinks : 0;
+    const bool ok = r < r0 || __ldg(tag + (slot0 + r) % kManifoldTailSlots) == (int32_t) (p0 + r);
+    if (!__syncthreads_and((int) ok)) return;
+    if (threadIdx.x == 0) valid[b] = 1;
 }
 
 // Gather step[kStepWidth] cells into FP16 scratch (non-fused attention / debug dump paths).
@@ -440,19 +537,36 @@ void mf_flush_blocks(const MfRing& r, int64_t b0, int64_t b1, const QsaShapes& s
 }
 
 // Flush every complete, committed block up to `limit` (a block count).  Blocks older than the two the ring can
-// still hold are not recoverable: their mean is zeroed (the gate stays off) and the cursor moves past them.
+// still hold are not recoverable: their means are dead (the gate stays off) and the cursor moves past them.
 template <int BITS>
 void mf_catch_up(const MfRing& r, int64_t limit, int64_t pos0, const QsaShapes& s, cudaStream_t cs, uint8_t* k_mf,
                  uint8_t* v_mf, const int32_t* table, const KvHostPools& host, const KvHostPools& stage) {
     if (!mf_ring_ready(r) || limit <= *r.flushed) return;
     const int64_t b_ring = std::max<int64_t>(*r.flushed, pos0 / kManifoldBlock - 2);
     if (*r.flushed < b_ring) {
-        const size_t n = (size_t) (b_ring - *r.flushed) * (size_t) s.n_head_kv * (size_t) s.head_dim;
-        cudaMemsetAsync(r.mean_k + (size_t) *r.flushed * s.n_head_kv * s.head_dim, 0, n * 2, cs);
-        cudaMemsetAsync(r.mean_v + (size_t) *r.flushed * s.n_head_kv * s.head_dim, 0, n * 2, cs);
+        if (r.valid == nullptr) {   // without the device flag, zero the dead means so nothing can read them
+            const size_t n = (size_t) (b_ring - *r.flushed) * (size_t) s.n_head_kv * (size_t) s.head_dim;
+            cudaMemsetAsync(r.mean_k + (size_t) *r.flushed * s.n_head_kv * s.head_dim, 0, n * 2, cs);
+            cudaMemsetAsync(r.mean_v + (size_t) *r.flushed * s.n_head_kv * s.head_dim, 0, n * 2, cs);
+        }
+        // With `valid` the device flush owns those blocks: a blind memset here would overwrite means it already
+        // made final (the host cursor does not move when the flush is captured).  They stay valid=0 otherwise.
         *r.flushed = b_ring;
     }
     mf_flush_blocks<BITS>(r, *r.flushed, limit, s, cs, k_mf, v_mf, table, host, stage);
+}
+
+// The capturable flush: the commit position is read on the DEVICE from the step buffer, so a replayed graph
+// flushes the blocks that completed at its position.  A no-op when nothing new is complete or the ring is gone.
+template <int BITS>
+void mf_device_flush(const MfRing& r, const int32_t* step, int commit_bias, const QsaShapes& s, cudaStream_t cs,
+                     uint8_t* k_mf, uint8_t* v_mf, const int32_t* table, const KvHostPools& host) {
+    if (!mf_ring_ready(r) || r.valid == nullptr || step == nullptr) return;
+    const dim3 grid((unsigned) kMfFlushCandidates, (unsigned) s.n_head_kv, 2u);
+    mf_flush_kernel<BITS><<<grid, kManifoldDim, 0, cs>>>(k_mf, v_mf, table, step, commit_bias, r.valid, r.mean_k,
+                                                         r.mean_v, r.tail_k, r.tail_v, r.tag, (int) s.n_head_kv,
+                                                         (int) s.head_dim, (int) s.page_size, host);
+    mf_publish_kernel<<<kMfFlushCandidates, kManifoldBlock, 0, cs>>>(step, commit_bias, r.valid, r.tag);
 }
 
 }  // namespace
@@ -483,10 +597,25 @@ void kv_append_manifold_steps(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_
     else if (bits == 4) launch(std::integral_constant<int, 4>{});
     else launch(std::integral_constant<int, 5>{});
     check("kv_append_manifold launch");
-    // The step rows have no host position: only an explicit committed length can flush (after the append, so the
-    // rows of the block just completed are still in the ring).  commit_len < 0 flushes nothing here.
-    if (commit_len < 0) return;
     const MfRing r{mf_valid, mf_mean_k, mf_mean_v, mf_tail_k, mf_tail_v, mf_tail_tag, mf_flushed};
+    // The capturable flush runs unconditionally (after the rows, so the completed block is still in the ring): it
+    // decides on the device from `step`, so a replayed graph flushes at the replay's position.  The single-row
+    // step form is a decode row, the last committed token (+1); a multi-row window's row 0 is its first
+    // uncommitted position (0).  mf_valid is the device truth, never the host cursor.
+    {
+        const int bias = step_stride == 0 ? 1 : 0;
+        auto dev = [&](auto tag) {
+            constexpr int B = decltype(tag)::value;
+            mf_device_flush<B>(r, step, bias, s, (cudaStream_t) stream, k_mf, v_mf, page_table, h);
+        };
+        if (bits == 2) dev(std::integral_constant<int, 2>{});
+        else if (bits == 3) dev(std::integral_constant<int, 3>{});
+        else if (bits == 4) dev(std::integral_constant<int, 4>{});
+        else dev(std::integral_constant<int, 5>{});
+    }
+    // The host cursor: an explicit committed length also runs the eager catch-up (bulk prefill and the
+    // STRATA_KV_FLUSH_WINDOW override); commit_len < 0 leaves it alone.
+    if (commit_len < 0) return;
     const KvHostPools none{};
     auto flush = [&](auto tag) {
         constexpr int B = decltype(tag)::value;

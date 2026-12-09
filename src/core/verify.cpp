@@ -1501,10 +1501,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
                     } else if (st.kv_manifold_bits != 0)
-                        kv_append_manifold_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
-                                                vcur_ + t * NKV * HD, st.kv_manifold_bits, s, cs, &st.host,
-                                                st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask, st.mf_mean_k, st.mf_mean_v,
-                                                st.mf_tail_k, st.mf_tail_v, st.mf_tail_tag, st.mf_valid, &st.mf_flushed, last_pos0_);
+                        // the window form even for one row: the device flush takes the commit position from
+                        // the step row with verify's bias (0), never decode's (+1) (kv_manifold.cu)
+                        kv_append_manifold_steps(st.k_q4, st.v_q4, st.page_table, step_t, kStepCount, 1, kcur_ + t * NKV * HD,
+                                                 vcur_ + t * NKV * HD, st.kv_manifold_bits, s, cs, &st.host,
+                                                 st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask, st.mf_mean_k, st.mf_mean_v,
+                                                 st.mf_tail_k, st.mf_tail_v, st.mf_tail_tag, st.mf_valid, &st.mf_flushed, last_pos0_);
                     else if (st.kv_q4)
                         kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, &st.host);

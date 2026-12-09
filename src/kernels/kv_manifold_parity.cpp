@@ -960,6 +960,199 @@ void test_flush(int bits, std::mt19937& rng) {
     cudaFree(d_ids); cudaFree(d_step); cudaFree(d_ks); cudaFree(d_vs);
 }
 
+// Captured-graph flush: ONE graph of 64 single-row appends, captured once and replayed at two different step
+// positions.  The flush decision is made on the device from the step buffer, so each replay flushes the block
+// that completed at ITS position: block 0 (sink-excluded mean) at base 0, block 4 (full mean) at base 256.
+// A host-baked flush would flush nothing on either replay (the capture saw no completed block).
+void test_graph_flush(int bits, std::mt19937& rng) {
+    std::printf("--- Testing ManifoldKV %d-bit captured graph flush (CUDA) ---\n", bits);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    k::QsaShapes s = k::qsa_real_shapes();
+    const int H = (int) s.n_head_kv;
+    const int D = (int) s.head_dim;
+    const int P = (int) s.page_size;
+    const int steps = k::kManifoldBlock;              // one row per captured append
+    const int base2 = 4 * k::kManifoldBlock;          // second replay: block 4
+    const int max_pos = base2 + steps;
+    const int pages = max_pos / P;
+    const int blocks = max_pos / k::kManifoldBlock;
+
+    std::vector<int32_t> table(pages);
+    for (int i = 0; i < pages; ++i) table[i] = (i * 7 + 3) % pages;
+    int32_t* d_table = dalloc<int32_t>(pages);
+    ck(cudaMemcpy(d_table, table.data(), pages * sizeof(int32_t), cudaMemcpyHostToDevice), "table H2D");
+
+    const size_t row_bytes = (size_t) k::kv_manifold_bytes_per_head(D, bits);
+    const size_t pool_bytes = (size_t) pages * H * P * row_bytes;
+    uint8_t* d_k = dalloc<uint8_t>(pool_bytes);
+    uint8_t* d_v = dalloc<uint8_t>(pool_bytes);
+
+    std::vector<float> h_K((size_t) steps * H * D), h_V(h_K.size());
+    for (auto& x : h_K) x = nd(rng) * 1.5f;
+    for (auto& x : h_V) x = nd(rng) * 1.5f;
+    for (int t = 0; t < steps; ++t)
+        for (int h = 0; h < H; ++h) {
+            fwht256_host(h_K.data() + ((size_t) t * H + h) * D);
+            fwht256_host(h_V.data() + ((size_t) t * H + h) * D);
+        }
+    float* d_K = dalloc<float>(h_K.size());
+    float* d_V = dalloc<float>(h_V.size());
+    ck(cudaMemcpy(d_K, h_K.data(), h_K.size() * sizeof(float), cudaMemcpyHostToDevice), "K H2D");
+    ck(cudaMemcpy(d_V, h_V.data(), h_V.size() * sizeof(float), cudaMemcpyHostToDevice), "V H2D");
+
+    uint16_t* d_tail_k = dalloc<uint16_t>((size_t) k::kManifoldTailSlots * H * D);
+    uint16_t* d_tail_v = dalloc<uint16_t>((size_t) k::kManifoldTailSlots * H * D);
+    int32_t* d_tag = dalloc<int32_t>(k::kManifoldTailSlots);
+    ck(cudaMemset(d_tag, 0xFF, (size_t) k::kManifoldTailSlots * 4), "tag init");
+    uint16_t* d_mean_k = dalloc<uint16_t>((size_t) blocks * H * D);
+    uint16_t* d_mean_v = dalloc<uint16_t>((size_t) blocks * H * D);
+    uint8_t* d_valid = dalloc<uint8_t>(blocks);
+    int32_t* d_steps = dalloc<int32_t>((size_t) steps * k::kStepCount);
+    int64_t h_flushed = 0;
+
+    cudaStream_t stream = nullptr;
+    ck(cudaStreamCreate(&stream), "stream");
+    ck(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "capture begin");
+    for (int t = 0; t < steps; ++t)
+        k::kv_append_manifold_step(d_k, d_v, d_table, d_steps + (size_t) t * k::kStepCount,
+                                  d_K + (size_t) t * H * D, d_V + (size_t) t * H * D, bits, s, stream, nullptr,
+                                  nullptr, nullptr, nullptr, d_mean_k, d_mean_v, d_tail_k, d_tail_v, d_tag, d_valid,
+                                  &h_flushed, -1);
+    cudaGraph_t graph = nullptr;
+    ck(cudaStreamEndCapture(stream, &graph), "capture end");
+    cudaGraphExec_t exec = nullptr;
+    ck(cudaGraphInstantiate(&exec, graph, 0), "instantiate");
+
+    auto replay = [&](int base) {
+        std::vector<int32_t> hs((size_t) steps * k::kStepCount);
+        for (int t = 0; t < steps; ++t) {
+            hs[(size_t) t * k::kStepCount + k::kStepPos] = base + t;
+            hs[(size_t) t * k::kStepCount + k::kStepNKv] = base + t + 1;
+            hs[(size_t) t * k::kStepCount + k::kStepNBid] = (base + t + 1) / ((int) s.idx_block);
+            hs[(size_t) t * k::kStepCount + k::kStepWidth] = base + t + 1;
+        }
+        ck(cudaMemcpyAsync(d_steps, hs.data(), hs.size() * sizeof(int32_t), cudaMemcpyHostToDevice, stream), "steps H2D");
+        ck(cudaGraphLaunch(exec, stream), "graph launch");
+        ck(cudaStreamSynchronize(stream), "graph sync");
+    };
+
+    int32_t* d_ids = dalloc<int32_t>(k::kManifoldBlock);
+    int32_t* d_gstep = dalloc<int32_t>(k::kStepCount);
+    uint16_t* d_ks = dalloc<uint16_t>((size_t) k::kManifoldBlock * H * D);
+    uint16_t* d_vs = dalloc<uint16_t>((size_t) k::kManifoldBlock * H * D);
+
+    long bad = 0;
+    int gate1_k = 0, gate1_v = 0, scale_ulp_k = 0, scale_ulp_v = 0;
+    auto check_block = [&](int b, int base) {
+        // the host mean over the block's FP16 ring rows (block 0 excludes the exact sinks)
+        std::vector<uint16_t> h_mean_k((size_t) H * D), h_mean_v(h_mean_k.size());
+        std::vector<float> tmp((size_t) k::kManifoldBlock * D);
+        const int r0 = b == 0 ? k::kManifoldNumSinks : 0;
+        for (int h = 0; h < H; ++h) {
+            for (int r = 0; r < k::kManifoldBlock; ++r)
+                for (int d = 0; d < D; ++d)
+                    tmp[(size_t) r * D + d] = k::f32_from_f16(k::f16_from_f32(h_K[((size_t) r * H + h) * D + d]));
+            k::manifold_block_mean_host(tmp.data() + (size_t) r0 * D, k::kManifoldBlock - r0, D,
+                                        h_mean_k.data() + (size_t) h * D);
+            for (int r = 0; r < k::kManifoldBlock; ++r)
+                for (int d = 0; d < D; ++d)
+                    tmp[(size_t) r * D + d] = k::f32_from_f16(k::f16_from_f32(h_V[((size_t) r * H + h) * D + d]));
+            k::manifold_block_mean_host(tmp.data() + (size_t) r0 * D, k::kManifoldBlock - r0, D,
+                                        h_mean_v.data() + (size_t) h * D);
+        }
+        std::vector<int32_t> h_ids(k::kManifoldBlock);
+        for (int i = 0; i < k::kManifoldBlock; ++i) h_ids[i] = b * k::kManifoldBlock + i;
+        ck(cudaMemcpy(d_ids, h_ids.data(), h_ids.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "ids H2D");
+        int32_t hstep[k::kStepCount] = {b * k::kManifoldBlock + k::kManifoldBlock - 1,
+                                       b * k::kManifoldBlock + k::kManifoldBlock, 0, k::kManifoldBlock};
+        ck(cudaMemcpy(d_gstep, hstep, sizeof(hstep), cudaMemcpyHostToDevice), "gather step H2D");
+        k::kv_gather_manifold_step(d_k, d_v, d_table, d_ids, d_gstep, k::kManifoldBlock, bits, s, d_ks, d_vs, nullptr,
+                                   d_mean_k, d_mean_v, d_valid);
+        ck(cudaDeviceSynchronize(), "gather graph flush");
+        std::vector<uint8_t> h_k_gpu(pool_bytes), h_v_gpu(pool_bytes);
+        ck(cudaMemcpy(h_k_gpu.data(), d_k, pool_bytes, cudaMemcpyDeviceToHost), "k D2H");
+        ck(cudaMemcpy(h_v_gpu.data(), d_v, pool_bytes, cudaMemcpyDeviceToHost), "v D2H");
+        std::vector<uint16_t> h_ks((size_t) k::kManifoldBlock * H * D), h_vs(h_ks.size());
+        ck(cudaMemcpy(h_ks.data(), d_ks, h_ks.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "ks D2H");
+        ck(cudaMemcpy(h_vs.data(), d_vs, h_vs.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "vs D2H");
+        std::vector<uint16_t> h_mean_k_gpu((size_t) blocks * H * D), h_mean_v_gpu(h_mean_k_gpu.size());
+        ck(cudaMemcpy(h_mean_k_gpu.data(), d_mean_k, h_mean_k_gpu.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+           "mean K D2H");
+        ck(cudaMemcpy(h_mean_v_gpu.data(), d_mean_v, h_mean_v_gpu.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost),
+           "mean V D2H");
+        std::vector<uint8_t> h_valid(blocks);
+        ck(cudaMemcpy(h_valid.data(), d_valid, h_valid.size(), cudaMemcpyDeviceToHost), "valid D2H");
+        for (int i = 0; i < blocks; ++i)
+            if (h_valid[(size_t) i] != (uint8_t) (i == b ? 1 : (i == 0 && b != 0 ? 1 : 0))) {
+                std::fprintf(stderr, "FAIL [%db graph]: valid[%d] = %d after replay base %d\n", bits, i,
+                             (int) h_valid[(size_t) i], base);
+                ++bad;
+            }
+        for (int t = b * k::kManifoldBlock; t < (b + 1) * k::kManifoldBlock; ++t) {
+            const int r = t - b * k::kManifoldBlock;
+            for (int h = 0; h < H; ++h) {
+                // the flush re-encodes the FP16 ring rows, so the host reference starts from them too
+                float xk[k::kManifoldDim], xv[k::kManifoldDim];
+                for (int d = 0; d < D; ++d) {
+                    xk[d] = k::f32_from_f16(k::f16_from_f32(h_K[((size_t) r * H + h) * D + d]));
+                    xv[d] = k::f32_from_f16(k::f16_from_f32(h_V[((size_t) r * H + h) * D + d]));
+                }
+                const size_t row = (size_t) ((table[t / P] * H + h) * P + (t % P));
+                const uint16_t* gk = h_ks.data() + ((size_t) r * H + h) * D;
+                const uint16_t* gv = h_vs.data() + ((size_t) r * H + h) * D;
+                const uint8_t* pk = h_k_gpu.data() + row * row_bytes;
+                const uint8_t* pv = h_v_gpu.data() + row * row_bytes;
+                const uint16_t* mu_k = h_mean_k.data() + (size_t) h * D;
+                const uint16_t* mu_v = h_mean_v.data() + (size_t) h * D;
+                if (bits == 2) {
+                    bad += dc_check_row<k::block_manifold_2b>(bits, "K-graph", t, h, xk, mu_k, false, pk, gk,
+                                                              k::quantize_block_manifold_2b_dc_host,
+                                                              k::dequantize_block_manifold_2b_dc_host, gate1_k, scale_ulp_k);
+                    bad += dc_check_row<k::block_manifold_2b>(bits, "V-graph", t, h, xv, mu_v, true, pv, gv,
+                                                              k::quantize_block_manifold_2b_dc_host,
+                                                              k::dequantize_block_manifold_2b_dc_host, gate1_v, scale_ulp_v);
+                } else {
+                    bad += dc_check_row<k::block_manifold_4b>(bits, "K-graph", t, h, xk, mu_k, false, pk, gk,
+                                                              k::quantize_block_manifold_4b_dc_host,
+                                                              k::dequantize_block_manifold_4b_dc_host, gate1_k, scale_ulp_k);
+                    bad += dc_check_row<k::block_manifold_4b>(bits, "V-graph", t, h, xv, mu_v, true, pv, gv,
+                                                              k::quantize_block_manifold_4b_dc_host,
+                                                              k::dequantize_block_manifold_4b_dc_host, gate1_v, scale_ulp_v);
+                }
+            }
+        }
+        for (size_t i = 0; i < (size_t) H * D; ++i) {
+            if (h_mean_k_gpu[(size_t) b * H * D + i] != h_mean_k[i] ||
+                h_mean_v_gpu[(size_t) b * H * D + i] != h_mean_v[i]) {
+                std::fprintf(stderr, "FAIL [%db graph]: mean[%d] mismatched the host mean after replay base %d\n", bits,
+                             b, base);
+                ++bad;
+                break;
+            }
+        }
+    };
+
+    replay(0);
+    check_block(0, 0);
+    replay(base2);
+    check_block(4, base2);
+    if (bad > 0) {
+        std::fprintf(stderr, "FAIL [%db]: %ld captured-graph flush mismatches\n", bits, bad);
+        ++g_fail;
+    } else {
+        std::printf("  [graph] 2 replays of one captured graph flushed block 0 then block 4, both matched the host DC "
+                    "reference (gate=1 K=%d V=%d, 1-ulp scales K=%d V=%d, OK)\n",
+                    gate1_k, gate1_v, scale_ulp_k, scale_ulp_v);
+    }
+
+    cudaGraphExecDestroy(exec);
+    cudaGraphDestroy(graph);
+    cudaStreamDestroy(stream);
+    cudaFree(d_table); cudaFree(d_k); cudaFree(d_v); cudaFree(d_K); cudaFree(d_V);
+    cudaFree(d_tail_k); cudaFree(d_tail_v); cudaFree(d_tag); cudaFree(d_mean_k); cudaFree(d_mean_v);
+    cudaFree(d_valid); cudaFree(d_steps); cudaFree(d_ids); cudaFree(d_gstep); cudaFree(d_ks); cudaFree(d_vs);
+}
+
 }  // namespace
 
 int main() {
@@ -968,6 +1161,7 @@ int main() {
     for (int bits : {5, 4, 3, 2}) test_bits(bits, rng);
     for (int bits : {5, 4, 3, 2}) test_dc(bits, rng);
     for (int bits : {4, 2}) test_flush(bits, rng);
+    for (int bits : {4, 2}) test_graph_flush(bits, rng);
     if (g_fail > 0) {
         std::fprintf(stderr, "kv_manifold_parity FAILED (%d failures)\n", g_fail);
         return 1;

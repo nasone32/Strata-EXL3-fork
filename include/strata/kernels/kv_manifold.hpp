@@ -561,11 +561,13 @@ inline void dequantize_block_manifold_5b_dc_host(const block_manifold_5b& blk, c
 // BLOCK-DC STAGING (all trailing pointers optional; null keeps the pre-DC behavior exactly).
 // `mf_mean_k/v` is [block][kv_head][head_dim] FP16, block = pos / kManifoldBlock. `mf_tail_k/v` is the FP16
 // staging ring [kManifoldTailSlots][kv_head][head_dim], written at slot pos % kManifoldTailSlots by every appended
-// row (the K plane also writes `mf_tail_tag[slot] = pos`). Blocks whose 64 ring rows are all tagged are flushed
-// (mean computed, then the 64 rows re-encoded with DC) up to `commit_len`; `*mf_flushed` counts the leading
-// flushed blocks. `commit_len < 0` means every row of the call is committed (batch: pos0 + T; the step path has
-// no host position, so it flushes nothing). Only committed rows may flush: an uncommitted row can be rejected
-// and overwritten.
+// row (the K plane also writes `mf_tail_tag[slot] = pos`). A complete, committed block is re-encoded with DC from
+// the ring: the mean is computed, then its 64 rows are re-encoded with the gate. `mf_valid[block]` (device) is
+// the truth for "this block's mean is final" - a replayed graph reads it, never a host cursor. `*mf_flushed` is
+// the host cursor of the EAGER flush only (host-decided, for prompt/prefill and the STRATA_KV_FLUSH_WINDOW
+// override); the capturable flush decides on the device from `step`, so it also flushes when the host cursor does
+// not move. `commit_len < 0` means every row of the call is committed (batch: pos0 + T) and runs no eager flush;
+// the device flush still runs.
 
 /// Capturable single-token ManifoldKV append (`bits` in {2, 3, 4, 5}; kcur/vcur already rotated via `fwht256_inplace_cuda`).
 /// When `mf_sink_k`/`mf_sink_v`/`mf_sink_mask` are non-null, positions `< kManifoldNumSinks` are also preserved in exact FP16.
