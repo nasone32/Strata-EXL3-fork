@@ -965,9 +965,12 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.k_scale = o.take<uint16_t>(rows * (s.head_dim / 64), ok);
         st.v_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
-    } else if (q0.kv_q4) {
-        st.k_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
-        st.v_q4 = o.take<uint8_t>(rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), ok);
+    } else if (q0.kv_q4 || q0.kv_manifold_bits != 0) {   // manifold codes live in the k_q4/v_q4 arrays, at manifold row bytes
+        const size_t q4_row = q0.kv_manifold_bits != 0
+            ? (size_t) strata::kernels::kv_manifold_bytes_per_head((int) s.head_dim, q0.kv_manifold_bits)
+            : (size_t) strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
+        st.k_q4 = o.take<uint8_t>(rows * q4_row, ok);
+        st.v_q4 = o.take<uint8_t>(rows * q4_row, ok);
     } else if (q0.kv_int8) {
         st.k_q = o.take<int8_t>(rows * s.head_dim, ok);
         st.v_q = o.take<int8_t>(rows * s.head_dim, ok);
@@ -978,11 +981,18 @@ void take_stage(Alloc& o_borrowed, const core::SessionState& ss, const strata::k
         st.v_pool = o.take<uint16_t>(rows * s.head_dim, ok);
     }
 }
-strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table) {
+strata::kernels::QsaAttnPools pools_of(const strata::kernels::KvHostPools& h, const int32_t* table,
+                                        const core::QsaState& st) {
     strata::kernels::QsaAttnPools p;
     p.k_pool = h.k_pool; p.v_pool = h.v_pool; p.k_q = h.k_q; p.v_q = h.v_q; p.k_scale = h.k_scale; p.v_scale = h.v_scale;
     p.k_q4 = h.k_q4; p.v_q4 = h.v_q4;
     p.page_table = table;
+    // ManifoldKV attention reads the state's means/sinks/tail and the format itself, not the staging arrays:
+    // without these the staged pools look like q4_0 and the prompt kernels stride the codes wrongly.
+    p.mf_sink_k = st.mf_sink_k; p.mf_sink_v = st.mf_sink_v; p.mf_sink_mask = st.mf_sink_mask;
+    p.mf_mean_k = st.mf_mean_k; p.mf_mean_v = st.mf_mean_v; p.mf_valid = st.mf_valid;
+    p.mf_tail_k = st.mf_tail_k; p.mf_tail_v = st.mf_tail_v; p.mf_tail_tag = st.mf_tail_tag;
+    p.manifold_bits = (uint8_t) st.kv_manifold_bits;
     return p;
 }
 }  // namespace
@@ -2567,7 +2577,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = "prefill: releasing KV staging pool";
                     return false;
                 }
-                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), state.host,
+                strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, state), state.host,
                     core::qsa_kv_format(state), (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
                 if (cudaPeekAtLastError() != cudaSuccess ||
                     cudaEventRecord(m.kv_ready, m.kv_copy) != cudaSuccess) {
@@ -2984,7 +2994,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 return false;
                             }
                             kv_pending = -1;
-                        } else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
+                        } else strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table, st), st.host,
                                                             core::qsa_kv_format(st),
                                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
                         pt.mark(kPfQsa, cs);
@@ -3036,7 +3046,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                       st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                                       host_w, staged ? &m.stage : nullptr);
                         if (host_by_dma)
-                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table), st.host,
+                            strata::kernels::kv_unstage_to_host(pools_of(m.stage, m.ident_table, st), st.host,
                                                                 core::qsa_kv_format(st), p0 / s.page_size,
                                                                 (p0 + T + s.page_size - 1) / s.page_size, s, m.cs);
                     }
@@ -3179,7 +3189,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             }
                         }
                     }
-                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table)
+                    const strata::kernels::QsaAttnPools pools = staged ? pools_of(m.stage, m.ident_table, st)
                                                                        : core::qsa_attn_pools(st);
                     pt.mark(kPfQsaAttn, cs);
                     // perf-review D-1: the whole chunk on tensor cores, one block per (query, KV head), FP32-level
