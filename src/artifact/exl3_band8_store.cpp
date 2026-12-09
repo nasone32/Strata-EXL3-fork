@@ -438,7 +438,7 @@ PlaneSpec validate_source(const Exl3Model& model,
     if (!verified_rate(s.bits, s.frac))
         throw std::runtime_error("exl3-band8: " + p + ": rate K=" +
                                  std::to_string(s.bits + 0.5 * s.frac) +
-                                 " is outside the verified set {2, 2.5, 3, 4}");
+                                 " is outside the verified set {2, 2.5, 3, 3.5, 4, 4.5, 5}");
     if (suh->dtype != "F16" || svh->dtype != "F16" ||
         suh->shape != std::vector<int64_t>{tr->shape[0] * 16} ||
         svh->shape != std::vector<int64_t>{tr->shape[1] * 16})

@@ -1823,11 +1823,7 @@ __global__ void __launch_bounds__(256) gr_upmix_kernel(const uint16_t* __restric
     const int d = d0 + l16;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-        const int64_t t = t0 + 8 * hi + i;
-#else
-        const int64_t t = t0 + 2 * i + hi;
-#endif
+        const int64_t t = t0 + strata::kernels::rdna_wmma_row(i, hi);
         if (t >= T) continue;
         float s = 0.0f;
 #pragma unroll

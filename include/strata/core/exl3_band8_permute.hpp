@@ -13,8 +13,8 @@
 
 namespace strata {
 
-/// The four feasibility-verified rates (K = bits + frac/2). Anything else (K1, K8,
-/// unverified halves like 3.5) is refused by every Band8 producer, never silently packed.
+/// The seven verified rates (K = bits + frac/2): K2, K2.5, K3, K3.5, K4, K4.5 and K5. Anything
+/// else (K1, K6 and up, K5.5) is refused by every Band8 producer, never silently packed.
 inline bool exl3_band8_verified_rate(int bits, int frac) {
     return (bits == 2 && frac == 0) || (bits == 2 && frac == 1) ||
            (bits == 3 && frac == 0) || (bits == 3 && frac == 1) ||

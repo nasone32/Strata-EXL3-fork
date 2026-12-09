@@ -4083,15 +4083,19 @@ bool exl3_experimental_band8_recon_batch(const Exl3Group* groups, int count, con
 // contiguous slab the gather writes.  A tiles are staged in LDS once per k-chunk and reused by all
 // 16 column warps.
 //
-// STRATA_EXL3_WMMA_STG_PAD (opt-in, default off = stride 8 as shipped): pads sh_a's innermost
-// extent 8 -> 9 dwords.  Idea source: vcruz305/exllamav3-amd commit 65ba782,
-// exllamav3/exllamav3_ext/hip/hip_mma.cuh, MIT (measured +10% decode THERE on gfx1151; NOT
-// measured there on gfx1100).  Static bank ANALYSIS, not hardware-counter proof: RDNA LDS has
-// 32 banks x 1 dword, so the innermost extent is the per-lane bank stride; 8 divides 32 and the
-// A-fragment loads (m = rt*16+lo, 16 distinct rows x hi) are PREDICTED conflicted (8-way as
-// separate dword reads; fewer as merged 64/128-bit reads - the actual degree depends on the
-// compiler's vector width and was not profiled).  Stride 9 is coprime with 32 and spreads them.
-// Layout-only change: same values, same instruction order (the pad dword is never read),
+// STRATA_EXL3_WMMA_STG_PAD: pads sh_a's innermost extent 8 -> 12 dwords of __half2 (stg_slots = 12:
+// 32 -> 48 bytes, 16-byte aligned, so the A-fragment loads are 128-bit LDS reads).  The kernel's own default is off
+// (stride 8 as shipped); apply_exl3_fast_defaults (exl3_flags.hpp) sets STRATA_EXL3_WMMA_STG_PAD=1
+// on RDNA3 / RDNA3.5 / RDNA4 EXL3 sessions, so it is on there.  Idea source:
+// vcruz305/exllamav3-amd commit 65ba782, exllamav3/exllamav3_ext/hip/hip_mma.cuh, MIT (measured
+// +10% decode THERE on gfx1151 with a 9-dword pad; NOT measured there on gfx1100).  Static bank
+// ANALYSIS, not hardware-counter proof: RDNA LDS has 32 banks x 1 dword, so the innermost extent
+// is the per-lane bank stride; 8 divides 32 and the A-fragment loads (m = rt*16+lo, 16 distinct
+// rows x hi) are PREDICTED conflicted (8-way as separate dword reads; fewer as merged 64/128-bit
+// reads - the actual degree depends on the compiler's vector width and was not profiled).  The
+// idea source pads to 9 (coprime with 32) for scalar reads; this build pads to 12 so the 8-lane
+// operand load is one ds_read_b128 (see the kernel).  Layout-only change: same values, same
+// instruction order (the pad halfs are never read),
 // byte-identical outputs - proven per shape by exl3_moe_multi_parity's pad A/B section; the
 // SPEED claim is only what the window bench and the protocol runs measure on this card.
 
@@ -4565,11 +4569,7 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
             for (int rt = 0; rt < row_tiles; ++rt) {
                 #pragma unroll
                 for (int e = 0; e < 8; ++e) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-                    const int rel = rt * 16 + 8 * hi + e;
-#else
-                    const int rel = rt * 16 + 2 * e + hi;
-#endif
+                    const int rel = rt * 16 + strata::kernels::rdna_wmma_row(e, hi);
                     if (active && rel < match_count)
                         output[(size_t)(base_m + rel) * out_features + subtile * 16 + lo] = acc[rt][e];
                 }

@@ -1146,12 +1146,16 @@ project_bf16(x, b.x_bf16, (const uint16_t*) w_idxq->data, b.q_idx, g.n_embd, g.i
 if (!normalize_rotate(b.q_idx, w_iqn, (int) g.idx_q_heads, (int) g.idx_key_dim)) return false;
 // ---- 8. score, select, gather, attend.  `max_blocks` and `cap` are CAPACITIES from the state, not this
 // token's counts: a grid or a shared-memory size that follows the sequence length is baked into a captured
-// graph, and the kernels guard for the surplus.    const
+// graph, and the kernels guard for the surplus.  This is the `--no-capture` path (session_token): its one
+// caller is never captured, so the selection also gets this token's block count (n_bid + 1, the arithmetic of
+// qsa_step_fill) and its grids stop at the live reach instead of the capacity. The kernels still read the live
+// n_bid from `st.step`; a captured caller must omit the count.    const
 int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
+    const int64_t active_blocks = n_kv / s.idx_block + 1;
     if (g_fast_select) {
         // Plan v0.3 P7: block-level FP32 scores and a radix selection over blocks (qsa_select.hpp).
-        qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream);
-        qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream);
+        qsa_block_scores(st.idx_pooled, st.idx_dead, b.q_idx, st.step, 1, max_blocks, s, b.cell_scores, stream, active_blocks);
+        qsa_block_topk(b.cell_scores, st.step, 1, max_blocks, cap, s, b.ids, stream, active_blocks);
     } else {
     qsa_index_step(st.idx_pooled, b.q_idx, nullptr, s, st.step, max_blocks, b.cell_scores, stream);    topk_512_step(b.cell_scores, s, cap, st.step, b.ids, stream);
     }

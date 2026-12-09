@@ -1153,12 +1153,11 @@ bool launch70(const float*, const QsaAttnPools&, const int32_t*, const int32_t*,
 #if STRATA_PA_GFX11
 constexpr int PA_KL = 16;
 #define PA_KOFF(half) 0
-#define PA_ROW(i, half) (2 * (i) + (half))
 #else
 constexpr int PA_KL = 8;
 #define PA_KOFF(half) ((half) * 8)
-#define PA_ROW(i, half) ((half) * 8 + (i))
 #endif
+#define PA_ROW(i, half) (::strata::kernels::rdna_wmma_row((i), (half)))
 typedef _Float16 wh8 __attribute__((ext_vector_type(PA_KL)));
 typedef float wf8 __attribute__((ext_vector_type(8)));
 constexpr int WCH = 32;          // cells per chunk (two 16-cell tiles)

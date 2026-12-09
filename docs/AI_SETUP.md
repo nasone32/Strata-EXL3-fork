@@ -18,7 +18,7 @@ That guide covers:
   if PyTorch, NumPy and Pillow are in a separate environment. GPU mode needs ROCm
   PyTorch. Leave `--reserve` and `--peer-reserve` at the intended free headroom;
   Strata loads and warms the image encoder before it sizes the text expert cache.
-  With `--parallel`, text requests batch as usual and image requests run between text batches.
+  With `--parallel`, image requests take a free batch slot (`BGENI`) and decode concurrently alongside text requests.
 - Starting and verifying the local OpenAI/Anthropic/Web server on `127.0.0.1:8085`
   using the minimal launchers (`run-peer.sh`, `run-hy4.sh`, `run-hy4-peer.sh`, `examples/`)
 

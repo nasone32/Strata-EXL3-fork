@@ -229,7 +229,7 @@ second, the streams' rates added):
 | 1 GPU, `4.5 bpw`, `--parallel 2 --max-context 65536 --kv q8_0` | 118.4 tok/s | 153.5 tok/s | — |
 | 2 GPUs, `4.5 bpw`, `--parallel 4 --max-context 250000 --kv-resident 131072 --kv q8_0` | 120 tok/s | 157 tok/s | 192 tok/s |
 
-With four requests at once each one gets roughly 43 to 55 tok/s, so nobody waits for the others to finish first.
+With four requests at once each one gets roughly 39 to 55 tok/s, so nobody waits for the others to finish first.
 
 Things to know before turning it on:
 
@@ -342,9 +342,9 @@ library resolved it on the tested machine.
 
 The GPU encoder loads and warms up before the text engine sizes its expert
 cache. `--reserve` and `--peer-reserve` still set free-VRAM headroom: **don't add
-the vision encoder's size to either flag**. With `--parallel`, text requests
-still share the slots. An image request waits for the current text requests to
-finish and runs alone; queued text resumes afterward. Vision cannot be
+the vision encoder's size to either flag**. With `--parallel`, an image request
+takes a free slot (`BGENI`) with its own per-slot M-RoPE table and decodes
+alongside active text and image requests in the other slots. Vision cannot be
 combined with `--peer-prefill-pipe` or `--draft dflash2`.
 See the [AI setup guide](docs/AI_SETUP_EXL3_AMD.md#images-with-qwen4-and-qwen38-exl3)
 for measured VRAM use and image encoding times.

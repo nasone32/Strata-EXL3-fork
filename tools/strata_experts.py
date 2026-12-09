@@ -378,7 +378,7 @@ def payload_estimate(model_dir: str, weight_map: dict[str, str],
         bits, frac = last // 16, (last % 16) // 8
         if (bits, frac) not in VERIFIED_RATES:
             raise Refused(f"{p}: rate K={bits + 0.5 * frac} is outside the verified set "
-                          f"{{2, 2.5, 3, 4}}")
+                          f"{{2, 2.5, 3, 3.5, 4, 4.5, 5}}")
         if suh[0] != "F16" or svh[0] != "F16" or suh[1] != [ki * 16] or svh[1] != [nj * 16]:
             raise Refused(f"{p}: need F16 suh[in] and svh[out]")
         trellis_bytes = ki * nj * (16 * bits + 8 * frac) * 2

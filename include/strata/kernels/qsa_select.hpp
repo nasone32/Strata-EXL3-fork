@@ -27,11 +27,15 @@ namespace strata::kernels {
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream,
                       int64_t active_blocks = -1);   ///< perf-review C-1: > 0 launches only this many blocks (the
-                                                     ///< batch's largest n_bid + 1; not for a captured graph)
+                                                     ///< batch's largest n_bid + 1; not for a captured graph). The kernels still read each query's live n_bid, so a
+                                                      ///< count that is too large is only slower)
 
 /// The same scores on tensor cores (3xTF32, FP32-level accuracy but another summation order: not bitwise; the tail
 /// block n_bid is the warp kernel's arithmetic). For the prompt path; false (nothing launched) on another geometry.
-/// On AMD it is the gfx12 (RDNA4) WMMA kernel (a three-way bf16 split, six products); false on any other AMD target.
+/// On AMD it is the WMMA kernel (gfx12 / RDNA4; gfx11 with its other fragment layout), default-on through
+/// apply_exl3_fast_defaults; false on any other AMD target. `active_blocks` is the gate's token reach (blocks * R
+/// cells) against STRATA_SELECT_ALT_MIN_TOKENS: a call without a count (<= 0) returns false under that gate, and the
+/// capacity `max_blocks` never stands in for the reach.
 /// On CUDA below sm_80 (no TF32 tensor cores) it is an FP32 tiled kernel, also not bitwise, and only with STRATA_SELECT_SIMT=1 (otherwise false).
 bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                          int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks);

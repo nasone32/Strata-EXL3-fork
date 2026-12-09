@@ -4459,11 +4459,13 @@ int main(int argc, char** argv) {
             // #605: --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk
             // can take longer than the stall watchdog's 60 s for one prompt chunk's rows.  Recommended, not forced.
             std::string dev;
-            if (!under_wddm() && on_rotational_disk(o.ple_gguf, dev) == 1)   // (WSL's virtual disk says rotational)
+            // the table is the EXL3 safetensors when --ple-exl3 was given, else the GGUF (as the two opens above)
+            const std::string& ple_path = !o.ple_exl3.empty() ? o.ple_exl3 : o.ple_gguf;
+            if (!under_wddm() && on_rotational_disk(ple_path, dev) == 1)   // (WSL's virtual disk says rotational)
                 std::fprintf(stderr, "strata generate: WARNING: the n-gram table (%s) is on a rotational disk (%s): "
                                      "--ple-io direct reads it at random and can stall a prompt for minutes (#605). "
                                      "--ple-io ram (it then needs RAM for the table) or the model on an SSD is "
-                                     "recommended\n", o.ple_gguf.c_str(), dev.c_str());
+                                     "recommended\n", ple_path.c_str(), dev.c_str());
         }
 #endif
         if (pio.lock)
@@ -5589,13 +5591,14 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: zeroing the session state failed\n");
             return 1;
         }
-        if (!o.ple_gguf.empty()) {
+        if (!o.ple_gguf.empty() || !o.ple_exl3.empty()) {
             if (!ss.ple.ready()) {
                 std::fprintf(stderr, "strata generate: the PLE run is not ready after construction\n");
                 return 1;
             }
+            const char* ple_name = !o.ple_exl3.empty() ? o.ple_exl3.c_str() : o.ple_gguf.c_str();
             std::fprintf(stderr, "strata generate: PLE on, table %llu rows of %s\n",
-                         (unsigned long long) ple_table.rows(), o.ple_gguf.c_str());
+                         (unsigned long long) ple_table.rows(), ple_name);
         }
     }
     mem_mark("the session (KV, GDN state, PLE history)");
@@ -10188,7 +10191,7 @@ int main(int argc, char** argv) {
         }
         mem_mark("the head and the prompt path");
 
-        // ---- STRATA_EXL3_PF_PIPE (default on): Prefill-Only 2-GPU Chunk Pipeline Split ----
+        // ---- STRATA_EXL3_PF_PIPE (opt-in: --peer-prefill-pipe or STRATA_EXL3_PF_PIPE=1, default off): Prefill-Only 2-GPU Chunk Pipeline Split ----
         // Clones the upper half of the model [mid, n_layers) into the idle VRAM of `o.peer_device`
         // (dense weights + 100% of upper-half routed experts + upper-half GDN/QSA prefill session +
         // optional batched MTP K/V builder). Decode stays 100% on GPU 0 (+ static peer cold tier).

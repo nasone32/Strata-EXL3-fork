@@ -5151,7 +5151,7 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
     std::array<int,MaxBatch + 1> choice{};
     // The CPU path journals every layer's mutable state per row (the KV rings, the indexer's slots)
     // and writes the rejected tail back at commit.  The GPU-resident forward needs none of it: its
-    // sliding rings hold 528 rows and its indexer slots 16, a window never overwrites a live row,
+    // sliding rings hold 2560 rows (512 + 2048: kSwaRing in hy4_gpu.hpp) and its indexer slots 16, a window never overwrites a live row,
     // and the sparse KV block is addressed by position, so a commit only trims the host's mirrors.
     std::optional<hy4v::WindowRollback<Layer>> guard;
     if (!resident()) guard.emplace(layer.data(), int(layer.size()), &history, hy4v::kModel, pos0, rows);

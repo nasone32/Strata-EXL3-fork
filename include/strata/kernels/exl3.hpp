@@ -325,8 +325,9 @@ bool exl3_moe_group_wmma_accumulate(const Exl3Mat& gate, const Exl3Mat& up, cons
                                    const float* weights, const int32_t* pair, int top_k,
                                    void* stream, Exl3MoeWorkspace& workspace);
 
-// STRATA_EXL3_WMMA_STG_PAD (default off): route routed_wmma_kernel through the padded-LDS
-// instantiation (sh_a innermost extent 8 -> 9 dwords; the bank-conflict hypothesis is documented
+// STRATA_EXL3_WMMA_STG_PAD (off in this kernel's own default; apply_exl3_fast_defaults sets it on RDNA3 /
+// RDNA3.5 / RDNA4 EXL3 sessions): route routed_wmma_kernel through the padded-LDS
+// instantiation (sh_a innermost extent 8 -> 12 __half2, stg_slots = 12; the bank-conflict analysis is documented
 // at the kernel).  Byte-identical by construction; exl3_moe_multi_parity's pad A/B section proves
 // it per shape.  The setter is for tests/benches that A/B the two strides in one process.
 bool exl3_wmma_stg_pad_enabled();

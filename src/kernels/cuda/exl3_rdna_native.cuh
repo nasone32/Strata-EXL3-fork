@@ -221,9 +221,10 @@ __global__ __launch_bounds__(256) void gemv(const float* xh, const Exl3Mat* mats
 // oracle's h = 0x6400+bytesum(hash(window)) per (row, col) over the full 256-weight tile.
 // The integer-K epilogue (the fmaf/sum correction) is rate-independent algebra: every half
 // is exactly 1024+S with S <= 1020 whatever K is, so K3/K4 keep the deferred scale/bias
-// and the raw_pair<FastHash=false> plain-multiply hash.  K5+ and the K>=3 half-integer
-// tiles stay OUT (the host plan refuses them; a K3.5 run's alternating spans would need
-// the per-window S() shifts the established frac twin uses only at K2.5).
+// and the raw_pair<FastHash=false> plain-multiply hash.  OUT of this kernel: KBits > 5, and the
+// half-integer tiles above K4.5 (KBits == 5 && Frac), which the host plan refuses (such a run's
+// alternating spans would need per-window S() shifts).  In: K2..K5 integer and K2.5..K4.5
+// half-integer (KBits <= 5 && (!Frac || KBits <= 4)).
 template <bool Frac, int MAX_ROWS, bool Fused = false, bool FusedSilu = false, int KBits = 2, bool Band8 = false, bool DualGU = false>
 __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh,
                                     const Exl3Mat* __restrict__ gmats,

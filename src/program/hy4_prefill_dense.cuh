@@ -12,6 +12,7 @@
 #include <type_traits>
 
 #include "hy4_gpu.hpp"
+#include "strata/kernels/gfx_arch.hpp"
 
 namespace strata::hy4p::detail {
 
@@ -91,11 +92,7 @@ __device__ __forceinline__ void block_sum_256(float (&v)[N], float* red) {
 }
 
 __device__ __forceinline__ int wmma_row(int e, int hi) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    return 8 * hi + e;
-#else
-    return 2 * e + hi;
-#endif
+    return strata::kernels::rdna_wmma_row(e, hi);
 }
 
 __device__ __forceinline__ f8_vec wmma_f16(h16_vec a, h16_vec b, f8_vec c) {

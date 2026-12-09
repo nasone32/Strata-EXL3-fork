@@ -1124,26 +1124,29 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     if (nq <= 0) return true;
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * TC_QT) return false;
 #if defined(__HIPCC__)
-    // AMD: the gfx12 (RDNA4) WMMA scorer, opt-in (STRATA_SELECT_WMMA=1): it selects slightly differently from the warp
-    // kernel (254/256 queries the same), so the default keeps the warp kernel; every other target keeps it too (false)
+    // AMD: the gfx12 (RDNA4) WMMA scorer. STRATA_SELECT_WMMA=1 turns it on, and apply_exl3_fast_defaults sets
+    // that on RDNA3/RDNA4 sessions (exl3_flags.hpp), so it is default-on there; STRATA_SELECT_WMMA=0 keeps the warp
+    // kernel (the WMMA scorer selects slightly differently: 254/256 queries the same). Every other target keeps it too
+    // (false).
     static const bool wmma_on = [] {
         const char* v = std::getenv("STRATA_SELECT_WMMA");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
     if (!wmma_on || !sel_gfx12_device()) return false;
-    // STRATA_SELECT_ALT_MIN_TOKENS (upstream 0.2.26's quality gate, ported): below this many tokens of
-    // reach the warp scorer keeps its bitwise behavior. This PR ships no default and no table
-    // entry: set it alongside STRATA_SELECT_WMMA=1 (unset threshold = the scorer runs at every
-    // depth, which is what the gate exists to bound).
-    // Unset: no limit, the scorer runs at every depth.
+    // STRATA_SELECT_ALT_MIN_TOKENS (upstream 0.2.26's quality gate, ported): below this many tokens of reach the
+    // warp scorer keeps its bitwise behavior. apply_exl3_fast_defaults sets 28672 on RDNA3/RDNA4; unset or 0, the
+    // scorer runs at every depth. The reach is the call's active block count (active_blocks * R cells): a caller
+    // without a count (active_blocks <= 0) cannot prove the gate, so it stays on the warp scorer, whose decode
+    // kernel reads the live n_bid on the device. The capacity (max_blocks) is never taken for the reach - at
+    // 500 live tokens in a --max-context 262144 session that would pass the gate and launch every CTA of the empty
+    // capacity.
     static const int64_t alt_min_env = [] {
         const char* v = std::getenv("STRATA_SELECT_ALT_MIN_TOKENS");
         return v != nullptr && v[0] != 0 ? (int64_t) std::atoll(v) : -1;
     }();
-    if (alt_min_env >= 0) {
-        const int64_t reach_all = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-        if (reach_all * R < alt_min_env) return false;
-    }
+    if (alt_min_env > 0 && active_blocks <= 0) return false;
+    const int64_t reach = active_blocks > 0 ? std::min(active_blocks, max_blocks) : max_blocks;
+    if (alt_min_env > 0 && reach * R < alt_min_env) return false;
     {
         const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
         const int64_t per = (int64_t) 4 * WITER * 16;
@@ -1325,8 +1328,9 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (cluster && !old && nq <= CL_MAXQ && qsa_block_topk_cluster(scores, steps, nq, max_blocks, cap, s, ids, stream))
         return;
 #endif
-    // the blocks a query can have: the call's active count when the caller knows it (the prompt path), else the capacity.
-    // Decode (no count) keeps the capacity rule and the original register width: nothing changes there.
+    // the blocks a query can have: the call's active count when the caller knows it (the prompt path, and the
+    // uncaptured single-token decode of qsa_layer), else the capacity. A captured decode omits the count and keeps
+    // the capacity rule and the original register width: nothing changes there.
 #if defined(__HIPCC__)
     const bool counted = active_blocks > 0;
 #else
@@ -1345,7 +1349,9 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     const int64_t fit = (int64_t) TK_T * (counted ? TK_PER_MAX : TK_PER);
 #if defined(__HIPCC__)
     constexpr int64_t kRegMinBlocks = 7168;   // gfx1201: below ~28K cells the 1,024-thread kernel's fixed cost loses to the ref
-    const bool too_small = counted && reach < kRegMinBlocks;
+    // (measured on the prompt path's many queries).  One query (the uncaptured decode's count) keeps the register
+    // kernel there: gfx1100, 8K cells, nq = 1: 27 us against the ref radix's 31 us.
+    const bool too_small = counted && nq > 1 && reach < kRegMinBlocks;
     // reach > fit no longer early-returns to the ref radix: campaign3 sends it to the wide kernel
     // below (same ids). Leaving it here made every past-fit call - 512K prefill, and every decode
     // round at capacity reach - pay the ref radix's full scan.

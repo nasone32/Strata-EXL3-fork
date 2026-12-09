@@ -56,13 +56,7 @@ static bool strata_wmma_gfx11_device() {
     return c == 1;
 }
 
-__device__ __forceinline__ int wmma_row(int e, int hi) {
-#if defined(__gfx1200__) || defined(__gfx1201__)
-    return 8 * hi + e;
-#else
-    return 2 * e + hi;
-#endif
-}
+__device__ __forceinline__ int wmma_row(int e, int hi) { return strata::kernels::rdna_wmma_row(e, hi); }
 
 template <typename ElemT>
 struct WmmaTraits;

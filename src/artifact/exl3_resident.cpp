@@ -172,7 +172,7 @@ std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
                 if (!exl3_band8_verified_rate(L.bits, L.frac))
                     throw std::runtime_error("resident EXL3: runtime repack rate K=" +
                                              std::to_string(L.bits + 0.5 * L.frac) +
-                                             " is outside the verified set {2, 2.5, 3, 4} (" +
+                                             " is outside the verified set {2, 2.5, 3, 3.5, 4, 4.5, 5} (" +
                                              g.projections[p] + ")");
                 const size_t trellis = (size_t)L.ki * (size_t)L.nj * (size_t)L.words() * 2;
                 if (trellis > kRepackMaxProjectionBytes)
