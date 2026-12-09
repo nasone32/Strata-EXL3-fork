@@ -418,6 +418,14 @@ __device__ __forceinline__ float mf_dequant(uint16_t d_bits, float c, const uint
     return d * c + f32_from_f16(mean[i]);
 }
 
+// One 5-bit code from a 5-byte packed group, 32-bit only (mirrors qsa_decode_attn.cu mf5_code).
+__device__ __forceinline__ uint8_t mf5_code(const uint8_t* qs5, int m) {
+    if (m == 7) return (uint8_t) ((qs5[4] >> 3) & 0x1Fu);   // byte 4 alone; byte 5 would leave the group
+    const int bit = m * 5;
+    const uint32_t w = (uint32_t) qs5[bit >> 3] | ((uint32_t) qs5[(bit >> 3) + 1] << 8);
+    return (uint8_t) ((w >> (bit & 7)) & 0x1Fu);
+}
+
 template <int BITS>
 __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, const uint8_t* __restrict__ v_mf,
                                           const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
@@ -473,14 +481,8 @@ __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, cons
         const block_manifold_5b* vb = reinterpret_cast<const block_manifold_5b*>(v_mf + row * (long long) sizeof(block_manifold_5b));
         const int g = t >> 3;
         const int m = t & 7;
-        const uint64_t ku = (uint64_t) kb->qs[g * 5 + 0] | ((uint64_t) kb->qs[g * 5 + 1] << 8) |
-                            ((uint64_t) kb->qs[g * 5 + 2] << 16) | ((uint64_t) kb->qs[g * 5 + 3] << 24) |
-                            ((uint64_t) kb->qs[g * 5 + 4] << 32);
-        const uint64_t vu = (uint64_t) vb->qs[g * 5 + 0] | ((uint64_t) vb->qs[g * 5 + 1] << 8) |
-                            ((uint64_t) vb->qs[g * 5 + 2] << 16) | ((uint64_t) vb->qs[g * 5 + 3] << 24) |
-                            ((uint64_t) vb->qs[g * 5 + 4] << 32);
-        kv = mf_dequant(kb->d, manifold_cb5((uint8_t) ((ku >> (m * 5)) & 0x1Fu)), k_mean, t, mean_ok);
-        vv = mf_dequant(vb->d, manifold_cb5((uint8_t) ((vu >> (m * 5)) & 0x1Fu)), v_mean, t, mean_ok);
+        kv = mf_dequant(kb->d, manifold_cb5(mf5_code(kb->qs + g * 5, m)), k_mean, t, mean_ok);
+        vv = mf_dequant(vb->d, manifold_cb5(mf5_code(vb->qs + g * 5, m)), v_mean, t, mean_ok);
     }
     const long long dst_offset = ((id * kv_heads + h) * head_dim) + t;
     k_scratch[dst_offset] = f16_from_f32(kv);

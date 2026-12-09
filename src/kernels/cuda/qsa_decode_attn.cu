@@ -156,6 +156,29 @@ __device__ __forceinline__ void load8_mf3(const QsaAttnPools& p, bool value, lon
     for (int m = 0; m < 8; ++m)
         out[m] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + m, blk->d, manifold_cb3((uint8_t) ((u >> (m * 3)) & 0x07u)));
 }
+// 5-bit Lloyd-Max centroids as one __ldg table (values identical to manifold_cb5 in
+// kv_manifold.hpp): a 32-way select tree keeps 32 float constants live, which spills in
+// the register-hungry pre75 chunk kernel (attn_chunk_kernel_pre75<7> REG80 STACK128).
+__device__ const float kMf5Cb[32] = {
+    -3.2607325f, -2.6911196f, -2.3177394f, -2.0287284f,
+    -1.7872332f, -1.5762281f, -1.3863403f, -1.2118044f,
+    -1.0487833f, -0.8945651f, -0.7471357f, -0.6049336f,
+    -0.4666995f, -0.3313783f, -0.1980518f, -0.0658897f,
+     0.0658897f,  0.1980518f,  0.3313783f,  0.4666995f,
+     0.6049336f,  0.7471357f,  0.8945651f,  1.0487833f,
+     1.2118044f,  1.3863403f,  1.5762281f,  1.7872332f,
+     2.0287284f,  2.3177394f,  2.6911196f,  3.2607325f,
+};
+__device__ __forceinline__ float mf5_cb(uint8_t q) { return __ldg(kMf5Cb + (q & 0x1Fu)); }
+// One 5-bit code from a group's 5 packed bytes, 32-bit only: a 2-byte window at the code's
+// bit offset (codes 0-6), code 7 from byte 4 alone. Never reads past byte 4 (the last group
+// ends the block). A uint64_t funnel makes every shift/mask multi-instruction.
+__device__ __forceinline__ uint8_t mf5_code(const uint8_t* qs5, int m) {
+    if (m == 7) return (uint8_t) ((qs5[4] >> 3) & 0x1Fu);   // byte 4 alone; byte 5 would leave the group
+    const int bit = m * 5;
+    const uint32_t w = (uint32_t) qs5[bit >> 3] | ((uint32_t) qs5[(bit >> 3) + 1] << 8);
+    return (uint8_t) ((w >> (bit & 7)) & 0x1Fu);
+}
 __device__ __forceinline__ void load8_mf5(const QsaAttnPools& p, bool value, long long row, int cell, int kvh,
                                          int n_kv_heads, int d0, float* out) {
     if (mf_tail_load8(p, value, cell, kvh, n_kv_heads, d0, out)) return;
@@ -164,12 +187,14 @@ __device__ __forceinline__ void load8_mf5(const QsaAttnPools& p, bool value, lon
     const uint16_t* mean = value ? p.mf_mean_v : p.mf_mean_k;
     const bool mean_ok = p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0;
     const int g = d0 >> 3;
-    const uint64_t u = (uint64_t) blk->qs[g * 5 + 0] | ((uint64_t) blk->qs[g * 5 + 1] << 8) |
-                       ((uint64_t) blk->qs[g * 5 + 2] << 16) | ((uint64_t) blk->qs[g * 5 + 3] << 24) |
-                       ((uint64_t) blk->qs[g * 5 + 4] << 32);
+    const uint8_t* qs = blk->qs + g * 5;
+    const uint32_t lo = (uint32_t) qs[0] | ((uint32_t) qs[1] << 8) | ((uint32_t) qs[2] << 16) | ((uint32_t) qs[3] << 24);
+    const uint32_t b4 = (uint32_t) qs[4];
 #pragma unroll
-    for (int m = 0; m < 8; ++m)
-        out[m] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + m, blk->d, manifold_cb5((uint8_t) ((u >> (m * 5)) & 0x1Fu)));
+    for (int m = 0; m < 6; ++m)
+        out[m] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + m, blk->d, mf5_cb((uint8_t) ((lo >> (m * 5)) & 0x1Fu)));
+    out[6] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 6, blk->d, mf5_cb((uint8_t) (((lo >> 30) | (b4 << 2)) & 0x1Fu)));
+    out[7] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 7, blk->d, mf5_cb((uint8_t) ((b4 >> 3) & 0x1Fu)));
 }
 __device__ __forceinline__ bool load8_mf_sink(const QsaAttnPools& p, bool value, int cell, int kvh, int n_kv_heads,
                                               int d0, float* out) {
@@ -430,10 +455,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                 const block_manifold_5b* blk =
                     reinterpret_cast<const block_manifold_5b*>(p.v_q4 + srow[c] * (long long) sizeof(block_manifold_5b));
                 const int g = t >> 3, m = t & 7;
-                const uint64_t u = (uint64_t) blk->qs[g * 5 + 0] | ((uint64_t) blk->qs[g * 5 + 1] << 8) |
-                                   ((uint64_t) blk->qs[g * 5 + 2] << 16) | ((uint64_t) blk->qs[g * 5 + 3] << 24) |
-                                   ((uint64_t) blk->qs[g * 5 + 4] << 32);
-                v = mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + scell[c] / kManifoldBlock) != 0), scell[c], kvh, n_kv_heads, t, blk->d, manifold_cb5((uint8_t) ((u >> (m * 5)) & 0x1Fu)));
+                v = mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + scell[c] / kManifoldBlock) != 0), scell[c], kvh, n_kv_heads, t, blk->d, mf5_cb(mf5_code(blk->qs + g * 5, m)));
             }
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
@@ -552,10 +574,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
         const block_manifold_5b* blk =
             reinterpret_cast<const block_manifold_5b*>(p.v_q4 + row * (long long) sizeof(block_manifold_5b));
         const int g = d >> 3, m = d & 7;
-        const uint64_t u = (uint64_t) blk->qs[g * 5 + 0] | ((uint64_t) blk->qs[g * 5 + 1] << 8) |
-                           ((uint64_t) blk->qs[g * 5 + 2] << 16) | ((uint64_t) blk->qs[g * 5 + 3] << 24) |
-                           ((uint64_t) blk->qs[g * 5 + 4] << 32);
-        return mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0), cell, kvh, n_kv_heads, d, blk->d, manifold_cb5((uint8_t) ((u >> (m * 5)) & 0x1Fu)));
+        return mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0), cell, kvh, n_kv_heads, d, blk->d, mf5_cb(mf5_code(blk->qs + g * 5, m)));
     } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;
