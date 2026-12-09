@@ -1338,6 +1338,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                                 *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                const bool cs_on = st.cs_d != nullptr;   // --kv-cs: the CS preconditioner on the Q/K rotation only
+                // once per layer visit, before any branch rotates: every site below uses this same d*
+                if (cs_on) strata::kernels::kv_cs_gain_build_cuda((const float*) wqn->data,
+                                                                 (const float*) wkn->data, st.cs_d, st.cs_dinv,
+                                                                 (int) s.n_rot, (int) s.head_dim, cs);
                 if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
                     !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
                     return false;
@@ -1380,7 +1385,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
                                       df_side_[0]);
                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
-                    if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
+                    if (st.kv_rot) {   // <Hq, Hk> = <q, k>; CS: <diag(d) Q q, diag(d^-1) Q k> = <q, k>
+                        if (cs_on) kv_cs_rotate_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, st.cs_d, st.cs_q, df_side_[0]);
+                        else fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);
+                    }
                     fork(1);
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                               IQ * ID, N, IQ * ID, n, df_side_[1]);
@@ -1413,7 +1421,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 }
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
-                    fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                    if (cs_on) kv_cs_rotate_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, st.cs_dinv, st.cs_q, cs);
+                    else fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 } else if (st.kv_hybrid) {   // K8V4: only V is rotated
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
@@ -1559,7 +1568,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         copy_rows_strided(qcur_ + f * NH * HD, qfull_ + f * NH * 2 * HD, (int64_t) c * NH, HD, 2 * HD, cs);
                         norm_rope(qcur_ + f * NH * HD, wqn, (int) (c * NH), (int) HD, pos_ + f * NH);
                         }
-                        if (st.kv_rot) fwht256_inplace_cuda(qcur_ + f * NH * HD, (int64_t) c * NH, cs);   // <Hq, Hk> = <q, k>
+                        if (st.kv_rot) {   // <Hq, Hk> = <q, k>; CS: <diag(d) Q q, diag(d^-1) Q k> = <q, k>
+                            if (cs_on) kv_cs_rotate_cuda(qcur_ + f * NH * HD, (int64_t) c * NH, st.cs_d, st.cs_q, cs);
+                            else fwht256_inplace_cuda(qcur_ + f * NH * HD, (int64_t) c * NH, cs);
+                        }
                         bf16_gemv_fp32_mmvf_multi(mixed_ + f * N, N, (const uint16_t*) wiq->data, qidx_ + f * IQ * ID, IQ * ID,
                                                   N, IQ * ID, c, cs);
                         norm_rope(qidx_ + f * IQ * ID, wiqn, (int) (c * IQ), (int) ID, pos_i + f * IQ);
@@ -1581,7 +1593,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     norm_rope(qc, wqn, (int) NH, (int) HD, pos_ + t * NH);
                     }
-                    if (st.kv_rot) fwht256_inplace_cuda(qc, NH, cs);   // <Hq, Hk> = <q, k>
+                    if (st.kv_rot) {   // <Hq, Hk> = <q, k>; CS: <diag(d) Q q, diag(d^-1) Q k> = <q, k>
+                        if (cs_on) kv_cs_rotate_cuda(qc, NH, st.cs_d, st.cs_q, cs);
+                        else fwht256_inplace_cuda(qc, NH, cs);
+                    }
                 }
                 for (int t = tb; t < te; ++t) {
                     float* qx = qidx_ + t * IQ * ID;

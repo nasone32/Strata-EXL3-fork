@@ -2963,6 +2963,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                           *wiqn = need(v, "indexer.q_norm.weight", err),
                                           *wikn = need(v, "indexer.k_norm.weight", err);
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                    const bool cs_on = st.cs_d != nullptr;   // --kv-cs: the CS preconditioner on the Q/K rotation only
+                    if (cs_on) strata::kernels::kv_cs_gain_build_cuda((const float*) wqn->data, (const float*) wkn->data, st.cs_d, st.cs_dinv, (int) s.n_rot, (int) s.head_dim, m.cs);
                     pt.mark(kPfQsa, cs);
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
                     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
@@ -3015,7 +3017,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                                       mirror ? &hv : nullptr, staged ? &sv : nullptr);
                     } else {
                         if (st.kv_rot) {   // rotated K and V (kv_q4.hpp), the queries below too, the output back
-                            strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
+                            if (cs_on) strata::kernels::kv_cs_rotate_cuda(m.Kc, T * 2, st.cs_dinv, st.cs_q, m.cs);
+                            else strata::kernels::fwht256_inplace_cuda(m.Kc, T * 2, m.cs);
                             strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
                         }
                         if (st.kv_manifold_bits != 0)
@@ -3047,7 +3050,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         rms_rows(m.q, (const float*) wqn->data, T * NH, HD, HD, EPS, m.cs);
                     }
                     rope(m.q, T, NH, HD, NH * HD, p0, strata::kernels::rope_scaling(), m.cs);
-                    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+                    if (st.kv_rot) {
+                        if (cs_on) strata::kernels::kv_cs_rotate_cuda(m.q, T * NH, st.cs_d, st.cs_q, m.cs);
+                        else strata::kernels::fwht256_inplace_cuda(m.q, T * NH, m.cs);
+                    }
                     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);
                     rope(m.q_idx, T, 4, 128, 512, p0, strata::kernels::rope_scaling(), m.cs);
                     // the indexer appends, token by token; then scores + selection for many queries at once:

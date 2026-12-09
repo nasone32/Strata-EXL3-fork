@@ -239,6 +239,12 @@ struct QsaState {
     uint8_t* mf_valid = nullptr;
     /// mutable: the flush cursor is cache bookkeeping the append kernel advances, even through a const state.
     mutable int64_t mf_flushed = 0;
+    /// CS preconditioning (--kv-cs / STRATA_KV_CS=1, kv_manifold.hpp): d* and 1/d* of this layer (head_dim floats
+    /// each, built on the device from the layer's attn_{q,k}_norm weights) and the process-wide frozen Haar Q.
+    /// Null unless manifold + CS; the Q/K rotation sites read them instead of the Walsh-Hadamard rotation.
+    float* cs_d = nullptr;
+    float* cs_dinv = nullptr;
+    const float* cs_q = nullptr;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
@@ -342,6 +348,10 @@ int qsa_kv_manifold();
 /// encoding and no mean buffers.
 void qsa_set_kv_dc(bool enabled);
 bool qsa_kv_dc();
+/// CS preconditioning (`--kv-cs on|off`, `STRATA_KV_CS=1`, default off): Haar Q + per-channel d* on the Q/K
+/// rotation of the ManifoldKV path (kv_manifold.hpp).  Set before sizing and initializing the session.
+void qsa_set_kv_cs(bool enabled);
+bool qsa_kv_cs();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();

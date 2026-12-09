@@ -21,6 +21,8 @@
 
 #include <cmath>
 #include <cstdint>
+#include <random>
+#include <vector>
 
 namespace strata::kernels {
 
@@ -557,6 +559,99 @@ inline void dequantize_block_manifold_5b_dc_host(const block_manifold_5b& blk, c
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------
+// CAUCHY-SCHWARZ PRECONDITIONING (Phase 3): a frozen Haar rotation Q paired with a per-channel d*.
+//
+//     d_c = clip( sqrt( gbar_k,c / gbar_q,c ), 0.25, 4.0 )
+//     R_k = diag(d^-1) Q      (keys)          R_q = diag(d) Q      (queries)
+//     <q R_q, k R_k> = <q, k>                 (exactly, on channels where d is finite and non-zero)
+//
+// gbar is the EFFECTIVE RMSNorm gain of attn_{q,k}_norm.  The engine's `rms_norm_weighted` is a plain weight
+// multiply (not Gemma's 1+w), so channel c's gain is its weight.  RoPE mixes the pair (c, c + n_rot/2), so for
+// c < n_rot the paper uses the pair average sqrt((g_c^2 + g_c'^2)/2): that makes d_c == d_c', which is what
+// lets diag(d) commute with the rotation and keeps the preconditioner meaningful in the post-RoPE frame.
+// Where gbar_k <= 1e-8 the paper zeroes d^-1 (that key channel carries no signal).  Values keep the
+// Walsh-Hadamard rotation - only Q/K are preconditioned - so the attention output is still unrotated with H.
+//
+// Q is the float64 QR of a fixed seeded Gaussian (seed 1337 + dim) with the diagonal signs of R made positive;
+// modified Gram-Schmidt below produces exactly that (its R diagonal is the column norm, so positive).  Any
+// orthogonal Q preserves the dot product: the frozen draw only matters for reproducing the paper's numbers.
+inline constexpr int kManifoldCsDim = kManifoldDim;
+
+/// The frozen Haar rotation Q, row-major dim x dim, in float64 (see above).
+inline void manifold_cs_haar_host(double* q, int dim) {
+    std::vector<double> a((size_t) dim * (size_t) dim);
+    std::mt19937 rng((std::mt19937::result_type) (1337 + dim));
+    std::normal_distribution<double> nd(0.0, 1.0);
+    for (double& x : a) x = nd(rng);
+    // Two Gram-Schmidt passes: the first orthonormalizes, the second restores the orthogonality the first
+    // loses to rounding (a Gaussian 256x256 is well conditioned, so this is belt and braces at ~10 ms once).
+    for (int pass = 0; pass < 2; ++pass) {
+        for (int j = 0; j < dim; ++j) {
+            double* qj = q + (size_t) j;
+            if (pass == 0)
+                for (int i = 0; i < dim; ++i) qj[(size_t) i * dim] = a[(size_t) i * dim + j];
+            for (int k = 0; k < j; ++k) {
+                const double* qk = q + (size_t) k;
+                double r = 0.0;
+                for (int i = 0; i < dim; ++i) r += qk[(size_t) i * dim] * qj[(size_t) i * dim];
+                for (int i = 0; i < dim; ++i) qj[(size_t) i * dim] -= r * qk[(size_t) i * dim];
+            }
+            double nrm = 0.0;
+            for (int i = 0; i < dim; ++i) nrm += qj[(size_t) i * dim] * qj[(size_t) i * dim];
+            nrm = std::sqrt(nrm);
+            for (int i = 0; i < dim; ++i) qj[(size_t) i * dim] /= nrm;
+        }
+    }
+}
+
+/// The effective RMSNorm gain per channel of one weight vector, with the RoPE-pair average on [0, n_rot).
+inline void manifold_cs_gbar_host(const float* w, int n_rot, int dim, float* gbar) {
+    for (int c = 0; c < dim; ++c) {
+        const double g = std::fabs((double) w[c]);
+        if (c < n_rot) {
+            const double g2 = std::fabs((double) w[(c + n_rot / 2) % n_rot]);
+            const double m = g > g2 ? g : g2, n = g > g2 ? g2 : g;   // pair-symmetric, as the kernel
+            gbar[c] = (float) std::sqrt(0.5 * (m * m + n * n));
+        } else {
+            gbar[c] = (float) g;
+        }
+    }
+}
+
+/// d* = clip(sqrt(gbar_k / gbar_q), 0.25, 4) and its reciprocal (0 where gbar_k <= 1e-8).
+inline void manifold_cs_d_host(const float* gbar_q, const float* gbar_k, int dim, float* d, float* dinv) {
+    for (int c = 0; c < dim; ++c) {
+        const double gq = (double) gbar_q[c];
+        const double gk = (double) gbar_k[c];
+        // A zero query gain would make the ratio infinite: the clamp then gives 4 (1 where both vanish).
+        const double ratio = gq > 1e-8 ? gk / gq : (gk > 1e-8 ? 1e8 : 1.0);
+        double dc = std::sqrt(ratio);
+        dc = dc < 0.25 ? 0.25 : (dc > 4.0 ? 4.0 : dc);
+        d[c] = (float) dc;
+        dinv[c] = gk <= 1e-8 ? 0.0f : (float) (1.0 / dc);
+    }
+}
+
+/// y = diag(scale) Q x in float64 accumulation (scale may be null: plain Q x); the host reference of the
+/// device rotation.
+inline void manifold_cs_rotate_host(const double* q, const float* scale, const float* x, float* y, int dim) {
+    for (int i = 0; i < dim; ++i) {
+        double acc = 0.0;
+        const double* qr = q + (size_t) i * dim;
+        for (int j = 0; j < dim; ++j) acc += qr[j] * (double) x[j];
+        y[i] = (float) (scale != nullptr ? acc * (double) scale[i] : acc);
+    }
+}
+
+/// The process-wide frozen Haar Q on the device (built and uploaded on first call; 256 KiB).
+const float* kv_cs_q_device();
+/// d* and 1/d* from the two RMSNorm weight vectors (DEVICE pointers): dim channels, RoPE pairs of n_rot.
+void kv_cs_gain_build_cuda(const float* wq, const float* wk, float* d, float* dinv, int n_rot, int dim,
+                          void* stream);
+/// In-place y = diag(scale) Q x for `rows` consecutive dim-wide rows (scale null: plain Q x).
+void kv_cs_rotate_cuda(float* data, int64_t rows, const float* scale, const float* q, void* stream);
 
 // BLOCK-DC STAGING (all trailing pointers optional; null keeps the pre-DC behavior exactly).
 // `mf_mean_k/v` is [block][kv_head][head_dim] FP16, block = pos / kManifoldBlock. `mf_tail_k/v` is the FP16

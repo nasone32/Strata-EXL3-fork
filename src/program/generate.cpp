@@ -423,6 +423,8 @@ struct Options {
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     bool kv_dc = true;                ///< --kv-dc on|off: ManifoldKV block-DC + gate (default on)
+    bool kv_cs = false;               ///< --kv-cs on|off: ManifoldKV CS preconditioning (default off; STRATA_KV_CS=1)
+    bool kv_cs_given = false;         ///< --kv-cs was on the command line (the environment supplies the default)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_resident_given = false;    ///< true when --kv-resident was explicitly set on CLI
     bool peer_prefill_pipe = false;    ///< experimental 2-GPU chunk pipeline prefill (--peer-prefill-pipe)
@@ -772,6 +774,8 @@ void usage() {
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
                  "  --kv-dc on|off       ManifoldKV block-DC mean + sign-bit gate (default on; off is the A/B arm)\n"
+                 "  --kv-cs on|off       ManifoldKV Cauchy-Schwarz preconditioning (Haar Q + d*, default off;\n"
+                 "                       STRATA_KV_CS=1 also turns it on)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -2791,6 +2795,12 @@ int main(int argc, char** argv) {
             if (v != "on" && v != "off") { std::fprintf(stderr, "strata generate: --kv-dc must be on or off\n"); return 2; }
             o.kv_dc = v == "on";
         }
+        else if (a == "--kv-cs") {
+            const std::string v = next("--kv-cs");
+            if (v != "on" && v != "off") { std::fprintf(stderr, "strata generate: --kv-cs must be on or off\n"); return 2; }
+            o.kv_cs = v == "on";
+            o.kv_cs_given = true;
+        }
         else if (a == "--kv-resident") { o.kv_resident = std::atoll(next("--kv-resident")); o.kv_resident_given = true; }
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
@@ -3585,6 +3595,9 @@ int main(int argc, char** argv) {
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
     strata::core::qsa_set_kv_manifold(o.kv == "manifold_2b" ? 2 : (o.kv == "manifold_3b" ? 3 : (o.kv == "manifold_4b" ? 4 : (o.kv == "manifold_5b" ? 5 : 0))));
     strata::core::qsa_set_kv_dc(o.kv_dc);   // --kv-dc off: the A/B arm without block-DC + gate
+    if (o.kv_cs_given) strata::core::qsa_set_kv_cs(o.kv_cs);   // --kv-cs; unset: STRATA_KV_CS supplies the default
+    if (strata::core::qsa_kv_cs() && strata::core::qsa_kv_manifold() != 0)
+        std::fprintf(stderr, "strata generate: CS preconditioning: Haar Q + d* replace the Hadamard rotation on the Q/K paths\n");
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");

@@ -197,7 +197,7 @@ if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset,
 // namespace
 void layer_set_native_bf16(bool enabled) { native_bf16_projections = enabled; }
 void layer_set_native_flash_attn_short(bool enabled) { native_flash_attn_short = enabled; }
-namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false, g_kv_int8_rot = false; int g_kv_manifold_bits = 0; bool g_kv_dc = true; }
+namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false, g_kv_int8_rot = false; int g_kv_manifold_bits = 0; bool g_kv_dc = true; int g_kv_cs = 0; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 void qsa_set_kv_int8_rotate(bool enabled) { g_kv_int8_rot = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
@@ -207,6 +207,17 @@ void qsa_set_kv_manifold(int bits) { g_kv_manifold_bits = (bits >= 2 && bits <= 
 int qsa_kv_manifold() { return g_kv_manifold_bits; }
 void qsa_set_kv_dc(bool enabled) { g_kv_dc = enabled; }
 bool qsa_kv_dc() { return g_kv_dc; }
+// Tri-state so the environment can supply the default: 0 unset (STRATA_KV_CS), +1 on, -1 off.  A command-line
+// value always wins over the environment.
+void qsa_set_kv_cs(bool enabled) { g_kv_cs = enabled ? 1 : -1; }
+bool qsa_kv_cs() {
+    if (g_kv_cs != 0) return g_kv_cs > 0;
+    static const bool env = [] {
+        const char* v = std::getenv("STRATA_KV_CS");
+        return v != nullptr && v[0] == '1';
+    }();
+    return env;
+}
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
 uint64_t gdn_buffers_bytes(const ModelGeometry& g) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd),
@@ -724,6 +735,7 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
             n += (uint64_t) strata::kernels::kManifoldTailSlots * 4;           // ring position tags
             n += blocks;                                                      // per-block mean-valid flags
         }
+        if (qsa_kv_cs()) n += (uint64_t) s.head_dim * 4 * 2;                   // CS d* and 1/d* (Q is process-wide)
     }
     return align_up16(n) + 256;
 }
@@ -837,6 +849,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             cudaMemset(st.mf_tail_tag, 0xFF, (size_t) strata::kernels::kManifoldTailSlots * 4);
             st.mf_valid = c.take<uint8_t>((uint64_t) blocks);
             cudaMemset(st.mf_valid, 0, (size_t) blocks);
+        }
+        if (qsa_kv_cs()) {   // CS preconditioning: d* and 1/d* per layer, the frozen Haar Q shared process-wide
+            st.cs_d = c.take<float>((uint64_t) s.head_dim);
+            st.cs_dinv = c.take<float>((uint64_t) s.head_dim);
+            st.cs_q = strata::kernels::kv_cs_q_device();
         }
     }
     st.idx_pooled_rows = p.pooled_rows;
@@ -1167,6 +1184,7 @@ if (!gemv_quantized(*w_attnk, p_k, f_k, b.x_q8_0, b.x_q8k, b.kcur, g.n_embd, g.n
 // EVERY ENTRY POINT FROM HERE ON IS THE CAPTURABLE ONE: the per-token counts come from `st.step` and every
 // launch is sized from a capacity in `st`/`b`, so this sequence can be captured and replayed.  The
 // host-scalar wrappers would be correct here today and silently wrong in a graph.
+const bool cs_on = st.cs_d != nullptr;   // --kv-cs: the CS rotation replaces FWHT on the Q and K paths only
 if (st.kv_hybrid) {
     // K8V4: only V is rotated (kv_q4.hpp's H); the scores pair unrotated q with unrotated INT8 K, and the
     // output - a mix of rotated values - is rotated back after attention. Each append/gather call folds the
@@ -1182,7 +1200,10 @@ if (st.kv_hybrid) {
                                        mirror ? &hv : nullptr);
 } else {
 if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
-    strata::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);
+    if (cs_on) {
+        strata::kernels::kv_cs_gain_build_cuda((const float*) w_qn->data, (const float*) w_kn->data, st.cs_d, st.cs_dinv, (int) s.n_rot, (int) s.head_dim, stream);
+        strata::kernels::kv_cs_rotate_cuda(b.kcur, g.n_head_kv, st.cs_dinv, st.cs_q, stream);
+    } else strata::kernels::fwht256_inplace_cuda(b.kcur, g.n_head_kv, stream);
     strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
 }
 if (st.kv_manifold_bits != 0) {
@@ -1228,7 +1249,10 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
     }
     // KV streaming: every block the selection names is made resident before anything reads it
     qsa_kv_resolve(st, g, b.ids, st.step, 1, cap, stream);
-    if (st.kv_rot) strata::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);   // <Hq, Hk> = <q, k>
+    if (st.kv_rot) {   // <Hq, Hk> = <q, k>; CS: <diag(d) Q q, diag(d^-1) Q k> = <q, k>
+        if (cs_on) strata::kernels::kv_cs_rotate_cuda(b.qcur, g.n_head, st.cs_d, st.cs_q, stream);
+        else strata::kernels::fwht256_inplace_cuda(b.qcur, g.n_head, stream);
+    }
     if (g_fast_attn && !native_flash_attn_short && dump == nullptr) {
         const strata::kernels::QsaAttnPools pools = qsa_attn_pools(st);
         strata::kernels::qsa_decode_attn_step(b.qcur, pools, b.ids, st.step, cap, s, b.attn_scratch, b.attn, stream);

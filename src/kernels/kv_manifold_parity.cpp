@@ -437,8 +437,8 @@ void test_bits(int bits, std::mt19937& rng) {
 
 // Block-DC + sign-bit gate parity over 2 blocks (128 rows: random rotated rows, one outlier row, one zero
 // row). Mean buffers are [block][kv_head][head_dim] FP16, block = position / kManifoldBlock.
-void test_dc(int bits, std::mt19937& rng) {
-    std::printf("--- Testing ManifoldKV %d-bit block-DC + gate (CUDA) ---\n", bits);
+void test_dc(int bits, std::mt19937& rng, bool cs = false) {
+    std::printf("--- Testing ManifoldKV %d-bit block-DC + gate (CUDA%s) ---\n", bits, cs ? ", CS on" : "");
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
     k::QsaShapes s = k::qsa_real_shapes();
@@ -448,6 +448,37 @@ void test_dc(int bits, std::mt19937& rng) {
     const int n = 128;
     const int nblk = n / k::kManifoldBlock;
     const int pages = n / P;
+
+    // CS on: Q/K rows are preconditioned with diag(d) Q / diag(d^-1) Q instead of the Hadamard rotation; values
+    // keep the Hadamard rotation (only Q/K are preconditioned), so the output unrotation is unchanged.  The
+    // attention reference below is a host double computation over these same rotated rows.
+    std::vector<double> hq;
+    std::vector<float> hd, hdinv;
+    if (cs) {
+        hq.resize((size_t) D * D);
+        k::manifold_cs_haar_host(hq.data(), D);
+        std::vector<float> wq((size_t) D), wk((size_t) D), gq((size_t) D), gk((size_t) D);
+        std::mt19937 grng(99);   // its own: the CS variant must consume `rng` exactly as the plain one does
+        std::normal_distribution<float> gnd(0.0f, 1.0f);
+        for (int i = 0; i < D; ++i) {
+            wq[(size_t) i] = 0.5f + 0.5f * gnd(grng);
+            wk[(size_t) i] = 0.5f + 0.5f * gnd(grng);
+        }
+        hd.resize((size_t) D);
+        hdinv.resize((size_t) D);
+        k::manifold_cs_gbar_host(wq.data(), (int) s.n_rot, D, gq.data());
+        k::manifold_cs_gbar_host(wk.data(), (int) s.n_rot, D, gk.data());
+        k::manifold_cs_d_host(gq.data(), gk.data(), D, hd.data(), hdinv.data());
+    }
+    auto rot = [&](float* x, bool key) {   // one row, in place
+        if (!cs) {
+            fwht256_host(x);
+            return;
+        }
+        float y[k::kManifoldDim];
+        k::manifold_cs_rotate_host(hq.data(), key ? hdinv.data() : hd.data(), x, y, D);
+        std::memcpy(x, y, sizeof(y));
+    };
 
     std::vector<int32_t> table(pages);
     for (int i = 0; i < pages; ++i) table[i] = (i * 7 + 3) % pages;
@@ -464,8 +495,8 @@ void test_dc(int bits, std::mt19937& rng) {
     for (auto& x : h_V) x = nd(rng) * 1.5f;
     for (int t = 0; t < n; ++t) {
         for (int h = 0; h < H; ++h) {
-            fwht256_host(h_K.data() + ((size_t) t * H + h) * D);
-            fwht256_host(h_V.data() + ((size_t) t * H + h) * D);
+            rot(h_K.data() + ((size_t) t * H + h) * D, true);
+            fwht256_host(h_V.data() + ((size_t) t * H + h) * D);   // values keep the Hadamard rotation
         }
     }
     // One outlier row and one all-zero row (inside block 1).
@@ -608,7 +639,7 @@ void test_dc(int bits, std::mt19937& rng) {
     const int G = NH / H;
     std::vector<float> h_q((size_t) NH * D);
     for (auto& x : h_q) x = nd(rng) * 0.5f;
-    for (int qh = 0; qh < NH; ++qh) fwht256_host(h_q.data() + (size_t) qh * D);
+    for (int qh = 0; qh < NH; ++qh) rot(h_q.data() + (size_t) qh * D, false);
     float* d_q = dalloc<float>(h_q.size());
     ck(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "q H2D");
     const uint64_t scratch_n = k::qsa_decode_attn_scratch_floats(n, s);
@@ -1153,15 +1184,141 @@ void test_graph_flush(int bits, std::mt19937& rng) {
     cudaFree(d_valid); cudaFree(d_steps); cudaFree(d_ids); cudaFree(d_gstep); cudaFree(d_ks); cudaFree(d_vs);
 }
 
+// CS preconditioning (Phase 3) on the device: the frozen Haar Q is orthonormal, the d* build matches the host
+// reference, d_c == d_c' on every RoPE pair, a dead key gain zeroes 1/d, and <q R_q, k R_k> == <q, k>.
+void test_cs(std::mt19937& rng) {
+    std::printf("--- Testing ManifoldKV CS preconditioning (CUDA) ---\n");
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int D = k::kManifoldDim;
+    const int n_rot = 64;
+    std::vector<double> hq((size_t) D * D);
+    k::manifold_cs_haar_host(hq.data(), D);
+    double max_off = 0.0;
+    for (int i = 0; i < D; ++i)
+        for (int j = 0; j < D; ++j) {
+            double dot = 0.0;
+            for (int r = 0; r < D; ++r) dot += hq[(size_t) r * D + i] * hq[(size_t) r * D + j];
+            max_off = std::max(max_off, std::fabs(dot - (i == j ? 1.0 : 0.0)));
+        }
+    if (max_off > 1e-12) {
+        std::fprintf(stderr, "FAIL [CS]: Q^T Q != I (max %.3e)\n", max_off);
+        ++g_fail;
+    } else {
+        std::printf("  [CS] Haar Q orthonormal (max |Q^T Q - I| = %.3e, OK)\n", max_off);
+    }
+
+    // The device d* build against the host reference, with one dead key channel.
+    std::vector<float> wq((size_t) D), wk((size_t) D), gq((size_t) D), gk((size_t) D);
+    for (int i = 0; i < D; ++i) {
+        wq[(size_t) i] = 0.5f + 0.5f * nd(rng);
+        wk[(size_t) i] = 0.5f + 0.5f * nd(rng);
+    }
+    wk[3] = 0.0f;    // a dead key channel: BOTH members of its RoPE pair, or the pair average is not zero
+    wk[35] = 0.0f;
+    float* d_wq = dalloc<float>(D);
+    float* d_wk = dalloc<float>(D);
+    float* d_d = dalloc<float>(D);
+    float* d_dinv = dalloc<float>(D);
+    ck(cudaMemcpy(d_wq, wq.data(), (size_t) D * 4, cudaMemcpyHostToDevice), "wq H2D");
+    ck(cudaMemcpy(d_wk, wk.data(), (size_t) D * 4, cudaMemcpyHostToDevice), "wk H2D");
+    k::kv_cs_gain_build_cuda(d_wq, d_wk, d_d, d_dinv, n_rot, D, nullptr);
+    ck(cudaDeviceSynchronize(), "kv_cs_gain_build");
+    std::vector<float> hd((size_t) D), hdinv((size_t) D), rd((size_t) D), rdi((size_t) D);
+    ck(cudaMemcpy(hd.data(), d_d, (size_t) D * 4, cudaMemcpyDeviceToHost), "d D2H");
+    ck(cudaMemcpy(hdinv.data(), d_dinv, (size_t) D * 4, cudaMemcpyDeviceToHost), "dinv D2H");
+    k::manifold_cs_gbar_host(wq.data(), n_rot, D, gq.data());
+    k::manifold_cs_gbar_host(wk.data(), n_rot, D, gk.data());
+    k::manifold_cs_d_host(gq.data(), gk.data(), D, rd.data(), rdi.data());
+    long bad = 0;
+    for (int c = 0; c < D; ++c) {
+        if (std::fabs(hd[(size_t) c] - rd[(size_t) c]) > 1e-6f * std::max(1.0f, std::fabs(rd[(size_t) c]))) ++bad;
+        if (std::fabs(hdinv[(size_t) c] - rdi[(size_t) c]) > 1e-6f * std::max(1.0f, std::fabs(rdi[(size_t) c]))) ++bad;
+        if (c < n_rot && hd[(size_t) c] != hd[(size_t) ((c + n_rot / 2) % n_rot)]) ++bad;   // (b) d_c == d_c'
+    }
+    if (hdinv[3] != 0.0f) ++bad;
+    if (bad > 0) {
+        std::fprintf(stderr, "FAIL [CS]: %ld d*/1-d mismatches vs the host reference\n", bad);
+        ++g_fail;
+    } else {
+        std::printf("  [CS] d* build matched the host reference; d_c == d_c' on all %d RoPE pairs; 1/d[dead] = 0 (OK)\n",
+                    n_rot / 2);
+    }
+
+    // (a) dot preservation through the device rotation, on unit q/k (so the rounding bound is ~256 ulps of 1).
+    wk[3] = 1.0f;   // a full d for the rotation identity
+    wk[35] = 1.0f;
+    ck(cudaMemcpy(d_wk, wk.data(), (size_t) D * 4, cudaMemcpyHostToDevice), "wk H2D");
+    k::kv_cs_gain_build_cuda(d_wq, d_wk, d_d, d_dinv, n_rot, D, nullptr);
+    ck(cudaDeviceSynchronize(), "kv_cs_gain_build");
+    ck(cudaMemcpy(hd.data(), d_d, (size_t) D * 4, cudaMemcpyDeviceToHost), "d D2H");
+    ck(cudaMemcpy(hdinv.data(), d_dinv, (size_t) D * 4, cudaMemcpyDeviceToHost), "dinv D2H");
+    std::vector<float> x((size_t) D), y((size_t) D);
+    double nx = 0.0, ny = 0.0;
+    for (int i = 0; i < D; ++i) {
+        x[(size_t) i] = nd(rng);
+        y[(size_t) i] = nd(rng);
+        nx += (double) x[(size_t) i] * x[(size_t) i];
+        ny += (double) y[(size_t) i] * y[(size_t) i];
+    }
+    nx = std::sqrt(nx);
+    ny = std::sqrt(ny);
+    for (int i = 0; i < D; ++i) {
+        x[(size_t) i] = (float) (x[(size_t) i] / nx);
+        y[(size_t) i] = (float) (y[(size_t) i] / ny);
+    }
+    double dot = 0.0;
+    for (int i = 0; i < D; ++i) dot += (double) x[(size_t) i] * y[(size_t) i];
+    float* d_x = dalloc<float>(D);
+    float* d_y = dalloc<float>(D);
+    ck(cudaMemcpy(d_x, x.data(), (size_t) D * 4, cudaMemcpyHostToDevice), "q H2D");
+    ck(cudaMemcpy(d_y, y.data(), (size_t) D * 4, cudaMemcpyHostToDevice), "k H2D");
+    k::kv_cs_rotate_cuda(d_x, 1, d_d, k::kv_cs_q_device(), nullptr);   // R_q q
+    k::kv_cs_rotate_cuda(d_y, 1, d_dinv, nullptr, nullptr);            // R_k k with the engine's Q
+    ck(cudaDeviceSynchronize(), "kv_cs_rotate");
+    std::vector<float> gx((size_t) D), gy((size_t) D);
+    ck(cudaMemcpy(gx.data(), d_x, (size_t) D * 4, cudaMemcpyDeviceToHost), "Rq q D2H");
+    ck(cudaMemcpy(gy.data(), d_y, (size_t) D * 4, cudaMemcpyDeviceToHost), "Rk k D2H");
+    float hx[k::kManifoldDim], hy[k::kManifoldDim];
+    k::manifold_cs_rotate_host(hq.data(), hd.data(), x.data(), hx, D);
+    k::manifold_cs_rotate_host(hq.data(), hdinv.data(), y.data(), hy, D);
+    double dot_gpu = 0.0, max_vs_host = 0.0;
+    for (int i = 0; i < D; ++i) {
+        dot_gpu += (double) gx[(size_t) i] * gy[(size_t) i];
+        max_vs_host = std::max(max_vs_host, (double) std::fabs(gx[(size_t) i] - hx[i]));
+        max_vs_host = std::max(max_vs_host, (double) std::fabs(gy[(size_t) i] - hy[i]));
+    }
+    const double rel = std::fabs(dot_gpu - dot) / std::max(1.0, std::fabs(dot));
+    if (rel > 1e-6) {
+        std::fprintf(stderr, "FAIL [CS]: <q R_q, k R_k> = %.9g vs <q, k> = %.9g (rel %.3e)\n", dot_gpu, dot, rel);
+        ++g_fail;
+    } else {
+        std::printf("  [CS] <q R_q, k R_k> = %.9g, <q, k> = %.9g (rel err %.3e); kernel vs host max |diff| %.3e (OK)\n",
+                    dot_gpu, dot, rel, max_vs_host);
+    }
+
+    cudaFree(d_wq); cudaFree(d_wk); cudaFree(d_d); cudaFree(d_dinv); cudaFree(d_x); cudaFree(d_y);
+}
+
 }  // namespace
 
 int main() {
     std::printf("=== Running kv_manifold_parity (CUDA, 2/3/4/5-bit + exact sinks) ===\n");
     std::mt19937 rng(42);
     for (int bits : {5, 4, 3, 2}) test_bits(bits, rng);
-    for (int bits : {5, 4, 3, 2}) test_dc(bits, rng);
+    for (int bits : {5, 4, 3, 2}) {
+        std::mt19937 cs_copy = rng;   // the CS variant sees the same rows, only the Q/K rotation differs
+        test_dc(bits, rng);
+        if (bits == 4 || bits == 2) test_dc(bits, cs_copy, true);
+    }
     for (int bits : {4, 2}) test_flush(bits, rng);
     for (int bits : {4, 2}) test_graph_flush(bits, rng);
+    // (c) the DC attention checks again with the CS rotations on the Q/K rows (values stay Hadamard-rotated),
+    // against the same host double reference - which therefore applies the same rotations.
+    // (d) CS off is the unchanged run above: every CS branch in the engine is gated on the state's d* pointer,
+    // so the off path executes exactly the code it did before this change (and these tests are bitwise).
+    // A separate generator: the CS tests must not shift the draws of the pre-existing ones.
+    std::mt19937 cs_rng(2026);
+    test_cs(cs_rng);
     if (g_fail > 0) {
         std::fprintf(stderr, "kv_manifold_parity FAILED (%d failures)\n", g_fail);
         return 1;

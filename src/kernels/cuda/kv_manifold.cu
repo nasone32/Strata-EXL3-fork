@@ -487,6 +487,74 @@ __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, cons
     v_scratch[dst_offset] = f16_from_f32(vv);
 }
 
+// ---- Cauchy-Schwarz preconditioning (kv_manifold.hpp): the frozen Haar Q and the d* rotations ----
+
+// The gain: d_c = clip(sqrt(gbar_k,c / gbar_q,c), 0.25, 4), 1/d_c (0 where the key gain is ~0). One thread per
+// channel; the RoPE-pair average reads the partner channel c2 = (c + n_rot/2) % n_rot for c < n_rot.
+__global__ void mf_cs_gain_kernel(const float* __restrict__ wq, const float* __restrict__ wk,
+                                 float* __restrict__ d, float* __restrict__ dinv, int n_rot, int dim) {
+    const int c = (int) threadIdx.x;
+    if (c >= dim) return;
+    const int c2 = c < n_rot ? (c + n_rot / 2) % n_rot : c;
+    const float gq = fabsf(wq[c]), gq2 = fabsf(wq[c2]);
+    const float gk = fabsf(wk[c]), gk2 = fabsf(wk[c2]);
+    // min/max order so the two channels of a pair evaluate the identical expression (FMA contraction would
+    // otherwise round `g^2 + g'^2` differently in the two orders and d_c != d_c' by one ulp).
+    const float mq = fmaxf(gq, gq2), nq = fminf(gq, gq2);
+    const float mk = fmaxf(gk, gk2), nk = fminf(gk, gk2);
+    const float bq = c < n_rot ? sqrtf(0.5f * (mq * mq + nq * nq)) : gq;
+    const float bk = c < n_rot ? sqrtf(0.5f * (mk * mk + nk * nk)) : gk;
+    const float ratio = bq > 1e-8f ? bk / bq : (bk > 1e-8f ? 1e8f : 1.0f);
+    float dc = sqrtf(ratio);
+    dc = dc < 0.25f ? 0.25f : (dc > 4.0f ? 4.0f : dc);
+    d[c] = dc;
+    dinv[c] = bk <= 1e-8f ? 0.0f : 1.0f / dc;
+}
+
+// In-place y = diag(scale) Q x of one dim-wide row: one block per row, the row staged in shared memory (so
+// in-place is safe), thread i computing output i as the dense dot of Q's row i with x.
+__global__ void mf_cs_rotate_kernel(float* __restrict__ data, int rows, const float* __restrict__ q,
+                                   const float* __restrict__ scale, int dim) {
+    __shared__ float xs[kManifoldDim];
+    const int row = (int) blockIdx.x;
+    if (row >= rows) return;
+    float* x = data + (size_t) row * (size_t) dim;
+    for (int j = (int) threadIdx.x; j < dim; j += (int) blockDim.x) xs[j] = x[j];
+    __syncthreads();
+    for (int i = (int) threadIdx.x; i < dim; i += (int) blockDim.x) {
+        const float* qr = q + (size_t) i * (size_t) dim;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        int j = 0;
+        for (; j + 4 <= dim; j += 4) {   // four accumulators: the dot keeps ~sqrt(256) less rounding
+            a0 += qr[j + 0] * xs[j + 0];
+            a1 += qr[j + 1] * xs[j + 1];
+            a2 += qr[j + 2] * xs[j + 2];
+            a3 += qr[j + 3] * xs[j + 3];
+        }
+        for (; j < dim; ++j) a0 += qr[j] * xs[j];
+        const float acc = (a0 + a1) + (a2 + a3);
+        x[i] = scale != nullptr ? scale[i] * acc : acc;
+    }
+}
+
+// The process-wide Haar Q, built on the host in float64 and uploaded once (kv_manifold.hpp).
+const float* mf_cs_q() {
+    static float* q = nullptr;
+    if (q == nullptr) {
+        std::vector<double> hq((size_t) kManifoldDim * (size_t) kManifoldDim);
+        manifold_cs_haar_host(hq.data(), kManifoldDim);
+        std::vector<float> hf(hq.size());
+        for (size_t i = 0; i < hq.size(); ++i) hf[i] = (float) hq[i];
+        if (cudaMalloc((void**) &q, hf.size() * sizeof(float)) != cudaSuccess) {
+            std::fprintf(stderr, "kv_manifold: the CS Haar matrix could not be allocated: %s\n",
+                         cudaGetErrorString(cudaGetLastError()));
+            std::exit(1);
+        }
+        cudaMemcpy(q, hf.data(), hf.size() * sizeof(float), cudaMemcpyHostToDevice);
+    }
+    return q;
+}
+
 void need_manifold_256(const QsaShapes& s, int bits, const char* what) {
     if (s.head_dim != kManifoldDim) {
         std::fprintf(stderr, "%s: head_dim must be %d (got %lld)\n", what, kManifoldDim, (long long) s.head_dim);
@@ -770,6 +838,27 @@ void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int
     else if (bits == 4) launch(std::integral_constant<int, 4>{});
     else launch(std::integral_constant<int, 5>{});
     check("kv_gather_manifold launch");
+}
+
+const float* kv_cs_q_device() { return mf_cs_q(); }
+
+void kv_cs_gain_build_cuda(const float* wq, const float* wk, float* d, float* dinv, int n_rot, int dim,
+                          void* stream) {
+    if (wq == nullptr || wk == nullptr || d == nullptr || dinv == nullptr || dim <= 0 || n_rot <= 0) return;
+    if (dim > kManifoldDim || n_rot > dim) {
+        std::fprintf(stderr, "kv_cs_gain_build: dim %d / n_rot %d unsupported (max %d)\n", dim, n_rot, kManifoldDim);
+        std::exit(1);
+    }
+    mf_cs_gain_kernel<<<1, (unsigned) dim, 0, (cudaStream_t) stream>>>(wq, wk, d, dinv, n_rot, dim);
+    check("kv_cs_gain_build launch");
+}
+
+void kv_cs_rotate_cuda(float* data, int64_t rows, const float* scale, const float* q, void* stream) {
+    if (data == nullptr || rows <= 0) return;
+    if (q == nullptr) q = mf_cs_q();
+    mf_cs_rotate_kernel<<<(unsigned) rows, kManifoldDim, 0, (cudaStream_t) stream>>>(data, (int) rows, q, scale,
+                                                                                    kManifoldDim);
+    check("kv_cs_rotate launch");
 }
 
 }  // namespace strata::kernels

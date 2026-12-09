@@ -476,6 +476,61 @@ int main() {
         }
     }
 
+    // 6. CS preconditioning: the frozen Haar Q is orthonormal, d_c == d_c' on every RoPE pair, d stays in
+    //    the clamp, a dead key gain zeroes 1/d, and <q R_q, k R_k> == <q, k>.
+    {
+        std::mt19937 rng(777);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
+        const int D = 256, n_rot = 64;
+        std::vector<double> q((size_t) D * D);
+        k::manifold_cs_haar_host(q.data(), D);
+        double max_off = 0.0;
+        for (int i = 0; i < D; ++i)
+            for (int j = 0; j < D; ++j) {
+                double dot = 0.0;
+                for (int r = 0; r < D; ++r) dot += q[(size_t) r * D + i] * q[(size_t) r * D + j];
+                max_off = std::max(max_off, std::fabs(dot - (i == j ? 1.0 : 0.0)));
+            }
+        CHECK(max_off < 1e-12, "Haar Q not orthonormal: max |Q^T Q - I| = %.3e", max_off);
+        std::printf("  CS: Haar Q orthonormal, max |Q^T Q - I| = %.3e\n", max_off);
+
+        for (int trial = 0; trial < 8; ++trial) {
+            float wq[D], wk[D], gq[D], gk[D], d[D], dinv[D];
+            for (int i = 0; i < D; ++i) {
+                wq[i] = nd(rng);
+                wk[i] = nd(rng);
+            }
+            // trial 0: a dead key RoPE pair (both members zeroed, or the pair average is not zero), which
+            // zeroes 1/d there and breaks the dot identity by design
+            if (trial == 0) { wk[3] = 0.0f; wk[35] = 0.0f; }
+            k::manifold_cs_gbar_host(wq, n_rot, D, gq);
+            k::manifold_cs_gbar_host(wk, n_rot, D, gk);
+            k::manifold_cs_d_host(gq, gk, D, d, dinv);
+            for (int c = 0; c < D; ++c) {
+                CHECK(d[c] >= 0.25f && d[c] <= 4.0f, "d out of the clamp: %.9g", d[c]);
+                if (c < n_rot)
+                    CHECK(d[c] == d[(c + n_rot / 2) % n_rot], "d[%d] != d[%d] across a RoPE pair", c,
+                          (c + n_rot / 2) % n_rot);
+                if (gk[c] <= 1e-8f) CHECK(dinv[c] == 0.0f, "1/d[%d] must be 0 for a dead key gain", c);
+                else CHECK(std::fabs(d[c] * dinv[c] - 1.0f) < 1e-6f, "d*1/d != 1 at channel %d", c);
+            }
+            if (trial == 0) continue;
+            // unit vectors: the dot's rounding error is then bounded by ~256 ulps of 1
+            float x[D], y[D], xr[D], yr[D];
+            double nx = 0.0, ny = 0.0;
+            for (int i = 0; i < D; ++i) { x[i] = nd(rng); y[i] = nd(rng); nx += (double) x[i] * x[i]; ny += (double) y[i] * y[i]; }
+            nx = std::sqrt(nx); ny = std::sqrt(ny);
+            for (int i = 0; i < D; ++i) { x[i] = (float) (x[i] / nx); y[i] = (float) (y[i] / ny); }
+            double dot = 0.0;
+            for (int i = 0; i < D; ++i) dot += (double) x[i] * y[i];
+            k::manifold_cs_rotate_host(q.data(), d, x, xr, D);
+            k::manifold_cs_rotate_host(q.data(), dinv, y, yr, D);
+            double dot_r = 0.0;
+            for (int i = 0; i < D; ++i) dot_r += (double) xr[i] * yr[i];
+            CHECK(std::fabs(dot_r - dot) < 1e-6, "CS dot not preserved: %.9g vs %.9g", dot_r, dot);
+        }
+    }
+
     if (g_fail > 0) {
         std::fprintf(stderr, "kv_manifold_test FAILED (%d failures)\n", g_fail);
         return 1;
