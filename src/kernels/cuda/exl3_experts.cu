@@ -233,6 +233,7 @@ struct VerifyGraphBuffers {
 
 struct AllResidentGraphBuffers {
     int max_tokens = 0, k = 0, max_ff = 0, n_experts = 0;
+    int table_stride = 0;   // Exl3Mat per projection: the layer's real expert count (>= 1), no 512
     bool valid = false;
     int last_active = -1;
     std::vector<uint32_t> last_clock;
@@ -772,6 +773,50 @@ struct Exl3ExpertStream::Impl {
         Exl3Group* pinned_groups = nullptr;
         Exl3Group* dev_groups = nullptr;
         size_t groups_cap = 0;
+
+        // RAII: the three device/pinned blocks are released exactly once, whether the owner is
+        // Impl's two pipeline banks (explicitly, before ~Impl tears the device down) or the
+        // non-pipelined arm's call-local `default_host` (which used to leak its pinned routes,
+        // pinned groups and dev_groups on EVERY call, and on every early return/throw).
+        // `drain`: an optional stream to synchronize first, for a release that may race queued
+        // uploads from these buffers.  Idempotent: the second release is a no-op (no double free).
+        void release(cudaStream_t drain = nullptr) {
+            if (pinned_routes == nullptr && pinned_groups == nullptr && dev_groups == nullptr) {
+                pinned_routes_cap = groups_cap = 0;
+                return;
+            }
+            if (drain != nullptr) (void) cudaStreamSynchronize(drain);
+            if (pinned_routes) { (void) cudaFreeHost(pinned_routes); pinned_routes = nullptr; }
+            if (pinned_groups) { (void) cudaFreeHost(pinned_groups); pinned_groups = nullptr; }
+            if (dev_groups) { (void) cudaFree(dev_groups); dev_groups = nullptr; }
+            pinned_routes_cap = groups_cap = 0;
+        }
+        WaveHost() = default;
+        ~WaveHost() { release(); }
+        WaveHost(const WaveHost&) = delete;
+        WaveHost& operator=(const WaveHost&) = delete;
+        WaveHost(WaveHost&& o) noexcept
+            : gates(std::move(o.gates)), ups(std::move(o.ups)), downs(std::move(o.downs)),
+              route_g(std::move(o.route_g)), route_u(std::move(o.route_u)), route_d(std::move(o.route_d)),
+              input_rows(std::move(o.input_rows)), groups(std::move(o.groups)), ov_dest(std::move(o.ov_dest)),
+              pinned_routes(o.pinned_routes), pinned_routes_cap(o.pinned_routes_cap),
+              pinned_groups(o.pinned_groups), dev_groups(o.dev_groups), groups_cap(o.groups_cap) {
+            o.pinned_routes = nullptr; o.pinned_groups = nullptr; o.dev_groups = nullptr;
+            o.pinned_routes_cap = o.groups_cap = 0;
+        }
+        WaveHost& operator=(WaveHost&& o) noexcept {
+            if (this != &o) {
+                release();
+                gates = std::move(o.gates); ups = std::move(o.ups); downs = std::move(o.downs);
+                route_g = std::move(o.route_g); route_u = std::move(o.route_u); route_d = std::move(o.route_d);
+                input_rows = std::move(o.input_rows); groups = std::move(o.groups); ov_dest = std::move(o.ov_dest);
+                pinned_routes = o.pinned_routes; pinned_routes_cap = o.pinned_routes_cap;
+                pinned_groups = o.pinned_groups; dev_groups = o.dev_groups; groups_cap = o.groups_cap;
+                o.pinned_routes = nullptr; o.pinned_groups = nullptr; o.dev_groups = nullptr;
+                o.pinned_routes_cap = o.groups_cap = 0;
+            }
+            return *this;
+        }
     } wave_host[2];
     cudaEvent_t wave_done[2] = {nullptr, nullptr};
     // STRATA_EXL3_TIME + STRATA_EXL3_PIPE: four timestamp events per wave (staging begin/end on the
@@ -1317,12 +1362,8 @@ struct Exl3ExpertStream::Impl {
         if (arena) (void) cudaFree(arena);
         if (recon_scratch_rows) { (void) cudaFree(recon_scratch_rows); recon_scratch_rows = nullptr; }
         if (recon_scratch_dest) { (void) cudaFree(recon_scratch_dest); recon_scratch_dest = nullptr; }
-        for (WaveHost& b : wave_host) {
-            if (b.pinned_routes) { (void) cudaFreeHost(b.pinned_routes); b.pinned_routes = nullptr; }
-            if (b.pinned_groups) { (void) cudaFreeHost(b.pinned_groups); b.pinned_groups = nullptr; }
-            if (b.dev_groups) { (void) cudaFree(b.dev_groups); b.dev_groups = nullptr; }
-            b.pinned_routes_cap = b.groups_cap = 0;
-        }
+        // explicit, ahead of the stream/event teardown below; ~WaveHost's own release() is then a no-op
+        for (WaveHost& b : wave_host) b.release(compute_stream);
         workspace.reset();
         for (auto& p : host_plan) if (p.device) { (void)cudaFree(p.device); p.device = nullptr; }
         multi.reset();
@@ -2675,9 +2716,10 @@ bool Exl3ExpertStream::enable_all_resident_graph(int max_tokens, int k) {
     }
     const int max_routes = max_tokens * k;
     ar->last_clock.assign((size_t) impl_->n_layers, UINT32_MAX);
-    ar->cached_slot.assign((size_t) impl_->n_layers * 512, -1);
-    ar->host_table.allocate((size_t) impl_->n_layers * 3 * 512);
-    ar->device_table.reserve((size_t) impl_->n_layers * 3 * 512);
+    ar->table_stride = std::max(1, ar->n_experts);
+    ar->cached_slot.assign((size_t) impl_->n_layers * ar->table_stride, -1);
+    ar->host_table.allocate((size_t) impl_->n_layers * 3 * (size_t) ar->table_stride);
+    ar->device_table.reserve((size_t) impl_->n_layers * 3 * (size_t) ar->table_stride);
     ar->x16.reserve((size_t) max_tokens * (size_t) impl_->n_embd);
     ar->gate.reserve((size_t) max_routes);
     ar->up.reserve((size_t) max_routes);
@@ -2719,7 +2761,7 @@ bool Exl3ExpertStream::refresh_all_resident_graph(void* stream) {
     for (int l = impl_->layer_lo; l < impl_->layer_hi; ++l) {
         const auto& c = impl_->layers[(size_t) l];
         if (c.filled < ar.n_experts) { ar.valid = false; ar.last_active = -1; return false; }
-        Exl3Mat* tbl = ar.host_table.host + (size_t) l * 3 * 512;
+        Exl3Mat* tbl = ar.host_table.host + (size_t) l * 3 * (size_t) ar.table_stride;
         for (int e = 0; e < ar.n_experts; ++e) {
             const auto it = c.at.find(e);
             if (it == c.at.end() || it->second < 0 || it->second >= impl_->active || impl_->owned_elsewhere(l, e)) {
@@ -2728,18 +2770,18 @@ bool Exl3ExpertStream::refresh_all_resident_graph(void* stream) {
                 return false;
             }
             const int s = it->second;
-            if (ar.cached_slot[(size_t) l * 512 + e] != s) {
-                ar.cached_slot[(size_t) l * 512 + e] = s;
+            if (ar.cached_slot[(size_t) l * ar.table_stride + e] != s) {
+                ar.cached_slot[(size_t) l * ar.table_stride + e] = s;
                 tbl[e] = c.gm[(size_t) s];
-                tbl[512 + e] = c.um[(size_t) s];
-                tbl[1024 + e] = c.dm[(size_t) s];
+                tbl[ar.table_stride + e] = c.um[(size_t) s];
+                tbl[2 * (size_t) ar.table_stride + e] = c.dm[(size_t) s];
                 dirty = true;
             }
         }
         ar.last_clock[(size_t) l] = c.clock;
     }
     if (dirty) {
-        const size_t bytes = (size_t) impl_->n_layers * 3 * 512 * sizeof(Exl3Mat);
+        const size_t bytes = (size_t) impl_->n_layers * 3 * (size_t) ar.table_stride * sizeof(Exl3Mat);
         const cudaError_t ce = stream
             ? cudaMemcpyAsync(ar.device_table.p, ar.host_table.host, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream)
             : cudaMemcpy(ar.device_table.p, ar.host_table.host, bytes, cudaMemcpyHostToDevice);
@@ -2759,10 +2801,11 @@ void Exl3ExpertStream::launch_all_resident_graph(int layer, const float* xm, con
     auto& ar = *impl_->ar_graph;
     ++ar.windows_launched;
     exl3_ar_launch_grouped(
-        ar.device_table.p + (size_t) layer * 3 * 512,
+        ar.device_table.p + (size_t) layer * 3 * (size_t) ar.table_stride,
         ar.layer_bits[(size_t) layer],
         ar.layer_frac[(size_t) layer],
         impl_->layout == Exl3TrellisLayout::Band8,
+        ar.n_experts,   // the bounds check AND the table stride: an id >= n_experts is an absent expert
         xm, ids, n_tok, k,
         impl_->n_embd, ar.layer_ff[(size_t) layer],
         ar.x16.p, ar.gate.p, ar.up.p, ar.down.p,

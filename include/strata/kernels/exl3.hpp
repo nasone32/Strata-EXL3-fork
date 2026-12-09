@@ -92,8 +92,9 @@ void exl3_gemv_f32(const float* x, const uint16_t* suh, const uint16_t* svh, con
 void exl3_dense_gemv_multi(int slot, const float* x, long x_stride, const uint16_t* trellis,
                            const uint16_t* suh, const uint16_t* svh, int ki, int nj, int bits, int cb,
                            int rows, float* y, long y_stride, void* stream, int frac = 0, int n_out = 0);
-// Paired dense trellis GEMV (`grid.z = 2`, e.g. `k|v` or `gate|up`) sharing the same input `x` and `(ki, nj, bits)`.
-// When `fuse_swiglu` is true, postscale computes `silu(ya) * yb` directly into `ya` (`yb` may be nullptr).
+// Paired dense trellis GEMV (`grid.z = 2`, e.g. `k|v` or `gate|up`) sharing the same input `x` and `(ki, nj, bits)`:
+// one launch decodes both projections' weights against the same rows.  When `fuse_swiglu` is true, postscale
+// computes `silu(ya) * yb` directly into `ya` (`yb` may be nullptr in the fused arm).  Any `rows >= 1`.
 void exl3_dense_gemv_pair_multi(int slot, const float* x, long x_stride,
                                 const uint16_t* tr_a, const uint16_t* suh_a, const uint16_t* svh_a,
                                 const uint16_t* tr_b, const uint16_t* suh_b, const uint16_t* svh_b,
@@ -106,6 +107,12 @@ void exl3_dense_mr_reserve_shape(int slot, int ki, int nj);
 void exl3_dense_mr_reserve_pair_shape(int slot, int ki, int nj, int max_rows = 8);
 bool exl3_dense_mr_available();   // false on builds without the gfx11 kernels
 bool exl3_dense_rdna_enabled();   // STRATA_EXL3_DENSE_RDNA
+// The multirow kernel's arm.  Every bitrate is valid on both; `frac != 0` (half-integer K2.5/K3.5/K4.5,
+// mul1) never aborts.  STRATA_EXL3_DENSE_MR_RDNA=1 (default on a runtime RDNA3/RDNA4 device): the
+// procedural sad_u8 + fdot2 multi-row kernel (mul1 K2..K5 and K2.5..K4.5, rows tiled by 8, the fused
+// grid.z = 2 pair form).  =0: the generic per-row-tile kernel and two separate pair launches.
+// STRATA_EXL3_DENSE_LEGACY=1 is the older name for =0.
+bool exl3_dense_mr_rdna_enabled();
 
 // A9's window shared expert: the decode path's fp32 swiglu (silu(g) * u, elementwise; h may alias u)
 // and the native multi path's per-row sigmoid gate scale (out_row *= sigmoid(g[row])).
@@ -469,13 +476,16 @@ void exl3_shared_expert(const float* x, const Exl3Mat* gate, const Exl3Mat* up, 
 void exl3_gemv_reserve(int max_k, int max_n);
 
 // Zero-doorbell all-resident graph MoE (RDNA3/RDNA4 wave32, integer mul1 K2..K5):
-// plans groups of <=4 rows on the device from `d_layer_table` ([3 * 512] Exl3Mat: gate, up, down),
+// plans groups of <=4 rows on the device from `d_layer_table` ([3 * table_stride] Exl3Mat: gate, up,
+// down, one row of `table_stride >= n_experts` descriptors per projection; an expert id >= n_experts
+// gathers null descriptors and that route contributes nothing - no `& 511` aliasing),
 // runs the 4-launch DualGU fdot2 grouped core on `stream`, and scatters FP16-rounded outputs as FP32
 // directly into `parts_out` ([n_tok * k, n_embd]). Capture-safe once `exl3_ar_reserve_workspace` ran.
 bool exl3_ar_device_supported();
 void exl3_ar_reserve_workspace(Exl3MoeWorkspace& workspace, int max_routes, int n_in, int max_ff, int n_out);
+// `n_experts` (>= 1): the layer's expert count; the table stride is `3 * n_experts` Exl3Mat.
 void exl3_ar_launch_grouped(const Exl3Mat* d_layer_table, int layer_bits, int layer_frac, bool band8,
-                            const float* xm, const int32_t* ids, int n_tok, int k,
+                            int n_experts, const float* xm, const int32_t* ids, int n_tok, int k,
                             int n_embd, int n_ff, uint16_t* d_x16,
                             Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down,
                             int* d_gfirst, int* d_grows, int* d_in_rows, int* d_dest,

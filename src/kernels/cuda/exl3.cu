@@ -1469,12 +1469,13 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
                                    const uint16_t* __restrict__ trellis, const uint16_t* __restrict__ svh,
                                    const int* __restrict__ pinv, int ki, int nj, int bits, int cb,
                                    float* __restrict__ z, float* __restrict__ y, long y_stride,
-                                   int rows_valid, int* __restrict__ counters, int n_out = 0) {
+                                   int rows_valid, int* __restrict__ counters, int n_out = 0, int frac = 0) {
     const int c = threadIdx.x & 15, sub = threadIdx.x >> 4;
     const int ns = gridDim.y * 16;
     const int cid = blockIdx.y * 16 + sub;
     const int k0 = (ki * cid) / ns, k1 = (ki * (cid + 1)) / ns;
-    const int words = 256 * bits / 16, nw = bits * 256 / 32, n = nj * 16;
+    // a half-integer tile (mul1 frac, K = bits + 0.5) carries 16*K + 8 uint16 words
+    const int words = 16 * bits + 8 * frac, nw = words / 2, n = nj * 16;
     // row r's base in xh: rows past rows_valid re-read the last valid row (their outputs are dropped)
     const float* xrow[M];
     #pragma unroll
@@ -1502,6 +1503,20 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
             const int b2 = b0 + 16;
             const int i0 = b0 >> 5, i1 = (b2 - 1) >> 5;
             wo[r] = (i0 % nw) | ((i1 % nw) << 8) | (((i1 + 1) * 32 - b2) << 16);
+        }
+    }
+    // mul1 + frac: the eight windows of a run no longer share one funnel (odd stored positions
+    // take the extra bit, MASK 0xAAAA), so every window carries its own two-dword descriptor
+    int wf[16];
+    if (cb == 2 && frac != 0) {
+        #pragma unroll
+        for (int r = 0; r < 16; ++r) {
+            // weight index r is stored position t0_run + 8q + j (q = (r >> 1) & 3, j = (r & 1) + ((r >> 3) << 1)),
+            // the run layout the integer branch's funnel shifts decode
+            const int b0 = window_end(t0_run + 8 * ((r >> 1) & 3) + ((r & 1) + ((r >> 3) << 1)), bits, 1) - 16 + nw * 32;
+            const int b2 = b0 + 16;
+            const int i0 = b0 >> 5, i1 = (b2 - 1) >> 5;
+            wf[r] = (i0 % nw) | ((i1 % nw) << 8) | (((i1 + 1) * 32 - b2) << 16);
         }
     }
     float acc[T][M];
@@ -1534,6 +1549,24 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
         } else {
             // the batched kernel's RDNA == 1 body, one B decode per run, M rows fed from it: per
             // (t, r2) the (i, r) term order is the m == 1 order, so each row stays bit-identical to it
+            if (frac != 0) {
+                #pragma unroll
+                for (int r = 0; r < 16; ++r) {
+                    const int g = wf[r];
+                    #pragma unroll
+                    for (int t = 0; t < T; ++t) {
+                        if (!twp[t]) continue;
+                        const uint64_t m = ((uint64_t) twp[t][g & 255] << 32) | twp[t][(g >> 8) & 255];
+                        const uint32_t x = rdna_hash16_lo((uint32_t) ((m >> (g >> 16)) & 0xFFFFu));
+                        const uint32_t s = rdna_bytesum(x);
+                        const float wv = (float) (1024 + (int) (s & 0x3FFu)) * 0.00676727294921875f - 10.3828125f;
+                        #pragma unroll
+                        for (int r2 = 0; r2 < M; ++r2)
+                            acc[t][r2] += xrow[r2][i * 16 + r] * wv;
+                    }
+                }
+                continue;
+            }
             uint32_t f[T][4];
             #pragma unroll
             for (int t = 0; t < T; ++t) {
@@ -5277,6 +5310,20 @@ void exl3_embed_gather_rows(const uint16_t* table, int64_t n_embd, int64_t n_voc
 }
 
 
+// silu(g) * u in place for one row of n elements per blockIdx.y, row stride `stride` (the paired dense GEMV's
+// fused-swiglu fallback: its ya/yb rows may be strided)
+__global__ void silu_mul_rows_f32_kernel(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ h,
+                                          int n, long stride) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    {
+        const int r = blockIdx.y;   // one row per blockIdx.y: in place, a row must be visited once
+        const size_t at = (size_t) r * stride + i;
+        const float gv = g[at];
+        h[at] = (gv / (1.0f + expf(-gv))) * u[at];
+    }
+}
+
 __global__ void silu_mul_f32_kernel(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ h, long n) {
     long i = (long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -5460,20 +5507,38 @@ __global__ __launch_bounds__(128) void dense_had_in_wave32_kernel(
     }
 }
 
-// Single-funnel RDNA3 fdot2 dense/paired GEMV for integer K = 2..5 (3*KB + 16 <= 31 <= 32 bits):
-// in-register wave32 H128 prologue + dynamic [-32, 32] per-slice FP16 scaling + 4-tile prefetch.
-template <int KB, int MAX_ROWS, bool PRE>
+// Single-funnel RDNA3 fdot2 dense/paired GEMV for integer K = 2..5 (3*KB + 16 <= 31 <= 32 bits)
+// and the half-integer K2.5..K4.5 (FRAC: MASK 0xAAAA, odd stored positions take the extra bit,
+// P = 16*KB + 8 words per tile, a run of four windows spans 3*KB + 2 bits): in-register wave32
+// H128 prologue (VALU DPP/permlanex16 butterflies: rdna_native::had32_diff - the same step 1..16
+// xor butterfly as the old __shfl_xor loop, zero LDS, zero barriers) + dynamic [-32, 32] per-slice
+// FP16 scaling + 4-tile prefetch.  Dual (grid.z = 2): blockIdx.z picks projection a or b, both
+// reading the same input rows.  The FRAC window geometry is rdna_native::gemv_grouped's (the MoE
+// grouped twin): dense_mul1_pair emits the raw [0x6400 + bytesum] pair, which the frac arm then
+// takes through the codebook's fp16 hfma2 scale/bias (as gemv_grouped does), so its fdot2s hold
+// sum(w * h(v/scale)) for the FINAL weights: no x-sum correction, only the epilogue's slice scale.
+template <int KB, bool FRAC, int MAX_ROWS, bool PRE>
 __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
         const float* __restrict__ xa, long xa_stride, RdnaDenseLin a,
         const float* __restrict__ xb, long xb_stride, RdnaDenseLin b,
         float* __restrict__ za, float* __restrict__ zb, int rows) {
     static_assert(KB >= 2 && KB <= 5, "single-funnel RDNA3 dense kernel supports K = 2..5");
-    constexpr int kWords = 8 * KB;
+    static_assert(!FRAC || KB <= 4, "the half-integer arm covers K2.5, K3.5, K4.5");
+    constexpr int kWords = 8 * KB + (FRAC ? 4 : 0);
     __shared__ uint32_t slices[MAX_ROWS][kDenseMaxTilesPerPart * 8];
     __shared__ float sh_scale[MAX_ROWS], sh_inv[MAX_ROWS], sh_xsum[MAX_ROWS];
     const int tid = (int) threadIdx.x, lane = tid & 31, r = tid >> 5, sel = (int) blockIdx.z;
     const RdnaDenseLin L = sel ? b : a;
     if ((int) blockIdx.x * 8 >= L.nj) return;
+    // the frac codebook's fp16 scale/bias (the integer arm defers them to the fmaf epilogue)
+    const __half2 f_inv = __half2half2(__ushort_as_half((uint16_t) 0x1eee));
+    const __half2 f_bias = __half2half2(__ushort_as_half((uint16_t) 0xc931));
+    auto mul1_f = [&](uint32_t p0, uint32_t p1) {
+        union { uint32_t u; __half2 h; } v;
+        v.u = dense_mul1_pair(p0, p1);
+        v.h = __hfma2(v.h, f_inv, f_bias);
+        return v.u;
+    };
     const float* x = sel ? xb : xa;
     const long xs = sel ? xb_stride : xa_stride;
     float* zout = sel ? zb : za;
@@ -5495,11 +5560,7 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
                 float v = xrow[pos];
                 if constexpr (PRE) {
                     v *= dh2f(suh[pos]);
-#pragma unroll
-                    for (int s = 1; s < 32; s <<= 1) {
-                        const float d = __shfl_xor_sync(0xffffffffu, v, s);
-                        v = (lane & s) ? d - v : v + d;
-                    }
+                    v = rdna_native::had32_diff(v, lane);
                 }
                 raw[rd][i] = v;
             }
@@ -5536,29 +5597,43 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
                     const uint16_t h0 = __half_as_ushort(__float2half_rn(v));
                     const uint16_t h1 = __half_as_ushort(__float2half_rn(nx));
                     slices[r][rd * 64 + (lane >> 1) + 16 * i] = (uint32_t) h0 | ((uint32_t) h1 << 16);
-                    xsum += dh2f(h0) + dh2f(h1);
+                    if constexpr (!FRAC) xsum += dh2f(h0) + dh2f(h1);   // the frac weights carry no 1024 offset
                 }
             }
         }
-        xsum = dense_warp_sum(xsum);
-        if (lane == 0) sh_xsum[r] = xsum;
+        if constexpr (!FRAC) {
+            xsum = dense_warp_sum(xsum);
+            if (lane == 0) sh_xsum[r] = xsum;
+        }
     }
     __syncthreads();
 
     const int wave = tid >> 5, nt = (int) blockIdx.x * 8 + wave;
     const bool active = nt < L.nj;
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(L.trellis);
+    // the two runs' first/last ring bits: integer K is uniform (4*KB apart, 3*KB + 16 wide)
     const int bf0 = KB * (8 * lane + 1) - 16 + kWords * 32, bf1 = bf0 + 4 * KB;
+    // half-integer K: run g's four windows end at lane*kWords + (g + 1)*(4*KB + 2)
+    const int fe0 = lane * kWords + (4 * KB + 2) + 32 * kWords, fe1 = fe0 + 4 * KB + 2;
     const int w0a = (bf0 >> 5) % kWords, w0b = ((bf0 + 3 * KB + 15) >> 5) % kWords;
     const int w1a = (bf1 >> 5) % kWords, w1b = ((bf1 + 3 * KB + 15) >> 5) % kWords;
     const uint32_t sh0 = (uint32_t) (32 * ((bf0 + 3 * KB + 15) >> 5) + 16 - (bf0 + 3 * KB));
     const uint32_t sh1 = (uint32_t) (32 * ((bf1 + 3 * KB + 15) >> 5) + 16 - (bf1 + 3 * KB));
+    // a run's first window STARTS at its end - (3*KB + 2) - 16
+    const int f0a = ((fe0 - 3 * KB - 18) >> 5) % kWords, f0b = ((fe0 - 1) >> 5) % kWords;
+    const int f1a = ((fe1 - 3 * KB - 18) >> 5) % kWords, f1b = ((fe1 - 1) >> 5) % kWords;
+    const uint32_t fs0 = (uint32_t) ((((fe0 - 1) >> 5) + 1) * 32 - fe0);
+    const uint32_t fs1 = (uint32_t) ((((fe1 - 1) >> 5) + 1) * 32 - fe1);
     uint32_t pf[4][4]{};
     auto load = [&](int kt, int at) {
         pf[at][0] = pf[at][1] = pf[at][2] = pf[at][3] = 0u;
         if (kt >= kt1 || !active) return;
         const uint32_t* tw = tr + ((size_t) kt * L.nj + nt) * kWords;
-        pf[at][0] = tw[w0a]; pf[at][1] = tw[w0b]; pf[at][2] = tw[w1a]; pf[at][3] = tw[w1b];
+        if constexpr (FRAC) {
+            pf[at][0] = tw[f0a]; pf[at][1] = tw[f0b]; pf[at][2] = tw[f1a]; pf[at][3] = tw[f1b];
+        } else {
+            pf[at][0] = tw[w0a]; pf[at][1] = tw[w0b]; pf[at][2] = tw[w1a]; pf[at][3] = tw[w1b];
+        }
     };
 #pragma unroll
     for (int p = 0; p < 4; ++p) load(kt0 + p, p);
@@ -5569,14 +5644,27 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
 
     for (int kt = kt0; kt < kt1; ++kt) {
         const int at = (kt - kt0) & 3;
-        const uint32_t run0 = __builtin_amdgcn_alignbit(pf[at][0], pf[at][1], sh0);
-        const uint32_t run1 = __builtin_amdgcn_alignbit(pf[at][2], pf[at][3], sh1);
-        load(kt + 4, at);
-        __builtin_amdgcn_sched_barrier(0);
-        const uint32_t w01 = dense_mul1_pair(rdna_native::hash16(run0 >> (3 * KB)), rdna_native::hash16(run0 >> (2 * KB)));
-        const uint32_t w89 = dense_mul1_pair(rdna_native::hash16(run0 >> KB), rdna_native::hash16(run0));
-        const uint32_t w01b = dense_mul1_pair(rdna_native::hash16(run1 >> (3 * KB)), rdna_native::hash16(run1 >> (2 * KB)));
-        const uint32_t w89b = dense_mul1_pair(rdna_native::hash16(run1 >> KB), rdna_native::hash16(run1));
+        uint32_t w01, w89, w01b, w89b;
+        if constexpr (FRAC) {
+            const uint32_t run0 = __builtin_amdgcn_alignbit(pf[at][0], pf[at][1], fs0);
+            const uint32_t run1 = __builtin_amdgcn_alignbit(pf[at][2], pf[at][3], fs1);
+            load(kt + 4, at);
+            __builtin_amdgcn_sched_barrier(0);
+            // window j of a run at shift KB*(3-j) + (3-j)/2: the odd positions' extra bit
+            w01 = mul1_f(rdna_native::hash16(run0 >> (3 * KB + 2)), rdna_native::hash16(run0 >> (2 * KB + 1)));
+            w89 = mul1_f(rdna_native::hash16(run0 >> (KB + 1)), rdna_native::hash16(run0));
+            w01b = mul1_f(rdna_native::hash16(run1 >> (3 * KB + 2)), rdna_native::hash16(run1 >> (2 * KB + 1)));
+            w89b = mul1_f(rdna_native::hash16(run1 >> (KB + 1)), rdna_native::hash16(run1));
+        } else {
+            const uint32_t run0 = __builtin_amdgcn_alignbit(pf[at][0], pf[at][1], sh0);
+            const uint32_t run1 = __builtin_amdgcn_alignbit(pf[at][2], pf[at][3], sh1);
+            load(kt + 4, at);
+            __builtin_amdgcn_sched_barrier(0);
+            w01 = dense_mul1_pair(rdna_native::hash16(run0 >> (3 * KB)), rdna_native::hash16(run0 >> (2 * KB)));
+            w89 = dense_mul1_pair(rdna_native::hash16(run0 >> KB), rdna_native::hash16(run0));
+            w01b = dense_mul1_pair(rdna_native::hash16(run1 >> (3 * KB)), rdna_native::hash16(run1 >> (2 * KB)));
+            w89b = dense_mul1_pair(rdna_native::hash16(run1 >> KB), rdna_native::hash16(run1));
+        }
         const int p0 = (kt - kt0) * 8 + (lane & 3), p1 = p0 + 4;
 #pragma unroll
         for (int mm = 0; mm < MAX_ROWS; ++mm) {
@@ -5602,9 +5690,19 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
 #pragma unroll
         for (int mm = 0; mm < MAX_ROWS; ++mm) {
             if (mm >= rows) break;
-            const float common = sh_xsum[mm] * kDenseMul1Bias, sc = sh_scale[mm];
-            zout[((size_t) mm * L.parts + part) * n + col] = fmaf(acc0[mm], kDenseMul1Inv, common) * sc;
-            zout[((size_t) mm * L.parts + part) * n + col + 8] = fmaf(acc1[mm], kDenseMul1Inv, common) * sc;
+            float v0, v1;
+            if constexpr (FRAC) {
+                // the weights are final (the hfma2 ran before the dot), so the raw dot comes off
+                // with the row's slice scale alone - no 1024 offset, hence no x-sum term
+                const float sc = sh_scale[mm];
+                v0 = acc0[mm] * sc; v1 = acc1[mm] * sc;
+            } else {
+                const float common = sh_xsum[mm] * kDenseMul1Bias, sc = sh_scale[mm];
+                v0 = fmaf(acc0[mm], kDenseMul1Inv, common) * sc;
+                v1 = fmaf(acc1[mm], kDenseMul1Inv, common) * sc;
+            }
+            zout[((size_t) mm * L.parts + part) * n + col] = v0;
+            zout[((size_t) mm * L.parts + part) * n + col + 8] = v1;
         }
     }
 }
@@ -5669,14 +5767,14 @@ __global__ __launch_bounds__(128) void rdna_dense_postscale_kernel(
     }
 }
 
-template <bool PRE>
+template <bool PRE, bool FRAC = false>
 inline void launch_rdna_dense_step(const float* xa, long xa_stride, const RdnaDenseLin& A,
                                    const float* xb, long xb_stride, const RdnaDenseLin& B,
                                    float* za, float* zb, int bits, int rows, bool dual, cudaStream_t st) {
     const int max_nj = dual ? std::max(A.nj, B.nj) : A.nj;
     const dim3 grid((unsigned) ((max_nj + 7) / 8), (unsigned) A.parts, dual ? 2u : 1u);
     auto go = [&](auto kb_tag, auto mr_tag) {
-        rdna_dense_gemv_kernel<decltype(kb_tag)::value, decltype(mr_tag)::value, PRE>
+        rdna_dense_gemv_kernel<decltype(kb_tag)::value, FRAC, decltype(mr_tag)::value, PRE>
             <<<grid, 256, 0, st>>>(xa, xa_stride, A, xb, xb_stride, B, za, zb, rows);
     };
     auto by_rows = [&](auto kb_tag) {
@@ -5689,7 +5787,8 @@ inline void launch_rdna_dense_step(const float* xa, long xa_stride, const RdnaDe
         case 2: by_rows(std::integral_constant<int, 2>{}); break;
         case 3: by_rows(std::integral_constant<int, 3>{}); break;
         case 4: by_rows(std::integral_constant<int, 4>{}); break;
-        default: by_rows(std::integral_constant<int, 5>{}); break;
+        case 5: if constexpr (!FRAC) by_rows(std::integral_constant<int, 5>{}); break;
+        default: if constexpr (!FRAC) by_rows(std::integral_constant<int, 5>{}); break;
     }
 }
 #endif
@@ -5713,6 +5812,30 @@ bool exl3_dense_rdna_enabled() {
 #endif
     }();
     return on;
+}
+
+// STRATA_EXL3_DENSE_MR_RDNA: the procedural sad_u8 + fdot2 multi-row dense kernel (and its fused
+// grid.z = 2 pair form) for mul1 K2..K5 / K2.5..K4.5.  ON by default on a runtime RDNA3/RDNA4
+// device; "=0" is the A/B switch that sends every dense multi-row call down the generic
+// gemv_dense_mr_kernel path.  STRATA_EXL3_DENSE_LEGACY=1 (the older name) forces the same.
+bool exl3_dense_mr_rdna_enabled() {
+#if !defined(STRATA_WMMA_GFX11)
+    return false;
+#else
+    // read per call (one getenv, ~0.1 us against three kernel launches) so a test or a live
+    // process can flip the arm; the device answer is exl3_wmma_device's own per-device cache
+    const char* e = std::getenv("STRATA_EXL3_DENSE_LEGACY");
+    if (e && e[0] == '1') return false;
+    e = std::getenv("STRATA_EXL3_DENSE_MR_RDNA");
+    if (e && e[0] == '0') return false;
+    return exl3_wmma_device();
+#endif
+}
+
+// a shape the procedural kernel covers: mul1, K2..K5 or the half-integer K2.5..K4.5, and ki a
+// multiple of 8 (one or more whole 128-input rounds per partition; see rdna_dense_gemv_kernel).
+inline bool dense_mr_rdna_shape(int ki, int bits, int cb, int frac) {
+    return cb == 2 && bits >= 2 && (frac ? bits <= 4 : bits <= 5) && (ki & 7) == 0;
 }
 
 void exl3_dense_mr_reserve_pair_shape(int slot, int ki, int nj, int max_rows) {
@@ -5765,19 +5888,12 @@ void exl3_dense_gemv_multi(int slot, const float* x, long x_stride, const uint16
                      HAD, ki, nj, rows);
         std::abort();
     }
-    if (frac != 0) {
-        std::fprintf(stderr, "exl3_dense_gemv_multi: half-integer bitrates are not implemented\n");
-        std::abort();
-    }
     cudaStream_t st = (cudaStream_t) stream;
     DenseMrWs& w = g_dense_mr[slot % kDenseMrSlots];
+    const bool rdna_fast = exl3_dense_mr_rdna_enabled();
 
     // Fast WMMA matrix-core path for large batches (rows >= 16, e.g. DFlash2 prompt context updates)
-    static const bool rdna_fast = [] {
-        const char* e = std::getenv("STRATA_EXL3_DENSE_LEGACY");
-        return !(e && e[0] == '1');
-    }();
-    if (rdna_fast && cb == 2 && bits >= 2 && bits <= 6 && rows >= 16 && exl3_wmma_device()) {
+    if (rdna_fast && cb == 2 && frac == 0 && bits >= 2 && bits <= 6 && rows >= 16) {
         const int max_tile = std::min(rows, 64);
         if (((long) max_tile * k + 1) / 2 > w.cxh || (long) max_tile * n > w.cz)
             exl3_dense_mr_reserve_pair_shape(slot, ki, nj, max_tile);
@@ -5813,8 +5929,9 @@ void exl3_dense_gemv_multi(int slot, const float* x, long x_stride, const uint16
         return;
     }
 
-    // Native single-funnel RDNA3 fdot2 + wave32 H128 + [-32, 32] slice-scaled path for K = 2..5 mul1
-    if (rdna_fast && cb == 2 && bits >= 2 && bits <= 5) {
+    // Native single-funnel RDNA3 fdot2 + wave32 H128 + [-32, 32] slice-scaled path for K = 2..5
+    // mul1 and the half-integer K2.5..K4.5 (one row tile of <= 8 per launch, 8 rows in one launch)
+    if (rdna_fast && dense_mr_rdna_shape(ki, bits, cb, frac)) {
         RdnaDenseLin L{trellis, suh, svh, ki, nj, out_lim, 1, 8};
         plan_rdna_dense(ki, nj, false, L.tiles_per_part, L.parts);
         const bool pre_had = nj >= 512; // e.g. wide vocabulary head: transform input once
@@ -5829,9 +5946,11 @@ void exl3_dense_gemv_multi(int slot, const float* x, long x_stride, const uint16
                 const int total_hb = k / 128;
                 dense_had_in_wave32_kernel<false><<<dim3((unsigned) ((total_hb + 3) / 4), (unsigned) rv), 128, 0, st>>>(
                     xin, x_stride, suh, w.xh, k, total_hb);
-                launch_rdna_dense_step<false>(w.xh, k, L, w.xh, k, L, w.z, nullptr, bits, rv, false, st);
+                if (frac) launch_rdna_dense_step<false, true>(w.xh, k, L, w.xh, k, L, w.z, nullptr, bits, rv, false, st);
+                else launch_rdna_dense_step<false, false>(w.xh, k, L, w.xh, k, L, w.z, nullptr, bits, rv, false, st);
             } else {
-                launch_rdna_dense_step<true>(xin, x_stride, L, xin, x_stride, L, w.z, nullptr, bits, rv, false, st);
+                if (frac) launch_rdna_dense_step<true, true>(xin, x_stride, L, xin, x_stride, L, w.z, nullptr, bits, rv, false, st);
+                else launch_rdna_dense_step<true, false>(xin, x_stride, L, xin, x_stride, L, w.z, nullptr, bits, rv, false, st);
             }
             rdna_dense_postscale_kernel<false><<<dim3(post_bx, (unsigned) rv, 1u), 128, 0, st>>>(
                 w.z, nullptr, L, L, yv, y_stride, nullptr, 0);
@@ -5851,10 +5970,10 @@ void exl3_dense_gemv_multi(int slot, const float* x, long x_stride, const uint16
         dense_had_in_kernel<<<dim3(k / HAD, rv), HAD, 0, st>>>(x + (long) r0 * x_stride, x_stride, suh, w.xh, k);
         float* yv = y + (long) r0 * y_stride;
         switch (tile) {
-            case 1: gemv_dense_mr_kernel<GEMV_T, 1><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim); break;
-            case 2: gemv_dense_mr_kernel<GEMV_T, 2><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim); break;
-            case 4: gemv_dense_mr_kernel<GEMV_T, 4><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim); break;
-            default: gemv_dense_mr_kernel<GEMV_T, 8><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim); break;
+            case 1: gemv_dense_mr_kernel<GEMV_T, 1><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim, frac); break;
+            case 2: gemv_dense_mr_kernel<GEMV_T, 2><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim, frac); break;
+            case 4: gemv_dense_mr_kernel<GEMV_T, 4><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim, frac); break;
+            default: gemv_dense_mr_kernel<GEMV_T, 8><<<grid, 256, 0, st>>>(w.xh, trellis, svh, g_ws.pinv, ki, nj, bits, cb, w.z, yv, y_stride, rv, w.cnt, out_lim, frac); break;
         }
         r0 += rv;
     }
@@ -5873,13 +5992,9 @@ void exl3_dense_gemv_pair_multi(int slot, const float* x, long x_stride,
                                 float* ya, long ya_stride, float* yb, long yb_stride,
                                 void* stream, bool fuse_swiglu, int frac) {
 #if defined(STRATA_WMMA_GFX11)
-    const int k = ki * 16, n = nj * 16;
-    static const bool rdna_fast = [] {
-        const char* e = std::getenv("STRATA_EXL3_DENSE_LEGACY");
-        return !(e && e[0] == '1');
-    }();
-    if (rdna_fast && frac == 0 && cb == 2 && bits >= 2 && bits <= 5 && rows >= 1 && rows <= 8 &&
-        ki > 0 && nj > 0 && k % HAD == 0 && n % HAD == 0) {
+    const int n = nj * 16;
+    const bool rdna_fast = exl3_dense_mr_rdna_enabled();
+    if (rdna_fast && dense_mr_rdna_shape(ki, bits, cb, frac) && rows >= 1 && n % HAD == 0) {
         RdnaDenseLin A{tr_a, suh_a, svh_a, ki, nj, n, 1, 8};
         RdnaDenseLin B{tr_b, suh_b, svh_b, ki, nj, n, 1, 8};
         plan_rdna_dense(ki, nj, true, A.tiles_per_part, A.parts);
@@ -5891,20 +6006,39 @@ void exl3_dense_gemv_pair_multi(int slot, const float* x, long x_stride,
         float* za = w.z;
         float* zb = w.z + z_one;
         cudaStream_t st = (cudaStream_t) stream;
-        launch_rdna_dense_step<true>(x, x_stride, A, x, x_stride, B, za, zb, bits, rows, true, st);
         const unsigned post_bx = (unsigned) (((n / 128) + 3) / 4);
-        if (fuse_swiglu) {
-            rdna_dense_postscale_kernel<true><<<dim3(post_bx, (unsigned) rows, 1u), 128, 0, st>>>(
-                za, zb, A, B, ya, ya_stride, nullptr, 0);
-        } else {
-            rdna_dense_postscale_kernel<false><<<dim3(post_bx, (unsigned) rows, 2u), 128, 0, st>>>(
-                za, zb, A, B, ya, ya_stride, yb, yb_stride);
+        // one fused launch per row tile of <= 8 (DFlash2's block step is rows = 8: a single one);
+        // the gemv holds 8 rows' slices, so a wider batch tiles instead of falling back to 2 launches
+        for (int r0 = 0; r0 < rows; r0 += 8) {
+            const int rv = std::min(8, rows - r0);
+            const float* xin = x + (long) r0 * x_stride;
+            float* yav = ya + (long) r0 * ya_stride;
+            float* ybv = yb + (long) r0 * yb_stride;
+            if (frac) launch_rdna_dense_step<true, true>(xin, x_stride, A, xin, x_stride, B, za, zb, bits, rv, true, st);
+            else launch_rdna_dense_step<true, false>(xin, x_stride, A, xin, x_stride, B, za, zb, bits, rv, true, st);
+            if (fuse_swiglu) {
+                rdna_dense_postscale_kernel<true><<<dim3(post_bx, (unsigned) rv, 1u), 128, 0, st>>>(
+                    za, zb, A, B, yav, ya_stride, nullptr, 0);
+            } else {
+                rdna_dense_postscale_kernel<false><<<dim3(post_bx, (unsigned) rv, 2u), 128, 0, st>>>(
+                    za, zb, A, B, yav, ya_stride, ybv, yb_stride);
+            }
         }
         return;
     }
+    // fallback (codebook != mul1, K6, a non-RDNA3/4 device or STRATA_EXL3_DENSE_MR_RDNA=0): two
+    // single-projection calls, both valid for every bitrate
     exl3_dense_gemv_multi(slot, x, x_stride, tr_a, suh_a, svh_a, ki, nj, bits, cb, rows, ya, ya_stride, stream, frac);
     exl3_dense_gemv_multi(slot, x, x_stride, tr_b, suh_b, svh_b, ki, nj, bits, cb, rows, yb, yb_stride, stream, frac);
-    if (fuse_swiglu) exl3_silu_mul_f32(ya, yb, ya, (long) rows * n, stream);
+    if (fuse_swiglu) {
+        // ya's rows may be strided: the contiguous form would read row r at r * n
+        if (ya_stride == n) {
+            exl3_silu_mul_f32(ya, yb, ya, (long) rows * n, stream);
+        } else {
+            silu_mul_rows_f32_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(
+                ya, yb, ya, n, ya_stride);
+        }
+    }
 #else
     (void) slot; (void) x; (void) x_stride; (void) tr_a; (void) suh_a; (void) svh_a;
     (void) tr_b; (void) suh_b; (void) svh_b; (void) ki; (void) nj; (void) bits; (void) cb;
@@ -5922,7 +6056,7 @@ __global__ __launch_bounds__(256) void exl3_ar_plan_x16_kernel(
         const Exl3Mat* __restrict__ d_layer_table,
         const float* __restrict__ xm,
         const int32_t* __restrict__ ids,
-        int n_tok, int k, int n_embd, int max_width,
+        int n_tok, int k, int n_embd, int max_width, int table_stride,
         uint16_t* __restrict__ d_x16,
         Exl3Mat* __restrict__ d_gate,
         Exl3Mat* __restrict__ d_up,
@@ -5932,6 +6066,7 @@ __global__ __launch_bounds__(256) void exl3_ar_plan_x16_kernel(
         int* __restrict__ d_in_rows,
         int* __restrict__ d_dest) {
     const int tid = threadIdx.x;
+    if (table_stride < 1) return;
     const int n4 = (n_tok * n_embd) >> 2;
     const float4* src4 = reinterpret_cast<const float4*>(xm);
     uint2* dst2 = reinterpret_cast<uint2*>(d_x16);
@@ -6005,7 +6140,13 @@ __global__ __launch_bounds__(256) void exl3_ar_plan_x16_kernel(
         Exl3Mat* dst_m = (p == 0 ? d_gate : (p == 1 ? d_up : d_down)) + g;
         if (g < ng) {
             const int eid = s_geid[g];
-            const Exl3Mat* src_m = d_layer_table + (size_t) p * 512 + (eid & 511);
+            // the table's stride is the layer's real expert count: an id past it is an absent
+            // expert (null trellis, the grouped kernel skips the group), never a silent alias
+            if ((unsigned) eid >= (unsigned) table_stride) {
+                reinterpret_cast<uint4*>(dst_m)[u] = make_uint4(0, 0, 0, 0);
+                continue;
+            }
+            const Exl3Mat* src_m = d_layer_table + (size_t) p * table_stride + eid;
             reinterpret_cast<uint4*>(dst_m)[u] = reinterpret_cast<const uint4*>(src_m)[u];
         } else {
             reinterpret_cast<uint4*>(dst_m)[u] = make_uint4(0, 0, 0, 0);
@@ -6067,13 +6208,14 @@ void exl3_ar_reserve_workspace(Exl3MoeWorkspace& workspace, int max_routes, int 
 }
 
 void exl3_ar_launch_grouped(const Exl3Mat* d_layer_table, int layer_bits, int layer_frac, bool band8,
-                            const float* xm, const int32_t* ids, int n_tok, int k,
+                            int n_experts, const float* xm, const int32_t* ids, int n_tok, int k,
                             int n_embd, int n_ff, uint16_t* d_x16,
                             Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down,
                             int* d_gfirst, int* d_grows, int* d_in_rows, int* d_dest,
                             float* parts_out, void* stream, Exl3MoeWorkspace& workspace) {
 #if !defined(STRATA_WMMA_GFX11)
-    (void) d_layer_table; (void) layer_bits; (void) layer_frac; (void) band8; (void) xm; (void) ids;
+    (void) d_layer_table; (void) layer_bits; (void) layer_frac; (void) band8; (void) n_experts;
+    (void) xm; (void) ids;
     (void) n_tok; (void) k; (void) n_embd; (void) n_ff; (void) d_x16;
     (void) d_gate; (void) d_up; (void) d_down; (void) d_gfirst; (void) d_grows;
     (void) d_in_rows; (void) d_dest; (void) parts_out; (void) stream; (void) workspace;
@@ -6082,8 +6224,12 @@ void exl3_ar_launch_grouped(const Exl3Mat* d_layer_table, int layer_bits, int la
     cudaStream_t st = (cudaStream_t) stream;
     const int routes = n_tok * k;
     const int width = n_tok <= 2 ? n_tok : 4;
+    if (n_experts < 1 || routes > 128) {
+        std::fprintf(stderr, "exl3_ar_launch_grouped: n_experts=%d routes=%d\n", n_experts, routes);
+        std::abort();
+    }
     exl3_ar_plan_x16_kernel<<<1, 256, 0, st>>>(
-        d_layer_table, xm, ids, n_tok, k, n_embd, width,
+        d_layer_table, xm, ids, n_tok, k, n_embd, width, n_experts,
         d_x16, d_gate, d_up, d_down, d_gfirst, d_grows, d_in_rows, d_dest);
 
     const int64_t cap = native_gemv_split_cap();
