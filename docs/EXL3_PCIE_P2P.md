@@ -40,6 +40,15 @@ If P2P is blocked by BIOS or Linux IOMMU translation and you want to unlock it, 
 command line. For Qwen, do not combine BAR1 P2P with legacy `STRATA_EXL3_PEER_DEVICE_OUT=1`
 or `STRATA_EXL3_VERIFY_HITS=1`.
 
+If the verdict is `P2P disabled (fallback to host): ... data mismatch` on a machine where
+peer access, ReBAR and IOMMU passthrough are already in place, the probe itself was the
+problem on gfx11 builds before the fix below: the ping/pong kernels read the peer-written
+sentinels through a `const __restrict__` pointer at a wave-uniform address, the compiler
+emitted scalar loads (`s_load_b32`), and a system-scope acquire on gfx11 does not invalidate
+the scalar cache, so the next round could read the previous round's value. The probe kernels
+now read those words with relaxed system-scope atomic loads, which are always vector loads.
+`--peer-p2p on` does not bypass a failed integrity probe.
+
 ## First hardware measurements
 
 Two RX 7900 XTX cards with ROCm 7.14, one on PCIe 4.0 x16 and the other behind a
