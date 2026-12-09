@@ -502,15 +502,39 @@ before text engine sizing. **Do not add projector memory to `--reserve` or
 `--peer-reserve`.** Those flags still request free headroom; any display VRAM
 already in use is separate.
 
-On an RX 7900 XTX with a Ryzen 9 7950X (2026-12-08), keeping the tower packed
-reduced PyTorch's VRAM reserve after a 1,024-token warm-up. Encoding times are
-the median of three uncached encodes of one 384 × 224 image (84 tokens);
-they exclude text generation.
+On an RX 7900 XTX with a Ryzen 9 7950X, keeping the tower packed reduces
+PyTorch's VRAM reserve after a 1,024-token warm-up. The packed column was
+measured on 2026-12-09 with the HIP decode kernels described below and is the
+median of five uncached encodes of one 384 × 224 image (84 tokens). The unpacked
+column is from 2026-12-08 and the median of three. Both exclude text generation.
 
 | Vision tower | Weights: unpacked FP16 → packed | PyTorch reserve: unpacked → packed | Encode time: unpacked → packed |
 |---|---:|---:|---:|
-| Qwen4 35B, 4.5 bpw text | 852 → 434 MiB | 1,234 → 970 MiB | 12 → 139 ms |
-| Qwen3.8 NEXT, 4.05 bpw text | 856 → 330 MiB | 1,240 → 882 MiB | 12 → 139 ms |
+| Qwen4 35B, 4.5 bpw text | 852 → 434 MiB | 1,234 → 856 MiB | 12 → 16 ms |
+| Qwen3.8 NEXT, 4.05 bpw text | 856 → 330 MiB | 1,240 → 714 MiB | 12 → 16 ms |
+
+On a HIP GPU the packed decoder is a small kernel library (`tools/exl3/vision_hip.hip`).
+The encoder compiles it on first start with ROCm's `amdclang++` (about 1 s on
+the XTX) into `~/.cache/strata/vision_hip_<arch>_<hash>.so` and reuses it after.
+It decodes each strip of a layer's weights from the trellis with no lookup
+table and fuses the two Hadamard transforms around the matrix multiply, so the
+int16 trellis stays the only copy of the weights. Without a compiler, or with
+`STRATA_VISION_HIP=0`, the encoder uses the previous PyTorch decoder as a
+fallback. The same machine, 2026-12-09:
+
+| Vision tower | 84-token encode: PyTorch → HIP | 1,024-token encode: PyTorch → HIP | Reserve after warm-up: PyTorch → HIP | Peak reserve: PyTorch → HIP |
+|---|---:|---:|---:|---:|
+| Qwen4 35B, 4.5 bpw text | 123 → 16 ms | 369 → 136 ms | 970 → 856 MiB | 994 → 848 MiB |
+| Qwen3.8 NEXT, 4.05 bpw text | 124 → 16 ms | 370 → 137 ms | 882 → 714 MiB | 898 → 746 MiB |
+
+The "PyTorch" columns are the decoder before the kernels (a 64K lookup table,
+512-column strips). The embeddings of the two decoders differ by fp16 rounding
+only: cosine similarity above 0.99998 and relative L2 below 0.5 % on both
+towers at 84 and 1,024 tokens. The fallback without a compiler is that older
+decoder (119 ms for 84 tokens, the same 970 and 882 MiB, bit-identical
+embeddings). At 84 tokens the encoder is now limited by issuing about 500
+small GPU operations from Python, at 1,024 tokens by attention and the matrix
+multiplies.
 
 ```bash
 .venv/bin/python tools/run_exl3.py --model-dir /path/to/qwen4-exl3 \

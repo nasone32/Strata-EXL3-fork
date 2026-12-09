@@ -78,6 +78,7 @@ class QwenVision:
         self.weights = {}
         self.packed = {}
         self.packed_ops = None
+        self._norm_weights = {}
         self.add_layer(source, "patch_embed.proj", (self.hidden, 3, self.temporal, self.patch, self.patch))
         self.add_layer(source, "pos_embed", (self.position_side ** 2, self.hidden), bias=False)
         intermediate = config["intermediate_size"]
@@ -154,8 +155,13 @@ class QwenVision:
         return self.ops.linear(x.to(weight.dtype), weight, bias.to(weight.dtype)).to(x.dtype)
 
     def norm(self, x, name):
-        return self.ops.layer_norm(x, (self.hidden,), self.weights[name + ".weight"].to(x.dtype),
-                                   self.weights[name + ".bias"].to(x.dtype), 1e-6)
+        # the cast weights are cached: the same two tensors, in the same dtype, 55 times per encode
+        key = (name, x.dtype)
+        pair = self._norm_weights.get(key)
+        if pair is None:
+            pair = self._norm_weights[key] = (self.weights[name + ".weight"].to(x.dtype),
+                                              self.weights[name + ".bias"].to(x.dtype))
+        return self.ops.layer_norm(x, (self.hidden,), pair[0], pair[1], 1e-6)
 
     def merge_order(self, x, height, width):
         m = self.merge
@@ -165,6 +171,8 @@ class QwenVision:
         import numpy as np
 
         torch, ops = self.torch, self.ops
+        if self.packed_ops is not None:
+            self.packed_ops.set_stream()
         factor = self.patch * self.merge
         if warmup:
             width, height = image.size
