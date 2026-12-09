@@ -255,6 +255,46 @@ void unpin_blobs(std::vector<void*>& v) {
 }
 
 // STRATA_RSS_TRACE=1: the process's mapped file pages (the arena) at a startup step - who reads the arena back
+// logprobs=K (0..20) on a request: before each token line, a line "<head> <id> <logprob> [id:logprob ...]" with the token's
+// log-probability and the K most likely tokens', from row `row` of the last window's head logits - the distribution the
+// token was taken from, before temperature, penalties and sampling.  "<head> <id> nan" when the row cannot be read.  One
+// vocabulary row is copied to the host per token, and only for a request that asked.
+void print_logprobs(const char* head, const strata::core::Verifier& v, int row, int32_t id, int k) {
+    if (k < 0) return;
+    static std::vector<float> lrow;
+    static std::vector<int32_t> lord;
+    const int64_t n = v.vocab();
+    if (n <= 0 || id < 0 || id >= n) {
+        std::printf("%s %d nan\n", head, (int) id);
+        return;
+    }
+    lrow.resize((size_t) n);
+    if (!v.copy_logits(row, lrow.data())) {
+        std::printf("%s %d nan\n", head, (int) id);
+        return;
+    }
+    float mx = -INFINITY;
+    for (const float x : lrow) mx = std::max(mx, x);
+    if (!std::isfinite(mx)) {
+        std::printf("%s %d nan\n", head, (int) id);
+        return;
+    }
+    double se = 0.0;
+    for (const float x : lrow) se += std::exp((double) x - mx);
+    const double lse = (double) mx + std::log(se);
+    std::printf("%s %d %.6f", head, (int) id, (double) lrow[(size_t) id] - lse);
+    if (k > 0) {
+        const int kk = (int) std::min<int64_t>(k, n);
+        lord.resize((size_t) n);
+        for (int64_t x = 0; x < n; ++x) lord[(size_t) x] = (int32_t) x;
+        std::partial_sort(lord.begin(), lord.begin() + kk, lord.end(),
+                          [&](int32_t a, int32_t b) { return lrow[(size_t) a] > lrow[(size_t) b]; });
+        for (int j = 0; j < kk; ++j)
+            std::printf(" %d:%.6f", lord[(size_t) j], (double) lrow[(size_t) lord[(size_t) j]] - lse);
+    }
+    std::printf("\n");
+}
+
 void rss_probe(const char* where) {
     static const bool on = std::getenv("STRATA_RSS_TRACE") != nullptr;
     if (!on) return;
@@ -12806,6 +12846,7 @@ int main(int argc, char** argv) {
             // #879: it was running when non-finite logits dropped the cached state; its state may have started from
             // that state (a checkpoint, a parked conversation), so it is not kept as a cache when it ends
             bool tainted = false;
+            int lp = -1;                   ///< logprobs=K of its request: a "BLP <slot> ..." line before each BT
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
         // timing of the batch windows since the slots were last all idle (one stderr line then)
@@ -13060,6 +13101,11 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < keep[b]; ++j) {
                     const int32_t y = outb[first[t] + j];
                     sl.ids.push_back(tok[first[t] + j]);
+                    if (sl.lp >= 0) {
+                        char head[32];
+                        std::snprintf(head, sizeof head, "BLP %d", b);
+                        print_logprobs(head, ver, first[t] + j, y, sl.lp);
+                    }
                     std::printf("BT %d %d\n", b, (int) y);
                     ++sl.produced;
                     const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
@@ -13227,6 +13273,11 @@ int main(int argc, char** argv) {
                         continue;
                     }
                     const int32_t y = outb[t];
+                    if (sl.lp >= 0) {
+                        char head[32];
+                        std::snprintf(head, sizeof head, "BLP %d", gi * GS + t);
+                        print_logprobs(head, vk, t, y, sl.lp);
+                    }
                     std::printf("BT %d %d\n", gi * GS + t, (int) y);
                     ++sl.produced;
                     ++bt_rows;
@@ -13659,6 +13710,7 @@ int main(int argc, char** argv) {
             std::string req_bias_text;
             bool req_bias_present = false;
             int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+            int req_logprobs = -1;   // logprobs=K (0..20): a logprobs line before each token (print_logprobs); -1: none
             // ckpt=0: a one-shot call whose turn no later request extends.  No checkpoint at its last turn boundary
             // (so no split there) nor every --prompt-cache-every tokens, and its session is neither continued nor
             // parked after it.  It still resumes from a checkpoint it matches, and still saves the system-prompt root
@@ -13691,6 +13743,7 @@ int main(int argc, char** argv) {
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "logprobs") req_logprobs = std::clamp(std::atoi(tok.c_str() + eq + 1), -1, 20);
                     else if (key == "ckpt") req_ckpt = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pin") req_pin = std::max<long long>(0, std::atoll(tok.c_str() + eq + 1));
                     else if (key == "temperature") req_temperature = fv;
@@ -15659,6 +15712,7 @@ int main(int argc, char** argv) {
                     const bool nf = nonfinite_hit(V1(A), "decode");   // #879: none of its tokens goes out
                     bool eos = false;
                     for (int i = 0; !nf && i <= a && produced_n < max_new && !eos; ++i) {
+                        if (req_logprobs >= 0) std::printf("LP %d nan\n", (int) outp[(size_t) i]);   // pipelined windows: not read (see print_logprobs)
                         std::printf("T %d\n", (int) outp[(size_t) i]);
                         strata::core::progress_beat();
                         ++produced_n;
@@ -15970,6 +16024,7 @@ int main(int argc, char** argv) {
                 first_window = false;
                 bool eos = false;
                 for (int i = 0; i <= a && produced_n < max_new && !eos; ++i) {
+                    print_logprobs("LP", ver, i, outv[(size_t) i], req_logprobs);
                     std::printf("T %d\n", (int) outv[(size_t) i]);
                     strata::core::progress_beat();
                     ++produced_n;
@@ -16236,6 +16291,7 @@ int main(int argc, char** argv) {
                     sl.p = p;
                     sl.produced = 1;
                     sl.max_new = admit_max_new;
+                    sl.lp = req_logprobs;
                     sl.t0 = Clock::now();
                     sl.ids = live;
                     if (batch_mtp) {
