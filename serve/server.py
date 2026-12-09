@@ -952,7 +952,10 @@ class StrataEngine:
         self.main_len = 0
         self.main_fed = False      # ... and whether its reply fed the sessions at least one token (None: pictures)
         self.park_main_on = os.environ.get("STRATA_PARALLEL_PARK", "1") != "0"
-        self.batch_vision = bool(self.batch and "--exl3" in args and "--vision" in args)
+        # With BGENI (the engine's per-slot image-position tables) a picture is admitted into a free slot beside
+        # the running text.  STRATA_PARALLEL_VISION=0: the drain gate of an engine without BGENI instead.
+        self.batch_vision = bool(self.batch and "--exl3" in args and "--vision" in args
+                                 and os.environ.get("STRATA_PARALLEL_VISION", "1") == "0")
         # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
         # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
         # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
@@ -1639,7 +1642,10 @@ class StrataEngine:
         are taken one request at a time - and a long prompt read gives way at a chunk boundary to a waiting request
         with a much shorter prompt (#656: `BYIELD <slot>`; the part read waits in a slot and the read goes on after).
         A consumer that stops early leaves the engine in step: the solo request is STOPped and read to its DONE, an
-        admission to its BADM, a slot is BSTOPped and freed at its BDONE."""
+        admission to its BADM, a slot is BSTOPped and freed at its BDONE.
+        A request with pictures (embeddings: BGENI) always takes a slot, alone or not: the engine gives the slot its
+        own image-position table, so it reads and decodes beside the others, it never gives way (BYIELD) and never
+        goes back to the solo path; its slot then holds the conversation for its next turn (pictures included)."""
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
@@ -1672,8 +1678,10 @@ class StrataEngine:
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
-                if alone and left > 1:
-                    head = f"GENI {left}{keys} {embeddings}" if embeddings else f"GEN {left}{keys}"
+                # A picture never runs alone first: it goes straight to a slot (BGENI).  Stopped on the solo path and
+                # admitted again, it would continue as a text request whose picture cells have no embeddings.
+                if alone and left > 1 and not embeddings:
+                    head = f"GEN {left}{keys}"
                     self._last_done = None                  # (#879: this request's DONE decides below)
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     phase = "solo"
@@ -2031,7 +2039,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         if getattr(self, "batch", 0):
-            if self.batch_vision:
+            if self.batch_vision:   # an engine without BGENI (STRATA_PARALLEL_VISION=0)
                 yield from self._generate_batch_vision(ids, max_new, sampling, cancel, embeddings)
             else:
                 yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)

@@ -27,6 +27,19 @@ namespace strata::kernels {
 void mrope_table_set(const int32_t* device_table);
 const int32_t* mrope_table();
 
+/// --vision with --parallel: one table per batch slot beside the main session's, so a picture is read and decoded in a
+/// slot while the other slots decode.  Slice 0 is the table `mrope_table_set` registered (the main session's: the
+/// one every request's prompt is read with); slice 1 + b is batch slot b's, on the current device.  A kernel's
+/// argument is the table bound when it was launched or captured (`mrope_slot_use`): a batch window's graphs are
+/// captured per slot layout with each row's slot table, the main session's graphs with slice 0.  No slice was ever
+/// registered for the device (`mrope_slots` false): `mrope_slot_use` does nothing and every kernel reads the one
+/// table, as before.
+constexpr int kMropeMaxSlots = 65;   ///< slice 0 and at most 64 batch slots
+void mrope_slot_set(int slice, const int32_t* device_table);
+void mrope_slot_use(int slice);
+void mrope_current_set(const int32_t* device_table);   ///< the CURRENT binding only (what `mrope_table` returned)
+bool mrope_slots();   ///< whether a slot table (slice >= 1) was registered on the current device
+
 /// #280, opt-in (STRATA_ROPE_TABLE=1): the rotation angles, 32 pairs of a 64-wide rotary slice, from the session's
 /// float64 table (build_rope_table, [max_pos][32] cos and sin in VRAM, the rope scaling inside) of the CURRENT
 /// device.  With it the rope kernels rotate by the table's exact angles; without it they compute pos * powf(...) with cosf/sinf, which under

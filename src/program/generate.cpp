@@ -1896,6 +1896,7 @@ struct GpuStage {
     cudaEvent_t adapt_ev = nullptr;
     bool adapt_live = false;                             ///< swaps of this request are in flight on it
     int32_t* mrope = nullptr;                            ///< --vision: the image-position table on its device
+    size_t mrope_k = 0;                                  ///< --vision with --parallel: its index in the loop's mrope_devs
 };
 
 // what a refusal on the RAM guard says it had: "900 MiB available, source cgroup" (the smallest of MemAvailable, the
@@ -4266,14 +4267,52 @@ int main(int argc, char** argv) {
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
     std::vector<int32_t> mrope_host;
+    // --vision with --parallel: every batch slot b has a table of its own beside the main session's (slice 1 + b, on
+    // each device; strata/kernels/mrope.hpp).  A request's prompt is always read with the main session's (slice 0:
+    // `d_mrope`, a stage's `st.mrope`), and at its admission (BADM) slice 0 is copied into its slot's - or the
+    // slot's is put back to the identity for a text request - on the verifier's stream, after whatever window still
+    // reads it.  From there the slot's batch windows read their own table while the others decode: a picture no
+    // longer needs the slots idle.  `id` is the identity again, the source of that reset (a D2D copy, no upload).
+    struct MropeDev {
+        int32_t* id = nullptr;                  ///< the identity (read-only)
+        std::vector<int32_t*> sl;               ///< [0] the main session's, [1 + b] slot b's
+    };
+    std::vector<MropeDev> mrope_devs;          ///< [0]: CUDA0; [k]: stage k - 1
+    int mrope_nsl = 0;                          ///< the slots with a table (0: none, every kernel reads the one table)
+    const int64_t mrope_cells = o.vision ? o.max_context + 64 : 0;
+    const size_t mrope_bytes = (size_t) mrope_cells * 3 * sizeof(int32_t);
+    std::vector<char> slot_mrope_dirty;        ///< per slot: its table is not the identity (it holds pictures)
+    auto mrope_alloc = [&](MropeDev& md, int32_t* main_tab, const char* where) -> bool {
+        md.sl.assign((size_t) mrope_nsl + 1, nullptr);
+        md.sl[0] = main_tab;
+        if (cudaMalloc(&md.id, mrope_bytes) != cudaSuccess ||
+            cudaMemcpy(md.id, mrope_host.data(), mrope_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            std::fprintf(stderr, "strata generate: %s: the image position tables do not fit\n", where);
+            return false;
+        }
+        for (int b = 0; b < mrope_nsl; ++b) {
+            if (cudaMalloc(&md.sl[(size_t) b + 1], mrope_bytes) != cudaSuccess ||
+                cudaMemcpy(md.sl[(size_t) b + 1], md.id, mrope_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                std::fprintf(stderr, "strata generate: %s: batch slot %d's image position table does not fit\n", where, b);
+                return false;
+            }
+            strata::kernels::mrope_slot_set(1 + b, md.sl[(size_t) b + 1]);
+        }
+        return true;
+    };
     if (o.vision) {
         const int64_t cells = o.max_context + 64;
         mrope_host.resize((size_t) cells * 3);
         for (int64_t c = 0; c < cells; ++c)
             mrope_host[(size_t) c * 3] = mrope_host[(size_t) c * 3 + 1] = mrope_host[(size_t) c * 3 + 2] = (int32_t) c;
-        if (cudaMalloc(&d_mrope, mrope_host.size() * sizeof(int32_t)) != cudaSuccess ||
-            cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t), cudaMemcpyHostToDevice) !=
-                cudaSuccess) {
+        // page-locked once: a request's table then goes up with an async copy while the slots decode
+        if (cudaHostRegister(mrope_host.data(), mrope_bytes, 0u) != cudaSuccess)
+            cudaGetLastError();   // pageable: the same copies, the host waits for their staging
+        mrope_nsl = std::min(std::max(o.batch, 0), strata::kernels::kMropeMaxSlots - 1);
+        mrope_devs.resize(1);
+        if (cudaMalloc(&d_mrope, mrope_bytes) != cudaSuccess ||
+            cudaMemcpy(d_mrope, mrope_host.data(), mrope_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+            !mrope_alloc(mrope_devs[0], d_mrope, "CUDA0")) {
             std::fprintf(stderr, "strata generate: cannot allocate the image position table\n");
             return 1;
         }
@@ -4662,6 +4701,10 @@ int main(int argc, char** argv) {
     };
     for (size_t i = 0; multi_gpu && i < split_devs.size(); ++i) {
         stages.push_back(std::make_unique<GpuStage>());
+        if (o.vision) {   // --vision with --parallel: its slot tables (mrope_devs[k] is stage k - 1's)
+            mrope_devs.resize(stages.size() + 1);
+            stages.back()->mrope_k = stages.size();
+        }
         GpuStage& st = *stages.back();
         st.dev = split_devs[i];
         double free_gib = 0;
@@ -4701,6 +4744,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             strata::kernels::mrope_table_set(st.mrope);
+            if (!mrope_alloc(mrope_devs[st.mrope_k], st.mrope, "layer split")) return 1;
+            mrope_devs[st.mrope_k].sl[0] = st.mrope;
         }
         // its own PCIe share of the missed experts (the same rule as CUDA0's above: its link is probed).  A given
         // --pcie-frac is every stage's share and skips these probes (pcie_given); there is no per-stage setting yet.
@@ -5789,6 +5834,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 d->set_max_drafts(1);   // the first candidate verifies one proposal per slot
+                if (mrope_nsl > 0) d->set_mrope_slot(1 + b);   // --vision: its rope reads slot b's image-position table
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 slot_mtp.push_back(std::move(d));
             }
@@ -10869,6 +10915,8 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: --batch, stage %zu: %s\n", k + 1, err.c_str());
                     return 1;
                 }
+                // --vision with --parallel: a window's rows read each their slot's own image-position table
+                if (mrope_nsl > 0) vk.set_slot_mrope(true);
             }
         }
         for (int st = 0; st < n_stages && n_stages > 1; ++st) {
@@ -12742,7 +12790,9 @@ int main(int argc, char** argv) {
             std::vector<int32_t> ids;
             bool cached = false;           ///< idle, and its sessions still hold `ids`
             bool cvec = true;              ///< the control vector setting `ids` were read with
-            bool img = false;              ///< the conversation has pictures (never reused from the slot)
+            // its pictures (grid + key, as the checkpoints keep them): with --vision a later request that shows the
+            // same ones continues from the slot, its position table being that conversation's own
+            std::vector<ImgKey> imgs;
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
@@ -12772,6 +12822,22 @@ int main(int argc, char** argv) {
         int64_t bt_a_rounds0 = 0, bt_a_swapped0 = 0;   // the asynchronous tier's counters when the timed windows began
         Clock::time_point bt_start = Clock::now();
         int admit_slot = -1;               ///< the slot the request being read will continue in (BGEN)
+        slot_mrope_dirty.assign(bs.size(), false);
+        auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
+        // --vision with --parallel: slot `b`'s table for what it is admitted with (BADM) - the request's (slice 0)
+        // for a picture, the identity for text - copied on each verifier's stream behind the window that read it
+        auto mrope_to_slot = [&](int b, bool img) -> bool {
+            if (mrope_nsl <= 0 || b < 0 || b >= mrope_nsl) return true;
+            if (!img && !slot_mrope_dirty[(size_t) b]) return true;   // text into a table that is the identity
+            bool ok = true;
+            for (size_t k = 0; k < mrope_devs.size(); ++k) {
+                const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+                ok = cudaMemcpyAsync(mrope_devs[k].sl[(size_t) b + 1], img ? mrope_devs[k].sl[0] : mrope_devs[k].id,
+                                     mrope_bytes, cudaMemcpyDeviceToDevice, stage_verifier((int) k).stream()) == cudaSuccess && ok;
+            }
+            slot_mrope_dirty[(size_t) b] = img;
+            return ok;
+        };
         long long admit_max_new = 0;
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
         auto try_next_line = [&](std::string& out) -> bool {
@@ -12865,7 +12931,6 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        auto stage_verifier = [&](int k) -> strata::core::Verifier& { return k == 0 ? ver : stages[(size_t) k - 1]->ver; };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -13001,7 +13066,7 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms);
                         sl.active = false;
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.tainted;
                         break;
                     }
                     sl.x = y;
@@ -13173,7 +13238,7 @@ int main(int argc, char** argv) {
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.tainted;
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -13288,10 +13353,10 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
-                // EXL3: an image request writes the one rotary-position table its rope kernels share, so a picture
-                // cannot be a slot that decodes beside the others (GGUF is unchanged)
-                if (bimg && !o.exl3_dir.empty()) {
-                    std::printf("ERR BGENI: image requests are not supported in batch slots on this engine\n");
+                // --vision with --parallel: an image request takes a slot's own image-position table (it is copied in
+                // at BADM), so a picture decodes beside the other slots.  --draft dflash2 has no picture rows
+                if (bimg && use_df2) {
+                    std::printf("ERR BGENI: image requests are not supported with --draft dflash2\n");
                     std::fflush(stdout);
                     continue;
                 }
@@ -13682,19 +13747,14 @@ int main(int argc, char** argv) {
             bool bad = false;
             for (int64_t t : ids) bad = bad || t < 0 || t >= n_vocab;
             if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); continue; }
-            if (geni && !o.exl3_dir.empty()) {
-                // EXL3's image path is the serial loop only: the position table is one per device and the prompt
-                // pipeline's peer stage has none; the DFlash2 drafter is not validated with picture rows
-                bool slots_live = false;
-                for (const BSlot& sl : bs) slots_live = slots_live || sl.active;
-                if (slots_live) {
-                    std::printf("ERR image requests need the batch slots idle on this engine (stop or wait for them)\n");
-                    continue;
-                }
-                if (use_df2) {
-                    std::printf("ERR image requests are not supported with --draft dflash2\n");
-                    continue;
-                }
+            if (geni && use_df2) {   // the DFlash2 drafter is not validated with picture rows
+                std::printf("ERR image requests are not supported with --draft dflash2\n");
+                continue;
+            }
+            if (geni && mrope_nsl <= 0 && admit_slot >= 0) {   // (BGENI is refused above unless a slot has a table)
+                std::printf("ERR BGENI: image requests need --vision and --parallel on this engine\n");
+                std::fflush(stdout);
+                continue;
             }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
@@ -13770,32 +13830,18 @@ int main(int argc, char** argv) {
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
                 tr("positions built", (long long) img_rows.size());
-                cudaDeviceSynchronize();
-                tr("device idle");
-                // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
-                auto upload_mrope = [&]() -> bool {
-                    bool ok = cudaMemcpy(d_mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                                         cudaMemcpyHostToDevice) == cudaSuccess;
-                    for (auto& st : stages) {
-                        const strata::core::OnDevice on(st->dev);
-                        cudaDeviceSynchronize();
-                        ok = ok && cudaMemcpy(st->mrope, mrope_host.data(), mrope_host.size() * sizeof(int32_t),
-                                              cudaMemcpyHostToDevice) == cudaSuccess;
-                    }
-                    return ok;
-                };
-                if (ve.empty() && !upload_mrope()) ve = "the image position upload failed";
                 if (!ve.empty()) {
-                    // leave the table as the identity so the next text request is untouched
+                    // nothing went up: the main table is what it was, and the next request sets it as it needs
                     for (int64_t c = 0; c < cells; ++c) put(c, c, c, c);
-                    upload_mrope();
-                    mrope_identity = true;
                     std::printf("ERR %s\n", ve.c_str());
                     std::fflush(stdout);
                     continue;
                 }
-                mrope_identity = !geni;
             }
+            // The table goes up AFTER ver.wait_commit below (mrope_upload): an async copy from page-locked memory on
+            // each verifier's stream, behind whatever batch window is queued there - no device sync, so the other
+            // slots decode on - and the streams that read it (the prompt path, the drafter, the odd verifier) wait
+            // on that copy.  A slot's own tables are not touched: its windows read them meanwhile.
             sp.embd_rows = geni ? row_ptr.data() : nullptr;
             std::array<int64_t, 3> remote_before{};
             std::array<int64_t, 3> launches_before{};
@@ -13821,6 +13867,9 @@ int main(int argc, char** argv) {
                 if (L < 1 || L > n - 1) return false;
                 for (int64_t i = 0; i < L; ++i)
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
+                // a picture cell the request shows no picture for is not that picture's state
+                if (pre_imgs.empty() && std::find(pre.begin(), pre.begin() + L, (int32_t) kImagePad) != pre.begin() + L)
+                    return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
             const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
@@ -13830,6 +13879,34 @@ int main(int argc, char** argv) {
             if (!ver.wait_commit(err)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
+            }
+            if (o.vision && (geni || !mrope_identity)) {
+                // CUDA0's table and, with a layer split, every later stage's (each device reads its own)
+                bool up_ok = true;
+                std::vector<cudaEvent_t> mrope_ev(mrope_devs.size(), nullptr);
+                for (size_t k = 0; k < mrope_devs.size() && up_ok; ++k) {
+                    const strata::core::OnDevice on(k == 0 ? 0 : stages[k - 1]->dev);
+                    cudaEvent_t& ev = mrope_ev[k];
+                    cudaStream_t vs = stage_verifier((int) k).stream();
+                    up_ok = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) == cudaSuccess &&
+                            cudaMemcpyAsync(mrope_devs[k].sl[0], mrope_host.data(), mrope_bytes, cudaMemcpyHostToDevice, vs) == cudaSuccess &&
+                            cudaEventRecord(ev, vs) == cudaSuccess;
+                    strata::kernels::mrope_slot_use(0);   // this request reads with the main session's table
+                    const cudaStream_t readers[] = {
+                        (cudaStream_t)(k == 0 ? main_cs : (void*) stages[k - 1]->stream),
+                        k == 0 ? ver_b.stream() : stages[k - 1]->ver_b.stream()};
+                    for (cudaStream_t rs : readers) up_ok = cudaStreamWaitEvent(rs, ev, 0) == cudaSuccess && up_ok;
+                    if (use_mtp && mtp.device() == stage_verifier((int) k).device())
+                        up_ok = cudaStreamWaitEvent(mtp.stream(), ev, 0) == cudaSuccess && up_ok;
+                }
+                for (cudaEvent_t ev : mrope_ev) if (ev != nullptr) cudaEventDestroy(ev);
+                if (!up_ok) {
+                    // leave the table as it was and say so: the next request sets it again as it needs
+                    std::printf("ERR the image position upload failed\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                mrope_identity = !geni;
             }
             if (o.prefill_head_alias && native_head.loaded()) {
                 const auto head_t0 = Clock::now();
@@ -13895,11 +13972,12 @@ int main(int argc, char** argv) {
             int64_t slot_tokens = 0;
             bool resumed_from0 = false;   // a prompt read parked in a slot (BYIELD) that had started at token 0
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
-            if (o.prompt_cache > 0 && req_imgs.empty())
+            // (with pictures: the request shows the same ones, so the cells it reuses were read with its positions)
+            if (o.prompt_cache > 0)
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
                     if (sl.active || !sl.cached || sl.cvec != want_cvec) continue;
-                    if ((int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
+                    if ((int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, sl.imgs)) {
                         slot_source = b;
                         slot_tokens = (int64_t) sl.ids.size();
                         slot_ck = nullptr;
@@ -16143,6 +16221,11 @@ int main(int argc, char** argv) {
                 }
                 if (cont) {
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
+                    if (!mrope_to_slot(admit_slot, geni)) {
+                        std::fprintf(stderr, "strata serve: batch admission failed: slot %d's image position table\n", admit_slot);
+                        bs[(size_t) admit_slot].cached = false;
+                        cont = false;
+                    }
                     BSlot& sl = bs[(size_t) admit_slot];
                     sl = BSlot{};
                     sl.active = true;
@@ -16162,13 +16245,13 @@ int main(int argc, char** argv) {
                         sl.draft_ready = true;
                     }
                     sl.cvec = cvec_cached;
-                    sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
+                    sl.imgs = live_imgs;   // its pictures: a later request is matched by tokens AND pictures
                     const ConvCheckpoint* best = nullptr;
                     for (const ConvCheckpoint& c : checks)
                         if (c.ids.size() < live.size() && (best == nullptr || c.ids.size() > best->ids.size()) &&
                             std::equal(c.ids.begin(), c.ids.end(), live.begin()))
                             best = &c;
-                    if (best != nullptr && !sl.img) sl.checks.push_back(*best);
+                    if (best != nullptr) sl.checks.push_back(*best);
                     std::fprintf(stderr, "strata batch: slot %d takes %lld tokens (copied in %.1f ms)\n", admit_slot,
                                  (long long) live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
                 }

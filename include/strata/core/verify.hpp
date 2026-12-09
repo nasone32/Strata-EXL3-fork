@@ -276,6 +276,13 @@ public:
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
     }
+    /// --vision with --parallel (set once after init_slots, before the first batch window; it reaches the last
+    /// stage): a batch window's rows read each their own slot's image-position table (kernels/mrope.hpp: slice
+    /// 1 + slot) instead of the main session's one.  Off: every row reads the main table, as before.
+    void set_slot_mrope(bool on) {
+        slot_mrope_ = on;
+        if (next_) next_->set_slot_mrope(on);
+    }
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
     /// commit() returns without waiting for its graph (a single-GPU session sets it): the next window follows it on
@@ -380,6 +387,7 @@ private:
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
+    bool slot_mrope_ = false;              ///< ... and each row reads its slot's own image-position table
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[8] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)

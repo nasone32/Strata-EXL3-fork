@@ -5,6 +5,7 @@ real StrataEngine and Service, so the server's side is tested without a GPU: req
 wait for a slot, /metrics shows the slots, each request's history row is its own, and a conversation's next turn
 goes back to the slot that holds it."""
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -79,6 +80,9 @@ def window():        # one batch window: every active slot one token
         else:
             active[b] = [left, max_new, produced]
 log = open(args[args.index("--log") + 1], "a") if "--log" in args else None
+emb = None                      # the request's embeddings file (GENI / BGENI)
+held_imgs = {}                  # a slot's last picture request: (its prompt, its file) - a next turn that shows the
+                                # same picture in the same words continues from it, as the engine's slot cache does
 PPK = int(args[args.index("--pp-every") + 1]) if "--pp-every" in args else 1
 READF = "--readfield" in args   # DONE's 15th field: the prompt tokens the engine read (a continued prompt: the 1 it copies)
 REUSE = "--reuse" in args     # DONE's reused field as the engine gives it: a continued prompt is all held but its last
@@ -99,13 +103,18 @@ while True:
             active[b][1] = 0
             stopped.add(b)
         continue
-    if line.startswith(("GEN ", "BGEN ", "GENI ")):
+    if line.startswith(("GEN ", "BGEN ", "GENI ", "BGENI ")):
         f = line.split()
-        if f[0] == "GENI" and active:
+        if f[0] == "GENI" and active:      # an engine without BGENI (the server's STRATA_PARALLEL_VISION=0)
             print("ERR image requests need the batch slots idle", flush=True)
             continue
-        slot = int(f[1]) if f[0] == "BGEN" else None
-        max_new = int(f[2] if f[0] == "BGEN" else f[1])
+        slot = int(f[1]) if f[0] in ("BGEN", "BGENI") else None
+        max_new = int(f[2] if slot is not None else f[1])
+        if f[0] in ("GENI", "BGENI"):
+            emb = f[-2]
+            if not emb.endswith(".sve") or (slot is None) != (f[0] == "GENI"):
+                print("ERR bad request: max_new", flush=True)
+                continue
         ids = f[-1].split(",")
         if bytes(int(x) & 255 for x in ids).find(b"REFUSEME") >= 0:   # #1059: refused up front, then idle (no DONE)
             print("ERR refused: images are not enabled", flush=True)
@@ -122,6 +131,9 @@ while True:
             log.write(f"{f[0]} {slot} {len(ids)} {max(len(active), 0)}\n"); log.flush()
         pb = bytes(int(x) & 255 for x in ids)
         mark = b"NFSOLO" if f[0] == "GEN" else b"NFADMIT"
+        if slot is not None and b"REFUSEIMG" in pb and "--refuse-images" in args:
+            print("ERR BGENI: image requests are not supported in batch slots on this engine", flush=True)
+            continue
         if mark in pb and mark not in fired:
             fired.add(mark)
             print(f"DONE 0 {len(ids)} 5.0 0.0 nonfinite 0 0 0", flush=True)
@@ -166,6 +178,7 @@ while True:
                 print(f"BADM {slot} 0", flush=True)
             continue
         n = 1 if slot is not None else max_new
+        held_imgs[slot] = [bytes(int(x) & 255 for x in ids), emb] if emb else None
         out = 0
         for t in toks[:n]:
             if stop.is_set():
@@ -345,52 +358,114 @@ class ParallelService(unittest.TestCase):
         ta.join(30); tb.join(30)
         return out
 
-    def test_images_drain_live_slots_and_hold_later_text(self):
+    def _vision_engine(self):
         self.start(2, more=("--exl3", "model", "--vision"))
+        return self.engine
+
+    def _wait_until(self, eng, predicate):
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with eng.slot_cv:
+                if predicate():
+                    return
+            time.sleep(0.01)
+        self.fail("expected the request to reach the batch scheduler")
+
+    def test_an_image_takes_a_free_slot_beside_the_live_text(self):
+        """BGENI: a picture is admitted into a free slot while two text requests decode; nobody is drained, no
+        text is held back, and the picture never runs on the solo path."""
+        self.start(4, more=("--exl3", "model", "--vision"))
         eng = self.engine
-
-        def generate(text, embeddings=None):
-            return list(eng.generate(list(text.encode()), 64, {}, threading.Event(), embeddings))
-
-        def wait_until(predicate):
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                with eng.slot_cv:
-                    if predicate():
-                        return
-                time.sleep(0.01)
-            self.fail("expected the request to reach the batch scheduler")
-
+        self.assertFalse(eng.batch_vision)
+        generate = lambda text, emb=None: list(eng.generate(list(text.encode()), 64, {}, threading.Event(), emb))
         with ThreadPoolExecutor(max_workers=4) as threads:
             first = threads.submit(generate, "first LONGREPLY")
-            wait_until(lambda: eng.batch_text_running == 1)
             second = threads.submit(generate, "second LONGREPLY")
-            wait_until(lambda: sum(eng.slot_busy) == 2)
+            self._wait_until(eng, lambda: sum(eng.slot_busy) == 2 and all(eng.slot_live[b] is not None for b in (0, 1)))
             picture = threads.submit(generate, "image question", "picture.sve")
-            wait_until(lambda: eng.batch_images_waiting == 1)
+            self._wait_until(eng, lambda: any(eng.slot_live[b] for b in range(eng.batch) if b >= 2))
+            self.assertTrue(all(eng.slot_busy[b] for b in (0, 1)))     # the text went on decoding
             later = threads.submit(generate, "later text")
             for result in (first, second, picture, later):
-                self.assertEqual(result.result(timeout=10)[-1], 257)
-        requests = self.log.read_text().splitlines()
-        self.assertIn("BGEN", " ".join(requests[:-2]))
-        self.assertEqual(requests[-2], "GENI None 14 0")
-        self.assertTrue(requests[-1].startswith("GEN "))
+                self.assertEqual(result.result(timeout=20)[-1], 257)
+        requests = [r.split() for r in self.log.read_text().splitlines()]
+        kinds = [r[0] for r in requests]
+        self.assertNotIn("GENI", kinds)                           # never the solo path
+        self.assertEqual(kinds[kinds.index("BGENI"):], ["BGENI", "BGEN"])   # the later text went right in
+        image = requests[kinds.index("BGENI")]
+        self.assertEqual(image[1:], ["2", "14", "2"])      # the free slot after the two busy ones, 2 slots live
+        after = requests[kinds.index("BGENI") + 1]
+        self.assertEqual((after[0], after[3]), ("BGEN", "3"))    # three slots decoding when it was admitted
 
-    def test_cancelled_image_releases_gate_for_text(self):
-        self.start(2, more=("--exl3", "model", "--vision"))
-        eng = self.engine
-        cancelled = threading.Event()
-        with ThreadPoolExecutor(max_workers=1) as threads:
-            with eng.slot_cv:
-                eng.batch_text_running = 1  # the image cannot take the engine yet
-                pending = threads.submit(lambda: list(eng.generate([10], 2, {}, cancelled, "picture.sve")))
-                self.assertTrue(eng.slot_cv.wait_for(lambda: eng.batch_images_waiting == 1, timeout=5))
-            cancelled.set()
-            self.assertEqual(pending.result(timeout=5), [])
-        self.assertEqual(eng.batch_images_waiting, 0)
+    def test_an_image_alone_goes_straight_to_a_slot(self):
+        """No slot busy: still a BGENI (a solo GENI stopped and admitted again would lose its embeddings)."""
+        eng = self._vision_engine()
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            a = threads.submit(lambda: list(eng.generate(list("one".encode()), 64, {}, threading.Event(), "a.sve")))
+            b = threads.submit(lambda: list(eng.generate(list("two".encode()), 64, {}, threading.Event(), "b.sve")))
+            self.assertEqual(a.result(timeout=20)[-1], 257)
+            self.assertEqual(b.result(timeout=20)[-1], 257)
+        requests = [r.split() for r in self.log.read_text().splitlines()]
+        self.assertEqual(sorted((r[0], r[1]) for r in requests), [("BGENI", "0"), ("BGENI", "1")])
+
+    def test_the_next_turn_of_a_picture_goes_back_to_its_slot(self):
+        """With pictures the request shows again: the slot that holds the conversation is picked and the engine
+        continues it there (BGENI into the same slot, as a text conversation's next turn is a BGEN into its slot)."""
+        eng = self._vision_engine()
+        generate = lambda text, emb: list(eng.generate(list(text.encode()), 64, {}, threading.Event(), emb))
+        self.assertEqual(generate("what is here", "pic.sve")[-1], 257)
         with eng.slot_cv:
-            eng.batch_text_running = 0
-        self.assertEqual(list(eng.generate([10], 2, {}, threading.Event())), [111, 107])
+            self.assertEqual(eng.slot_held[0], list("what is here".encode()) + list(b"ok, done."))
+        self.assertEqual(generate("what is hereok, done. and now", "pic.sve")[-1], 257)
+        requests = [r.split() for r in self.log.read_text().splitlines()]
+        self.assertEqual([(r[0], r[1]) for r in requests], [("BGENI", "0"), ("BGENI", "0")])
+        self.assertEqual(len(requests[1]), 4)
+
+    def test_a_cancelled_image_leaves_its_slot_free(self):
+        eng = self._vision_engine()
+        cancel = threading.Event()
+        out = []
+        for t in eng.generate(list("image".encode()), 64, {}, cancel, "picture.sve"):
+            out.append(t)
+            cancel.set()
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[-1], 111)
+        with eng.slot_cv:
+            self.assertFalse(any(eng.slot_busy))
+            self.assertEqual(eng.slot_live, [None] * 2)
+        self.assertEqual(list(eng.generate(list("text".encode()), 2, {}, threading.Event())), [111, 107])
+
+    def test_an_engine_without_bgeni_keeps_the_drain_gate(self):
+        """STRATA_PARALLEL_VISION=0: the old gate (a picture waits for the slots, later text waits for it)."""
+        with mock.patch.dict(os.environ, {"STRATA_PARALLEL_VISION": "0"}):
+            eng = self._vision_engine()
+        self.assertTrue(eng.batch_vision)
+        generate = lambda text, emb=None: list(eng.generate(list(text.encode()), 64, {}, threading.Event(), emb))
+        with ThreadPoolExecutor(max_workers=3) as threads:
+            first = threads.submit(generate, "first LONGREPLY")
+            self._wait_until(eng, lambda: eng.batch_text_running == 1)
+            picture = threads.submit(generate, "image question", "picture.sve")
+            self._wait_until(eng, lambda: eng.batch_images_waiting == 1)
+            self.assertTrue(all(not b for b in eng.slot_busy))   # nothing was admitted meanwhile
+            later = threads.submit(generate, "later text")
+            for result in (first, picture, later):
+                self.assertEqual(result.result(timeout=20)[-1], 257)
+        requests = [r.split() for r in self.log.read_text().splitlines()]
+        self.assertEqual([r[0] for r in requests[-2:]], ["GENI", "GEN"])   # the picture ran solo at 0 slots live
+        self.assertEqual(requests[-2][3], "0")
+        self.assertTrue(requests[-2][1].startswith("None") or requests[-2][1] == "None")
+
+    def test_an_image_refused_by_the_engine_is_refused_to_the_client(self):
+        """The engine has no picture rows for a slot (an old build, --draft dflash2): never a slot parked for it."""
+        self.start(2, more=("--exl3", "model", "--vision", "--refuse-images"))
+        eng = self.engine
+        with ThreadPoolExecutor(max_workers=1) as threads:
+            with self.assertRaises(ValueError) as raised:
+                threads.submit(lambda: list(eng.generate(list("REFUSEIMG".encode()), 64, {}, threading.Event(),
+                                                        "picture.sve"))).result(timeout=20)
+            self.assertIn("BGENI", str(raised.exception))
+        with eng.slot_cv:
+            self.assertFalse(any(eng.slot_busy))
 
     def test_bgen_refused_by_the_engine_is_retried_not_a_400(self):
         """#1994: the engine refuses a BGEN ("no such free slot") although the server saw the slot free: the request

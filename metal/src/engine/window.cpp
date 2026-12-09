@@ -2610,6 +2610,12 @@ void mrope_table_set(const int32_t* device_table) {
         device_table ? (const int32_t*) strata::gpu::host_view(device_table) : nullptr;
 }
 const int32_t* mrope_table() { return strata::metal_engine::g_mrope_dev; }
+// --vision with --parallel: the per-slot tables of the HIP/CUDA engines; Metal has the one table, so a slot's binding
+// is the same table and no slot table is ever registered (the verifiers and drafters then read the one, as before)
+void mrope_slot_set(int, const int32_t*) {}
+void mrope_slot_use(int) {}
+void mrope_current_set(const int32_t*) {}
+bool mrope_slots() { return false; }
 }  // namespace strata::kernels
 namespace strata::metal_engine {
 

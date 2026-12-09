@@ -133,9 +133,36 @@ int mrope_dev() {
     if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kMropeDevices) d = 0;
     return d;
 }
+// --vision with --parallel: the per-slot tables of each device (slice 0 = the one mrope_table_set registered).  One
+// host thread launches the rope kernels (the request path and the batch windows take turns on the engine's main
+// loop), so a binding is never written from two threads at once; the atomics keep what a capture reads sequential.
+std::atomic<const int32_t*> mrope_slot_tab[kMropeDevices][strata::kernels::kMropeMaxSlots] = {};
 }  // namespace
-void mrope_table_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed); }
+void mrope_table_set(const int32_t* device_table) {
+    const int d = mrope_dev();
+    mrope_tab[d].store(device_table, std::memory_order_relaxed);
+    mrope_slot_tab[d][0].store(device_table, std::memory_order_relaxed);
+}
 const int32_t* mrope_table() { return mrope_tab[mrope_dev()].load(std::memory_order_relaxed); }
+void mrope_slot_set_impl(int slice, const int32_t* device_table) {
+    if (slice < 0 || slice >= strata::kernels::kMropeMaxSlots) return;
+    mrope_slot_tab[mrope_dev()][slice].store(device_table, std::memory_order_relaxed);
+    if (slice == 0) mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed);
+}
+void mrope_slot_use_impl(int slice) {
+    if (slice < 0 || slice >= strata::kernels::kMropeMaxSlots) return;
+    const int32_t* p = mrope_slot_tab[mrope_dev()][slice].load(std::memory_order_relaxed);
+    if (p != nullptr) mrope_tab[mrope_dev()].store(p, std::memory_order_relaxed);   // never registered: keep the table
+}
+bool mrope_slots_impl() {
+    for (int s = 1; s < strata::kernels::kMropeMaxSlots; ++s)
+        if (mrope_slot_tab[mrope_dev()][s].load(std::memory_order_relaxed) != nullptr) return true;
+    return false;
+}
+void mrope_slot_set(int slice, const int32_t* device_table) { mrope_slot_set_impl(slice, device_table); }
+void mrope_slot_use(int slice) { mrope_slot_use_impl(slice); }
+bool mrope_slots() { return mrope_slots_impl(); }
+void mrope_current_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed); }
 namespace {
 // #280: the float64 angle table of each device, set at session init (before any graph is captured)
 struct RopeReg {

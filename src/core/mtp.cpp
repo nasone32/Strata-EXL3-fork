@@ -19,6 +19,7 @@
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -866,6 +867,18 @@ void mtp_list_nodes(cudaGraph_t graph, const char* what) {
 
 // The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
 bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::string& err) {
+    // --vision with --parallel: this drafter's rope kernels (the round, step and prefill graphs, captured or run)
+    // read its slot's image-position table; the caller's binding is back when the round is recorded
+    struct MropeSlot {
+        const int32_t* prev = nullptr;
+        explicit MropeSlot(int slice) {
+            if (slice >= 0 && strata::kernels::mrope_slots()) {
+                prev = strata::kernels::mrope_table();
+                strata::kernels::mrope_slot_use(slice);
+            }
+        }
+        ~MropeSlot() { if (prev != nullptr) strata::kernels::mrope_current_set(prev); }
+    } mrope_slot(mrope_slot_);
     // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T)
     const bool full = step_row0 >= 0;
     if (full && T != 1) { err = "mtp: the full layer runs one row at a time (its attention scratch is sized for one)"; return false; }

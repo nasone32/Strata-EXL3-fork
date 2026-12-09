@@ -93,6 +93,10 @@ public:
     /// so a later prefill(sync = false) of a window neither captures nor allocates (both wait for the device).
     bool prepare_prefill(std::string& err);
     cudaStream_t stream() const { return cs_; }
+    /// --vision with --parallel: the image-position table slice this drafter's rope kernels read (kernels/mrope.hpp):
+    /// 1 + b for batch slot b's drafter (before its first draft), 0 (never called: the main session's) for the rest.
+    /// Every launch, captured or not, is bound to it and the caller's table is bound again after the round.
+    void set_mrope_slot(int slice) { mrope_slot_ = slice; }
 
     /// One round: catch-up over T cells from `p` (rows = the window's final residuals, `tokens` = the window's
     /// argmaxes: row t pairs R_{p+t} with the token at p+t+1), then the draft chain from row `a` (the last
@@ -200,6 +204,7 @@ private:
     const NativeHead* head_ = nullptr;
     const float* window_R_ = nullptr;
     int max_t_ = 0;
+    int mrope_slot_ = -1;                ///< -1: the table bound by the caller, as before
     int device_ = -1;   ///< the device `load` ran on: the public calls switch to it (layer split)
     int max_drafts_ = 1 << 30;
     bool hnorm_stream_ = false;

@@ -38,6 +38,7 @@
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/mrope.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -973,6 +974,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // a batch window: row t is slot t, whose state lives in its own session
     auto slot_ss = [&](int t) -> SessionState& { return batch_rec_ ? *slots_[(size_t) brow_[t]] : ss; };
     const int hrow0 = batch_rec_ ? row_base_ : 0;   // a slot group's own hand-off rows
+    // --vision with --parallel: a batch window's rope kernels take the table bound when they were captured, and a
+    // layout's graph is reused for any request in its slots - so row t's launches are bound to ITS slot's table
+    // (kernels/mrope.hpp) and the main session's table is bound again when the window is recorded, however it ends.
+    const bool mrope_rows = batch_rec_ && slot_mrope_ && strata::kernels::mrope_slots();
+    const int32_t* mrope_main = mrope_rows ? strata::kernels::mrope_table() : nullptr;
+    struct MropeMain {
+        const int32_t* p;
+        ~MropeMain() { if (p != nullptr) strata::kernels::mrope_current_set(p); }
+    } mrope_main_restore{mrope_main};
+    auto mrope_row = [&](int t) { if (mrope_rows) strata::kernels::mrope_slot_use(1 + brow_[t]); };
+    // [tb, te) row by row per slot: the batched rope launches (one over a group's rows) stay one launch over the
+    // rows a slot contributes, each bound to that slot's table
+    auto per_slot = [&](int tb, int te, auto&& fn) {
+        for (int t = tb; t < te;) {
+            const int first = t;
+            while (t < te && brow_[t] == brow_[first]) ++t;
+            mrope_row(first);
+            fn(first, t - first);
+        }
+    };
 
     // ---- the window's inputs, from mapped staging.  With branches the steps and positions (first read by the first
     // layer's mixer) cross PCIe on side 1 beside the embedding and the first hyper-connection read.
@@ -1381,8 +1402,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 mm(wk, xm, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                 mm(wv, xm, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
                 }
-                if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
-                else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
+                if (qb && mrope_rows)
+                    per_slot(tb, te, [&](int f, int c) {
+                        norm_rope(kcur_ + f * NKV * HD, wkn, (int) (c * NKV), (int) HD, pos_k + f * NKV);
+                    });
+                else if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
+                else for (int t = tb; t < te; ++t) {
+                    mrope_row(t);
+                    norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
+                }
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
                     fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
@@ -1482,6 +1510,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         while (t < te && brow_[t] == brow_[first]) ++t;
                         const QsaState& sx = slot_ss(first).qsa_states[qi];
                         const QsaIndexerBuffers ib{sx.idx_tail, sx.idx_dead, sx.idx_pooled, sx.idx_block_pos};
+                        mrope_row(first);
                         native_qsa_indexer_append_steps(idx_raw + first * ID, step_ + first * kStepCount + kStepPos,
                                                         kStepCount, t - first, 0, (const float*) wikn->data, EPS, ib, s,
                                                         sx.max_cells, rope_scaling(), cs);
@@ -1501,22 +1530,28 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else {
                 if (!qkv_bunched) mm(wq, xm, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
                 if (qb) {
-                    if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
-                        native_qsa_rms_norm_rope(qfull_ + tb * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
-                                                 qcur_ + tb * NH * HD, (int) (n * NH), (int) HD, (int) s.n_rot, EPS,
-                                                 rope_scaling(), pos_ + tb * NH, cs);
-                    } else {
-                    // the q/gate split as a copy kernel: the window's chain stays kernel to kernel (PDL)
-                    copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD, cs);
-                    norm_rope(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH);
-                    }
-                    if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, cs);   // <Hq, Hk> = <q, k>
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID, IQ * ID,
-                                              N, IQ * ID, n, cs);
-                    norm_rope(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ);
+                    // the rows [f, f + c): q's norm and rope, then the indexer query's norm and rope
+                    auto q_rope_rows = [&](int f, int c) {
+                        if (fuse_nr) {   // the q/gate split reads q straight out of the q|gate rows (stride 2 * HD)
+                            native_qsa_rms_norm_rope(qfull_ + f * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data,
+                                                     qcur_ + f * NH * HD, (int) (c * NH), (int) HD, (int) s.n_rot, EPS,
+                                                     rope_scaling(), pos_ + f * NH, cs);
+                        } else {
+                        // the q/gate split as a copy kernel: the window's chain stays kernel to kernel (PDL)
+                        copy_rows_strided(qcur_ + f * NH * HD, qfull_ + f * NH * 2 * HD, (int64_t) c * NH, HD, 2 * HD, cs);
+                        norm_rope(qcur_ + f * NH * HD, wqn, (int) (c * NH), (int) HD, pos_ + f * NH);
+                        }
+                        if (st.kv_rot) fwht256_inplace_cuda(qcur_ + f * NH * HD, (int64_t) c * NH, cs);   // <Hq, Hk> = <q, k>
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + f * N, N, (const uint16_t*) wiq->data, qidx_ + f * IQ * ID, IQ * ID,
+                                                  N, IQ * ID, c, cs);
+                        norm_rope(qidx_ + f * IQ * ID, wiqn, (int) (c * IQ), (int) ID, pos_i + f * IQ);
+                    };
+                    if (mrope_rows) per_slot(tb, te, q_rope_rows);
+                    else q_rope_rows(tb, n);
                 } else {
                 for (int t = tb; t < te; ++t) {
                     float* qc = qcur_ + t * NH * HD;
+                    mrope_row(t);
                     if (fuse_nr) {
                         native_qsa_rms_norm_rope(qfull_ + t * NH * 2 * HD, (int) (2 * HD), (const float*) wqn->data, qc,
                                                  (int) NH, (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos_ + t * NH, cs);
@@ -1533,6 +1568,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 for (int t = tb; t < te; ++t) {
                     float* qx = qidx_ + t * IQ * ID;
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wiq->data, qx, (int) N, (int) (IQ * ID), cs);
+                    mrope_row(t);
                     norm_rope(qx, wiqn, (int) IQ, (int) ID, pos_ + t * NH);
                 }
                 }

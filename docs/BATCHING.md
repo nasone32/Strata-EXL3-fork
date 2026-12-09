@@ -232,7 +232,8 @@ counter-based draw (Philox(seed, position)).
   caches.
 - Repetition / frequency / presence penalties are not applied in batch windows.
 - A prompt shorter than one chunk is read in one piece (the slots wait for it); a read gives way only at a chunk
-  boundary, and not for pictures.
+  boundary, and not for pictures (a picture is admitted straight into a free slot, `BGENI`, on an engine with
+  `--vision`; it never runs on the solo path, since it cannot be handed from there to a slot).
 - Admissions are one at a time: two new long prompts are read one after the other.
 - `--batch-groups` needs every stage on its own GPU. A pipelined slot is a conversation cache again (0.1.41): a request left alone in its slot goes back to the solo path with its drafts, as on one GPU.
 - The slot sessions take VRAM (above) and, with KV streaming, pinned RAM.
@@ -325,7 +326,7 @@ On top of `GEN` / `GENI`:
 | Line | Direction | Meaning |
 | --- | --- | --- |
 | `BGEN <slot> <max_new> [keys] <ids>` | in | read the prompt (as `GEN 1`), then continue in `<slot>` |
-| `BGENI <slot> <max_new> [keys] <file> <ids>` | in | the same with images |
+| `BGENI <slot> <max_new> [keys] <file> <ids>` | in | the same with images (`--vision`: the slot gets its own image-position table at `BADM`, and keeps the conversation, pictures included, for its next turn) |
 | `BADM <slot> <1/0>` | out | after the admission's `DONE`: 1 = it continues in the slot, 0 = it ended |
 | `BT <slot> <id>` | out | a token of that slot |
 | `BDONE <slot> <generated> <stop/length/cancel> <ms>` | out | the slot is free again (it keeps its conversation) |

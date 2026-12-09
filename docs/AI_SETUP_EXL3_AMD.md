@@ -545,12 +545,23 @@ multiplies.
   --vision-python /path/to/rocm-venv/bin/python
 ```
 
-With `--parallel`, text requests still batch normally. An image request waits
-for the active text requests to finish, then gets the engine to itself because
-its rotary positions are shared by the engine's slots. Text requests arriving
-while the image is waiting or running queue behind it.
-`--peer-prefill-pipe` and `--draft dflash2` remain incompatible with vision.
-Ordinary peer expert offload and BAR1 transfers still work with `--vision peer`.
+With `--parallel`, an image request takes a free slot (`BGENI`) and is read and
+decoded beside the text requests in the other slots: each slot has its own
+image-position table (about `0.75 MiB` per slot at `64K` context, `12 MiB` at
+`1M`), so a picture no longer waits for the slots to empty, and the text does
+not wait for it. Measured on RX 7900 XTX ×2, Qwen4-35B-A3B EXL3 (`qwen4-35B-exl3-4bpw`),
+`--parallel 4 --vision peer --max-context 65536`, model `qwen4-35B-exl3-4bpw`, 2026-12-09: two stories
+decoding in slots 0 and 1 (about `72-77 tok/s` each), a red circle and a blue
+square sent while they ran; each was admitted about `0.7 s` after it was sent
+(`242` prompt tokens, `325 ms`) and answered `circle red` and `It's a blue
+square`, and the stories went on to their `1,166` and `1,223` tokens. The next
+turn of the picture's conversation (the picture sent again) reused `237` of its
+`264` tokens from its slot and answered `red`. Not measured: a picture in a slot
+on a layer split with more than two GPUs, or pictures in two slots with `64K`
+context. `STRATA_PARALLEL_VISION=0` brings back the old way (the picture waits
+for the slots). `--peer-prefill-pipe` and `--draft dflash2` remain incompatible
+with vision. Ordinary peer expert offload and BAR1 transfers still work with
+`--vision peer`.
 
 #### GPU vision uses a CPU core while idle
 
