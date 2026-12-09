@@ -455,9 +455,17 @@ expert trellises in RAM with **zero extra RAM overhead and zero disk files**:
 - **Qwen4-35B-A3B & Qwen3.8-Flash-Next EXL3 (1 GPU + Smart Cold-CPU Hybrid):** When routed experts
   do not all fit in VRAM, 1-GPU launches automatically enable **`--repack-in-memory`** (`Band-8`) on
   **AVX-512BW** CPUs (covering `K=2..5` and half-integer `K=2.5, 3.5, 4.5`, with `HYBRID=4` on
-  Qwen4-35B and `HYBRID=3` on Qwen3.8), and use zero-thrash native **AVX2** kernels (`HYBRID=2`,
-  `0 MiB` repack cache) on **Zen 2/3 CPUs (e.g. Ryzen 5800X)**. Pass `--no-repack-in-memory` to opt
-  out, and keep native weights (`--cpu off`) on 2-GPU Qwen.
+  Qwen4-35B and `HYBRID=3` on Qwen3.8). On **AVX2 CPUs without AVX-512BW (Zen 2/3, e.g. Ryzen
+  5800X)** the launcher instead arms `STRATA_QWEN_AVX2_SWZ2=memory` (`HYBRID=2`, `0 MiB` repack
+  cache): the resident RAM arena itself holds every integer-rate expert (`K3`, `K4`) in the
+  `Avx2Swz2` order and the CPU tier's `avx2_swz2` kernel reads it directly; half-rate experts
+  (`K3.5`, `K4.5`) stay native, whole experts at a time. No GPU kernel reads that order, so each
+  GPU upload unpermutes the trellis on the fly into the staging buffer. Measured per expert
+  (gate+up+down at the Qwen3.8 shape 2560/640, 1 token, 0 MiB cache) on a Ryzen 9 7950X capped
+  to the AVX2 tier with `STRATA_EXL3_CPU_MAX_ISA=avx2` (not a Zen 2/3 measurement): 1 thread
+  `1.30-1.44x` warm, `1.69-1.72x` cold at K4 and `1.95-2.42x` cold at K3; 8 threads `1.43-1.63x`
+  cold. Pass `--no-repack-in-memory` or `STRATA_QWEN_AVX2_SWZ2=0` to opt out, and keep native
+  weights (`--cpu off`) on 2-GPU Qwen.
 - **Tencent Hy4-Flash EXL3:** `--expert-arena` (enabled by default) stages all 20,992
   routed experts in RAM. For the `3.08 bpw` checkpoint, **AVX-512BW CPUs (Zen 4/5)** stage
   **`Band-8`** (`resident Band-8 RAM arena`), while **AVX2 CPUs without AVX-512BW (Zen 2/3,

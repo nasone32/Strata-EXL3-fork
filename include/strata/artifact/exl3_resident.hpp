@@ -26,7 +26,19 @@ namespace strata {
 // THROW rather than hand out native bytes under a Band8 mode probe; activation
 // supports the FULL arena only (a peer-complement set would need on-demand loads
 // of unconverted bytes, which this first version refuses explicitly).
-enum class Exl3ResidentRepack : uint8_t { None = 0, ToBand8 = 1 };
+//
+// ToAvx2Swz2 is the AVX2 hosts' zero-cache twin (the layout strata-hy4 already stages):
+// every routed expert whose THREE projections are all mul1 integer rates (cb == 2,
+// frac == 0, K1..K8, even nj - exl3_avx2_swz2_verified_rate) is permuted in-flight into the
+// final RAM in Exl3TrellisLayout::Avx2Swz2, so Exl3CpuMoe streams it at `avx2_swz2` speed with
+// a 0 MiB repack cache. An expert with ANY other projection (a half rate like K4.5, another
+// codebook, an odd nj) stays Native, EXPERT-WISE: the CPU tier refuses mixed-layout experts,
+// so the decision is all-three-or-none and each plane's Exl3Linear carries its own final tag.
+// No GPU kernel reads Avx2Swz2: Exl3ExpertStream unpermutes those trellis planes into its
+// pinned staging buffer on every upload (scales are copied untouched), exactly like a
+// half-rate Native expert is copied. layout() reports Avx2Swz2 when at least one expert was
+// converted (the mode probe), Native when none qualified.
+enum class Exl3ResidentRepack : uint8_t { None = 0, ToBand8 = 1, ToAvx2Swz2 = 2 };
 
 class Exl3ResidentBacking : public Exl3ExpertBacking {
 public:
@@ -74,8 +86,8 @@ public:
 
     // Startup only, before CPU registration/READY. File-backed source: call after the
     // initial GPU placements are drained (the source mapping is retired inside). With
-    // Exl3ResidentRepack::ToBand8 the arena IS the only packed copy: activate BEFORE any
-    // consumer or GPU fill exists (the supported lifecycles do exactly that), and
+    // Exl3ResidentRepack::ToBand8 / ToAvx2Swz2 the arena IS the only packed copy: activate
+    // BEFORE any consumer or GPU fill exists (the supported lifecycles do exactly that), and
     // `gpu_only` must be empty - the full arena only this first version.
     void activate(const std::vector<std::pair<int, int>>& gpu_only, Options options);
     bool active() const noexcept;
@@ -93,6 +105,10 @@ public:
     Stats stats() const;
     uint64_t gpu_registered_bytes() const noexcept;
     std::string gpu_register_note() const;
+    // Planes / whole experts converted to Avx2Swz2 by create() (0 in every other repack
+    // mode): a metadata-only mode probe for log lines and tests - no byte is read.
+    size_t avx2_swz2_planes() const noexcept;
+    size_t avx2_swz2_experts() const noexcept;
 private:
     Exl3ResidentBacking();
     struct Impl;

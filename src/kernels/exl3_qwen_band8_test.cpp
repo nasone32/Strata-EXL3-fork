@@ -36,6 +36,7 @@
 #include "strata/kernels/exl3.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/cpu/exl3_moe.hpp"
+#include "strata/core/exl3_band8_permute.hpp"
 
 #include <cuda_runtime.h>
 
@@ -174,7 +175,9 @@ struct Fixture {
     fs::path dir;
     std::vector<std::string> expert_prefixes;   // the ENGINE's request list, same order
 
-    void build(const fs::path& d)
+    // `half` makes expert 0 of every layer a HALF rate (K4.5: 72 words per tile, frac = 1),
+    // the mixed-rate checkpoint shape the Avx2Swz2 repack must leave Native expert-wise.
+    void build(const fs::path& d, int n_experts = EXPERTS, bool half = false)
     {
         dir = d;
         fs::create_directories(d);
@@ -202,13 +205,14 @@ struct Fixture {
         // [40,160,64] (k=640 n=2560), all K4 mul1 - nj 40 and 160 divide band-8 exactly and
         // make the permutation NON-identity at both widths.
         for (int l = 0; l < LAYERS; ++l)
-            for (int e = 0; e < EXPERTS; ++e)
+            for (int e = 0; e < n_experts; ++e)
                 for (const char* proj : {"gate", "up", "down"}) {
                     const std::string p = qwen_tensor(l, e, proj);
                     expert_prefixes.push_back(p);
                     const bool down = std::strcmp(proj, "down") == 0;
                     const int64_t ki = down ? 40 : 160, nj = down ? 160 : 40;
-                    add(p + ".trellis", "I16", {ki, nj, WORDS}, (size_t)ki * nj * WORDS * 2);
+                    const int words = (half && e == 0) ? WORDS + 8 : WORDS;   // K4.5 / K4
+                    add(p + ".trellis", "I16", {ki, nj, words}, (size_t)ki * nj * words * 2);
                     add_scales(p + ".suh", ki * 16);
                     add_scales(p + ".svh", nj * 16);
                     add(p + ".mul1", "U8", {1}, 1);
@@ -1071,6 +1075,403 @@ int main()
             }
             check(window, "stream run_multi() MTP-window rows BYTE-equal: runtime repack vs "
                           "native twin");
+        }
+    }
+
+    // ---- 10: the AVX2 hosts' in-arena Avx2Swz2 repack (STRATA_QWEN_AVX2_SWZ2=memory) --------
+    // A MIXED-rate fixture (expert 0 of each layer is K4.5, the rest K4): every integer-rate
+    // expert trio is held in the HOST-only Avx2Swz2 order, the half-rate trio stays Native.
+    // The GPU kernels read Native tiles only, so the stream must unpermute each Avx2Swz2
+    // trellis into its pinned staging buffer on EVERY upload - warm fill, miss staging, the
+    // per-plane (PACK_STAGE=0) and the packed-gather transports, the loan restore, and with
+    // the direct arena DMA ARMED (it must be skipped for these experts).  Rows are compared
+    // BYTE-equal against a native twin stream through all of it.
+    {
+        constexpr int ME = 6;                   // experts per layer in the mixed fixture
+        Fixture mf;
+        mf.build(base / "fixture-mixed", ME, true);
+        std::vector<Exl3ResidentBacking::Group> mgroups;
+        for (int l = 0; l < LAYERS; ++l)
+            for (int e = 0; e < ME; ++e)
+                mgroups.push_back({l, e, {qwen_tensor(l, e, "gate"), qwen_tensor(l, e, "up"),
+                                          qwen_tensor(l, e, "down")}});
+        Exl3ResidentBacking::Options opt;
+        opt.available_bytes = 1ull << 32;
+        opt.headroom_bytes = 0;
+        opt.lock = [](void*, size_t, std::string&) { return true; };
+        opt.unlock = [](void*, size_t) {};
+        // TEST ONLY wiring: the direct-DMA guard for Avx2Swz2 experts must engage even when
+        // the backing answers "pinned" for its whole span (a real run needs the real
+        // registrar; the fake lock never DMAs anything because no such expert is ever sent
+        // direct - a leaked direct DMA would show up as wrong bytes against the native twin).
+        opt.gpu_registered = true;
+        auto swz = Exl3ResidentBacking::create(mf.dir.string(), mgroups, nullptr,
+                                               strata::Exl3ResidentRepack::ToAvx2Swz2);
+        check(swz->layout() == Exl3TrellisLayout::Avx2Swz2 &&
+                  swz->avx2_swz2_planes() == (size_t)LAYERS * (ME - 1) * 3 &&
+                  swz->avx2_swz2_experts() == (size_t)LAYERS * (ME - 1),
+              "ToAvx2Swz2: mode tag Avx2Swz2; exactly the integer-rate experts converted");
+        swz->activate({}, opt);
+        check(swz->active() && swz->memory_only(), "ToAvx2Swz2 arena activates memory-only");
+        {
+            // bytes: the K4 experts are the formula permutation, K4.5 verbatim native
+            Exl3Model plain(mf.dir.string()), via(mf.dir.string(), swz);
+            bool ok = true;
+            int conv = 0, nat = 0;
+            for (const auto& g : mgroups) {
+                const bool integer = g.expert != 0;
+                for (const std::string& name : g.projections) {
+                    const Exl3Linear a = via.linear(name), n = plain.linear(name);
+                    const size_t words = (size_t)n.ki * n.nj * n.words();
+                    const Exl3TrellisLayout want = integer ? Exl3TrellisLayout::Avx2Swz2
+                                                           : Exl3TrellisLayout::Native;
+                    ok = ok && a.layout == want && a.frac == n.frac;
+                    if (integer) {
+                        std::vector<uint16_t> back(words, 0);
+                        strata::exl3_avx2_swz2_unpermute(a.trellis, back.data(),
+                                                         (uint32_t)a.ki, (uint32_t)a.nj, a.bits);
+                        ok = ok && std::memcmp(a.trellis, n.trellis, words * 2) != 0 &&
+                             std::memcmp(back.data(), n.trellis, words * 2) == 0;
+                    } else {
+                        ok = ok && std::memcmp(a.trellis, n.trellis, words * 2) == 0;
+                    }
+                    ok = ok && std::memcmp(a.suh, n.suh, (size_t)n.in() * 2) == 0 &&
+                            std::memcmp(a.svh, n.svh, (size_t)n.out() * 2) == 0;
+                }
+                conv += integer;
+                nat += !integer;
+            }
+            check(ok && conv == LAYERS * (ME - 1) && nat == LAYERS,
+                  "mixed arena bytes: K4 experts are Avx2Swz2 (unpermute == native bit-exact), "
+                  "the K4.5 experts verbatim Native, scales verbatim");
+        }
+        std::mt19937 rng(1209);
+        std::normal_distribution<float> dist(0.0f, 0.5f);
+        std::vector<float> x((size_t)4 * EMB);
+        for (auto& v : x) v = dist(rng);
+        // Determinism control on the engine's own shape, NO arena at all: two native streams
+        // over (a) the all-K4 fixture and (b) the mixed-rate fixture, same calls in the same
+        // order.  Recorded, not a gate: it says which sub-cases are byte-stable enough to
+        // compare an arena against (see `compare` below).
+        {
+            const int ids7[7] = {5, 0, 3, 1, 0, 4, 2}, ids3[3] = {0, 1, 2};
+            const int tokens = 4, topk = 4;
+            const std::vector<int32_t> wids{2, 0, 1, 5, 1, 2, 0, 1, 0, 1, 3, 0, 4, 2, 2, 3};
+            for (int which = 0; which < 2; ++which) {
+                const std::string dir = which == 0 ? fx.dir.string() : mf.dir.string();
+                k::Exl3ExpertStream a(dir, EMB, LAYERS, 0, nullptr, 0, (size_t)16 << 20, 0, LAYERS, 0,
+                                      "model.language_model.layers.");
+                k::Exl3ExpertStream b(dir, EMB, LAYERS, 0, nullptr, 0, (size_t)16 << 20, 0, LAYERS, 0,
+                                      "model.language_model.layers.");
+                auto seq = [&](k::Exl3ExpertStream& st, std::vector<float>& o1, std::vector<float>& o2,
+                               std::vector<float>& o3) {
+                    o1.assign((size_t)7 * EMB, -1e30f); o2.assign((size_t)tokens * topk * EMB, -1e30f);
+                    o3.assign((size_t)3 * EMB, -1e30f);
+                    return st.run(1, x.data(), ids7, 7, o1.data(), nullptr) &&
+                           st.run_multi(0, x.data(), wids.data(), tokens, topk, o2.data(), nullptr) &&
+                           st.run(0, x.data(), ids3, 3, o3.data(), nullptr);
+                };
+                std::vector<float> a1, a2, a3, b1, b2, b3;
+                const bool ran = seq(a, a1, a2, a3) && seq(b, b1, b2, b3);
+                const char* name = which == 0 ? "all-K4 fixture" : "mixed K4/K4.5 fixture";
+                std::printf("%s  CONTROL native vs native, %s (no arena): run(L1,7)=%s run_multi(L0)=%s "
+                            "run(L0,{0,1,2})=%s\n", ran ? "note " : "FAIL ", name,
+                            std::memcmp(a1.data(), b1.data(), a1.size() * 4) == 0 ? "stable" : "UNSTABLE",
+                            std::memcmp(a2.data(), b2.data(), a2.size() * 4) == 0 ? "stable" : "UNSTABLE",
+                            std::memcmp(a3.data(), b3.data(), a3.size() * 4) == 0 ? "stable" : "UNSTABLE");
+                if (!ran) ++g_failures;
+            }
+        }
+        struct Env { const char* key; const char* value; };
+        // each transport: default (packed gather), per-plane jobs, per-plane + pinned-mmap
+        // opt-in, and the direct arena DMA armed on top of the packed gather
+        const std::vector<std::vector<Env>> transports{
+            {},
+            {{"STRATA_EXL3_PACK_STAGE", "0"}},
+            {{"STRATA_EXL3_PACK_STAGE", "0"}, {"STRATA_EXL3_PINNED_MMAP", "1"}},
+            {{"STRATA_EXL3_RESIDENT_DIRECT_DMA", "1"}},
+            {{"STRATA_EXL3_PACK_STAGE", "0"}, {"STRATA_EXL3_RESIDENT_DIRECT_DMA", "1"}},
+        };
+        // Each gated sub-case runs against the swz2 stream AND as a determinism control
+        // (native vs a second native stream).  `run(L0, {0,1,2})` right after a run_multi is
+        // NOT byte-stable even native-vs-native (the CONTROL above: a pre-existing
+        // timing-dependent strategy choice of the window service), so it is only OBSERVED
+        // here; the gates are the two stable shapes.
+        const auto compare = [&](k::Exl3ExpertStream& ns, k::Exl3ExpertStream& ss, const char* what) {
+            k::Exl3ExpertStream n2(mf.dir.string(), EMB, LAYERS, ns.slots_per_layer(), nullptr, 0,
+                                   (size_t)16 << 20, 0, LAYERS, 0, "model.language_model.layers.");
+            std::vector<std::pair<int32_t, int32_t>> rank;
+            for (int e = 0; e < ME; ++e)
+                for (int l = 0; l < LAYERS; ++l) rank.emplace_back(l, e);
+            if (ns.slots_per_layer() > 0) {
+                int64_t nf = 0, nb = 0;
+                std::string err;
+                (void) n2.warmup_fill(rank, &nf, &nb, err);
+            }
+            const int tokens = 4, topk = 4;
+            const std::vector<int32_t> wids{2, 0, 1, 5, 1, 2, 0, 1, 0, 1, 3, 0, 4, 2, 2, 3};
+            const int ids7[7] = {5, 0, 3, 1, 0, 4, 2};
+            struct Case { const char* name; int layer; const int32_t* ids; int k; bool multi; };
+            const int32_t ids7i[7] = {5, 0, 3, 1, 0, 4, 2};
+            const Case cases[] = {{"run(L1, 7 ids: hits, misses, the K4.5 expert)", 1, ids7i, 7, false},
+                                  {"run_multi(L0, T=4 k=4 MTP window)", 0, wids.data(), tokens * topk, true}};
+            auto same = [](const std::vector<float>& a, const std::vector<float>& b, const char* what2) {
+                size_t bad = 0, first = SIZE_MAX;
+                for (size_t i = 0; i < a.size(); ++i)
+                    if (std::memcmp(&a[i], &b[i], 4) != 0) { ++bad; if (first == SIZE_MAX) first = i; }
+                if (bad) std::printf("      %s: %zu of %zu floats differ, first at index %zu (%g vs %g)\n",
+                                     what2, bad, a.size(), first, first < a.size() ? a[first] : 0.f,
+                                     first < a.size() ? b[first] : 0.f);
+                return bad == 0;
+            };
+            bool stable = true, equal = true, ran = true;
+            for (const Case& c : cases) {
+                const size_t rows = c.multi ? (size_t)tokens * topk : (size_t)c.k;
+                std::vector<float> a(rows * EMB, -1e30f), b = a, c2 = a;
+                auto go = [&](k::Exl3ExpertStream& st, float* out) {
+                    return c.multi ? st.run_multi(c.layer, x.data(), c.ids, tokens, topk, out, nullptr)
+                                   : st.run(c.layer, x.data(), (const int*)c.ids, c.k, out, nullptr);
+                };
+                const bool r1 = go(ns, a.data()), r2 = go(n2, b.data()), r3 = go(ss, c2.data());
+                ran = ran && r1 && r2 && r3;
+                const std::string tag = std::string(what) + " / " + c.name;
+                if (!same(a, b, "control native vs native")) {
+                    stable = false;
+                    std::printf("note  %s: CONTROL unstable\n", tag.c_str());
+                }
+                if (!same(a, c2, "native vs Avx2Swz2 arena")) equal = false;
+            }
+            check(ran && equal, what);
+            check(stable, (std::string(what) + " [control: native vs native byte-stable]").c_str());
+            return ran && equal;
+        };
+        int tno = 0;
+        for (const auto& env : transports) {
+            ++tno;
+            // the env is read at construction: set, build both streams, restore
+            std::vector<std::string> saved;
+            for (const Env& e : env) {
+                const char* old = std::getenv(e.key);
+                saved.emplace_back(old ? old : "\x01unset");
+                setenv(e.key, e.value, 1);
+            }
+            std::string label = "transport #";
+            for (const Env& e : env) label += std::string(" ") + e.key + "=" + e.value;
+            bool no_cache = false, warm = false, loan = false;
+            std::string detail;
+            {
+                // (a) no slot cache: every expert is staged on demand
+                k::Exl3ExpertStream ns(mf.dir.string(), EMB, LAYERS, 0, nullptr, 0, (size_t)16 << 20, 0,
+                                       LAYERS, 0, "model.language_model.layers.");
+                k::Exl3ExpertStream ss(mf.dir.string(), EMB, LAYERS, 0, nullptr, 0, (size_t)16 << 20, 0,
+                                       LAYERS, 0, "model.language_model.layers.", swz);
+                no_cache = compare(ns, ss, (label + ": run/run_multi rows BYTE-equal, no slot cache "
+                                            "(every expert staged on demand)").c_str());
+            }
+            {
+                // (b) a 4-of-6 slot cache: the WARM FILL uploads 4 experts per layer through
+                // the same transport (its own first-slot verify compares against the
+                // unpermuted source), then misses stream the other two
+                k::Exl3ExpertStream ns(mf.dir.string(), EMB, LAYERS, 4, nullptr, 0, (size_t)16 << 20, 0,
+                                       LAYERS, 0, "model.language_model.layers.");
+                k::Exl3ExpertStream ss(mf.dir.string(), EMB, LAYERS, 4, nullptr, 0, (size_t)16 << 20, 0,
+                                       LAYERS, 0, "model.language_model.layers.", swz);
+                std::vector<std::pair<int32_t, int32_t>> rank;
+                for (int e = 0; e < ME; ++e)
+                    for (int l = 0; l < LAYERS; ++l) rank.emplace_back(l, e);
+                int64_t nf = 0, nb = 0;
+                std::string ferr, serr;
+                const bool fok = ns.warmup_fill(rank, &nf, &nb, ferr);
+                const bool sok = ss.warmup_fill(rank, &nf, &nb, serr);
+                if (!sok) detail = serr;
+                {   // with the direct arena DMA armed, NO Avx2Swz2 expert may go direct (the
+                    // native twin may): the swizzled host bytes would reach a native reader
+                    long long dj = 0, db = 0, df = 0, nj = 0, nb2 = 0, nf2 = 0;
+                    long long pieces = 0;
+                    ss.resident_direct_dma_debug(&dj, &db, &df, nullptr, &pieces);
+                    ns.resident_direct_dma_debug(&nj, &nb2, &nf2);
+                    const bool armed = std::getenv("STRATA_EXL3_RESIDENT_DIRECT_DMA") != nullptr &&
+                                       std::string(std::getenv("STRATA_EXL3_RESIDENT_DIRECT_DMA")) != "0";
+                    // the warm fill uploaded 8 experts/layer pair: 6 Avx2Swz2 (18 trellis
+                    // pieces unpermuted into the staging) and the 2 K4.5 Native ones, which
+                    // alone may take the direct arena DMA - and do, when it is armed
+                    // (the direct form exists in the packed-gather transport only - with
+                    // STRATA_EXL3_PACK_STAGE=0 every job is a per-plane staged copy)
+                    const bool pack = std::all_of(env.begin(), env.end(), [](const Env& e) {
+                        return std::string(e.key) != "STRATA_EXL3_PACK_STAGE" || std::string(e.value) != "0"; });
+                    const long long want_direct = (armed && pack) ? 2 : 0;
+                    check(pieces == 18 && dj == want_direct,
+                          (label + ": every Avx2Swz2 trellis piece is unpermuted for the GPU; the "
+                           "direct arena DMA carries Native experts only").c_str());
+                    if (armed)
+                        std::printf("      %s: unpermuted pieces=%lld, direct jobs=%lld (the 2 Native experts), "
+                                    "armed experts kept on the gather=%lld\n", label.c_str(), pieces, dj, df);
+                }
+                warm = fok && sok;
+                check(fok && sok, (label + ": warmup_fill over the Avx2Swz2 arena succeeds "
+                                   "(slot verify vs the unpermuted source)").c_str());
+                if (warm) warm = compare(ns, ss, (label + ": warm-filled cache + miss staging: rows "
+                                                  "BYTE-equal").c_str());
+            }
+            if (!detail.empty()) std::printf("      warmup error: %s\n", detail.c_str());
+            {
+                // (c) the prefill LOAN: lend the tail ranks, run inside the loan (a stable
+                // hits+misses shape, with its own native control), restore them (re-upload
+                // through the same staging path), run again
+                k::Exl3ExpertStream ns(mf.dir.string(), EMB, LAYERS, 5, nullptr, 0, (size_t)16 << 20, 0,
+                                       LAYERS, 0, "model.language_model.layers.");
+                k::Exl3ExpertStream n2(mf.dir.string(), EMB, LAYERS, 5, nullptr, 0, (size_t)16 << 20, 0,
+                                       LAYERS, 0, "model.language_model.layers.");
+                k::Exl3ExpertStream ss(mf.dir.string(), EMB, LAYERS, 5, nullptr, 0, (size_t)16 << 20, 0,
+                                       LAYERS, 0, "model.language_model.layers.", swz);
+                std::vector<std::pair<int32_t, int32_t>> rank;
+                for (int e = 0; e < ME; ++e)
+                    for (int l = 0; l < LAYERS; ++l) rank.emplace_back(l, e);
+                int64_t nf = 0, nb = 0;
+                std::string err;
+                bool ok = ns.warmup_fill(rank, &nf, &nb, err) && n2.warmup_fill(rank, &nf, &nb, err) &&
+                          ss.warmup_fill(rank, &nf, &nb, err);
+                if (!ok) std::printf("      loan: warmup error: %s\n", err.c_str());
+                const int ids7[7] = {5, 0, 3, 1, 0, 4, 2};
+                auto round = [&](const char* stage) {
+                    const auto ln = ns.lend_tail(2), lc = n2.lend_tail(2), ls = ss.lend_tail(2);
+                    const bool sym = (ln.address != nullptr) == (ls.address != nullptr) &&
+                                     (ln.address != nullptr) == (lc.address != nullptr);
+                    if (!sym) { std::printf("      loan %s: lend asymmetry\n", stage); return false; }
+                    if (ln.address == nullptr) {
+                        std::printf("note  %s: %s: lending not enabled for this stream shape\n", label.c_str(), stage);
+                        return true;
+                    }
+                    std::vector<float> a((size_t)7 * EMB, -1e30f), b = a, c = a;
+                    const bool r = ns.run(1, x.data(), ids7, 7, a.data(), nullptr) &&
+                                   n2.run(1, x.data(), ids7, 7, b.data(), nullptr) &&
+                                   ss.run(1, x.data(), ids7, 7, c.data(), nullptr);
+                    const bool ctl = std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+                    const bool eq = std::memcmp(a.data(), c.data(), a.size() * 4) == 0;
+                    if (!ctl) std::printf("note  %s: %s: CONTROL unstable inside the loan\n", label.c_str(), stage);
+                    if (!eq) std::printf("      %s: %s: native vs Avx2Swz2 arena differs inside the loan (ran=%d)\n",
+                                         label.c_str(), stage, r);
+                    check(r && eq, (label + ": " + stage + ": rows inside the loan BYTE-equal").c_str());
+                    check(ctl, (label + ": " + stage + ": [control: native vs native stable inside the loan]").c_str());
+                    return r && eq && ns.restore_tail() && n2.restore_tail() && ss.restore_tail();
+                };
+                if (ok) ok = round("lent") && round("after restore");
+                loan = ok;
+                check(ok, (label + ": prefill loan lend/restore over the Avx2Swz2 arena").c_str());
+            }
+            for (size_t i = 0; i < env.size(); ++i) {
+                if (saved[i] == "\x01unset") unsetenv(env[i].key);
+                else setenv(env[i].key, saved[i].c_str(), 1);
+            }
+        }
+        // (d) the DIRECT-DMA guard at the engine's own shape: a UNIFORM-rate fixture (all K4,
+        // the real Qwen3.8-Flash-Next case) with a slot cache.  Here every Avx2Swz2 expert's
+        // nine planes are contiguous in a capacity-sized slot AND in the arena, i.e. exactly
+        // the shape STRATA_EXL3_RESIDENT_DIRECT_DMA sends as ONE verbatim arena DMA - which
+        // would hand a native GPU reader the CPU tier's permuted bytes.  Armed, the native
+        // twin (over an equal Band8-free NATIVE arena copy... built below) must go direct while
+        // the Avx2Swz2 stream unpermutes every piece through the gather and goes direct for
+        // NONE.  Rows byte-equal, with its native control.
+        {
+            std::vector<Exl3ResidentBacking::Group> ugroups;
+            for (int l = 0; l < LAYERS; ++l)
+                for (int e = 0; e < 16; ++e)
+                    ugroups.push_back({l, e, {qwen_tensor(l, e, "gate"), qwen_tensor(l, e, "up"),
+                                              qwen_tensor(l, e, "down")}});
+            auto uopt = opt;
+            auto uswz = Exl3ResidentBacking::create(fx.dir.string(), ugroups, nullptr,
+                                                    strata::Exl3ResidentRepack::ToAvx2Swz2);
+            uswz->activate({}, uopt);
+            check(uswz->avx2_swz2_experts() == ugroups.size(),
+                  "uniform K4 fixture: every expert converted to Avx2Swz2");
+            const char* key = "STRATA_EXL3_RESIDENT_DIRECT_DMA";
+            const char* old = std::getenv(key);
+            setenv(key, "1", 1);
+            bool ok = false, ctl = false;
+            long long pieces = 0, dj = 0, db = 0, df = 0;
+            {
+                k::Exl3ExpertStream ss(fx.dir.string(), EMB, LAYERS, 8, nullptr, 0, (size_t)16 << 20, 0,
+                                       LAYERS, 0, "model.language_model.layers.", uswz);
+                k::Exl3ExpertStream ns(fx.dir.string(), EMB, LAYERS, 8, nullptr, 0, (size_t)16 << 20, 0,
+                                       LAYERS, 0, "model.language_model.layers.");
+                k::Exl3ExpertStream n2(fx.dir.string(), EMB, LAYERS, 8, nullptr, 0, (size_t)16 << 20, 0,
+                                       LAYERS, 0, "model.language_model.layers.");
+                std::vector<std::pair<int32_t, int32_t>> rank;
+                for (int e = 0; e < 16; ++e)
+                    for (int l = 0; l < LAYERS; ++l) rank.emplace_back(l, e);
+                int64_t nf = 0, nb = 0;
+                std::string err;
+                ok = ss.warmup_fill(rank, &nf, &nb, err) && ns.warmup_fill(rank, &nf, &nb, err) &&
+                     n2.warmup_fill(rank, &nf, &nb, err);
+                if (!ok) std::printf("      direct-DMA guard: warmup error: %s\n", err.c_str());
+                ss.resident_direct_dma_debug(&dj, &db, &df, nullptr, &pieces);
+                // 8 experts x 2 layers x 3 trellis pieces unpermuted; zero direct DMAs
+                const bool counted = pieces == 48 && dj == 0 && df >= 16;
+                check(counted, "direct DMA armed at the uniform K4 shape: all 48 Avx2Swz2 pieces "
+                               "unpermuted through the gather, ZERO direct DMAs (guard engaged)");
+                if (!counted) std::printf("      pieces=%lld direct=%lld fallback=%lld\n", pieces, dj, df);
+                ok = ok && counted;
+                const int ids[7] = {15, 0, 9, 3, 0, 12, 1};   // warm-filled hits and cold misses
+                std::vector<float> a((size_t)7 * EMB, -1e30f), b = a, c = a;
+                ok = ok && ns.run(1, x.data(), ids, 7, a.data(), nullptr) &&
+                     n2.run(1, x.data(), ids, 7, b.data(), nullptr) &&
+                     ss.run(1, x.data(), ids, 7, c.data(), nullptr);
+                ctl = ok && std::memcmp(a.data(), b.data(), a.size() * 4) == 0;
+                const bool eq = ok && std::memcmp(a.data(), c.data(), a.size() * 4) == 0;
+                check(eq, "direct DMA armed, uniform K4 shape: Avx2Swz2 arena rows BYTE-equal native");
+                check(ctl, "direct DMA armed, uniform K4 shape: [control: native vs native stable]");
+                ok = ok && eq && ctl;
+            }
+            if (old) setenv(key, old, 1);
+            else unsetenv(key);
+            (void) ok;
+        }
+
+        // (e) CPU tier on the AVX2 ISA: the same mixed arena, bitwise vs the native service
+        if (strata::kernels::cpu::Exl3CpuMoe::avx2_swz2_supported()) {
+            Exl3Model plain(mf.dir.string()), via(mf.dir.string(), swz);
+            strata::kernels::cpu::Exl3CpuMoe nat, rep;
+            std::vector<strata::kernels::cpu::Exl3CpuMatrix> gn, un, dn, gs, us, ds;
+            auto fill = [](const Exl3Linear& L, strata::kernels::cpu::Exl3CpuMatrix& M) {
+                M.trellis = L.trellis; M.suh = L.suh; M.svh = L.svh;
+                M.k = L.in(); M.n = L.out(); M.bits = L.bits; M.hb = L.frac != 0;
+                M.layout = L.layout == Exl3TrellisLayout::Band8 ? strata::kernels::cpu::Exl3CpuTrellisLayout::Band8
+                         : L.layout == Exl3TrellisLayout::Avx2Swz2 ? strata::kernels::cpu::Exl3CpuTrellisLayout::Avx2Swz2
+                         : strata::kernels::cpu::Exl3CpuTrellisLayout::Native;
+            };
+            for (int l = 0; l < LAYERS; ++l) {
+                gn.clear(); un.clear(); dn.clear(); gs.clear(); us.clear(); ds.clear();
+                for (int e = 0; e < ME; ++e) {
+                    gn.push_back({}); un.push_back({}); dn.push_back({});
+                    gs.push_back({}); us.push_back({}); ds.push_back({});
+                    for (int p = 0; p < 3; ++p) {
+                        const char* proj = p == 0 ? "gate" : p == 1 ? "up" : "down";
+                        fill(plain.linear(qwen_tensor(l, e, proj)), (p == 0 ? gn : p == 1 ? un : dn).back());
+                        fill(via.linear(qwen_tensor(l, e, proj)), (p == 0 ? gs : p == 1 ? us : ds).back());
+                    }
+                }
+                nat.add_layer(l, gn.data(), un.data(), dn.data(), ME);
+                rep.add_layer(l, gs.data(), us.data(), ds.data(), ME);
+            }
+            nat.set_cache_budget(0);
+            rep.set_cache_budget(0);
+            nat.set_threads(4);
+            rep.set_threads(4);
+            bool ok = true;
+            // the section-2 decode shape (8 rows over 4 tokens, routes 0..7)
+            const int ids8[8] = {0, 0, 1, 3, 3, 2, 2, 2}, t8[8] = {0, 1, 1, 2, 3, 0, 2, 3},
+                      r8[8] = {4, 0, 3, 1, 7, 2, 6, 5};
+            for (int l = 0; l < LAYERS && ok; ++l) {
+                std::vector<float> a((size_t)8 * EMB, -1e30f), b = a;
+                nat.run_rows(l, x.data(), EMB, ids8, t8, r8, 8, a.data(), EMB);
+                rep.run_rows(l, x.data(), EMB, ids8, t8, r8, 8, b.data(), EMB);
+                ok = std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+            }
+            const auto st = rep.stats();
+            check(ok && st.repack_fills == 0 && st.cache_bytes == 0,
+                  "AVX2 CPU tier over the mixed arena: rows bitwise == native, 0 MiB repack cache");
+        } else {
+            std::printf("SKIP  AVX2 CPU-tier parity (run with STRATA_EXL3_CPU_MAX_ISA=avx2)\n");
         }
     }
 

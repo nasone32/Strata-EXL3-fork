@@ -114,6 +114,46 @@ class Launch(unittest.TestCase):
         self.assertEqual(avx2['STRATA_EXL3_CPU_CACHE_MIB'], '0')
         self.assertEqual(avx2['STRATA_EXL3_CPU_HYBRID'], '2')
 
+    def test_avx2_swz2_autodetect(self):
+        """The AVX2 (no AVX-512BW) host's in-arena Avx2Swz2 repack: auto only for the 1-GPU
+        --cpu --resident all shape, an inherited =0 wins, =1 forces it on any ISA."""
+        def probes(isa512, isa2):
+            return (patch.object(run.experts, 'probe_avx512bw', return_value=isa512),
+                    patch.object(run.experts, 'probe_avx2', return_value=isa2))
+
+        for isa512, isa2, want in ((True, True, None), (False, True, 'memory'), (False, False, None),
+                                   (False, None, None), (None, True, None)):
+            with self.subTest(avx512bw=isa512, avx2=isa2):
+                p512, p2 = probes(isa512, isa2)
+                with p512, p2:
+                    c = self.config('--cpu', 'on')
+                if want is None:
+                    self.assertNotIn('STRATA_QWEN_AVX2_SWZ2', c['env'])
+                else:
+                    self.assertEqual(c['env']['STRATA_QWEN_AVX2_SWZ2'], 'memory')
+                    # never together with the AVX-512BW Band8 repack flags
+                    self.assertNotIn('STRATA_QWEN_BAND8', c['env'])
+                    self.assertEqual(c['env']['STRATA_EXL3_CPU_CACHE_MIB'], '0')
+                    self.assertEqual(c['env']['STRATA_EXL3_CPU_SWIZZLE'], '0')
+        p512, p2 = probes(False, True)
+        with p512, p2:
+            for opts in (('--cpu', 'off'), ('--resident', '0'), ('--peer-device', '1')):
+                with self.subTest(opts=opts):
+                    self.assertNotIn('STRATA_QWEN_AVX2_SWZ2', self.config(*opts)['env'])
+            with patch.dict(os.environ, {'STRATA_QWEN_AVX2_SWZ2': '0'}):
+                self.assertEqual(self.config()['env']['STRATA_QWEN_AVX2_SWZ2'], '0')
+            self.assertEqual(self.config('--no-repack-in-memory')['env']['STRATA_QWEN_AVX2_SWZ2'], '0')
+            # --cpu auto already means on for one GPU; an inherited tier=0 disables it
+            with patch.dict(os.environ, {'STRATA_EXL3_CPU_TIER': '0'}):
+                self.assertNotIn('STRATA_QWEN_AVX2_SWZ2', self.config()['env'])
+        with patch.object(run.experts, 'probe_avx512bw', return_value=True):
+            with patch.dict(os.environ, {'STRATA_QWEN_AVX2_SWZ2': '1'}):
+                self.assertEqual(self.config()['env']['STRATA_QWEN_AVX2_SWZ2'], '1')
+            for key, value in (('STRATA_QWEN_BAND8', 'memory'), ('STRATA_QWEN_AVX2_SWZ2', 'memory')):
+                with self.subTest(key=key), patch.dict(os.environ, {key: value}):
+                    with self.assertRaises(run.experts.Refused):
+                        self.config('--resident', 'peer', '--peer-device', '1')
+
     def test_explicit_zero(self):
         with patch.dict(os.environ, {'STRATA_EXL3_CPU_TIER': '0', 'STRATA_EXL3_RESIDENT': '0'}):
             c = self.config()

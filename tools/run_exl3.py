@@ -121,7 +121,8 @@ def parser():
     p.add_argument("--repack-in-memory", dest="repack_in_memory", action="store_true", default=None,
                    help="permute routed experts into Band-8 in RAM at startup (auto on 1-GPU Qwen with AVX-512BW)")
     p.add_argument("--no-repack-in-memory", dest="repack_in_memory", action="store_false",
-                   help="keep native tile layout in RAM instead of permuting into Band-8 at startup")
+                   help="keep native tile layout in RAM instead of permuting into Band-8 (AVX-512BW) "
+                        "or Avx2Swz2 (AVX2) at startup")
     p.add_argument("--port", type=int, default=8085)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--model-name", help="override the model ID advertised by the API")
@@ -210,7 +211,8 @@ def make_config(a):
     if a.resident == "peer" and a.peer_device is None:
         raise experts.Refused("--resident peer requires --peer-device")
     if a.resident == "peer" and a.family == "qwen":
-        if a.experts or a.repack_in_memory or os.environ.get("STRATA_QWEN_BAND8", "0") not in ("", "0"):
+        if a.experts or a.repack_in_memory or os.environ.get("STRATA_QWEN_BAND8", "0") not in ("", "0") or \
+                os.environ.get("STRATA_QWEN_AVX2_SWZ2", "0") not in ("", "0"):
             raise experts.Refused("Qwen --resident peer requires native, unrepacked experts")
         if os.environ.get("STRATA_EXL3_PEER_PREFILL", "1") == "0":
             raise experts.Refused("Qwen --resident peer requires peer prefill")
@@ -342,7 +344,8 @@ def make_config(a):
         elif a.expert_profile and not a.no_expert_profile:
             raise experts.Refused(f"expert profile not found: {profile}")
         if cpu:
-            avx512bw = experts.probe_avx512bw() is True
+            bw_probe = experts.probe_avx512bw()
+            avx512bw = bw_probe is True
             for k, v in experts.QWEN_AUTO_CPU_FLAGS:
                 if k == cpu_key:
                     continue
@@ -351,6 +354,15 @@ def make_config(a):
                 env[k] = os.environ.get(k, v)
             if a.peer_device is not None and a.resident != "peer":
                 env["STRATA_EXL3_CPU_HYBRID_PEER"] = os.environ.get("STRATA_EXL3_CPU_HYBRID_PEER", "1")
+            if (a.peer_device is None and a.resident == "all" and not a.experts and not a.repack_in_memory
+                    and bw_probe is False and experts.probe_avx2() is True):   # DENIED, not merely unknown
+                # AVX2 without AVX-512BW: no Band8 repack here, so the arena itself holds the
+                # integer-rate experts in the CPU tier's Avx2Swz2 order (the engine permutes
+                # while the pinned RAM loads; GPU uploads unpermute on the fly).  The inherited
+                # value always wins - STRATA_QWEN_AVX2_SWZ2=0 keeps native tiles.
+                env["STRATA_QWEN_AVX2_SWZ2"] = "0" if a.repack_in_memory is False else "memory"
+            if "STRATA_QWEN_AVX2_SWZ2" in os.environ:   # an explicit value always wins; the engine refuses a bad one
+                env["STRATA_QWEN_AVX2_SWZ2"] = os.environ["STRATA_QWEN_AVX2_SWZ2"]
         mtp_active = False
         if a.draft == "dflash2":
             # the compressed-EXL3 DFlash2 drafter (docs/EXL3.md): the MTP layer is NOT loaded - the

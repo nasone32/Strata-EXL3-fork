@@ -738,6 +738,14 @@ bool Exl3Peer::open(int device, int n_embd, const std::vector<Entry>& subset,
                 err = "exl3 peer: entry " + std::to_string(i) + ": bits must be 1..8 (0.5 steps) and cb 0..2";
                 return false;
             }
+            // Avx2Swz2 is a HOST layout (the AVX2 CPU tier's, STRATA_QWEN_AVX2_SWZ2): no GPU
+            // kernel reads it, and this tier uploads its planes verbatim - refused at open,
+            // before any allocation, never a silent native read of permuted bytes.
+            if (mm.layout == Exl3TrellisLayout::Avx2Swz2) {
+                err = "exl3 peer: entry " + std::to_string(i) + ": Avx2Swz2 is a host-only (CPU tier) "
+                      "trellis layout the peer cannot read";
+                return false;
+            }
             if (!mm.trellis || !mm.suh || !mm.svh) {
                 err = "exl3 peer: entry " + std::to_string(i) + ": null plane pointer";
                 return false;

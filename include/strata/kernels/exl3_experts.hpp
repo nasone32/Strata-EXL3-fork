@@ -68,7 +68,11 @@ public:
     /// `.layout` tag and this stream's workspaces are switched to the backing's layout exactly once,
     /// drained, at construction.  The ONE canonical format rule: all experts this stream loads must
     /// share the model's expert_layout() - a mixed (Native + packed) record throws instead of computing
-    /// on wrong bytes.  A nonzero `ram_cache_bytes` is REFUSED with a backing (a second, managed copy
+    /// on wrong bytes.  One exception: a HOST-only Avx2Swz2 arena (Exl3ResidentRepack::ToAvx2Swz2,
+    /// STRATA_QWEN_AVX2_SWZ2) may mix Avx2Swz2 (integer-rate) and Native (half-rate) EXPERTS; the
+    /// stream's device format is then Native and every Avx2Swz2 trellis is unpermuted into the pinned
+    /// staging buffer on upload (never the direct arena DMA).  A nonzero `ram_cache_bytes` is REFUSED
+    /// with a backing (a second, managed copy
     /// of the packed planes would break the one-backing memory goal) - pass 0.  Every pre-existing
     /// call site (no backing) is unchanged.
     Exl3ExpertStream(const std::string& model_dir, int n_embd, int n_layers, int slots_per_layer, void* stream,
@@ -394,8 +398,11 @@ public:
     /// GPU-registered arena, the gather-memcpy bytes avoided, and the packed-form experts
     /// that kept the gather path while the flag was armed (non-contiguous or unproven
     /// source).  `enabled` reports the flag itself.  Null pointers are skipped.
+    /// `swz2_pieces` (optional): Avx2Swz2 trellis pieces unpermuted into the pinned staging so
+    /// far (STRATA_QWEN_AVX2_SWZ2 arenas; 3 per expert upload) - test evidence that the CPU
+    /// tier's host order never reaches a device reader.
     void resident_direct_dma_debug(long long* jobs, long long* bytes, long long* fallbacks,
-                                   bool* enabled = nullptr) const;
+                                   bool* enabled = nullptr, long long* swz2_pieces = nullptr) const;
 
 private:
     bool run_single_impl(int layer, const float* x_f32, const int* ids, int k,

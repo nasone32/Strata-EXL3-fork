@@ -365,8 +365,11 @@ trellis tiles in memory with **zero extra files on disk**:
 - **Qwen4-35B-A3B & Qwen3.8-Flash-Next on 1 GPU:** When routed experts do not all fit in VRAM,
   1-GPU launches automatically enable fast 16-thread **in-RAM Band-8 packing** (`--repack-in-memory`,
   `HYBRID=4` on Qwen4-35B / `HYBRID=3` on Qwen3.8) on **AVX-512BW** CPUs (Zen 4/5), and use
-  zero-thrash native **AVX2** kernels (`isa tier 1`, `HYBRID=2`, `SWIZZLE=0`, `0 MiB` repack cache +
-  native AVX2 half-bit support) on **AVX2 CPUs such as Zen 2/3 (e.g. Ryzen 5800X)** alongside
+  the in-RAM `Avx2Swz2` order (`STRATA_QWEN_AVX2_SWZ2=memory`, automatic: integer-rate experts
+  are held permuted in the resident RAM arena itself and read by the `avx2_swz2` kernel with
+  `0 MiB` repack cache; half-rate experts stay native; GPU uploads unpermute on the fly) on
+  **AVX2 CPUs such as Zen 2/3 (e.g. Ryzen 5800X)** (`isa tier 1`, `HYBRID=2`, `SWIZZLE=0`,
+  `0 MiB` repack cache + native AVX2 half-bit support) alongside
   default-on `STRATA_EXL3_SMART_HYBRID=1` (cold/draft misses on CPU + hot misses promoted into the
   adaptive GPU `LRU` cache). On low-VRAM 8–16 GB cards with slow DDR4, still benchmark **`--cpu on`
   vs `--cpu off`** (see Step 3.3). When all routed experts fit in GPU VRAM, RAM packing and the CPU

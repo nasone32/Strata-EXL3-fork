@@ -48,6 +48,7 @@ struct Exl3ResidentBacking::Impl {
     std::map<std::string, std::pair<std::pair<int,int>, int>> names;
     Exl3TrellisLayout layout = Exl3TrellisLayout::Native;
     Exl3ResidentRepack repack = Exl3ResidentRepack::None;
+    size_t swz2_planes = 0, swz2_experts = 0;   // planes / whole experts converted to Avx2Swz2
     uint8_t* base = nullptr;
     size_t bytes = 0;
     size_t mapped_bytes = 0;
@@ -133,7 +134,7 @@ std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
         std::shared_ptr<const Exl3ExpertBacking> source,
         Exl3ResidentRepack repack) {
     if (groups.empty()) throw std::runtime_error("resident EXL3: empty expert list");
-    if (repack == Exl3ResidentRepack::ToBand8) {
+    if (repack != Exl3ResidentRepack::None) {
         // The runtime repack reads the NATIVE shards and produces the packed bytes in RAM;
         // a source backing would either duplicate a packed copy or mix two sources.
         if (source && source->layout() != Exl3TrellisLayout::Native)
@@ -145,7 +146,7 @@ std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
     auto& m = *result->impl_;
     m.source = std::make_unique<Exl3Model>(dir, std::move(source));
     m.layout = m.source->expert_layout();
-    if (repack == Exl3ResidentRepack::ToBand8 && m.layout != Exl3TrellisLayout::Native)
+    if (repack != Exl3ResidentRepack::None && m.layout != Exl3TrellisLayout::Native)
         throw std::runtime_error("resident EXL3: runtime repack needs a native-layout source");
     m.repack = repack;
     for (const auto& g : groups) {
@@ -184,6 +185,18 @@ std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
                 // create() and activate() linear()/locate() throw (below), so the tag can
                 // never label bytes that were not converted yet.
                 e.mats[p].layout = Exl3TrellisLayout::Band8;
+            } else if (repack == Exl3ResidentRepack::ToAvx2Swz2) {
+                // Avx2Swz2 is decided EXPERT-WISE below (all three projections or none: the
+                // CPU tier refuses a mixed-layout expert).  Here only the hard refusals -
+                // the planes must be readable as uint32 dwords and fit the bounded scratch.
+                const Exl3Linear& L = e.mats[p];
+                const size_t trellis = (size_t)L.ki * (size_t)L.nj * (size_t)L.words() * 2;
+                if (trellis > kRepackMaxProjectionBytes)
+                    throw std::runtime_error("resident EXL3: runtime repack trellis plane " +
+                                             std::to_string(trellis >> 20) + " MiB exceeds the " +
+                                             "bounded budget " +
+                                             std::to_string(kRepackMaxProjectionBytes >> 20) +
+                                             " MiB (" + g.projections[p] + ")");
             }
             const char* suffix[] = {".trellis", ".suh", ".svh"};
             const auto& l = e.mats[p];
@@ -197,15 +210,36 @@ std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
                 at = add(at, plane.bytes);
             }
         }
+        if (repack == Exl3ResidentRepack::ToAvx2Swz2) {
+            // EXPERT-WISE tolerance: every integer-rate mul1 projection with an even nj is
+            // convertible; convert the trio only when ALL THREE are (Exl3CpuMoe::add_layer
+            // refuses a mixed-layout expert).  A half rate (frac != 0, e.g. K4.5), another
+            // codebook or an odd nj leaves the whole expert Native - `avx2_tiles` on the
+            // CPU tier, a plain GPU copy - never an exception, never a half-converted expert.
+            bool all = true;
+            for (int p = 0; p < 3 && all; ++p) {
+                const Exl3Linear& L = e.mats[p];
+                all = L.cb == 2 && (L.nj % 2) == 0 && exl3_avx2_swz2_verified_rate(L.bits, L.frac);
+            }
+            if (all) {
+                for (int p = 0; p < 3; ++p) e.mats[p].layout = Exl3TrellisLayout::Avx2Swz2;
+                m.swz2_planes += 3;
+                ++m.swz2_experts;
+            }
+        }
         e.span = round_page(at);
         m.bytes = add(m.bytes, e.span);
         m.experts.emplace(key, std::move(e));
     }
     if (repack == Exl3ResidentRepack::ToBand8) m.layout = Exl3TrellisLayout::Band8;
+    if (repack == Exl3ResidentRepack::ToAvx2Swz2 && m.swz2_experts != 0)
+        m.layout = Exl3TrellisLayout::Avx2Swz2;   // the mode probe; each plane carries its own tag
     return result;
 }
 
 Exl3TrellisLayout Exl3ResidentBacking::layout() const noexcept { return impl_->layout; }
+size_t Exl3ResidentBacking::avx2_swz2_planes() const noexcept { return impl_->swz2_planes; }
+size_t Exl3ResidentBacking::avx2_swz2_experts() const noexcept { return impl_->swz2_experts; }
 bool Exl3ResidentBacking::active() const noexcept { return impl_->active; }
 bool Exl3ResidentBacking::memory_only() const noexcept { return active(); }
 bool Exl3ResidentBacking::covers_tensor(const std::string& name) const {
@@ -221,7 +255,7 @@ bool Exl3ResidentBacking::linear(const std::string& name, Exl3Linear& out) const
     auto it = m.names.find(name);
     if (it == m.names.end()) return false;
     if (!m.active) {
-        if (m.repack == Exl3ResidentRepack::ToBand8)
+        if (m.repack != Exl3ResidentRepack::None)
             throw std::runtime_error("resident EXL3: runtime repack not converted yet - the "
                                      "backing serves Band8 bytes only after activate() (native "
                                      "pointers must never travel under a Band8 mode probe)");
@@ -238,7 +272,7 @@ bool Exl3ResidentBacking::linear(const std::string& name, Exl3Linear& out) const
 }
 bool Exl3ResidentBacking::locate(const std::string& name, std::string& path, size_t& off, size_t& bytes) const {
     if (impl_->active || !covers_tensor(name)) return false;
-    if (impl_->repack == Exl3ResidentRepack::ToBand8)
+    if (impl_->repack != Exl3ResidentRepack::None)
         throw std::runtime_error("resident EXL3: runtime repack has no file tier - the packed "
                                  "bytes exist only in RAM after activate() (a pre-activation "
                                  "locate would leak unconverted native ranges)");
@@ -261,7 +295,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
     auto& m = *impl_;
     if (m.base || m.active || !options.lock || !options.unlock)
         throw std::runtime_error("resident EXL3: activation needs fresh backing and lock/unlock callbacks");
-    if (m.repack == Exl3ResidentRepack::ToBand8 && !gpu.empty())
+    if (m.repack != Exl3ResidentRepack::None && !gpu.empty())
         throw std::runtime_error("resident EXL3: runtime in-memory repack supports the FULL arena "
                                  "only - a peer-complement activation would stage unconverted "
                                  "native bytes before conversion (refused, not guessed)");
@@ -302,7 +336,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
     size_t max_span = 0;
     for (const auto& [key,e] : m.experts) max_span = std::max(max_span,e.span);
     if (max_span > (256u << 20)) throw std::runtime_error("resident EXL3: expert exceeds 256 MiB load bound");
-    const bool repack = m.repack == Exl3ResidentRepack::ToBand8;
+    const bool repack = m.repack != Exl3ResidentRepack::None;
 
     // Fast parallel pipelined loader for full-arena production startups (both Native and in-RAM ToBand8):
     // - Retires the source mmap first,
@@ -419,12 +453,21 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                                 ? (span_src + (pl.source - lo))
                                 : pread_aligned(fds_e[size_t(p * 3 + q)], pl.path, pl.source, pl.bytes);
                             uint8_t* dst = m.base + e.offset + pl.target;
-                            if (repack && q == 0) {
+                            if (repack && q == 0 && e.mats[p].layout == Exl3TrellisLayout::Band8) {
                                 exl3_band8_permute(reinterpret_cast<const uint16_t*>(src),
                                                    reinterpret_cast<uint16_t*>(dst),
                                                    static_cast<uint32_t>(e.mats[p].ki),
                                                    static_cast<uint32_t>(e.mats[p].nj),
                                                    static_cast<size_t>(e.mats[p].words()));
+                            } else if (repack && q == 0 &&
+                                       e.mats[p].layout == Exl3TrellisLayout::Avx2Swz2) {
+                                // integer-rate plane -> Avx2Swz2 for the CPU tier; the scales
+                                // (q != 0) stay verbatim copies either way
+                                exl3_avx2_swz2_permute(reinterpret_cast<const uint16_t*>(src),
+                                                       reinterpret_cast<uint16_t*>(dst),
+                                                       static_cast<uint32_t>(e.mats[p].ki),
+                                                       static_cast<uint32_t>(e.mats[p].nj),
+                                                       e.mats[p].bits);
                             } else {
                                 std::memcpy(dst, src, pl.bytes);
                             }
@@ -589,10 +632,13 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                         const Plane& pl = e.planes[p*3+q];
                         const uint8_t* src = read(pl.path,pl.source,pl.bytes);
                         uint8_t* dst = m.base+e.offset+pl.target;
-                        if (q == 0)
+                        if (q == 0 && e.mats[p].layout == Exl3TrellisLayout::Band8)
                             exl3_band8_permute((const uint16_t*)src,(uint16_t*)dst,
                                 (uint32_t)e.mats[p].ki,(uint32_t)e.mats[p].nj,
                                 (size_t)e.mats[p].words());
+                        else if (q == 0 && e.mats[p].layout == Exl3TrellisLayout::Avx2Swz2)
+                            exl3_avx2_swz2_permute((const uint16_t*)src,(uint16_t*)dst,
+                                (uint32_t)e.mats[p].ki,(uint32_t)e.mats[p].nj,e.mats[p].bits);
                         else
                             std::memcpy(dst,src,pl.bytes);
                     }

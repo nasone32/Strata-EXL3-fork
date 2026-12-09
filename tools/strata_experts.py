@@ -1015,6 +1015,27 @@ def probe_avx512bw() -> bool | None:
         or " avx512bw\t" in flags
 
 
+def probe_avx2() -> bool | None:
+    """True/False when /proc/cpuinfo confirms/denies AVX2 + FMA, None when it cannot be read.
+
+    The AVX2 tier the engine's Exl3CpuMoe detects (`avx2` + `fma`); paired with a DENIED
+    probe_avx512bw() it is the host Qwen's launcher arms the in-arena Avx2Swz2 repack for.
+    STRATA_EXPERTS_AVX2=1/0 overrides (tests, or a VM hiding flags)."""
+    forced = os.environ.get("STRATA_EXPERTS_AVX2", "")
+    if forced == "1":
+        return True
+    if forced == "0":
+        return False
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("flags"):
+                    return all(re.search(rf"(?:^|\s){flag}(?:\s|$)", line.strip()) for flag in ("avx2", "fma"))
+    except OSError:
+        return None
+    return None
+
+
 def cpu_worker_cap() -> int:
     """A conservative worker count for the bounded CPU tier: at most 8, at most half the
     logical CPUs (SMT siblings of real cores), never below 2.  Machine topology decides;
@@ -1169,6 +1190,9 @@ QWEN_AUTO_CPU_FLAGS = (  # needs AVX-512BW; the measured bounded CPU policy.
     # Qwen's CPU participation is the HYBRID singleton-miss quota (generate.cpp's
     # cpu_hybrid_*), NOT the MiMo pool's STRATA_EXL3_CPU_MAX_PER_CALL: quota 3 groups,
     # participating from the first miss (default 4), repack cache off, swizzle off.
+    # On an AVX2 host WITHOUT AVX-512BW run_exl3 additionally arms
+    # STRATA_QWEN_AVX2_SWZ2=memory: the same 0 MiB cache, fed by the resident RAM arena
+    # itself (integer-rate experts held in the Avx2Swz2 order) instead of the Band8 repack.
     ("STRATA_EXL3_CPU_TIER", "1"),
     ("STRATA_EXL3_CPU_HYBRID", "3"),
     ("STRATA_EXL3_CPU_HYBRID_MIN_MISSES", "1"),

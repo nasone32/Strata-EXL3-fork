@@ -7223,6 +7223,78 @@ int main(int argc, char** argv) {
                              std::chrono::duration<double>(std::chrono::steady_clock::now() - band8_t0).count());
             }
         }
+        // ---- AVX2 hosts' zero-cache in-arena repack (STRATA_QWEN_AVX2_SWZ2=memory): the
+        // layout strata-hy4 already stages, for the CPU tier that is NOT AVX-512BW.  On such
+        // a host the Band8 repack is unavailable (it needs the band kernels), and the 2 GiB
+        // LRU repack cache that once fed `avx2_swz2` thrashed on 16 GB VRAM budgets
+        // (c731ba915 turned it off), leaving `avx2_tiles` - 2.2-2.6x slower.  Here the
+        // arena itself holds every integer-rate (frac == 0) mul1 expert trio in the
+        // Avx2Swz2 order (Exl3ResidentRepack::ToAvx2Swz2: permuted in flight while the
+        // pinned RAM loads, 0 MiB cache, no file) and Exl3CpuMoe streams it directly at
+        // STRATA_EXL3_CPU_CACHE_MIB=0.  A half-rate expert (K4.5 ...) stays Native,
+        // expert-wise.  No GPU kernel reads Avx2Swz2: Exl3ExpertStream unpermutes those
+        // trellis planes into its pinned staging buffer on every upload (warm fill, miss
+        // staging) - the direct arena DMA (fd = -3) is skipped for them.
+        // AUTO on an AVX2 (not AVX-512BW) host for the 1-GPU --cpu shape (CPU tier on,
+        // --resident all, not 100% VRAM); =0 is the opt-out, =memory/=1 force it.
+        // AVX-512BW hosts keep Band8 and never reach this.
+        bool qwen_avx2_swz2_on = false;
+        {
+            const char* swz2 = std::getenv("STRATA_QWEN_AVX2_SWZ2");
+            const bool swz2_given = swz2 && swz2[0] && swz2[0] != '0';
+            const bool swz2_memory = swz2 && (std::strcmp(swz2, "memory") == 0 || std::strcmp(swz2, "1") == 0);
+            const char* cpu_tier_env = std::getenv("STRATA_EXL3_CPU_TIER");
+            const bool cpu_wanted = cpu_tier_env && cpu_tier_env[0] && cpu_tier_env[0] != '0';
+            const char* res_env = std::getenv("STRATA_EXL3_RESIDENT");
+            const bool shape_ok = !exl3_all_in_vram && !exl3_peer_all_in_vram && !multi_gpu && stages.empty() &&
+                                  o.peer_device < 0;
+            bool want = swz2_given;
+            if (!swz2_given && cpu_wanted && shape_ok && res_env && std::strcmp(res_env, "all") == 0 &&
+                    g.family == strata::ModelFamily::Qwen4Exp &&
+                    !strata::kernels::cpu::Exl3CpuMoe::band8_supported() &&
+                    strata::kernels::cpu::Exl3CpuMoe::avx2_swz2_supported()) {
+                want = true;
+                std::fprintf(stderr, "strata generate: AVX2 host without AVX-512BW -> auto-enabling "
+                                     "STRATA_QWEN_AVX2_SWZ2=memory: integer-rate experts are held in "
+                                     "the Avx2Swz2 order in the resident RAM arena (0 MiB repack "
+                                     "cache, no file); =0 opts out\n");
+            }
+            if (swz2_given && !swz2_memory) {
+                std::fprintf(stderr, "strata generate: STRATA_QWEN_AVX2_SWZ2 must be memory (the "
+                                     "in-RAM Avx2Swz2 repack; there is no disk form) or 0 - got "
+                                     "'%s'; refusing instead of guessing\n", swz2);
+                return 2;
+            }
+            if (want) {
+                // No RAM arena to repack (every routed expert is 100% in VRAM, or a layer
+                // split) is a SKIP, never a refusal - exactly like STRATA_QWEN_BAND8=memory:
+                // the launcher arms this flag from the CPU alone and cannot see the VRAM fit,
+                // and the CPU tier never receives a miss in that shape anyway.
+                if (!shape_ok) {
+                    if (swz2_given)
+                        std::fprintf(stderr, "strata generate: STRATA_QWEN_AVX2_SWZ2 skipped - %s\n",
+                                     (exl3_all_in_vram || exl3_peer_all_in_vram)
+                                         ? "every routed expert is 100% in VRAM (no RAM arena; the CPU tier never sees a miss)"
+                                         : "a layer split has no single RAM arena");
+                    want = false;
+                }
+                const char* why = nullptr;
+                if (want) {
+                    if (qwen_band8_on) why = "STRATA_QWEN_BAND8 already selects the Band8 repack (one repack per arena)";
+                    else if (o.peer_device >= 0) why = "the EXL3 peer tier is validated on native and Band8 arenas only (refused, not half-supported)";
+                    else if (!res_env || std::strcmp(res_env, "all") != 0) why = "it needs STRATA_EXL3_RESIDENT=all - the single pinned RAM arena the CPU tier and GPU staging read";
+                    else if (!cpu_wanted) why = "only the CPU expert tier reads Avx2Swz2 - it needs STRATA_EXL3_CPU_TIER=1 (--cpu on)";
+                    else if (o.expert_ram_cache_given && o.expert_ram_cache_mib != 0) why = "it needs --expert-ram-cache 0 (the arena is the single host copy)";
+                    else if (g.family != strata::ModelFamily::Qwen4Exp) why = "it is validated on the Qwen3.8-Flash-Next (qwen4exp) EXL3 family only";
+                    else if (!strata::kernels::cpu::Exl3CpuMoe::avx2_swz2_supported()) why = "the CPU is not on the AVX2 tier (avx2_swz2 needs Isa::Avx2; AVX-512BW hosts use STRATA_QWEN_BAND8)";
+                }
+                if (why == nullptr) qwen_avx2_swz2_on = want;
+                else if (swz2_given) {
+                    std::fprintf(stderr, "strata generate: STRATA_QWEN_AVX2_SWZ2=memory refused: %s\n", why);
+                    return 2;
+                }
+            }
+        }
         const char* res = std::getenv("STRATA_EXL3_RESIDENT");
         if (!exl3_all_in_vram && !exl3_peer_all_in_vram && res && res[0] && std::strcmp(res,"0") != 0) {
             // `peer` (2026-11-20) is the MiMo peer-complement shape on the Qwen driver: the
@@ -7272,8 +7344,14 @@ int main(int argc, char** argv) {
                 // into the pinned arena (Exl3ResidentRepack::ToBand8), still before the
                 // stream, the CPU tier or any peer fill exists. Without either the source
                 // is the native shards, byte-identical to the previous behavior.
+                // ... and with STRATA_QWEN_AVX2_SWZ2=memory the same in-flight load permutes
+                // every integer-rate expert trio into the HOST-only Avx2Swz2 order (the CPU
+                // tier's `avx2_swz2` reads it at 0 MiB cache; the stream unpermutes on GPU
+                // upload), leaving half-rate experts Native expert-wise.
                 const auto repack = qwen_band8_on && !exl3_band8
                                         ? strata::Exl3ResidentRepack::ToBand8
+                                        : qwen_avx2_swz2_on
+                                        ? strata::Exl3ResidentRepack::ToAvx2Swz2
                                         : strata::Exl3ResidentRepack::None;
                 exl3_resident = strata::Exl3ResidentBacking::create(o.exl3_dir, groups, exl3_band8, repack);
                 // Retire the store (and its payload mmap) BEFORE the arena commits - the
@@ -7316,7 +7394,17 @@ int main(int argc, char** argv) {
                                         ? "; packed band-8 source (CPU/GPU share one physical copy)" : "",
                                     repack == strata::Exl3ResidentRepack::ToBand8
                                         ? "; runtime band-8 repack into RAM (no packed disk cache; "
-                                          "CPU/GPU share one physical copy)" : "");
+                                          "CPU/GPU share one physical copy)"
+                                    : repack == strata::Exl3ResidentRepack::ToAvx2Swz2
+                                        ? (std::string("; runtime Avx2Swz2 repack into RAM: ") +
+                                           std::to_string(exl3_resident->avx2_swz2_planes()) + " of " +
+                                           std::to_string((size_t) g.n_layers * (size_t) g.n_expert * 3) +
+                                           " expert planes in the AVX2 swz2 order (CPU tier reads them "
+                                           "at 0 MiB repack cache; GPU uploads unpermute on the fly), " +
+                                           std::to_string((size_t) g.n_layers * (size_t) g.n_expert -
+                                                          exl3_resident->avx2_swz2_experts()) +
+                                           " expert(s) stay Native (half rate / other codebook)").c_str()
+                                    : "");
                 }
                 exl3_peer_adapt_options.expert_backing = exl3_resident;
             } catch (const std::exception& ex) {
@@ -7462,8 +7550,13 @@ int main(int argc, char** argv) {
                             // native. add_layer() refuses a Band8 matrix on a CPU without
                             // the band kernels or at an unverified rate - before any byte
                             // is decoded.
+                            // Avx2Swz2 (STRATA_QWEN_AVX2_SWZ2) travels the same way: the CPU
+                            // tier's `avx2_swz2` streams the CALLER's arena bytes directly
+                            // (resolve(): swz = 1, no LRU lookup, no repack, 0 MiB cache).
                             M.layout = L.layout == strata::Exl3TrellisLayout::Band8
                                            ? strata::kernels::cpu::Exl3CpuTrellisLayout::Band8
+                                         : L.layout == strata::Exl3TrellisLayout::Avx2Swz2
+                                           ? strata::kernels::cpu::Exl3CpuTrellisLayout::Avx2Swz2
                                            : strata::kernels::cpu::Exl3CpuTrellisLayout::Native;
                         };
                         fill(cpu_model.linear(base + ".gate_proj"), gs[(size_t) e]);

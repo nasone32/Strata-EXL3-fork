@@ -8,6 +8,7 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,8 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+#include <chrono>
+#include <thread>
 #include <string>
 #include <vector>
 
@@ -26,6 +29,8 @@
 #include "strata/artifact/exl3_host_warmup.hpp"
 #include "strata/artifact/exl3_resident.hpp"
 #include "strata/artifact/safetensors.hpp"
+#include "strata/core/exl3_band8_permute.hpp"
+#include "strata/kernels/cpu/exl3_moe.hpp"
 
 namespace fs = std::filesystem;
 
@@ -203,6 +208,29 @@ ino_t inode_of(const fs::path& p) {
     return sb.st_ino;
 }
 
+// Independent Avx2Swz2 reference, written tile-by-tile from the formula (not the header's loop).
+std::vector<uint16_t> reference_swz2(const std::vector<uint16_t>& native, int ki, int nj, int bits) {
+    std::vector<uint16_t> out(native.size());
+    const size_t wd = size_t(8 * bits);   // dwords per tile
+    for (int kt = 0; kt < ki; ++kt)
+        for (int nt = 0; nt < nj; ++nt)
+            for (size_t w = 0; w < wd; ++w) {
+                const size_t src = (size_t(kt) * nj + nt) * wd + w;
+                const size_t dst = (size_t(nt / 2) * ki * 2 + size_t(kt) * 2 + size_t(nt % 2)) * wd +
+                                   8 * (w % size_t(bits)) + w / size_t(bits);
+                // a dword is two uint16 words
+                out[dst * 2] = native[src * 2];
+                out[dst * 2 + 1] = native[src * 2 + 1];
+            }
+    return out;
+}
+
+// The Avx2Swz2 CPU-tier parity + throughput witness (prints; returns failures).  Runs only
+// when the tier is Isa::Avx2 (STRATA_EXL3_CPU_MAX_ISA=avx2 on a wider host): two Exl3CpuMoe
+// services over the SAME fixture, one native (avx2_tiles, 0 MiB cache) and one over the
+// ToAvx2Swz2 arena (avx2_swz2, 0 MiB cache), bitwise-compared on decode- and verify-shaped rows.
+int avx2_swz2_cpu_parity(const FixtureModel& fx, bool bench);
+
 void touch_mtime(const fs::path& p) {
     struct stat sb {};
     if (::stat(p.c_str(), &sb) != 0) throw std::runtime_error("stat failed for touch");
@@ -310,7 +338,11 @@ void patch_manifest(const fs::path& gen, size_t record_index, size_t field_off, 
     out.write((const char*)b.data(), (std::streamsize)b.size());
 }
 
-int main() {
+static bool g_avx2_bench = false;
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::strcmp(argv[i], "--avx2-bench") == 0) g_avx2_bench = true;
     // Respect TMPDIR rather than depending on the developer's scratch directory.
     const fs::path root_parent = fs::temp_directory_path();
     if (!fs::is_directory(root_parent)) {
@@ -924,6 +956,134 @@ int main() {
         }
     }
 
+    // ---- runtime in-arena Avx2Swz2 repack (Exl3ResidentRepack::ToAvx2Swz2): mixed rates ----
+    // The AVX2 hosts' zero-cache layout.  The fixture holds integer rates (layer 0 K2, layer 2
+    // K3/K4) AND a half rate (layer 1 K2.5): every integer-rate expert trio must come out in
+    // the Avx2Swz2 order (formula-exact, and bit-exactly reversible by the GPU upload's
+    // exl3_avx2_swz2_unpermute), the half-rate trio must stay Native - no exception, no
+    // half-converted expert - and the scales are verbatim copies everywhere.  Both loaders
+    // (sequential and the fast coalesced one) must produce identical arena bytes.
+    {
+        FixtureModel mx;
+        mx.build(root / "model-mixed", 3, 2);
+        const size_t root_bytes_before = tree_bytes(root);
+        std::vector<strata::Exl3ResidentBacking::Group> mixed_groups;
+        for (int l = 0; l < 3; ++l)
+            for (int e = 0; e < 2; ++e) {
+                const std::string b = "model.layers." + std::to_string(l) + ".mlp.experts." + std::to_string(e);
+                mixed_groups.push_back({l, e, {b + ".gate_proj", b + ".up_proj", b + ".down_proj"}});
+            }
+        uint64_t locked = 0;
+        strata::Exl3ResidentBacking::Options opt;
+        opt.available_bytes = 1ull<<32; opt.headroom_bytes = 0;
+        opt.lock = [&](void*,size_t n,std::string&) { locked += n; return true; };
+        opt.unlock = [&](void*,size_t n) { locked -= n; };
+        std::shared_ptr<strata::Exl3ResidentBacking> swz;
+        try {
+            swz = strata::Exl3ResidentBacking::create(mx.dir.string(),mixed_groups,nullptr,
+                                                      strata::Exl3ResidentRepack::ToAvx2Swz2);
+        } catch (const std::exception& e) {
+            CHECK(false, (std::string("ToAvx2Swz2 create failed: ") + e.what()).c_str());
+        }
+        CHECK(swz && swz->layout() == Exl3TrellisLayout::Avx2Swz2,
+              "ToAvx2Swz2 backing reports the Avx2Swz2 mode tag from create() on");
+        CHECK(swz && swz->avx2_swz2_planes() == 12 && swz->avx2_swz2_experts() == 4,
+              "ToAvx2Swz2 converts exactly the 4 integer-rate experts (12 planes), none of K2.5");
+        {   // pre-activation: nothing is served under the mode tag
+            strata::Exl3Linear L{};
+            CHECK_THROW(swz->linear(mixed_groups[0].projections[0],L), "not converted yet");
+            std::string p; size_t o = 0, n = 0;
+            CHECK_THROW(swz->locate(mixed_groups[0].projections[0]+".trellis",p,o,n), "no file tier");
+        }
+        swz->activate({},opt);
+        CHECK(swz->active() && swz->memory_only(), "ToAvx2Swz2 activation publishes the memory-only arena");
+        auto check_arena = [&](const char* tag) {
+            Exl3Model via(mx.dir.string(), swz), native_view(mx.dir.string());
+            int converted = 0, native_experts = 0;
+            bool ok = true;
+            for (const auto& group : mixed_groups) {
+                const bool integer = group.layer != 1;
+                int trio = 0;
+                for (size_t pi = 0; pi < 3; ++pi) {
+                    const std::string& base = group.projections[pi];
+                    const strata::Exl3Linear L = via.linear(base);
+                    const strata::Exl3Linear N = native_view.linear(base);
+                    const size_t trb = (size_t)L.ki*L.nj*L.words()*2;
+                    trio += L.layout == Exl3TrellisLayout::Avx2Swz2 ? 1 : 0;
+                    const strata::Exl3TrellisLayout want = integer ? Exl3TrellisLayout::Avx2Swz2
+                                                                   : Exl3TrellisLayout::Native;
+                    ok = ok && L.layout == want && L.trellis != N.trellis;
+                    if (integer) {
+                        // 1) the independent reference permutation
+                        std::vector<uint16_t> want_bytes((size_t)N.ki*N.nj*N.words());
+                        std::memcpy(want_bytes.data(), N.trellis, want_bytes.size()*2);
+                        want_bytes = reference_swz2(want_bytes, L.ki, L.nj, L.bits);
+                        ok = ok && std::memcmp(L.trellis, want_bytes.data(), trb) == 0;
+                        // 2) the shared producer on the native bytes
+                        std::vector<uint16_t> prod(want_bytes.size());
+                        strata::exl3_avx2_swz2_permute(N.trellis, prod.data(), (uint32_t)L.ki, (uint32_t)L.nj, L.bits);
+                        ok = ok && std::memcmp(L.trellis, prod.data(), trb) == 0;
+                        // 3) the GPU upload's unpermute lands the NATIVE bytes bit-exactly
+                        std::vector<uint16_t> back(prod.size(), 0x5a5a);
+                        strata::exl3_avx2_swz2_unpermute(L.trellis, back.data(), (uint32_t)L.ki, (uint32_t)L.nj, L.bits);
+                        ok = ok && std::memcmp(back.data(), N.trellis, trb) == 0;
+                    } else {
+                        ok = ok && std::memcmp(L.trellis, N.trellis, trb) == 0;
+                    }
+                    // scales: verbatim copies in every expert
+                    ok = ok && std::memcmp(L.suh, N.suh, (size_t)L.in()*2) == 0 &&
+                            std::memcmp(L.svh, N.svh, (size_t)L.out()*2) == 0;
+                }
+                ok = ok && trio == (integer ? 3 : 0);   // all three or none, never a mixed expert
+                converted += integer; native_experts += !integer;
+            }
+            CHECK(ok, (std::string(tag) + ": integer experts are formula-exact Avx2Swz2 and bit-exactly "
+                       "unpermutable to native; the half-rate experts stay Native; scales verbatim").c_str());
+            CHECK(converted == 4 && native_experts == 2, "mixed arena: 4 Avx2Swz2 + 2 Native experts");
+        };
+        check_arena("sequential loader");
+        CHECK(swz->stats().file_reads == mixed_groups.size() * 9,
+              "ToAvx2Swz2: exactly one bounded read per plane (36)");
+        CHECK(tree_bytes(root) == root_bytes_before, "ToAvx2Swz2 wrote NO file anywhere");
+        CHECK_THROW(strata::Exl3ResidentBacking::create(mx.dir.string(),mixed_groups,store,
+                        strata::Exl3ResidentRepack::ToAvx2Swz2), "already canonical");
+        {
+            auto fresh = strata::Exl3ResidentBacking::create(mx.dir.string(),mixed_groups,nullptr,
+                                                             strata::Exl3ResidentRepack::ToAvx2Swz2);
+            CHECK_THROW(fresh->activate({{0,0}},opt), "FULL arena");
+            CHECK(!fresh->active() && locked == swz->stats().locked_bytes,
+                  "refused peer complement leaves the Avx2Swz2 arena untouched");
+        }
+        {   // the fast coalesced multi-threaded loader: byte-identical arena
+            auto fast = strata::Exl3ResidentBacking::create(mx.dir.string(),mixed_groups,nullptr,
+                                                            strata::Exl3ResidentRepack::ToAvx2Swz2);
+            auto fo = opt;
+            fo.fast_coalesced_load = true; fo.load_threads = 3;
+            uint64_t flocked = 0;
+            fo.lock = [&](void*,size_t n,std::string&) { flocked += n; return true; };
+            fo.unlock = [&](void*,size_t n) { flocked -= n; };
+            bool same = true;
+            try {
+                fast->activate({},fo);
+                CHECK(fast->active(), "fast coalesced ToAvx2Swz2 activation publishes");
+                Exl3Model a(mx.dir.string(), swz), b(mx.dir.string(), fast);
+                for (const auto& group : mixed_groups)
+                    for (const auto& base : group.projections) {
+                        const strata::Exl3Linear x = a.linear(base), y = b.linear(base);
+                        same = same && x.layout == y.layout &&
+                               std::memcmp(x.trellis, y.trellis, (size_t)x.ki*x.nj*x.words()*2) == 0 &&
+                               std::memcmp(x.suh, y.suh, (size_t)x.in()*2) == 0 &&
+                               std::memcmp(x.svh, y.svh, (size_t)x.out()*2) == 0;
+                    }
+            } catch (const std::exception& e) {
+                CHECK(false, (std::string("fast coalesced ToAvx2Swz2: ") + e.what()).c_str());
+                same = false;
+            }
+            CHECK(same, "fast coalesced loader: arena bytes identical to the sequential loader");
+        }
+        g_failures += avx2_swz2_cpu_parity(mx, g_avx2_bench);
+    }
+
     // -- two model instances share one owner; legacy model stays Native -----------------
     {
         Exl3Model m1(fx.dir.string(), store), m2(fx.dir.string(), store);
@@ -1377,11 +1537,205 @@ int main() {
     const size_t total = tree_bytes(root);
     std::printf("fixture+cache total: %zu bytes (%.2f MiB), peak RSS: %zu kB (VmHWM)\n",
                 total, double(total) / (1024 * 1024), peak_rss_kb());
-    CHECK(total <= 128u << 20, "fixture stays within the 128 MiB bound");
-    CHECK(peak_rss_kb() > 0 && peak_rss_kb() < 512u << 10, "peak RSS bounded (<512 MiB)");
+    // (--avx2-bench adds a ~170 MiB cold-stream expert fixture on purpose: a measured
+    // throughput number needs RAM-resident experts; the ctest runs never build it.)
+    const size_t bound = g_avx2_bench ? 256u << 20 : 128u << 20;
+    CHECK(total <= bound, "fixture stays within its size bound (128 MiB; 256 MiB with --avx2-bench)");
+    CHECK(peak_rss_kb() > 0 && peak_rss_kb() < 1024u << 10, "peak RSS bounded");
 
     if (g_failures == 0) std::printf("ALL BAND8 STORE CHECKS PASSED (%d checks)\n", g_checks);
     else std::printf("%d/%d CHECK(S) FAILED\n", g_failures, g_checks);
     fs::remove_all(root);
     return g_failures == 0 ? 0 : 1;
+}
+
+// -------------------------------------------------------------------------------------------
+//   Avx2Swz2 CPU-tier parity and throughput witness (see the declaration above)
+// -------------------------------------------------------------------------------------------
+int avx2_swz2_cpu_parity(const FixtureModel& fx, bool bench) {
+    namespace cpu = strata::kernels::cpu;
+    if (!cpu::Exl3CpuMoe::avx2_swz2_supported()) {
+        std::printf("SKIP  Avx2Swz2 CPU parity: the tier is not Isa::Avx2 here "
+                    "(run with STRATA_EXL3_CPU_MAX_ISA=avx2)\n");
+        return 0;
+    }
+    const int before = g_failures;
+    uint64_t locked = 0;
+    strata::Exl3ResidentBacking::Options opt;
+    opt.available_bytes = 1ull<<32; opt.headroom_bytes = 0;
+    opt.lock = [&](void*,size_t n,std::string&) { locked += n; return true; };
+    opt.unlock = [&](void*,size_t n) { locked -= n; };
+    std::vector<strata::Exl3ResidentBacking::Group> groups;
+    for (int l = 0; l < 3; ++l)
+        for (int e = 0; e < 2; ++e) {
+            const std::string b = "model.layers." + std::to_string(l) + ".mlp.experts." + std::to_string(e);
+            groups.push_back({l, e, {b + ".gate_proj", b + ".up_proj", b + ".down_proj"}});
+        }
+    auto arena = strata::Exl3ResidentBacking::create(fx.dir.string(), groups, nullptr,
+                                                     strata::Exl3ResidentRepack::ToAvx2Swz2);
+    arena->activate({}, opt);
+    Exl3Model plain(fx.dir.string()), packed(fx.dir.string(), arena);
+    cpu::Exl3CpuMoe nat, swz;
+    // the SAME fill generate.cpp registers (layout tag included)
+    auto fill = [](const strata::Exl3Linear& L, cpu::Exl3CpuMatrix& M) {
+        M.trellis = L.trellis; M.suh = L.suh; M.svh = L.svh;
+        M.k = L.in(); M.n = L.out(); M.bits = L.bits; M.hb = L.frac != 0;
+        M.layout = L.layout == Exl3TrellisLayout::Band8 ? cpu::Exl3CpuTrellisLayout::Band8
+                 : L.layout == Exl3TrellisLayout::Avx2Swz2 ? cpu::Exl3CpuTrellisLayout::Avx2Swz2
+                 : cpu::Exl3CpuTrellisLayout::Native;
+    };
+    std::vector<cpu::Exl3CpuMatrix> gn(2), un(2), dn(2), gs(2), us(2), ds(2);
+    int tagged = 0;
+    for (int l = 0; l < 3; ++l) {
+        for (int e = 0; e < 2; ++e) {
+            const std::string b = "model.layers." + std::to_string(l) + ".mlp.experts." + std::to_string(e);
+            fill(plain.linear(b + ".gate_proj"), gn[(size_t) e]); fill(plain.linear(b + ".up_proj"), un[(size_t) e]);
+            fill(plain.linear(b + ".down_proj"), dn[(size_t) e]);
+            fill(packed.linear(b + ".gate_proj"), gs[(size_t) e]); fill(packed.linear(b + ".up_proj"), us[(size_t) e]);
+            fill(packed.linear(b + ".down_proj"), ds[(size_t) e]);
+            tagged += gs[(size_t) e].layout == cpu::Exl3CpuTrellisLayout::Avx2Swz2 ? 1 : 0;
+        }
+        nat.add_layer(l, gn.data(), un.data(), dn.data(), 2);
+        swz.add_layer(l, gs.data(), us.data(), ds.data(), 2);
+    }
+    CHECK(tagged == 4, "registration: 4 experts carry the Avx2Swz2 CPU tag, the K2.5 pair Native "
+                       "(a mixed EXPERT SET registers; no throw)");
+    // 0 MiB repack cache on BOTH: native bytes run `avx2_tiles`, arena bytes `avx2_swz2`.
+    nat.set_cache_budget(0); swz.set_cache_budget(0);
+    const int EMB = 256;   // gate/up k = 16*16
+    std::mt19937 rng(20261209);
+    std::normal_distribution<float> dist(0.0f, 0.5f);
+    std::vector<float> x((size_t)4 * EMB);
+    for (auto& v : x) v = dist(rng);
+    std::vector<float> a, b;
+    auto run_pair = [&](cpu::Exl3CpuMoe& first, cpu::Exl3CpuMoe& second, int layer, const int* ids,
+                        const int* t, const int* r, int count) {
+        a.assign((size_t)count * EMB, -1e30f); b = a;
+        first.run_rows(layer, x.data(), EMB, ids, t, r, count, a.data(), EMB);
+        second.run_rows(layer, x.data(), EMB, ids, t, r, count, b.data(), EMB);
+        return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+    };
+    // decode-shaped (2 rows) and verify-shaped (8 rows over 4 tokens), on every layer: the
+    // K2 and K3/K4 layers run avx2_tiles vs avx2_swz2, the K2.5 layer avx2_tiles twice
+    // (Native experts inside a repacked arena).
+    const int ids2[2] = {0, 1}, t2[2] = {0, 0}, r2[2] = {0, 1};
+    const int ids8[8] = {0, 0, 1, 1, 0, 1, 0, 1}, t8[8] = {0, 1, 1, 2, 3, 0, 2, 3}, r8[8] = {4, 0, 3, 1, 7, 2, 6, 5};
+    for (int l = 0; l < 3; ++l) {
+        const std::string tag = "layer " + std::to_string(l);
+        CHECK(run_pair(nat, swz, l, ids2, t2, r2, 2), ("Avx2Swz2 CPU parity, decode rows, " + tag).c_str());
+        CHECK(run_pair(swz, nat, l, ids2, t2, r2, 2), ("Avx2Swz2 CPU parity, decode rows, swapped order, " + tag).c_str());
+        CHECK(run_pair(nat, swz, l, ids8, t8, r8, 8), ("Avx2Swz2 CPU parity, verify rows, " + tag).c_str());
+    }
+    {
+        const auto sn = nat.stats(), ss = swz.stats();
+        CHECK(sn.repack_fills == 0 && sn.cache_bytes == 0 && ss.repack_fills == 0 && ss.cache_bytes == 0,
+              "both services repacked nothing: no LRU entry, 0 MiB cache (native AND arena)");
+        CHECK(ss.isa == 1 && sn.isa == 1, "both services run the AVX2 tier (Isa::Avx2 = 1)");
+    }
+    if (bench) {
+        // Throughput at the REAL Qwen3.8-Flash-Next routed-expert shape (hidden 2560, FF 640:
+        // gate/up trellis [160,40,W], down [40,160,W]; W=48 is the 3.05 bpw K3, W=64 the 4.x
+        // bpw K4), one whole expert (gate + up + down) per row, the SAME bytes either side,
+        // decode-shaped (1 token), WARM (2 experts/layer) and COLD (a 40-expert layer cycled in
+        // random order: ~95 MiB per layer, every expert streams from RAM like the resident
+        // arena does in service).  `us/e` is per expert; experts/s = 1e6 / us.
+        const int QCOLD = 40;
+        const fs::path qdir = fx.dir.parent_path() / "model-qwen-shape";   // after the no-file check above
+        {
+            std::map<std::string, std::string> wm;
+            std::vector<FixtureTensor> t;
+            for (int l = 0; l < 4; ++l)
+                for (int e = 0; e < (l < 2 ? 2 : QCOLD); ++e)
+                    for (const char* proj : {"gate_proj", "up_proj", "down_proj"}) {
+                        const std::string p = "model.layers." + std::to_string(l) + ".mlp.experts." +
+                                              std::to_string(e) + "." + proj;
+                        const bool down = std::strcmp(proj, "down_proj") == 0;
+                        const int64_t ki = down ? 40 : 160, nj = down ? 160 : 40, w = (l % 2) == 0 ? 48 : 64;
+                        t.push_back({p + ".trellis", "I16", {ki, nj, w}, synth_bytes(p + ".trellis", (size_t)ki * nj * w * 2)});
+                        t.push_back({p + ".suh", "F16", {ki * 16}, synth_bytes(p + ".suh", (size_t)ki * 32)});
+                        t.push_back({p + ".svh", "F16", {nj * 16}, synth_bytes(p + ".svh", (size_t)nj * 32)});
+                        t.push_back({p + ".mul1", "U8", {1}, synth_bytes(p + ".mul1", 1)});
+                        for (const char* suf : {".trellis", ".suh", ".svh", ".mul1"}) wm.emplace(p + suf, "fixture-00001-of-00001.safetensors");
+                    }
+            fs::create_directories(qdir);
+            write_shard(qdir / "fixture-00001-of-00001.safetensors", t);
+            write_index(qdir / "model.safetensors.index.json", wm);
+        }
+        std::vector<strata::Exl3ResidentBacking::Group> qg;
+        for (int l = 0; l < 4; ++l)
+            for (int e = 0; e < (l < 2 ? 2 : QCOLD); ++e) {
+                const std::string b = "model.layers." + std::to_string(l) + ".mlp.experts." + std::to_string(e);
+                qg.push_back({l, e, {b + ".gate_proj", b + ".up_proj", b + ".down_proj"}});
+            }
+        auto qarena = strata::Exl3ResidentBacking::create(qdir.string(), qg, nullptr,
+                                                          strata::Exl3ResidentRepack::ToAvx2Swz2);
+        qarena->activate({}, opt);
+        CHECK(qarena->avx2_swz2_experts() == 4 + 2 * QCOLD,
+              "Qwen-shape bench arena: every K3/K4 expert Avx2Swz2");
+        Exl3Model qplain(qdir.string()), qpacked(qdir.string(), qarena);
+        cpu::Exl3CpuMoe qn, qs;
+        std::vector<cpu::Exl3CpuMatrix> qgn, qun, qdn, qgs, qus, qds;
+        for (int l = 0; l < 4; ++l) {
+            const int ne = l < 2 ? 2 : QCOLD;
+            qgn.resize((size_t) ne); qun.resize((size_t) ne); qdn.resize((size_t) ne);
+            qgs.resize((size_t) ne); qus.resize((size_t) ne); qds.resize((size_t) ne);
+            for (int e = 0; e < ne; ++e) {
+                const std::string b = "model.layers." + std::to_string(l) + ".mlp.experts." + std::to_string(e);
+                fill(qplain.linear(b + ".gate_proj"), qgn[(size_t) e]); fill(qplain.linear(b + ".up_proj"), qun[(size_t) e]);
+                fill(qplain.linear(b + ".down_proj"), qdn[(size_t) e]);
+                fill(qpacked.linear(b + ".gate_proj"), qgs[(size_t) e]); fill(qpacked.linear(b + ".up_proj"), qus[(size_t) e]);
+                fill(qpacked.linear(b + ".down_proj"), qds[(size_t) e]);
+            }
+            qn.add_layer(l, qgn.data(), qun.data(), qdn.data(), ne);
+            qs.add_layer(l, qgs.data(), qus.data(), qds.data(), ne);
+        }
+        qn.set_cache_budget(0); qs.set_cache_budget(0);
+        const int QH = 2560;
+        std::vector<float> qx((size_t)1 * QH);
+        std::normal_distribution<float> qdist(0.0f, 0.5f);
+        for (auto& v : qx) v = qdist(rng);
+        const int one[1] = {0}, tone[1] = {0}, rone[1] = {0};
+        std::vector<float> qa((size_t)1 * QH), qb = qa;
+        qn.run_rows(0, qx.data(), QH, one, tone, rone, 1, qa.data(), QH);
+        qs.run_rows(0, qx.data(), QH, one, tone, rone, 1, qb.data(), QH);
+        CHECK(std::memcmp(qa.data(), qb.data(), qa.size() * sizeof(float)) == 0,
+              "Qwen-shape K3 expert: avx2_swz2 arena rows bitwise == native avx2_tiles");
+        std::printf("AVX2 kernel bench (Isa::Avx2, 0 MiB cache; native = avx2_tiles, arena = avx2_swz2; "
+                    "Qwen expert shape 2560/640, 1 token, per expert = gate+up+down)\n");
+        std::printf("  %-5s %-10s %7s %12s %12s %10s %12s\n", "data", "rate", "threads", "native us/e",
+                    "swz2 us/e", "speedup", "swz2 exp/s");
+        std::vector<int> cold_order((size_t)2 * QCOLD);
+        for (size_t i = 0; i < cold_order.size(); ++i) cold_order[i] = int(i / 2);
+        std::shuffle(cold_order.begin(), cold_order.end(), rng);
+        for (int threads : {1, 8}) {
+          qn.set_threads(threads); qs.set_threads(threads);
+          for (int cold = 0; cold < 2; ++cold) {
+            for (int layer : {0, 1}) {
+                const double k = layer == 0 ? 3.0 : 4.0;
+                const int lay = cold ? layer + 2 : layer;
+                const int iters = cold ? int(cold_order.size()) * (threads == 1 ? 2 : 6)
+                                       : (threads == 1 ? 400 : 1600);
+                auto timeit = [&](cpu::Exl3CpuMoe& m) {
+                    int id = 0;
+                    auto once = [&]() {
+                        m.run_rows(lay, qx.data(), QH, &id, tone, rone, 1, qa.data(), QH);
+                    };
+                    for (int i = 0; i < 50; ++i) once();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int i = 0; i < iters; ++i) {
+                        if (cold) id = cold_order[(size_t) i % cold_order.size()];
+                        once();
+                    }
+                    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()
+                           / iters;   // us per expert
+                };
+                const double un = timeit(qn), us_ = timeit(qs);
+                std::printf("  %-5s K%-8.1f %7d %12.1f %12.1f %9.2fx %12.0f\n", cold ? "cold" : "warm", k, threads,
+                            un, us_, un / us_, 1e6 / us_);
+            }
+          }
+        }
+    }
+    (void) locked;
+    return g_failures - before;
 }

@@ -3,6 +3,7 @@
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/core/exl3_flags.hpp"
 #include "strata/core/expert_frequency.hpp"
+#include "strata/core/exl3_band8_permute.hpp"
 #include "strata/kernels/exl3_route_plan.hpp"
 #include "strata/kernels/exl3_arena_layout.hpp"
 #include "strata/kernels/cpu/f16_convert.hpp"
@@ -423,7 +424,23 @@ struct Exl3ExpertStream::Impl {
     // construction).  Every Exl3Linear loaded later must carry exactly this layout - a mixed
     // record (backing covers only part of the stream's experts) throws instead of letting
     // packed bytes reach a native reader or vice versa.
+    //
+    // The one exception is the HOST-only Avx2Swz2 order (STRATA_QWEN_AVX2_SWZ2, an
+    // Exl3ResidentRepack::ToAvx2Swz2 arena): no GPU kernel reads it, so the stream's device
+    // format stays Native and every such trellis plane is unpermuted into the pinned staging
+    // buffer before its H2D copy (queue_expert/stage_one).  Such an arena legitimately mixes
+    // Avx2Swz2 (integer-rate) and Native (half-rate) EXPERTS, so gpu_layout() accepts both
+    // tags and every device descriptor is tagged Native.
     Exl3TrellisLayout layout = Exl3TrellisLayout::Native;
+    bool swz2_arena = false;
+    Exl3TrellisLayout gpu_layout(const Exl3Linear& L) const {
+        if (L.layout == layout) return layout;
+        if (swz2_arena && L.layout == Exl3TrellisLayout::Avx2Swz2) return Exl3TrellisLayout::Native;
+        throw std::runtime_error("exl3: expert trellis layout " +
+                                 std::to_string((uint32_t) L.layout) + " but this stream's canonical "
+                                 "format is " + std::to_string((uint32_t) layout) +
+                                 " - a mixed (packed + native) expert set is refused");
+    }
     int device = -1;
     cudaStream_t compute_stream = nullptr;
     std::unique_ptr<Exl3MoeWorkspace> workspace;
@@ -588,7 +605,7 @@ struct Exl3ExpertStream::Impl {
                 sl.trb = trb; sl.suhb = suhb; sl.svhb = svhb;
                 m.trellis = sl.tr; m.suh = sl.suh; m.svh = sl.svh;
                 m.ki = L.ki; m.nj = L.nj; m.bits = L.bits; m.frac = L.frac; m.cb = L.cb;
-                m.layout = L.layout;   // the canonical tag travels with the scratch descriptor
+                m.layout = gpu_layout(L);   // the canonical tag travels with the scratch descriptor
                 try {
                     slots.push_back(sl);
                 } catch (...) { release(); return false; }
@@ -839,10 +856,22 @@ struct Exl3ExpertStream::Impl {
                  uint8_t* ram_dst = nullptr;       // a miss: fill this slot as a side effect of the read
                  const uint8_t* ram_src = nullptr; // a hit: copy this out of RAM through the pinned staging
                  cudaEvent_t wait = nullptr;       // STRATA_EXL3_PIPE: the destination slot's used event
+                 // Avx2Swz2 trellis piece (a ToAvx2Swz2 resident arena): `src` holds the
+                 // CPU tier's HOST order, so stage_one writes exl3_avx2_swz2_unpermute()
+                 // into the pinned buffer instead of a memcpy.  0 = plain bytes.
+                 int swz_bits = 0;
+                 uint32_t swz_ki = 0, swz_nj = 0;
                };
     struct PackedExpert {
         std::array<const uint16_t*, 9> pieces{};
         std::array<size_t, 9> bytes{};
+        // per piece: Avx2Swz2 trellis bits (0 = verbatim copy) and its tile geometry
+        std::array<int, 9> swz_bits{};
+        std::array<uint32_t, 9> swz_ki{}, swz_nj{};
+        bool any_swz() const {
+            for (int b : swz_bits) if (b != 0) return true;
+            return false;
+        }
     };
     // Only allocated by PACK_STAGE. Job fd=-2/src points here; the default Job layout is unchanged.
     // fd=-3 (STRATA_EXL3_RESIDENT_DIRECT_DMA) instead points src at the backing's arena span:
@@ -880,6 +909,10 @@ struct Exl3ExpertStream::Impl {
     long long direct_dma_jobs = 0;         // experts uploaded as ONE direct arena DMA
     long long direct_dma_bytes = 0;        // gather-memcpy bytes avoided (== DMA bytes)
     long long direct_dma_fallback = 0;     // packed-form experts that kept the gather while armed
+    // Avx2Swz2 TRELLIS PIECES unpermuted into the pinned staging for the GPU (STRATA_QWEN_AVX2_SWZ2
+    // arenas): 3 per expert and upload, warm fill or miss.  Diagnostic evidence that the host
+    // order never reached a device reader (direct_dma_jobs stays at the Native experts' count).
+    std::atomic<long long> swz2_pieces{0};
     std::map<std::string, int> fds;    // shard path -> fd, opened once
     std::mutex api_mu;                 // concurrent enqueues to one stream are not safe on the null stream
     // the resident/miss split: two output blocks (the FFN of each part writes its own) and the row maps
@@ -910,6 +943,22 @@ struct Exl3ExpertStream::Impl {
     cudaEvent_t stage_sub_ev[kMaxStageSubs] = {}; // fine-grained 24-expert sub-wave upload events
 
     static void copy_packed_expert(uint8_t* dst, const PackedExpert& packed, size_t total_bytes) {
+        if (packed.any_swz()) {
+            // GPU kernels read Native tiles only: an Avx2Swz2 trellis piece is unpermuted
+            // (exact inverse, same byte count) straight into the staging slab; every other
+            // piece - the suh/svh scales included - is a verbatim copy.
+            size_t at = 0;
+            for (size_t p = 0; p < packed.pieces.size(); ++p) {
+                if (packed.swz_bits[p] != 0)
+                    strata::exl3_avx2_swz2_unpermute(packed.pieces[p], (uint16_t*) (dst + at),
+                                                     packed.swz_ki[p], packed.swz_nj[p],
+                                                     packed.swz_bits[p]);
+                else
+                    std::memcpy(dst + at, packed.pieces[p], packed.bytes[p]);
+                at += packed.bytes[p];
+            }
+            return;
+        }
         size_t off = 0;
         bool contig = packed.pieces[0] != nullptr;
         for (size_t p = 0; contig && p < packed.pieces.size(); ++p) {
@@ -950,7 +999,10 @@ struct Exl3ExpertStream::Impl {
             staged(cudaMemcpyAsync(j.dst, j.src, j.bytes, cudaMemcpyHostToDevice, work_stream));
             return;
         }
-        if ((j.ram_src != nullptr || (pinned_mmap && j.fd < 0) || j.fd == -2) && stg.buf[0] != nullptr) {
+        // (an Avx2Swz2 piece ALWAYS takes this branch: the per-plane mmap-pointer form would
+        // otherwise DMA the CPU tier's host order straight from the arena - see copy_packed_expert)
+        if ((j.ram_src != nullptr || (pinned_mmap && j.fd < 0) || j.fd == -2 || j.swz_bits != 0) &&
+                stg.buf[0] != nullptr) {
             // **A HIT GOES THROUGH THE PINNED BUFFER TOO.**  `cudaMemcpyAsync` from pageable memory is
             // synchronous: it would stall each worker for the length of the copy, which is exactly what the
             // double buffer and the events exist to avoid.
@@ -962,7 +1014,18 @@ struct Exl3ExpertStream::Impl {
             // The same pinned pair used by RAM hits/pread also works for mmap sources.
             const void* host_src = j.ram_src != nullptr ? (const void*) j.ram_src : (const void*) j.src;
             if (j.fd == -2) {
-                copy_packed_expert(stg.buf[b], *(const PackedExpert*) j.src, j.bytes);
+                const PackedExpert& pk = *(const PackedExpert*) j.src;
+                if (pk.any_swz()) {
+                    int pieces = 0;
+                    for (int b2 : pk.swz_bits) pieces += b2 != 0;
+                    swz2_pieces.fetch_add(pieces, std::memory_order_relaxed);
+                }
+                copy_packed_expert(stg.buf[b], pk, j.bytes);
+            } else if (j.swz_bits != 0) {
+                // a ToAvx2Swz2 arena's trellis plane: restore the native tile order for the GPU
+                strata::exl3_avx2_swz2_unpermute((const uint16_t*) host_src, (uint16_t*) stg.buf[b],
+                                                 j.swz_ki, j.swz_nj, j.swz_bits);
+                swz2_pieces.fetch_add(1, std::memory_order_relaxed);
             } else std::memcpy(stg.buf[b], host_src, j.bytes);
             if (j.ram_dst != nullptr) std::memcpy(j.ram_dst, stg.buf[b], j.bytes);
             const std::lock_guard<std::mutex> lk(api_mu);
@@ -1004,6 +1067,10 @@ struct Exl3ExpertStream::Impl {
         }
 #endif
         {
+            if (j.swz_bits != 0)
+                // never reachable: the ctor requires every staging buffer to exist.  Refuse
+                // rather than DMA the CPU tier's permuted order to a native GPU reader.
+                throw std::runtime_error("exl3: an Avx2Swz2 expert needs the pinned staging buffers");
             if (j.ram_dst) std::memcpy(j.ram_dst, src, j.bytes);
             const std::lock_guard<std::mutex> lk(api_mu);
             if (j.wait != nullptr && !staged(cudaStreamWaitEvent(work_stream, j.wait, 0))) return;
@@ -1021,7 +1088,14 @@ struct Exl3ExpertStream::Impl {
         const Slot* slots[] = {gs, us, ds};
         const Exl3Linear* linears[] = {&Lg, &Lu, &Ld};
         std::array<size_t, 9> sizes{};
-        bool ram_layout = true;
+        // An Avx2Swz2 expert's trellis is in the CPU tier's HOST order: the stream's managed
+        // RAM cache holds verbatim plane bytes, so it is simply not used for this expert
+        // (resident arenas run with ram_cache_bytes == 0 anyway - the exclusion is
+        // structural, not a policy the caller could get wrong).
+        bool swz_expert = false;
+        for (int i = 0; i < 3; ++i)
+            swz_expert = swz_expert || linears[i]->layout == Exl3TrellisLayout::Avx2Swz2;
+        bool ram_layout = !swz_expert;
         size_t plane_at = 0;
         for (int i = 0; i < 3; ++i) {
             const auto& L = *linears[i];
@@ -1079,7 +1153,8 @@ struct Exl3ExpertStream::Impl {
         }
         std::string path; size_t off = 0, bytes = 0;
         int piece = 0;
-        auto push = [&](uint16_t* dst, const std::string& base, const char* plane, const uint16_t* src, size_t n) {
+        auto push = [&](uint16_t* dst, const std::string& base, const char* plane, const uint16_t* src, size_t n,
+                        const Exl3Linear& L, bool trellis) {
             // STRATA_EXL3_NO_PREAD=0 keeps the pread path; default and 1 read through the mmap
             static const bool no_pread = strata::core::exl3_flag("STRATA_EXL3_NO_PREAD", nullptr, true);
             if (ram_src != nullptr) {   // a hit: no file read at all
@@ -1088,19 +1163,26 @@ struct Exl3ExpertStream::Impl {
                 return;
             }
             const int fd = (!no_pread && model->locate(base + plane, path, off, bytes) && bytes == n) ? fd_of(path) : -1;
-            jobs.push_back({dst, src, fd, off, n, ram_dst != nullptr ? ram_dst + ro[(size_t) piece] : nullptr});
+            Job j{dst, src, fd, off, n, ram_dst != nullptr ? ram_dst + ro[(size_t) piece] : nullptr};
+            if (trellis && L.layout == Exl3TrellisLayout::Avx2Swz2) {
+                // the HOST order reaches no GPU reader: stage_one restores native tiles
+                j.swz_bits = L.bits;
+                j.swz_ki = (uint32_t) L.ki;
+                j.swz_nj = (uint32_t) L.nj;
+            }
+            jobs.push_back(j);
             ++piece;
         };
         const std::string bg = b + "gate_proj", bu = b + "up_proj", bd = b + "down_proj";
-        push(gs->tr, bg, ".trellis", Lg.trellis, sizes[0]);
-        push(gs->suh, bg, ".suh", Lg.suh, sizes[1]);
-        push(gs->svh, bg, ".svh", Lg.svh, sizes[2]);
-        push(us->tr, bu, ".trellis", Lu.trellis, sizes[3]);
-        push(us->suh, bu, ".suh", Lu.suh, sizes[4]);
-        push(us->svh, bu, ".svh", Lu.svh, sizes[5]);
-        push(ds->tr, bd, ".trellis", Ld.trellis, sizes[6]);
-        push(ds->suh, bd, ".suh", Ld.suh, sizes[7]);
-        push(ds->svh, bd, ".svh", Ld.svh, sizes[8]);
+        push(gs->tr, bg, ".trellis", Lg.trellis, sizes[0], Lg, true);
+        push(gs->suh, bg, ".suh", Lg.suh, sizes[1], Lg, false);
+        push(gs->svh, bg, ".svh", Lg.svh, sizes[2], Lg, false);
+        push(us->tr, bu, ".trellis", Lu.trellis, sizes[3], Lu, true);
+        push(us->suh, bu, ".suh", Lu.suh, sizes[4], Lu, false);
+        push(us->svh, bu, ".svh", Lu.svh, sizes[5], Lu, false);
+        push(ds->tr, bd, ".trellis", Ld.trellis, sizes[6], Ld, true);
+        push(ds->suh, bd, ".suh", Ld.suh, sizes[7], Ld, false);
+        push(ds->svh, bd, ".svh", Ld.svh, sizes[8], Ld, false);
         // Arena-backed slots place the nine planes consecutively. Gather the mmap pieces
         // into one pinned slab, then issue ONE upload/event instead of nine small ones.
         // Other layouts/read modes retain the ordinary jobs, as does a pinned allocation failure.
@@ -1117,6 +1199,9 @@ struct Exl3ExpertStream::Impl {
                     (uintptr_t) j.dst == (uintptr_t) packed.dst + off;
                 sources.pieces[p] = j.src;
                 sources.bytes[p] = j.bytes;
+                sources.swz_bits[p] = j.swz_bits;
+                sources.swz_ki[p] = j.swz_ki;
+                sources.swz_nj[p] = j.swz_nj;
                 off += j.bytes;
             }
             if (contiguous && off <= stage_bytes) {
@@ -1131,7 +1216,10 @@ struct Exl3ExpertStream::Impl {
                 // unproven condition keeps the established packed job, and the flag-off path
                 // produces byte-identical jobs to the last release.
                 bool direct = false;
-                if (resident_direct_dma) {
+                // A direct arena DMA ships the HOST bytes verbatim: an Avx2Swz2 trellis
+                // (any piece) must go through the gather, which unpermutes it.
+                if (resident_direct_dma && sources.any_swz()) ++direct_dma_fallback;   // kept the gather
+                if (resident_direct_dma && !sources.any_swz()) {
                     size_t src_off = 0;
                     bool src_contiguous = true;
                     for (size_t p = 0; p < 9; ++p) {
@@ -1189,14 +1277,10 @@ struct Exl3ExpertStream::Impl {
             const cudaEvent_t ev = blocks.used[(size_t) slot];
             for (size_t i = job0; i < jobs.size(); ++i) jobs[i].wait = ev;
         }
-        auto set = [this, &base](Exl3Mat& m, const Exl3Linear& L) {
-            if (L.layout != layout)
-                throw std::runtime_error("exl3: expert " + base + " has trellis layout " +
-                                         std::to_string((uint32_t) L.layout) + " but this stream's canonical "
-                                         "format is " + std::to_string((uint32_t) layout) +
-                                         " - a mixed (packed + native) expert set is refused");
+        auto set = [this](Exl3Mat& m, const Exl3Linear& L) {
             m.ki = L.ki; m.nj = L.nj; m.bits = L.bits; m.frac = L.frac; m.cb = L.cb;
-            m.layout = L.layout;   // the tag says what the staged bytes physically are
+            m.layout = gpu_layout(L);   // the tag says what the staged bytes physically are
+                                        // (Native: an Avx2Swz2 plane was unpermuted on upload)
         };
         set(blocks.gm[(size_t) slot], g); set(blocks.um[(size_t) slot], u); set(blocks.dm[(size_t) slot], d);
     }
@@ -1507,6 +1591,10 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         std::fprintf(stderr, "exl3: variable-bit slot capacities scanned across all routed experts\n");
     }
     impl_->layout = impl_->model->expert_layout();
+    // A ToAvx2Swz2 arena is Native ON THE DEVICE: the host order is the CPU tier's, and the
+    // staging path converts on upload.  Workspaces/descriptors stay Native (see gpu_layout).
+    impl_->swz2_arena = impl_->layout == Exl3TrellisLayout::Avx2Swz2;
+    if (impl_->swz2_arena) impl_->layout = Exl3TrellisLayout::Native;
     // The ONE canonical format for this stream: all experts it will ever load share it (the
     // backing either covers every requested prefix or the mixed record refuses below, at the
     // first linear whose tag disagrees).  The workspace mode is set exactly once here, on a
@@ -1595,11 +1683,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         int piece = 0;
         for (const char* p : {"gate_proj", "up_proj", "down_proj"}) {
             Exl3Linear L = impl_->capacity(b + p);
-            if (L.layout != impl_->layout)
-                throw std::runtime_error("exl3: expert " + b + p + " has trellis layout " +
-                                         std::to_string((uint32_t) L.layout) + " but this stream's canonical "
-                                         "format is " + std::to_string((uint32_t) impl_->layout) +
-                                         " - a mixed (packed + native) expert set is refused");
+            (void) impl_->gpu_layout(L);   // refuses any tag this stream cannot stage
             const size_t trb = (size_t) L.ki * L.nj * (2 * L.words());
             impl_->stage_bytes = std::max(impl_->stage_bytes, std::max(trb, (size_t) (L.in() + L.out()) * 2));
             for (const size_t n : {trb, (size_t) L.in() * 2, (size_t) L.out() * 2}) {
@@ -1694,7 +1778,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             mats[(size_t) i].svh = slots[(size_t) i].svh;
             mats[(size_t) i].ki = L.ki; mats[(size_t) i].nj = L.nj; mats[(size_t) i].bits = L.bits;
             mats[(size_t) i].frac = L.frac; mats[(size_t) i].cb = L.cb;
-            mats[(size_t) i].layout = L.layout;
+            mats[(size_t) i].layout = impl_->gpu_layout(L);
         }
     };
     setup_scratch(impl_->scratch.g, impl_->scratch.gm, "gate_proj");
@@ -1986,7 +2070,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
                     Exl3Mat& M = (*ms[i])[(size_t) s];
                     M.trellis = sl.tr; M.suh = sl.suh; M.svh = sl.svh;
                     M.ki = S.ki; M.nj = S.nj; M.bits = S.bits; M.frac = S.frac; M.cb = S.cb;
-                    M.layout = S.layout;   // per-slot descriptors carry the linear's own tag
+                    M.layout = impl_->gpu_layout(S);   // per-slot descriptors carry the STAGED bytes' tag
                 }
             }
         }
@@ -2070,7 +2154,8 @@ void Exl3ExpertStream::small_m_debug(long long* calls, long long* routes, long l
 }
 
 void Exl3ExpertStream::resident_direct_dma_debug(long long* jobs, long long* bytes,
-                                                 long long* fallbacks, bool* enabled) const {
+                                                 long long* fallbacks, bool* enabled,
+                                                 long long* swz2_pieces) const {
     // STRATA_EXL3_RESIDENT_DIRECT_DMA test evidence (lifetime counters, no reset): the
     // fast path must not be vacuous - `jobs` proves experts actually DMA'd straight from
     // the backing's registered arena, `bytes` the gather memcpy avoided, `fallbacks` the
@@ -2079,6 +2164,7 @@ void Exl3ExpertStream::resident_direct_dma_debug(long long* jobs, long long* byt
     if (bytes) *bytes = impl_->direct_dma_bytes;
     if (fallbacks) *fallbacks = impl_->direct_dma_fallback;
     if (enabled) *enabled = impl_->resident_direct_dma;
+    if (swz2_pieces) *swz2_pieces = impl_->swz2_pieces.load(std::memory_order_relaxed);
 }
 
 void Exl3ExpertStream::set_owned_elsewhere(const uint8_t* table, int64_t n_layers, int64_t n_expert) {
@@ -2242,6 +2328,13 @@ bool Exl3ExpertStream::warmup_fill(const std::vector<std::pair<int32_t, int32_t>
             const size_t sz[3] = {(size_t) L.ki * L.nj * (2 * L.words()), (size_t) L.in() * 2, (size_t) L.out() * 2};
             const void* src[3] = {L.trellis, L.suh, L.svh};
             const void* dst[3] = {dmm[p]->tr, dmm[p]->suh, dmm[p]->svh};
+            std::vector<uint16_t> native;   // an Avx2Swz2 plane's native-order twin
+            if (L.layout == Exl3TrellisLayout::Avx2Swz2) {
+                native.resize(sz[0] / 2);
+                strata::exl3_avx2_swz2_unpermute(L.trellis, native.data(),
+                                                 (uint32_t) L.ki, (uint32_t) L.nj, L.bits);
+                src[0] = native.data();     // the device holds the UNPERMUTED tiles
+            }
             for (int q = 0; q < 3; ++q) {
                 tmp.resize(sz[q]);
                 if (cudaMemcpy(tmp.data(), dst[q], sz[q], cudaMemcpyDeviceToHost) != cudaSuccess ||

@@ -1526,8 +1526,13 @@ if(STRATA_BUILD_TESTS)
   # writes only under /tmp/opencode, bounded and checked in-test.
   add_executable(exl3_band8_store_test src/artifact/exl3_band8_store_test.cpp)
   target_include_directories(exl3_band8_store_test PRIVATE include)
-  target_link_libraries(exl3_band8_store_test PRIVATE strata_exl3_band8_store)
+  target_link_libraries(exl3_band8_store_test PRIVATE strata_exl3_band8_store strata_kernels_cpu)
   add_test(NAME exl3_band8_store_test COMMAND exl3_band8_store_test)
+  # The same binary with the CPU expert tier capped at AVX2 (STRATA_EXL3_CPU_MAX_ISA is read
+  # at static initialisation): the in-arena Avx2Swz2 repack's CPU parity then runs its
+  # `avx2_swz2` kernel against the native `avx2_tiles` service, bitwise, on every host.
+  add_test(NAME exl3_band8_store_test_avx2
+           COMMAND ${CMAKE_COMMAND} -E env STRATA_EXL3_CPU_MAX_ISA=avx2 $<TARGET_FILE:exl3_band8_store_test>)
   add_executable(exl3_parity src/kernels/exl3_parity.cpp)
   target_include_directories(exl3_parity PRIVATE include)
   target_link_libraries(exl3_parity PRIVATE strata_kernels_cpu)
