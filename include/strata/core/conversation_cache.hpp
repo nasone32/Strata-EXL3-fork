@@ -24,6 +24,11 @@ struct ConversationCheckpoint {
     std::vector<int32_t> ids;
     std::vector<ConversationImageKey> imgs;
     std::vector<uint8_t> gdn, ple, tails, dead, block_pos;
+    // ManifoldKV block-DC: the device valid flags [max_blocks] per QSA layer (mf_valid) and the leading-block flush
+    // cursor per layer (mf_flushed).  Empty in an image without block-DC (an old session file, --kv-dc off): a restore
+    // then leaves the sequence without DC rather than adding a stale mean.
+    std::vector<uint8_t> mf_valid;
+    std::vector<int64_t> mf_flushed;
     uint64_t used = 0; // upstream root-pinned/LRU checkpoint retention
     // A shared-prefix pin (the request key pin=N): this checkpoint is the read-only prefix many suffix queries branch
     // from, so retention never evicts it (conv_cache.hpp) and a parked conversation holding it stays parked.  A run-time
@@ -36,6 +41,7 @@ struct ConversationCheckpoint {
     size_t bytes() const {
         size_t n = ids.capacity() * sizeof(int32_t) + imgs.capacity() * sizeof(ConversationImageKey) +
                gdn.capacity() + ple.capacity() + tails.capacity() + dead.capacity() + block_pos.capacity() +
+               mf_valid.capacity() + mf_flushed.capacity() * sizeof(int64_t) +
                stage_parts.capacity() * sizeof(ConversationCheckpoint);
         for (const auto& part : stage_parts) n += part.bytes();
         return n;
@@ -48,8 +54,11 @@ struct ConversationKv {
     int format = 0;
     int64_t cells = 0, heads = 0, head_dim = 0, page_size = 0, pooled_rows = 0, idx_dim = 0;
     ConversationBuffer k, v, k_scale, v_scale, pooled;
+    // ManifoldKV block-DC mean, FP16: the K plane then the V plane, [block][kv_head][head_dim] each (block = 64
+    // tokens), exactly as QsaState::mf_mean_k / mf_mean_v.  Empty when the layer has no block-DC.
+    ConversationBuffer mean;
     size_t bytes() const {
-        return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes();
+        return k.bytes() + v.bytes() + k_scale.bytes() + v_scale.bytes() + pooled.bytes() + mean.bytes();
     }
 };
 

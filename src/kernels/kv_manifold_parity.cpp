@@ -4,6 +4,8 @@
 // 2. kv_gather_manifold_step bitwise against host dequantizer for 2/3/4/5-bit.
 // 3. Fused qsa_decode_attn_step and qsa_decode_attn_batch over manifold_{2,3,4,5}b (KV_MODE 4/5/6/7), BOTH with
 //    and without exact 4-token FP16 attention sinks (pos 0..3), against an exact FP32 CPU reference attention.
+// 4. Block-DC + sign-bit gate: append/gather with FP16 block means against the host DC quantizer/dequantizer,
+//    and fused decode attention with the means (plus the null-mean regression over the same pool).
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_manifold.hpp"
 #include "strata/kernels/kv_q4.hpp"
@@ -54,6 +56,78 @@ void fwht256_host(float* x) {
         }
     }
     for (int i = 0; i < n; ++i) x[i] *= (1.0f / 16.0f);
+}
+
+// One pool row through both host dequantizers: the DC one (mean add-back) and the plain one (raw fp16 `d`).
+template <typename Block, typename DcFn, typename RawFn>
+void dequant_row_both(const uint8_t* pool_row, const uint16_t* mu, float* dc_out, float* raw_out, DcFn dc,
+                      RawFn raw) {
+    const Block* blk = reinterpret_cast<const Block*>(pool_row);
+    dc(*blk, mu, dc_out);
+    raw(*blk, raw_out);
+}
+
+// One (row, head, plane) of the block-DC parity: exact gate bit and scale bits vs the host DC quantizer, and the
+// gathered FP16 row vs the host DC dequantizer (relative L2, fp16 storage). A 1-ulp fp16 scale difference is
+// counted, not failed: the host sums in element order while the warp reduction is a tree, so the packed scale can
+// round to the neighbouring fp16 value; the dequantized row is still checked against the host.
+template <typename Block, typename QuantFn, typename DequantFn>
+long dc_check_row(int bits, const char* tag, int t, int h, const float* x, const uint16_t* mu, bool is_value,
+                  const uint8_t* pool_row, const uint16_t* gather_row, QuantFn quant, DequantFn dequant,
+                  int& gate_ones, int& scale_1ulp) {
+    Block ref{};
+    quant(x, mu, ref, is_value);
+    const Block* gpu = reinterpret_cast<const Block*>(pool_row);
+    long bad = 0;
+    const bool hg = k::manifold_unpack_gate(ref.d);
+    const bool gg = k::manifold_unpack_gate(gpu->d);
+    const uint16_t hs = k::manifold_unpack_scale_bits(ref.d);
+    const uint16_t gs = k::manifold_unpack_scale_bits(gpu->d);
+    if (gg) ++gate_ones;
+    if (hg != gg) {
+        double xmu = 0.0, mumu = 0.0;
+        for (int i = 0; i < k::kManifoldDim; ++i) {
+            const double m = (double) k::f32_from_f16(mu[i]);
+            xmu += (double) x[i] * m;
+            mumu += m * m;
+        }
+        std::fprintf(stderr, "  [%db %s t=%d h=%d] gate host=%d gpu=%d, margin |2<x,mu>-<mu,mu>| = %.9g\n", bits, tag, t, h,
+                     (int) hg, (int) gg, std::fabs(2.0 * xmu - mumu));
+        ++bad;
+    } else if (hs != gs) {
+        const int ulp = std::abs((int) hs - (int) gs);
+        if (ulp <= 1) {
+            ++scale_1ulp;
+            std::printf("  note [%db %s t=%d h=%d]: scale 1 fp16 ulp apart (%04x vs %04x, gate=%d)\n", bits, tag, t, h, hs,
+                        gs, (int) hg);
+        } else {
+            std::fprintf(stderr, "  [%db %s t=%d h=%d] scale %04x vs %04x (%d ulp, gate=%d)\n", bits, tag, t, h, hs, gs,
+                         ulp, (int) hg);
+            ++bad;
+        }
+    }
+    float ref_deq[k::kManifoldDim];
+    dequant(ref, mu, ref_deq);
+    double sq = 0.0, sq_ref = 0.0, max_abs = 0.0;
+    int max_i = 0;
+    for (int i = 0; i < k::kManifoldDim; ++i) {
+        const double got = (double) k::f32_from_f16(gather_row[i]);
+        const double want = (double) ref_deq[i];
+        const double diff = got - want;
+        sq += diff * diff;
+        sq_ref += want * want;
+        if (std::fabs(diff) > max_abs) {
+            max_abs = std::fabs(diff);
+            max_i = i;
+        }
+    }
+    const double rel = std::sqrt(sq / (sq_ref + 1e-12));
+    if (rel > 1e-3) {
+        std::fprintf(stderr, "  [%db %s t=%d h=%d] gather rel_l2=%.3e (max |diff|=%.3e at %d)\n", bits, tag, t, h, rel,
+                     max_abs, max_i);
+        ++bad;
+    }
+    return bad;
 }
 
 void test_bits(int bits, std::mt19937& rng) {
@@ -361,12 +435,539 @@ void test_bits(int bits, std::mt19937& rng) {
     cudaFree(d_attn_b);
 }
 
+// Block-DC + sign-bit gate parity over 2 blocks (128 rows: random rotated rows, one outlier row, one zero
+// row). Mean buffers are [block][kv_head][head_dim] FP16, block = position / kManifoldBlock.
+void test_dc(int bits, std::mt19937& rng) {
+    std::printf("--- Testing ManifoldKV %d-bit block-DC + gate (CUDA) ---\n", bits);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+
+    k::QsaShapes s = k::qsa_real_shapes();
+    const int H = (int) s.n_head_kv;
+    const int D = (int) s.head_dim;
+    const int P = (int) s.page_size;
+    const int n = 128;
+    const int nblk = n / k::kManifoldBlock;
+    const int pages = n / P;
+
+    std::vector<int32_t> table(pages);
+    for (int i = 0; i < pages; ++i) table[i] = (i * 7 + 3) % pages;
+    int32_t* d_table = dalloc<int32_t>(pages);
+    ck(cudaMemcpy(d_table, table.data(), pages * sizeof(int32_t), cudaMemcpyHostToDevice), "table H2D");
+
+    const size_t row_bytes = (size_t) k::kv_manifold_bytes_per_head(D, bits);
+    const size_t pool_bytes = (size_t) pages * H * P * row_bytes;
+    uint8_t* d_k = dalloc<uint8_t>(pool_bytes);
+    uint8_t* d_v = dalloc<uint8_t>(pool_bytes);
+
+    std::vector<float> h_K((size_t) n * H * D), h_V((size_t) n * H * D);
+    for (auto& x : h_K) x = nd(rng) * 1.5f;
+    for (auto& x : h_V) x = nd(rng) * 1.5f;
+    for (int t = 0; t < n; ++t) {
+        for (int h = 0; h < H; ++h) {
+            fwht256_host(h_K.data() + ((size_t) t * H + h) * D);
+            fwht256_host(h_V.data() + ((size_t) t * H + h) * D);
+        }
+    }
+    // One outlier row and one all-zero row (inside block 1).
+    for (int d = 0; d < D; ++d) {
+        h_K[((size_t) 70 * H + 0) * D + d] *= (d == 3) ? 40.0f : ((d == 100) ? -25.0f : 1.0f);
+        h_V[((size_t) 70 * H + 1) * D + d] *= (d == 7) ? 30.0f : 1.0f;
+    }
+    for (int h = 0; h < H; ++h) {
+        std::memset(h_K.data() + ((size_t) 71 * H + h) * D, 0, (size_t) D * sizeof(float));
+        std::memset(h_V.data() + ((size_t) 71 * H + h) * D, 0, (size_t) D * sizeof(float));
+    }
+
+    float* d_K = dalloc<float>(h_K.size());
+    float* d_V = dalloc<float>(h_V.size());
+    ck(cudaMemcpy(d_K, h_K.data(), h_K.size() * sizeof(float), cudaMemcpyHostToDevice), "K H2D");
+    ck(cudaMemcpy(d_V, h_V.data(), h_V.size() * sizeof(float), cudaMemcpyHostToDevice), "V H2D");
+
+    // Block means from the rotated rows, 64 rows per block, per head and plane.  Block 0 excludes the exact
+    // sinks 0..3 (60 rows), as the mean kernel does.
+    std::vector<uint16_t> h_mean_k((size_t) nblk * H * D), h_mean_v((size_t) nblk * H * D);
+    std::vector<float> tmp((size_t) k::kManifoldBlock * D);
+    for (int b = 0; b < nblk; ++b) {
+        const int r0 = b == 0 ? k::kManifoldNumSinks : 0;
+        for (int h = 0; h < H; ++h) {
+            for (int r = 0; r < k::kManifoldBlock; ++r) {
+                std::memcpy(tmp.data() + (size_t) r * D,
+                            h_K.data() + ((size_t) (b * k::kManifoldBlock + r) * H + h) * D, (size_t) D * sizeof(float));
+            }
+            k::manifold_block_mean_host(tmp.data() + (size_t) r0 * D, k::kManifoldBlock - r0, D,
+                                        h_mean_k.data() + ((size_t) b * H + h) * D);
+            for (int r = 0; r < k::kManifoldBlock; ++r) {
+                std::memcpy(tmp.data() + (size_t) r * D,
+                            h_V.data() + ((size_t) (b * k::kManifoldBlock + r) * H + h) * D, (size_t) D * sizeof(float));
+            }
+            k::manifold_block_mean_host(tmp.data() + (size_t) r0 * D, k::kManifoldBlock - r0, D,
+                                        h_mean_v.data() + ((size_t) b * H + h) * D);
+        }
+    }
+    uint16_t* d_mean_k = dalloc<uint16_t>(h_mean_k.size());
+    uint16_t* d_mean_v = dalloc<uint16_t>(h_mean_v.size());
+    ck(cudaMemcpy(d_mean_k, h_mean_k.data(), h_mean_k.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "mean K H2D");
+    ck(cudaMemcpy(d_mean_v, h_mean_v.data(), h_mean_v.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "mean V H2D");
+
+    // Batch append covers all 128 rows; a step append then rewrites the 8 rows of positions 64..71.
+    k::kv_append_manifold(d_k, d_v, d_table, 0, n, d_K, d_V, bits, s, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, d_mean_k, d_mean_v);
+    ck(cudaDeviceSynchronize(), "kv_append_manifold DC batch");
+    int32_t* d_step = dalloc<int32_t>(k::kStepCount);
+    for (int t = 64; t < 72; ++t) {
+        int32_t hstep[k::kStepCount] = {t, t + 1, 0, t + 1};
+        ck(cudaMemcpy(d_step, hstep, sizeof(hstep), cudaMemcpyHostToDevice), "step H2D");
+        k::kv_append_manifold_step(d_k, d_v, d_table, d_step, d_K + (size_t) t * H * D, d_V + (size_t) t * H * D, bits,
+                                   s, nullptr, nullptr, nullptr, nullptr, nullptr, d_mean_k, d_mean_v);
+    }
+    ck(cudaDeviceSynchronize(), "kv_append_manifold_step DC");
+
+    // Gather every cell back through the DC path (ids = 0..n-1).
+    std::vector<int32_t> h_ids(n);
+    for (int i = 0; i < n; ++i) h_ids[i] = i;
+    int32_t* d_ids = dalloc<int32_t>(n);
+    ck(cudaMemcpy(d_ids, h_ids.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice), "ids H2D");
+    int32_t hstep[k::kStepCount] = {n - 1, n, 0, n};
+    ck(cudaMemcpy(d_step, hstep, sizeof(hstep), cudaMemcpyHostToDevice), "step H2D");
+    uint16_t* d_ks = dalloc<uint16_t>((size_t) n * H * D);
+    uint16_t* d_vs = dalloc<uint16_t>((size_t) n * H * D);
+    k::kv_gather_manifold_step(d_k, d_v, d_table, d_ids, d_step, n, bits, s, d_ks, d_vs, nullptr, d_mean_k, d_mean_v);
+    ck(cudaDeviceSynchronize(), "kv_gather_manifold_step DC");
+
+    std::vector<uint8_t> h_k_gpu(pool_bytes), h_v_gpu(pool_bytes);
+    ck(cudaMemcpy(h_k_gpu.data(), d_k, pool_bytes, cudaMemcpyDeviceToHost), "k D2H");
+    ck(cudaMemcpy(h_v_gpu.data(), d_v, pool_bytes, cudaMemcpyDeviceToHost), "v D2H");
+    std::vector<uint16_t> h_ks((size_t) n * H * D), h_vs((size_t) n * H * D);
+    ck(cudaMemcpy(h_ks.data(), d_ks, h_ks.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "ks D2H");
+    ck(cudaMemcpy(h_vs.data(), d_vs, h_vs.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "vs D2H");
+
+    long bad = 0;
+    int gate1_k = 0, gate1_v = 0, scale_ulp_k = 0, scale_ulp_v = 0;
+    for (int t = 0; t < n; ++t) {
+        const int b = t / k::kManifoldBlock;
+        for (int h = 0; h < H; ++h) {
+            const uint16_t* mu_k = h_mean_k.data() + ((size_t) b * H + h) * D;
+            const uint16_t* mu_v = h_mean_v.data() + ((size_t) b * H + h) * D;
+            const float* xk = h_K.data() + ((size_t) t * H + h) * D;
+            const float* xv = h_V.data() + ((size_t) t * H + h) * D;
+            const size_t row = (size_t) ((table[t / P] * H + h) * P + (t % P));
+            const uint16_t* gk = h_ks.data() + ((size_t) t * H + h) * D;
+            const uint16_t* gv = h_vs.data() + ((size_t) t * H + h) * D;
+            const uint8_t* pk = h_k_gpu.data() + row * row_bytes;
+            const uint8_t* pv = h_v_gpu.data() + row * row_bytes;
+            if (bits == 2) {
+                bad += dc_check_row<k::block_manifold_2b>(bits, "K", t, h, xk, mu_k, false, pk, gk,
+                                                          k::quantize_block_manifold_2b_dc_host,
+                                                          k::dequantize_block_manifold_2b_dc_host, gate1_k, scale_ulp_k);
+                bad += dc_check_row<k::block_manifold_2b>(bits, "V", t, h, xv, mu_v, true, pv, gv,
+                                                          k::quantize_block_manifold_2b_dc_host,
+                                                          k::dequantize_block_manifold_2b_dc_host, gate1_v, scale_ulp_v);
+            } else if (bits == 3) {
+                bad += dc_check_row<k::block_manifold_3b>(bits, "K", t, h, xk, mu_k, false, pk, gk,
+                                                          k::quantize_block_manifold_3b_dc_host,
+                                                          k::dequantize_block_manifold_3b_dc_host, gate1_k, scale_ulp_k);
+                bad += dc_check_row<k::block_manifold_3b>(bits, "V", t, h, xv, mu_v, true, pv, gv,
+                                                          k::quantize_block_manifold_3b_dc_host,
+                                                          k::dequantize_block_manifold_3b_dc_host, gate1_v, scale_ulp_v);
+            } else if (bits == 4) {
+                bad += dc_check_row<k::block_manifold_4b>(bits, "K", t, h, xk, mu_k, false, pk, gk,
+                                                          k::quantize_block_manifold_4b_dc_host,
+                                                          k::dequantize_block_manifold_4b_dc_host, gate1_k, scale_ulp_k);
+                bad += dc_check_row<k::block_manifold_4b>(bits, "V", t, h, xv, mu_v, true, pv, gv,
+                                                          k::quantize_block_manifold_4b_dc_host,
+                                                          k::dequantize_block_manifold_4b_dc_host, gate1_v, scale_ulp_v);
+            } else {
+                bad += dc_check_row<k::block_manifold_5b>(bits, "K", t, h, xk, mu_k, false, pk, gk,
+                                                          k::quantize_block_manifold_5b_dc_host,
+                                                          k::dequantize_block_manifold_5b_dc_host, gate1_k, scale_ulp_k);
+                bad += dc_check_row<k::block_manifold_5b>(bits, "V", t, h, xv, mu_v, true, pv, gv,
+                                                          k::quantize_block_manifold_5b_dc_host,
+                                                          k::dequantize_block_manifold_5b_dc_host, gate1_v, scale_ulp_v);
+            }
+        }
+    }
+    const int rows_per_plane = n * H;
+    if (!(gate1_k > 0 && gate1_k < rows_per_plane) || !(gate1_v > 0 && gate1_v < rows_per_plane)) {
+        std::fprintf(stderr, "FAIL [%db]: gate=1 counts K=%d V=%d out of %d\n", bits, gate1_k, gate1_v, rows_per_plane);
+        ++bad;
+    }
+    if (bad > 0) {
+        std::fprintf(stderr, "FAIL [%db]: %ld DC mismatches (gate=1 K=%d V=%d, 1-ulp scales K=%d V=%d)\n", bits, bad,
+                     gate1_k, gate1_v, scale_ulp_k, scale_ulp_v);
+        ++g_fail;
+    } else {
+        std::printf("  [DC] append+gather matched host DC reference over %d rows x %d heads "
+                    "(gate=1 K=%d V=%d, 1-ulp scales K=%d V=%d, OK)\n",
+                    n, H, gate1_k, gate1_v, scale_ulp_k, scale_ulp_v);
+    }
+
+    // 5. Fused decode attention over the DC pool: reference = FP32 attention on the DC-dequantized pool rows; then
+    //    the same pool with null means, whose reference is the plain fp16 `d` (bit 15 back to being a sign), i.e.
+    //    the pre-gate behavior.
+    const int NH = (int) s.n_head;
+    const int G = NH / H;
+    std::vector<float> h_q((size_t) NH * D);
+    for (auto& x : h_q) x = nd(rng) * 0.5f;
+    for (int qh = 0; qh < NH; ++qh) fwht256_host(h_q.data() + (size_t) qh * D);
+    float* d_q = dalloc<float>(h_q.size());
+    ck(cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), cudaMemcpyHostToDevice), "q H2D");
+    const uint64_t scratch_n = k::qsa_decode_attn_scratch_floats(n, s);
+    float* d_scratch = dalloc<float>(scratch_n);
+    float* d_attn = dalloc<float>((size_t) NH * D);
+
+    std::vector<float> ref_k_dc((size_t) n * H * D), ref_v_dc((size_t) n * H * D);
+    std::vector<float> ref_k_raw((size_t) n * H * D), ref_v_raw((size_t) n * H * D);
+    for (int t = 0; t < n; ++t) {
+        const int b = t / k::kManifoldBlock;
+        for (int h = 0; h < H; ++h) {
+            const size_t row = (size_t) ((table[t / P] * H + h) * P + (t % P));
+            const uint16_t* mu_k = h_mean_k.data() + ((size_t) b * H + h) * D;
+            const uint16_t* mu_v = h_mean_v.data() + ((size_t) b * H + h) * D;
+            const uint8_t* pk = h_k_gpu.data() + row * row_bytes;
+            const uint8_t* pv = h_v_gpu.data() + row * row_bytes;
+            float* kd = ref_k_dc.data() + ((size_t) t * H + h) * D;
+            float* vd = ref_v_dc.data() + ((size_t) t * H + h) * D;
+            float* kr = ref_k_raw.data() + ((size_t) t * H + h) * D;
+            float* vr = ref_v_raw.data() + ((size_t) t * H + h) * D;
+            if (bits == 2) {
+                dequant_row_both<k::block_manifold_2b>(pk, mu_k, kd, kr, k::dequantize_block_manifold_2b_dc_host,
+                                                       k::dequantize_block_manifold_2b_host);
+                dequant_row_both<k::block_manifold_2b>(pv, mu_v, vd, vr, k::dequantize_block_manifold_2b_dc_host,
+                                                       k::dequantize_block_manifold_2b_host);
+            } else if (bits == 3) {
+                dequant_row_both<k::block_manifold_3b>(pk, mu_k, kd, kr, k::dequantize_block_manifold_3b_dc_host,
+                                                       k::dequantize_block_manifold_3b_host);
+                dequant_row_both<k::block_manifold_3b>(pv, mu_v, vd, vr, k::dequantize_block_manifold_3b_dc_host,
+                                                       k::dequantize_block_manifold_3b_host);
+            } else if (bits == 4) {
+                dequant_row_both<k::block_manifold_4b>(pk, mu_k, kd, kr, k::dequantize_block_manifold_4b_dc_host,
+                                                       k::dequantize_block_manifold_4b_host);
+                dequant_row_both<k::block_manifold_4b>(pv, mu_v, vd, vr, k::dequantize_block_manifold_4b_dc_host,
+                                                       k::dequantize_block_manifold_4b_host);
+            } else {
+                dequant_row_both<k::block_manifold_5b>(pk, mu_k, kd, kr, k::dequantize_block_manifold_5b_dc_host,
+                                                       k::dequantize_block_manifold_5b_host);
+                dequant_row_both<k::block_manifold_5b>(pv, mu_v, vd, vr, k::dequantize_block_manifold_5b_dc_host,
+                                                       k::dequantize_block_manifold_5b_host);
+            }
+        }
+    }
+
+    auto ref_attn = [&](const std::vector<float>& rk, const std::vector<float>& rv) {
+        std::vector<float> out((size_t) NH * D, 0.0f);
+        const float scale = 1.0f / std::sqrt((float) D);
+        for (int qh = 0; qh < NH; ++qh) {
+            const int kvh = qh / G;
+            const float* qv = h_q.data() + (size_t) qh * D;
+            std::vector<double> sc(n);
+            double mmax = -1e300;
+            for (int i = 0; i < n; ++i) {
+                const float* kv = rk.data() + ((size_t) h_ids[i] * H + kvh) * D;
+                double dot = 0.0;
+                for (int d = 0; d < D; ++d) dot += (double) qv[d] * kv[d];
+                sc[i] = dot * scale;
+                if (sc[i] > mmax) mmax = sc[i];
+            }
+            double denom = 0.0;
+            for (int i = 0; i < n; ++i) {
+                sc[i] = std::exp(sc[i] - mmax);
+                denom += sc[i];
+            }
+            for (int d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (int i = 0; i < n; ++i) acc += (sc[i] / denom) * rv[((size_t) h_ids[i] * H + kvh) * D + d];
+                out[(size_t) qh * D + d] = (float) acc;
+            }
+        }
+        return out;
+    };
+
+    auto run_attn_dc = [&](const uint16_t* mean_k, const uint16_t* mean_v, const uint16_t* tail_k,
+                          const uint16_t* tail_v, const int32_t* tag, const std::vector<float>& ref,
+                          const char* label, double tol) {
+        k::QsaAttnPools pools{};
+        pools.k_q4 = d_k;
+        pools.v_q4 = d_v;
+        pools.page_table = d_table;
+        pools.manifold_bits = (uint8_t) bits;
+        pools.mf_mean_k = mean_k;
+        pools.mf_mean_v = mean_v;
+        pools.mf_tail_k = tail_k;
+        pools.mf_tail_v = tail_v;
+        pools.mf_tail_tag = tag;
+        k::qsa_decode_attn_step(d_q, pools, d_ids, d_step, n, s, d_scratch, d_attn, nullptr);
+        ck(cudaDeviceSynchronize(), "qsa_decode_attn DC");
+        std::vector<float> got((size_t) NH * D);
+        ck(cudaMemcpy(got.data(), d_attn, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "attn D2H");
+        double max_abs = 0.0, max_ref = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            max_abs = std::max(max_abs, (double) std::fabs(got[i] - ref[i]));
+            max_ref = std::max(max_ref, (double) std::fabs(ref[i]));
+        }
+        const double rel = max_abs / (max_ref + 1e-12);
+        if (rel > tol) {
+            std::fprintf(stderr, "FAIL [%db attn %s]: max rel err %.3e (max |diff| %.3e)\n", bits, label, rel,
+                         max_abs);
+            ++g_fail;
+        } else {
+            std::printf("  [DC attn %s] max rel err %.3e (max |diff| %.3e, OK)\n", label, rel, max_abs);
+        }
+    };
+
+    run_attn_dc(d_mean_k, d_mean_v, nullptr, nullptr, nullptr, ref_attn(ref_k_dc, ref_v_dc), "mean", 2e-3);
+    run_attn_dc(nullptr, nullptr, nullptr, nullptr, nullptr, ref_attn(ref_k_raw, ref_v_raw), "null-mean", 2e-3);
+
+    if (bits == 2 || bits == 4) {
+        // Exact recent tail: positions 64..127 are in the ring (slot = pos % kManifoldTailSlots), the rest are not.
+        // A selected tail cell must equal the exact FP16 attention over its ring rows; with the tags invalidated
+        // the same pools must fall back to the pool + mean reference.
+        std::vector<uint16_t> h_tail_k((size_t) k::kManifoldTailSlots * H * D), h_tail_v(h_tail_k.size());
+        std::vector<int32_t> h_tag(k::kManifoldTailSlots, -1);
+        for (int t = 64; t < n; ++t)
+            for (int h = 0; h < H; ++h)
+                for (int d = 0; d < D; ++d) {
+                    const size_t slot = (size_t) (t % k::kManifoldTailSlots) * H + h;
+                    h_tail_k[slot * D + d] = k::f16_from_f32(h_K[((size_t) t * H + h) * D + d]);
+                    h_tail_v[slot * D + d] = k::f16_from_f32(h_V[((size_t) t * H + h) * D + d]);
+                }
+        for (int t = 64; t < n; ++t) h_tag[t % k::kManifoldTailSlots] = t;
+        uint16_t* d_tail_k = dalloc<uint16_t>(h_tail_k.size());
+        uint16_t* d_tail_v = dalloc<uint16_t>(h_tail_v.size());
+        int32_t* d_tag = dalloc<int32_t>(k::kManifoldTailSlots);
+        ck(cudaMemcpy(d_tail_k, h_tail_k.data(), h_tail_k.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "tail K H2D");
+        ck(cudaMemcpy(d_tail_v, h_tail_v.data(), h_tail_v.size() * sizeof(uint16_t), cudaMemcpyHostToDevice), "tail V H2D");
+        ck(cudaMemcpy(d_tag, h_tag.data(), h_tag.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "tag H2D");
+        std::vector<float> ref_k_tail = ref_k_dc, ref_v_tail = ref_v_dc;
+        for (int t = 64; t < n; ++t)
+            for (int h = 0; h < H; ++h)
+                for (int d = 0; d < D; ++d) {
+                    const size_t slot = (size_t) (t % k::kManifoldTailSlots) * H + h;
+                    ref_k_tail[((size_t) t * H + h) * D + d] = k::f32_from_f16(h_tail_k[slot * D + d]);
+                    ref_v_tail[((size_t) t * H + h) * D + d] = k::f32_from_f16(h_tail_v[slot * D + d]);
+                }
+        run_attn_dc(d_mean_k, d_mean_v, d_tail_k, d_tail_v, d_tag, ref_attn(ref_k_tail, ref_v_tail), "exact tail",
+                    1e-5);
+        ck(cudaMemset(d_tag, 0xFF, (size_t) k::kManifoldTailSlots * 4), "tag invalidate");
+        run_attn_dc(d_mean_k, d_mean_v, d_tail_k, d_tail_v, d_tag, ref_attn(ref_k_dc, ref_v_dc), "tail tags invalid",
+                    2e-3);
+        cudaFree(d_tail_k);
+        cudaFree(d_tail_v);
+        cudaFree(d_tag);
+    }
+
+    cudaFree(d_table);
+    cudaFree(d_k);
+    cudaFree(d_v);
+    cudaFree(d_K);
+    cudaFree(d_V);
+    cudaFree(d_mean_k);
+    cudaFree(d_mean_v);
+    cudaFree(d_step);
+    cudaFree(d_ids);
+    cudaFree(d_ks);
+    cudaFree(d_vs);
+    cudaFree(d_q);
+    cudaFree(d_scratch);
+    cudaFree(d_attn);
+}
+
+// One pool row against the host quantizer, and a gathered FP16 row against the host dequantizer of that block.
+template <typename Block, typename QuantFn, typename DequantFn>
+long plain_check_row(const char* tag, int t, int h, const float* x, bool is_value, const uint8_t* pool_row,
+                     const uint16_t* gather_row, QuantFn quant, DequantFn dequant) {
+    Block ref{};
+    quant(x, ref, is_value);
+    const Block* gpu = reinterpret_cast<const Block*>(pool_row);
+    long bad = 0;
+    int byte_diffs = 0;
+    for (size_t i = 0; i < sizeof(Block) - 4; ++i)
+        if (reinterpret_cast<const uint8_t*>(&ref.qs)[i] != reinterpret_cast<const uint8_t*>(&gpu->qs)[i]) ++byte_diffs;
+    if (std::abs((int) ref.d - (int) gpu->d) > 1 || byte_diffs > 2) {
+        std::fprintf(stderr, "  [%s t=%d h=%d] plain d %04x vs %04x, %d code byte diffs\n", tag, t, h, ref.d, gpu->d,
+                     byte_diffs);
+        ++bad;
+    }
+    float want[k::kManifoldDim];
+    dequant(*gpu, want);
+    for (int i = 0; i < k::kManifoldDim; ++i)
+        if (gather_row[i] != k::f16_from_f32(want[i])) ++bad;
+    return bad;
+}
+
+// Phase 4-i: the staging ring and the block flush.  192 rows (3 blocks) through the batch wrapper with
+// commit_len = 128: blocks 0 and 1 are re-encoded with DC+gate from the ring, block 2 keeps the plain encoding.
+// Gather then reads block < mf_flushed with the mean and the tail block without it.
+void test_flush(int bits, std::mt19937& rng) {
+    std::printf("--- Testing ManifoldKV %d-bit ring + block flush (CUDA) ---\n", bits);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    k::QsaShapes s = k::qsa_real_shapes();
+    const int H = (int) s.n_head_kv;
+    const int D = (int) s.head_dim;
+    const int P = (int) s.page_size;
+    const int n = 192;
+    const int nblk = n / k::kManifoldBlock;
+    const int pages = n / P;
+    const int64_t commit_len = 128;
+
+    std::vector<int32_t> table(pages);
+    for (int i = 0; i < pages; ++i) table[i] = (i * 5 + 1) % pages;
+    int32_t* d_table = dalloc<int32_t>(pages);
+    ck(cudaMemcpy(d_table, table.data(), pages * sizeof(int32_t), cudaMemcpyHostToDevice), "table H2D");
+
+    const size_t row_bytes = (size_t) k::kv_manifold_bytes_per_head(D, bits);
+    const size_t pool_bytes = (size_t) pages * H * P * row_bytes;
+    uint8_t* d_k = dalloc<uint8_t>(pool_bytes);
+    uint8_t* d_v = dalloc<uint8_t>(pool_bytes);
+
+    std::vector<float> h_K((size_t) n * H * D), h_V((size_t) n * H * D);
+    for (auto& x : h_K) x = nd(rng) * 1.5f;
+    for (auto& x : h_V) x = nd(rng) * 1.5f;
+    for (int t = 0; t < n; ++t)
+        for (int h = 0; h < H; ++h) {
+            fwht256_host(h_K.data() + ((size_t) t * H + h) * D);
+            fwht256_host(h_V.data() + ((size_t) t * H + h) * D);
+        }
+    float* d_K = dalloc<float>(h_K.size());
+    float* d_V = dalloc<float>(h_V.size());
+    ck(cudaMemcpy(d_K, h_K.data(), h_K.size() * sizeof(float), cudaMemcpyHostToDevice), "K H2D");
+    ck(cudaMemcpy(d_V, h_V.data(), h_V.size() * sizeof(float), cudaMemcpyHostToDevice), "V H2D");
+
+    // the ring holds FP16 rows: the flush re-encodes those, so the host reference starts from them too
+    std::vector<uint16_t> h_ring_k((size_t) k::kManifoldTailSlots * H * D), h_ring_v(h_ring_k.size());
+    for (int t = 0; t < n; ++t)
+        for (int h = 0; h < H; ++h)
+            for (int d = 0; d < D; ++d) {
+                const size_t slot = (size_t) (t % k::kManifoldTailSlots) * H + h;
+                h_ring_k[slot * D + d] = k::f16_from_f32(h_K[((size_t) t * H + h) * D + d]);
+                h_ring_v[slot * D + d] = k::f16_from_f32(h_V[((size_t) t * H + h) * D + d]);
+            }
+
+    // host means of the flushed blocks: the ring held each block's own rows when it was flushed (the tail block
+    // overwrites slots afterwards), so the reference is the FP16 of the block's rows
+    std::vector<uint16_t> h_mean_k((size_t) nblk * H * D), h_mean_v(h_mean_k.size());
+    std::vector<float> tmp((size_t) k::kManifoldBlock * D);
+    for (int b = 0; b < 2; ++b)
+        for (int h = 0; h < H; ++h) {
+            const int r0 = b == 0 ? k::kManifoldNumSinks : 0;   // block 0 excludes the exact sinks
+            for (int r = 0; r < k::kManifoldBlock; ++r)
+                for (int d = 0; d < D; ++d) {
+                    const size_t i = ((size_t) (b * k::kManifoldBlock + r) * H + h) * D + d;
+                    tmp[(size_t) r * D + d] = k::f32_from_f16(k::f16_from_f32(h_K[i]));
+                }
+            k::manifold_block_mean_host(tmp.data() + (size_t) r0 * D, k::kManifoldBlock - r0, D,
+                                        h_mean_k.data() + ((size_t) b * H + h) * D);
+            for (int r = 0; r < k::kManifoldBlock; ++r)
+                for (int d = 0; d < D; ++d) {
+                    const size_t i = ((size_t) (b * k::kManifoldBlock + r) * H + h) * D + d;
+                    tmp[(size_t) r * D + d] = k::f32_from_f16(k::f16_from_f32(h_V[i]));
+                }
+            k::manifold_block_mean_host(tmp.data() + (size_t) r0 * D, k::kManifoldBlock - r0, D,
+                                        h_mean_v.data() + ((size_t) b * H + h) * D);
+        }
+
+    uint16_t* d_mean_k = dalloc<uint16_t>(h_mean_k.size());
+    uint16_t* d_mean_v = dalloc<uint16_t>(h_mean_v.size());
+    uint16_t* d_tail_k = dalloc<uint16_t>(h_ring_k.size());
+    uint16_t* d_tail_v = dalloc<uint16_t>(h_ring_v.size());
+    int32_t* d_tag = dalloc<int32_t>(k::kManifoldTailSlots);
+    ck(cudaMemset(d_tag, 0xFF, (size_t) k::kManifoldTailSlots * 4), "tag init");
+    int64_t h_flushed = 0;
+
+    k::kv_append_manifold(d_k, d_v, d_table, 0, n, d_K, d_V, bits, s, nullptr, nullptr, nullptr, nullptr, nullptr,
+                          nullptr, d_mean_k, d_mean_v, d_tail_k, d_tail_v, d_tag, nullptr, &h_flushed, commit_len);
+    ck(cudaDeviceSynchronize(), "kv_append_manifold flush");
+    if (h_flushed != 2) {
+        std::fprintf(stderr, "FAIL [%db]: mf_flushed = %lld after commit_len=%lld\n", bits, (long long) h_flushed,
+                     (long long) commit_len);
+        ++g_fail;
+    }
+
+    std::vector<int32_t> h_ids(n);
+    for (int i = 0; i < n; ++i) h_ids[i] = i;
+    int32_t* d_ids = dalloc<int32_t>(n);
+    ck(cudaMemcpy(d_ids, h_ids.data(), n * sizeof(int32_t), cudaMemcpyHostToDevice), "ids H2D");
+    int32_t* d_step = dalloc<int32_t>(k::kStepCount);
+    int32_t hstep[k::kStepCount] = {n - 1, n, 0, n};
+    ck(cudaMemcpy(d_step, hstep, sizeof(hstep), cudaMemcpyHostToDevice), "step H2D");
+    uint16_t* d_ks = dalloc<uint16_t>((size_t) n * H * D);
+    uint16_t* d_vs = dalloc<uint16_t>((size_t) n * H * D);
+    k::kv_gather_manifold_step(d_k, d_v, d_table, d_ids, d_step, n, bits, s, d_ks, d_vs, nullptr, d_mean_k, d_mean_v,
+                               nullptr);
+    ck(cudaDeviceSynchronize(), "kv_gather_manifold_step flush");
+
+    std::vector<uint8_t> h_k_gpu(pool_bytes), h_v_gpu(pool_bytes);
+    ck(cudaMemcpy(h_k_gpu.data(), d_k, pool_bytes, cudaMemcpyDeviceToHost), "k D2H");
+    ck(cudaMemcpy(h_v_gpu.data(), d_v, pool_bytes, cudaMemcpyDeviceToHost), "v D2H");
+    std::vector<uint16_t> h_ks((size_t) n * H * D), h_vs(h_ks.size()), h_mean_k_gpu(h_mean_k.size());
+    ck(cudaMemcpy(h_ks.data(), d_ks, h_ks.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "ks D2H");
+    ck(cudaMemcpy(h_vs.data(), d_vs, h_vs.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "vs D2H");
+    ck(cudaMemcpy(h_mean_k_gpu.data(), d_mean_k, h_mean_k.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost), "mean D2H");
+
+    long bad = 0;
+    int gate1_k = 0, gate1_v = 0, scale_ulp_k = 0, scale_ulp_v = 0;
+    for (int t = 0; t < n; ++t) {
+        const int b = t / k::kManifoldBlock;
+        for (int h = 0; h < H; ++h) {
+            const float* xk = h_K.data() + ((size_t) t * H + h) * D;
+            const float* xv = h_V.data() + ((size_t) t * H + h) * D;
+            const size_t row = (size_t) ((table[t / P] * H + h) * P + (t % P));
+            const uint16_t* gk = h_ks.data() + ((size_t) t * H + h) * D;
+            const uint16_t* gv = h_vs.data() + ((size_t) t * H + h) * D;
+            const uint8_t* pk = h_k_gpu.data() + row * row_bytes;
+            const uint8_t* pv = h_v_gpu.data() + row * row_bytes;
+            if (b < (int) (commit_len / k::kManifoldBlock)) {   // flushed: DC reference over the FP16 the ring held
+                float rk[D], rv[D];
+                for (int d = 0; d < D; ++d) {
+                    rk[d] = k::f32_from_f16(k::f16_from_f32(h_K[((size_t) t * H + h) * D + d]));
+                    rv[d] = k::f32_from_f16(k::f16_from_f32(h_V[((size_t) t * H + h) * D + d]));
+                }
+                const uint16_t* mu_k = h_mean_k.data() + ((size_t) b * H + h) * D;
+                const uint16_t* mu_v = h_mean_v.data() + ((size_t) b * H + h) * D;
+                if (bits == 2) {
+                    bad += dc_check_row<k::block_manifold_2b>(bits, "K-flush", t, h, rk, mu_k, false, pk, gk, k::quantize_block_manifold_2b_dc_host, k::dequantize_block_manifold_2b_dc_host, gate1_k, scale_ulp_k);
+                    bad += dc_check_row<k::block_manifold_2b>(bits, "V-flush", t, h, rv, mu_v, true, pv, gv, k::quantize_block_manifold_2b_dc_host, k::dequantize_block_manifold_2b_dc_host, gate1_v, scale_ulp_v);
+                } else if (bits == 4) {
+                    bad += dc_check_row<k::block_manifold_4b>(bits, "K-flush", t, h, rk, mu_k, false, pk, gk, k::quantize_block_manifold_4b_dc_host, k::dequantize_block_manifold_4b_dc_host, gate1_k, scale_ulp_k);
+                    bad += dc_check_row<k::block_manifold_4b>(bits, "V-flush", t, h, rv, mu_v, true, pv, gv, k::quantize_block_manifold_4b_dc_host, k::dequantize_block_manifold_4b_dc_host, gate1_v, scale_ulp_v);
+                } else {   // 3/5-bit: only the wrapper, not the reference helpers' bit width
+                    continue;
+                }
+            } else {   // the unflushed tail block keeps the plain encoding
+                if (bits == 2) {
+                    bad += plain_check_row<k::block_manifold_2b>("K-tail", t, h, xk, false, pk, gk, k::quantize_block_manifold_2b_host, k::dequantize_block_manifold_2b_host);
+                    bad += plain_check_row<k::block_manifold_2b>("V-tail", t, h, xv, true, pv, gv, k::quantize_block_manifold_2b_host, k::dequantize_block_manifold_2b_host);
+                } else if (bits == 4) {
+                    bad += plain_check_row<k::block_manifold_4b>("K-tail", t, h, xk, false, pk, gk, k::quantize_block_manifold_4b_host, k::dequantize_block_manifold_4b_host);
+                    bad += plain_check_row<k::block_manifold_4b>("V-tail", t, h, xv, true, pv, gv, k::quantize_block_manifold_4b_host, k::dequantize_block_manifold_4b_host);
+                }
+            }
+        }
+    }
+    // the flushed blocks' stored means are the host means (same fp32 order, so bitwise)
+    for (size_t i = 0; i < (size_t) 2 * H * D; ++i)
+        if (h_mean_k_gpu[i] != h_mean_k[i]) { ++bad; break; }
+    if (bad > 0) {
+        std::fprintf(stderr, "FAIL [%db]: %ld flush mismatches (gate=1 K=%d V=%d, 1-ulp scales K=%d V=%d)\n", bits, bad,
+                     gate1_k, gate1_v, scale_ulp_k, scale_ulp_v);
+        ++g_fail;
+    } else {
+        std::printf("  [flush] %d blocks committed: 2 DC blocks + 1 plain tail matched the host reference (%d rows, OK)\n",
+                    nblk, n);
+    }
+
+    cudaFree(d_table); cudaFree(d_k); cudaFree(d_v); cudaFree(d_K); cudaFree(d_V);
+    cudaFree(d_mean_k); cudaFree(d_mean_v); cudaFree(d_tail_k); cudaFree(d_tail_v); cudaFree(d_tag);
+    cudaFree(d_ids); cudaFree(d_step); cudaFree(d_ks); cudaFree(d_vs);
+}
+
 }  // namespace
 
 int main() {
     std::printf("=== Running kv_manifold_parity (CUDA, 2/3/4/5-bit + exact sinks) ===\n");
     std::mt19937 rng(42);
     for (int bits : {5, 4, 3, 2}) test_bits(bits, rng);
+    for (int bits : {5, 4, 3, 2}) test_dc(bits, rng);
+    for (int bits : {4, 2}) test_flush(bits, rng);
     if (g_fail > 0) {
         std::fprintf(stderr, "kv_manifold_parity FAILED (%d failures)\n", g_fail);
         return 1;

@@ -76,53 +76,100 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
         for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
     }
 }
-__device__ __forceinline__ void load8_mf4(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+// Block-DC add-back for the manifold loaders. `mean` is the plane's FP16 [block][kv_head][head_dim] buffer (or
+// null).  A null mean keeps the plain fp16 scale path exactly (bit 15 is then part of the scale, as before the
+// gate existed); a non-null mean reads the gate from bit 15 and adds the block mean back.
+__device__ __forceinline__ float mf_mean_add(const uint16_t* mean, bool mean_ok, int cell, int kvh, int n_kv_heads,
+                                            int d, uint16_t d_bits, float c) {
+    if (mean == nullptr) return c * __half2float(__ushort_as_half(d_bits));
+    const float sc = __half2float(__ushort_as_half(manifold_unpack_scale_bits(d_bits)));
+    if (!manifold_unpack_gate(d_bits) || !mean_ok) return c * sc;   // a block past mf_flushed never adds a stale mean
+    return c * sc + __half2float(__ushort_as_half(mean[((cell / kManifoldBlock) * n_kv_heads + kvh) * HD + d]));
+}
+// Exact recent-tail override (kv_manifold.hpp): a selected cell still held in the staging ring is read from its
+// exact FP16 row instead of the pool + mean.  tag[slot] == cell proves the slot still holds that position, so
+// rollback and restore (which leave stale rows behind) fall back to the pool path.  Sinks have their own exact
+// buffers and are checked first, at the call sites.
+__device__ __forceinline__ bool mf_tail_load8(const QsaAttnPools& p, bool value, int cell, int kvh, int n_kv_heads,
+                                             int d0, float* out) {
+    const uint16_t* tail = value ? p.mf_tail_v : p.mf_tail_k;
+    if (tail == nullptr || p.mf_tail_tag == nullptr || cell < kManifoldNumSinks) return false;
+    const int slot = cell % kManifoldTailSlots;
+    if (__ldg(p.mf_tail_tag + slot) != cell) return false;
+    const uint16_t* base = tail + ((long long) slot * n_kv_heads + kvh) * HD + d0;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) out[k] = __half2float(__ushort_as_half(base[k]));
+    return true;
+}
+__device__ __forceinline__ bool mf_tail_load1(const QsaAttnPools& p, int cell, int kvh, int n_kv_heads, int d,
+                                             float& out) {
+    if (p.mf_tail_v == nullptr || p.mf_tail_tag == nullptr || cell < kManifoldNumSinks) return false;
+    const int slot = cell % kManifoldTailSlots;
+    if (__ldg(p.mf_tail_tag + slot) != cell) return false;
+    out = __half2float(__ushort_as_half(p.mf_tail_v[((long long) slot * n_kv_heads + kvh) * HD + d]));
+    return true;
+}
+__device__ __forceinline__ void load8_mf4(const QsaAttnPools& p, bool value, long long row, int cell, int kvh,
+                                         int n_kv_heads, int d0, float* out) {
+    if (mf_tail_load8(p, value, cell, kvh, n_kv_heads, d0, out)) return;
     const block_manifold_4b* blk =
         reinterpret_cast<const block_manifold_4b*>((value ? p.v_q4 : p.k_q4) + row * (long long) sizeof(block_manifold_4b));
-    const float sc = __half2float(__ushort_as_half(blk->d));
+    const uint16_t* mean = value ? p.mf_mean_v : p.mf_mean_k;
+    const bool mean_ok = p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0;
     const uint8_t* bytes = blk->qs + (d0 >> 1);
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
         const uint8_t b = bytes[k];
-        out[2 * k + 0] = manifold_cb4((uint8_t) (b & 0x0Fu)) * sc;
-        out[2 * k + 1] = manifold_cb4((uint8_t) (b >> 4)) * sc;
+        out[2 * k + 0] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 2 * k + 0, blk->d, manifold_cb4((uint8_t) (b & 0x0Fu)));
+        out[2 * k + 1] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 2 * k + 1, blk->d, manifold_cb4((uint8_t) (b >> 4)));
     }
 }
-__device__ __forceinline__ void load8_mf2(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_mf2(const QsaAttnPools& p, bool value, long long row, int cell, int kvh,
+                                         int n_kv_heads, int d0, float* out) {
+    if (mf_tail_load8(p, value, cell, kvh, n_kv_heads, d0, out)) return;
     const block_manifold_2b* blk =
         reinterpret_cast<const block_manifold_2b*>((value ? p.v_q4 : p.k_q4) + row * (long long) sizeof(block_manifold_2b));
-    const float sc = __half2float(__ushort_as_half(blk->d));
+    const uint16_t* mean = value ? p.mf_mean_v : p.mf_mean_k;
+    const bool mean_ok = p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0;
     const uint8_t b0 = blk->qs[(d0 >> 2) + 0];
     const uint8_t b1 = blk->qs[(d0 >> 2) + 1];
-    out[0] = manifold_cb2((uint8_t) ((b0 >> 0) & 0x03u)) * sc;
-    out[1] = manifold_cb2((uint8_t) ((b0 >> 2) & 0x03u)) * sc;
-    out[2] = manifold_cb2((uint8_t) ((b0 >> 4) & 0x03u)) * sc;
-    out[3] = manifold_cb2((uint8_t) ((b0 >> 6) & 0x03u)) * sc;
-    out[4] = manifold_cb2((uint8_t) ((b1 >> 0) & 0x03u)) * sc;
-    out[5] = manifold_cb2((uint8_t) ((b1 >> 2) & 0x03u)) * sc;
-    out[6] = manifold_cb2((uint8_t) ((b1 >> 4) & 0x03u)) * sc;
-    out[7] = manifold_cb2((uint8_t) ((b1 >> 6) & 0x03u)) * sc;
+    out[0] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 0, blk->d, manifold_cb2((uint8_t) ((b0 >> 0) & 0x03u)));
+    out[1] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 1, blk->d, manifold_cb2((uint8_t) ((b0 >> 2) & 0x03u)));
+    out[2] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 2, blk->d, manifold_cb2((uint8_t) ((b0 >> 4) & 0x03u)));
+    out[3] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 3, blk->d, manifold_cb2((uint8_t) ((b0 >> 6) & 0x03u)));
+    out[4] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 4, blk->d, manifold_cb2((uint8_t) ((b1 >> 0) & 0x03u)));
+    out[5] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 5, blk->d, manifold_cb2((uint8_t) ((b1 >> 2) & 0x03u)));
+    out[6] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 6, blk->d, manifold_cb2((uint8_t) ((b1 >> 4) & 0x03u)));
+    out[7] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + 7, blk->d, manifold_cb2((uint8_t) ((b1 >> 6) & 0x03u)));
 }
-__device__ __forceinline__ void load8_mf3(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_mf3(const QsaAttnPools& p, bool value, long long row, int cell, int kvh,
+                                         int n_kv_heads, int d0, float* out) {
+    if (mf_tail_load8(p, value, cell, kvh, n_kv_heads, d0, out)) return;
     const block_manifold_3b* blk =
         reinterpret_cast<const block_manifold_3b*>((value ? p.v_q4 : p.k_q4) + row * (long long) sizeof(block_manifold_3b));
-    const float sc = __half2float(__ushort_as_half(blk->d));
+    const uint16_t* mean = value ? p.mf_mean_v : p.mf_mean_k;
+    const bool mean_ok = p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0;
     const int g = d0 >> 3;
     const uint32_t u = (uint32_t) blk->qs[g * 3 + 0] | ((uint32_t) blk->qs[g * 3 + 1] << 8) |
                        ((uint32_t) blk->qs[g * 3 + 2] << 16);
 #pragma unroll
-    for (int m = 0; m < 8; ++m) out[m] = manifold_cb3((uint8_t) ((u >> (m * 3)) & 0x07u)) * sc;
+    for (int m = 0; m < 8; ++m)
+        out[m] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + m, blk->d, manifold_cb3((uint8_t) ((u >> (m * 3)) & 0x07u)));
 }
-__device__ __forceinline__ void load8_mf5(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8_mf5(const QsaAttnPools& p, bool value, long long row, int cell, int kvh,
+                                         int n_kv_heads, int d0, float* out) {
+    if (mf_tail_load8(p, value, cell, kvh, n_kv_heads, d0, out)) return;
     const block_manifold_5b* blk =
         reinterpret_cast<const block_manifold_5b*>((value ? p.v_q4 : p.k_q4) + row * (long long) sizeof(block_manifold_5b));
-    const float sc = __half2float(__ushort_as_half(blk->d));
+    const uint16_t* mean = value ? p.mf_mean_v : p.mf_mean_k;
+    const bool mean_ok = p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0;
     const int g = d0 >> 3;
     const uint64_t u = (uint64_t) blk->qs[g * 5 + 0] | ((uint64_t) blk->qs[g * 5 + 1] << 8) |
                        ((uint64_t) blk->qs[g * 5 + 2] << 16) | ((uint64_t) blk->qs[g * 5 + 3] << 24) |
                        ((uint64_t) blk->qs[g * 5 + 4] << 32);
 #pragma unroll
-    for (int m = 0; m < 8; ++m) out[m] = manifold_cb5((uint8_t) ((u >> (m * 5)) & 0x1Fu)) * sc;
+    for (int m = 0; m < 8; ++m)
+        out[m] = mf_mean_add(mean, mean_ok, cell, kvh, n_kv_heads, d0 + m, blk->d, manifold_cb5((uint8_t) ((u >> (m * 5)) & 0x1Fu)));
 }
 __device__ __forceinline__ bool load8_mf_sink(const QsaAttnPools& p, bool value, int cell, int kvh, int n_kv_heads,
                                               int d0, float* out) {
@@ -142,7 +189,8 @@ __device__ __forceinline__ bool load_v1_mf_sink(const QsaAttnPools& p, int cell,
     return true;
 }
 template <int KV_MODE>
-__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out,
+                                     int cell = -1, int kvh = 0, int n_kv_heads = 0) {
     if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
     else if constexpr (KV_MODE == 1) load8_q8(p, value, row, d0, out);
     else if constexpr (KV_MODE == 3) {
@@ -150,10 +198,10 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
         // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
         if (value) load8_q4(p, value, row, d0, out);
         else load8_q8(p, value, row, d0, out);
-    } else if constexpr (KV_MODE == 4) load8_mf4(p, value, row, d0, out);
-    else if constexpr (KV_MODE == 5) load8_mf2(p, value, row, d0, out);
-    else if constexpr (KV_MODE == 6) load8_mf3(p, value, row, d0, out);
-    else if constexpr (KV_MODE == 7) load8_mf5(p, value, row, d0, out);
+    } else if constexpr (KV_MODE == 4) load8_mf4(p, value, row, cell, kvh, n_kv_heads, d0, out);
+    else if constexpr (KV_MODE == 5) load8_mf2(p, value, row, cell, kvh, n_kv_heads, d0, out);
+    else if constexpr (KV_MODE == 6) load8_mf3(p, value, row, cell, kvh, n_kv_heads, d0, out);
+    else if constexpr (KV_MODE == 7) load8_mf5(p, value, row, cell, kvh, n_kv_heads, d0, out);
     else load8_q4(p, value, row, d0, out);
 }
 
@@ -256,7 +304,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
                 float k8[8];
                 if constexpr (KV_MODE >= 4) {
                     if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, l * 8, k8))
-                        load8<KV_MODE>(p, false, srow[c], l * 8, k8);
+                        load8<KV_MODE>(p, false, srow[c], l * 8, k8, scell[c], kvh, n_kv_heads);
                 } else {
                     load8<KV_MODE>(p, false, srow[c], l * 8, k8);
                 }
@@ -289,7 +337,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         float k8[8];
         if constexpr (KV_MODE >= 4) {
             if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, lane * 8, k8))
-                load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+                load8<KV_MODE>(p, false, srow[c], lane * 8, k8, scell[c], kvh, n_kv_heads);
         } else {
             load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
         }
@@ -312,7 +360,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         float k8[8];
         if constexpr (KV_MODE >= 4) {
             if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, lane * 8, k8))
-                load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+                load8<KV_MODE>(p, false, srow[c], lane * 8, k8, scell[c], kvh, n_kv_heads);
         } else {
             load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
         }
@@ -354,42 +402,38 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
             v = (float) p.v_q[srow[c] * HD + t] * sc;
         } else if constexpr (KV_MODE == 4) {   // manifold_4b (kv_manifold.hpp): rotated 4-bit Lloyd-Max
-            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v)) {
+            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v) && !mf_tail_load1(p, scell[c], kvh, n_kv_heads, t, v)) {
                 const block_manifold_4b* blk =
                     reinterpret_cast<const block_manifold_4b*>(p.v_q4 + srow[c] * (long long) sizeof(block_manifold_4b));
-                const float sc = __half2float(__ushort_as_half(blk->d));
                 const uint8_t byte = blk->qs[t >> 1];
                 const uint8_t q = (t & 1) ? (uint8_t) (byte >> 4) : (uint8_t) (byte & 0x0Fu);
-                v = manifold_cb4(q) * sc;
+                v = mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + scell[c] / kManifoldBlock) != 0), scell[c], kvh, n_kv_heads, t, blk->d, manifold_cb4(q));
             }
         } else if constexpr (KV_MODE == 5) {   // manifold_2b (kv_manifold.hpp): rotated 2-bit Lloyd-Max
-            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v)) {
+            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v) && !mf_tail_load1(p, scell[c], kvh, n_kv_heads, t, v)) {
                 const block_manifold_2b* blk =
                     reinterpret_cast<const block_manifold_2b*>(p.v_q4 + srow[c] * (long long) sizeof(block_manifold_2b));
-                const float sc = __half2float(__ushort_as_half(blk->d));
                 const uint8_t q = (uint8_t) ((blk->qs[t >> 2] >> ((t & 3) * 2)) & 0x03u);
-                v = manifold_cb2(q) * sc;
+                v = mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + scell[c] / kManifoldBlock) != 0), scell[c], kvh, n_kv_heads, t, blk->d, manifold_cb2(q));
             }
         } else if constexpr (KV_MODE == 6) {   // manifold_3b (kv_manifold.hpp): rotated 3-bit Lloyd-Max
-            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v)) {
+            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v) && !mf_tail_load1(p, scell[c], kvh, n_kv_heads, t, v)) {
                 const block_manifold_3b* blk =
                     reinterpret_cast<const block_manifold_3b*>(p.v_q4 + srow[c] * (long long) sizeof(block_manifold_3b));
-                const float sc = __half2float(__ushort_as_half(blk->d));
                 const int g = t >> 3, m = t & 7;
                 const uint32_t u = (uint32_t) blk->qs[g * 3 + 0] | ((uint32_t) blk->qs[g * 3 + 1] << 8) |
                                    ((uint32_t) blk->qs[g * 3 + 2] << 16);
-                v = manifold_cb3((uint8_t) ((u >> (m * 3)) & 0x07u)) * sc;
+                v = mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + scell[c] / kManifoldBlock) != 0), scell[c], kvh, n_kv_heads, t, blk->d, manifold_cb3((uint8_t) ((u >> (m * 3)) & 0x07u)));
             }
         } else if constexpr (KV_MODE == 7) {   // manifold_5b (kv_manifold.hpp): rotated 5-bit Lloyd-Max
-            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v)) {
+            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v) && !mf_tail_load1(p, scell[c], kvh, n_kv_heads, t, v)) {
                 const block_manifold_5b* blk =
                     reinterpret_cast<const block_manifold_5b*>(p.v_q4 + srow[c] * (long long) sizeof(block_manifold_5b));
-                const float sc = __half2float(__ushort_as_half(blk->d));
                 const int g = t >> 3, m = t & 7;
                 const uint64_t u = (uint64_t) blk->qs[g * 5 + 0] | ((uint64_t) blk->qs[g * 5 + 1] << 8) |
                                    ((uint64_t) blk->qs[g * 5 + 2] << 16) | ((uint64_t) blk->qs[g * 5 + 3] << 24) |
                                    ((uint64_t) blk->qs[g * 5 + 4] << 32);
-                v = manifold_cb5((uint8_t) ((u >> (m * 5)) & 0x1Fu)) * sc;
+                v = mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + scell[c] / kManifoldBlock) != 0), scell[c], kvh, n_kv_heads, t, blk->d, manifold_cb5((uint8_t) ((u >> (m * 5)) & 0x1Fu)));
             }
         } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
             constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
@@ -475,7 +519,12 @@ __device__ __forceinline__ int head_of_lane(int lane) {
 
 // One V element of pool row `row`, dimension `d` (the value loop's own thread index), per KV format.
 template <int KV_MODE>
-__device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, int d) {
+__device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, int d, int cell = -1, int kvh = 0,
+                                        int n_kv_heads = 0) {
+    if constexpr (KV_MODE >= 4) {   // manifold: the exact recent tail wins over the pool + mean
+        float tail;
+        if (mf_tail_load1(p, cell, kvh, n_kv_heads, d, tail)) return tail;
+    }
     if constexpr (KV_MODE == 0) {
         return __half2float(__ushort_as_half(p.v_pool[row * HD + d]));
     } else if constexpr (KV_MODE == 1) {
@@ -484,33 +533,29 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     } else if constexpr (KV_MODE == 4) {
         const block_manifold_4b* blk =
             reinterpret_cast<const block_manifold_4b*>(p.v_q4 + row * (long long) sizeof(block_manifold_4b));
-        const float sc = __half2float(__ushort_as_half(blk->d));
         const uint8_t byte = blk->qs[d >> 1];
         const uint8_t q = (d & 1) ? (uint8_t) (byte >> 4) : (uint8_t) (byte & 0x0Fu);
-        return manifold_cb4(q) * sc;
+        return mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0), cell, kvh, n_kv_heads, d, blk->d, manifold_cb4(q));
     } else if constexpr (KV_MODE == 5) {
         const block_manifold_2b* blk =
             reinterpret_cast<const block_manifold_2b*>(p.v_q4 + row * (long long) sizeof(block_manifold_2b));
-        const float sc = __half2float(__ushort_as_half(blk->d));
         const uint8_t q = (uint8_t) ((blk->qs[d >> 2] >> ((d & 3) * 2)) & 0x03u);
-        return manifold_cb2(q) * sc;
+        return mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0), cell, kvh, n_kv_heads, d, blk->d, manifold_cb2(q));
     } else if constexpr (KV_MODE == 6) {
         const block_manifold_3b* blk =
             reinterpret_cast<const block_manifold_3b*>(p.v_q4 + row * (long long) sizeof(block_manifold_3b));
-        const float sc = __half2float(__ushort_as_half(blk->d));
         const int g = d >> 3, m = d & 7;
         const uint32_t u = (uint32_t) blk->qs[g * 3 + 0] | ((uint32_t) blk->qs[g * 3 + 1] << 8) |
                            ((uint32_t) blk->qs[g * 3 + 2] << 16);
-        return manifold_cb3((uint8_t) ((u >> (m * 3)) & 0x07u)) * sc;
+        return mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0), cell, kvh, n_kv_heads, d, blk->d, manifold_cb3((uint8_t) ((u >> (m * 3)) & 0x07u)));
     } else if constexpr (KV_MODE == 7) {
         const block_manifold_5b* blk =
             reinterpret_cast<const block_manifold_5b*>(p.v_q4 + row * (long long) sizeof(block_manifold_5b));
-        const float sc = __half2float(__ushort_as_half(blk->d));
         const int g = d >> 3, m = d & 7;
         const uint64_t u = (uint64_t) blk->qs[g * 5 + 0] | ((uint64_t) blk->qs[g * 5 + 1] << 8) |
                            ((uint64_t) blk->qs[g * 5 + 2] << 16) | ((uint64_t) blk->qs[g * 5 + 3] << 24) |
                            ((uint64_t) blk->qs[g * 5 + 4] << 32);
-        return manifold_cb5((uint8_t) ((u >> (m * 5)) & 0x1Fu)) * sc;
+        return mf_mean_add(p.mf_mean_v, (p.mf_valid == nullptr || __ldg(p.mf_valid + cell / kManifoldBlock) != 0), cell, kvh, n_kv_heads, d, blk->d, manifold_cb5((uint8_t) ((u >> (m * 5)) & 0x1Fu)));
     } else {   // modes 2 and 3: V is rotated Q4_0 (kv_q4.hpp); the caller rotates the output back
         constexpr int bytes_per_head = (HD / QK4_0) * sizeof(block_q4_0);
         const int b = d / QK4_0;
@@ -593,9 +638,9 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
             for (int j = 0; j < NC; ++j) {
                 if constexpr (KV_MODE >= 4) {
                     if (!load8_mf_sink(p, false, scell[cc[j]], kvh, n_kv_heads, lane * 8, kk[j]))
-                        load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
+                        load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j], scell[cc[j]], kvh, n_kv_heads);
                 } else {
-                    load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j]);
+                    load8<KV_MODE>(p, false, srow[cc[j]], lane * 8, kk[j], scell[cc[j]], kvh, n_kv_heads);
                 }
             }
             float pp[NC][16];
@@ -625,9 +670,9 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                 float k8[8];
                 if constexpr (KV_MODE >= 4) {
                     if (!load8_mf_sink(p, false, scell[c], kvh, n_kv_heads, lane * 8, k8))
-                        load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+                        load8<KV_MODE>(p, false, srow[c], lane * 8, k8, scell[c], kvh, n_kv_heads);
                 } else {
-                    load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
+                    load8<KV_MODE>(p, false, srow[c], lane * 8, k8, scell[c], kvh, n_kv_heads);
                 }
                 float part[16];
 #pragma unroll
@@ -691,13 +736,15 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         if ((r0 | r1 | r2 | r3) < 0) break;
         float v0, v1, v2, v3;
         if constexpr (KV_MODE >= 4) {
-            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v0)) v0 = load_v1<KV_MODE>(p, r0, t);
-            if (!load_v1_mf_sink(p, scell[c + 1], kvh, n_kv_heads, t, v1)) v1 = load_v1<KV_MODE>(p, r1, t);
-            if (!load_v1_mf_sink(p, scell[c + 2], kvh, n_kv_heads, t, v2)) v2 = load_v1<KV_MODE>(p, r2, t);
-            if (!load_v1_mf_sink(p, scell[c + 3], kvh, n_kv_heads, t, v3)) v3 = load_v1<KV_MODE>(p, r3, t);
+            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v0)) v0 = load_v1<KV_MODE>(p, r0, t, scell[c], kvh, n_kv_heads);
+            if (!load_v1_mf_sink(p, scell[c + 1], kvh, n_kv_heads, t, v1)) v1 = load_v1<KV_MODE>(p, r1, t, scell[c + 1], kvh, n_kv_heads);
+            if (!load_v1_mf_sink(p, scell[c + 2], kvh, n_kv_heads, t, v2)) v2 = load_v1<KV_MODE>(p, r2, t, scell[c + 2], kvh, n_kv_heads);
+            if (!load_v1_mf_sink(p, scell[c + 3], kvh, n_kv_heads, t, v3)) v3 = load_v1<KV_MODE>(p, r3, t, scell[c + 3], kvh, n_kv_heads);
         } else {
-            v0 = load_v1<KV_MODE>(p, r0, t); v1 = load_v1<KV_MODE>(p, r1, t);
-            v2 = load_v1<KV_MODE>(p, r2, t); v3 = load_v1<KV_MODE>(p, r3, t);
+            v0 = load_v1<KV_MODE>(p, r0, t, scell[c], kvh, n_kv_heads);
+            v1 = load_v1<KV_MODE>(p, r1, t, scell[c + 1], kvh, n_kv_heads);
+            v2 = load_v1<KV_MODE>(p, r2, t, scell[c + 2], kvh, n_kv_heads);
+            v3 = load_v1<KV_MODE>(p, r3, t, scell[c + 3], kvh, n_kv_heads);
         }
         fold(c, v0);
         fold(c + 1, v1);
@@ -708,9 +755,9 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         if (srow[c] < 0) continue;   // masked above, weight 0
         float v;
         if constexpr (KV_MODE >= 4) {
-            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v)) v = load_v1<KV_MODE>(p, srow[c], t);
+            if (!load_v1_mf_sink(p, scell[c], kvh, n_kv_heads, t, v)) v = load_v1<KV_MODE>(p, srow[c], t, scell[c], kvh, n_kv_heads);
         } else {
-            v = load_v1<KV_MODE>(p, srow[c], t);
+            v = load_v1<KV_MODE>(p, srow[c], t, scell[c], kvh, n_kv_heads);
         }
         fold(c, v);
     }

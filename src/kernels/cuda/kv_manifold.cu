@@ -6,6 +6,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -44,22 +45,69 @@ __device__ __forceinline__ float mf_cb_scalar(uint8_t q) {
     else return manifold_cb5(q);
 }
 
+// This lane's 8 source values of a row: a plain float row, or (the block flush's re-encode) the FP16 ring.
+__device__ __forceinline__ void mf_load8(const float* row_src, int lane, bool src_f16, float* x8) {
+    if (src_f16) {
+        const uint16_t* s16 = reinterpret_cast<const uint16_t*>(row_src) + lane * 8;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) x8[k] = f32_from_f16(s16[k]);
+    } else {
+        const float* base = row_src + lane * 8;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) x8[k] = base[k];
+    }
+}
+
+// One staging-ring row (8 values of this lane) and, for the K plane, the slot's position tag.
+__device__ __forceinline__ void mf_tail_store(uint16_t* tail, int32_t* tag, long long pos, int h, int kv_heads,
+                                             int head_dim, int lane, const float* x8, bool is_k) {
+    if (tail == nullptr) return;
+    const int slot = (int) (pos % kManifoldTailSlots);
+    uint16_t* dst = tail + ((size_t) slot * kv_heads + h) * head_dim + lane * 8;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) dst[k] = f16_from_f32(x8[k]);
+    if (is_k && h == 0 && lane == 0 && tag != nullptr) tag[slot] = (int32_t) pos;
+}
+
 // One warp (32 lanes) quantizes one 256-dim rotated head row: lane t owns consecutive elements [t*8 .. t*8+7].
 // Packs 2/3/4/5-bit codes (2/3/4/5 bytes/lane) directly with zero cross-lane packing shuffles.
+// When `mean` is non-null it is the FP16 block-DC mean of this row: gate g = 2<x,mu> > <mu,mu> (strict,
+// warp-reduced dot), residual y = x - g*mu is encoded, and the gate rides in bit 15 of `d`.
 template <int BITS>
-__device__ __forceinline__ void manifold_store_warp(uint8_t* pool, long long row, int lane, const float* row_src,
-                                                    bool is_value) {
-    const float* base = row_src + lane * 8;
+__device__ __forceinline__ void manifold_store_warp(uint8_t* pool, long long row, const float* x8, bool is_value,
+                                                    const uint16_t* mean) {
     float x[8];
     float local_yy = 0.0f;
 #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        x[k] = base[k];
+        x[k] = x8[k];
         local_yy += x[k] * x[k];
+    }
+    bool gate = false;
+    if (mean != nullptr) {
+        const uint16_t* mbase = mean + (threadIdx.x) * 8;
+        float local_xmu = 0.0f;
+        float local_mumu = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float m = f32_from_f16(mbase[k]);
+            local_xmu += x[k] * m;
+            local_mumu += m * m;
+        }
+        gate = 2.0f * mf_warp_sum(local_xmu) > mf_warp_sum(local_mumu);
+        if (gate) {
+            local_yy = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                x[k] -= f32_from_f16(mbase[k]);
+                local_yy += x[k] * x[k];
+            }
+        }
     }
     const float yy = mf_warp_sum(local_yy);
     const float sigma = sqrtf(yy * (1.0f / (float) kManifoldDim));
     const float inv_sigma = sigma > 0.0f ? (1.0f / sigma) : 0.0f;
+    const int lane = (int) threadIdx.x;
 
     float local_cy = 0.0f;
     float local_cc = 0.0f;
@@ -74,7 +122,18 @@ __device__ __forceinline__ void manifold_store_warp(uint8_t* pool, long long row
     }
     const float cy = mf_warp_sum(local_cy);
     const float cc = mf_warp_sum(local_cc);
-    const uint16_t d_bits = f16_from_f32(manifold_optimal_scale(yy, cy, cc, sigma, is_value));
+    float s = manifold_optimal_scale(yy, cy, cc, sigma, is_value);
+    uint16_t d_bits;
+    if (mean != nullptr) {
+        if (s < 0.0f) {   // codebook is symmetric: fold the sign into mirrored codes
+#pragma unroll
+            for (int k = 0; k < 8; ++k) qs[k] = manifold_mirror_code(BITS, qs[k]);
+            s = -s;
+        }
+        d_bits = manifold_pack_scale(s, gate);
+    } else {
+        d_bits = f16_from_f32(s);
+    }
 
     if constexpr (BITS == 2) {
         block_manifold_2b* blk = reinterpret_cast<block_manifold_2b*>(pool + row * (long long) sizeof(block_manifold_2b));
@@ -124,13 +183,12 @@ __device__ __forceinline__ void manifold_store_warp(uint8_t* pool, long long row
 }
 
 __device__ __forceinline__ void manifold_store_sink_warp(uint16_t* sink_buf, uint32_t* sink_mask, long long pos, int h,
-                                                         int kv_heads, int head_dim, int lane, const float* row_src,
+                                                         int kv_heads, int head_dim, int lane, const float* x8,
                                                          bool is_v) {
     if (pos < 0 || pos >= kManifoldNumSinks || sink_buf == nullptr) return;
     uint16_t* dst = sink_buf + ((pos * kv_heads + h) * head_dim) + lane * 8;
-    const float* src = row_src + lane * 8;
 #pragma unroll
-    for (int k = 0; k < 8; ++k) dst[k] = f16_from_f32(src[k]);
+    for (int k = 0; k < 8; ++k) dst[k] = f16_from_f32(x8[k]);
     if (!is_v && h == 0 && lane == 0 && sink_mask != nullptr) {
         atomicOr(sink_mask, 1u << (unsigned) pos);
     }
@@ -143,7 +201,10 @@ __global__ void kv_append_manifold_kernel(uint8_t* __restrict__ k_mf, uint8_t* _
                                           int step_stride, const float* __restrict__ kcur,
                                           const float* __restrict__ vcur, int kv_heads, int head_dim, int page_size,
                                           KvHostPools host, uint16_t* __restrict__ mf_sink_k,
-                                          uint16_t* __restrict__ mf_sink_v, uint32_t* __restrict__ mf_sink_mask) {
+                                          uint16_t* __restrict__ mf_sink_v, uint32_t* __restrict__ mf_sink_mask,
+                                          uint16_t* __restrict__ mf_mean_k, uint16_t* __restrict__ mf_mean_v,
+                                          uint16_t* __restrict__ mf_tail_k, uint16_t* __restrict__ mf_tail_v,
+                                          int32_t* __restrict__ mf_tail_tag) {
     const int step_idx = (int) (blockIdx.z >> 1);
     const bool is_v = (blockIdx.z & 1u) != 0u;
     const long long pos = (long long) __ldg(step + (long long) step_idx * step_stride + kStepPos);
@@ -151,54 +212,123 @@ __global__ void kv_append_manifold_kernel(uint8_t* __restrict__ k_mf, uint8_t* _
     const int lane = (int) threadIdx.x;
     const long long step_off = (long long) step_idx * kv_heads * head_dim;
     const float* row_src = (is_v ? vcur : kcur) + step_off + (long long) h * head_dim;
+    const uint16_t* mean = is_v ? mf_mean_v : mf_mean_k;
+    if (mean != nullptr) mean += ((pos / kManifoldBlock) * kv_heads + h) * head_dim;
 
-    manifold_store_sink_warp(is_v ? mf_sink_v : mf_sink_k, mf_sink_mask, pos, h, kv_heads, head_dim, lane, row_src, is_v);
+    float x8[8];
+    mf_load8(row_src, lane, false, x8);
+    manifold_store_sink_warp(is_v ? mf_sink_v : mf_sink_k, mf_sink_mask, pos, h, kv_heads, head_dim, lane, x8, is_v);
+    mf_tail_store(is_v ? mf_tail_v : mf_tail_k, mf_tail_tag, pos, h, kv_heads, head_dim, lane, x8, !is_v);
 
     const long long page = (long long) table[pos / page_size];
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        manifold_store_warp<BITS>(is_v ? v_mf : k_mf, row, lane, row_src, is_v);
+        manifold_store_warp<BITS>(is_v ? v_mf : k_mf, row, x8, is_v, mean);
     }
     if (host.k_q4 != nullptr) {
         const long long hrow = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
-        manifold_store_warp<BITS>(is_v ? host.v_q4 : host.k_q4, hrow, lane, row_src, is_v);
+        manifold_store_warp<BITS>(is_v ? host.v_q4 : host.k_q4, hrow, x8, is_v, mean);
     }
 }
 
 // Prompt path: grid (T, kv_heads, 2), plane 0 = K, plane 1 = V; also mirrors to host/stage pools when provided.
+// `src_f16`: K/V are FP16 rows (the block flush re-encodes the staging ring); `tag_guard`: a row whose ring tag is
+// not its position is skipped (the ring was overwritten, the mean is zero, and the pool keeps its plain encoding).
 template <int BITS>
 __global__ void kv_append_manifold_batch_kernel(uint8_t* __restrict__ k_mf, uint8_t* __restrict__ v_mf,
                                                 const int32_t* __restrict__ table, int64_t pos0,
                                                 const float* __restrict__ K, const float* __restrict__ V, int kv_heads,
                                                 int head_dim, int page_size, KvHostPools host, KvHostPools stage,
                                                 uint16_t* __restrict__ mf_sink_k, uint16_t* __restrict__ mf_sink_v,
-                                                uint32_t* __restrict__ mf_sink_mask) {
+                                                uint32_t* __restrict__ mf_sink_mask, uint16_t* __restrict__ mf_mean_k,
+                                                uint16_t* __restrict__ mf_mean_v, uint16_t* __restrict__ mf_tail_k,
+                                                uint16_t* __restrict__ mf_tail_v, int32_t* __restrict__ mf_tail_tag,
+                                                int src_f16, int tag_guard) {
     const long long t = (long long) blockIdx.x;
     const long long pos = pos0 + t;
     const int h = (int) blockIdx.y;
     const bool is_v = blockIdx.z != 0;
     const int lane = (int) threadIdx.x;
-    const float* row_src = (is_v ? V : K) + t * ((long long) kv_heads * head_dim) + (long long) h * head_dim;
+    const int slot = (int) (pos % kManifoldTailSlots);
+    if (tag_guard && mf_tail_tag != nullptr && __ldg(mf_tail_tag + slot) != (int32_t) pos) return;
+    const long long row_off = t * ((long long) kv_heads * head_dim) + (long long) h * head_dim;
+    const float* row_src = src_f16 != 0
+                               ? reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(is_v ? V : K) + row_off)
+                               : (is_v ? V : K) + row_off;
+    const uint16_t* mean = is_v ? mf_mean_v : mf_mean_k;
+    if (mean != nullptr) mean += ((pos / kManifoldBlock) * kv_heads + h) * head_dim;
 
-    manifold_store_sink_warp(is_v ? mf_sink_v : mf_sink_k, mf_sink_mask, pos, h, kv_heads, head_dim, lane, row_src, is_v);
+    float x8[8];
+    mf_load8(row_src, lane, src_f16 != 0, x8);
+    manifold_store_sink_warp(is_v ? mf_sink_v : mf_sink_k, mf_sink_mask, pos, h, kv_heads, head_dim, lane, x8, is_v);
+    mf_tail_store(is_v ? mf_tail_v : mf_tail_k, mf_tail_tag, pos, h, kv_heads, head_dim, lane, x8, !is_v);
 
     const long long page = (long long) table[pos / page_size];
     const long long row_id = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
     if (page >= 0) {
         const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
-        manifold_store_warp<BITS>(is_v ? v_mf : k_mf, row, lane, row_src, is_v);
+        manifold_store_warp<BITS>(is_v ? v_mf : k_mf, row, x8, is_v, mean);
     }
-    if (host.k_q4 != nullptr) manifold_store_warp<BITS>(is_v ? host.v_q4 : host.k_q4, row_id, lane, row_src, is_v);
-    if (stage.k_q4 != nullptr) manifold_store_warp<BITS>(is_v ? stage.v_q4 : stage.k_q4, row_id, lane, row_src, is_v);
+    if (host.k_q4 != nullptr) manifold_store_warp<BITS>(is_v ? host.v_q4 : host.k_q4, row_id, x8, is_v, mean);
+    if (stage.k_q4 != nullptr) manifold_store_warp<BITS>(is_v ? stage.v_q4 : stage.k_q4, row_id, x8, is_v, mean);
+}
+
+// The FP16 block-DC mean of one committed block from the staging ring: one warp per (block, kv head, plane).
+// A mismatched tag means the ring no longer holds the block: the mean is written all-zero, which disables the gate.
+// `rows` is how many of the block's rows are committed (64 for a complete block, fewer for a park's partial flush).
+__global__ void mf_mean_kernel(const uint16_t* __restrict__ tail_k, const uint16_t* __restrict__ tail_v,
+                               const int32_t* __restrict__ tag, uint8_t* __restrict__ valid,
+                               uint16_t* __restrict__ mean_k, uint16_t* __restrict__ mean_v, int64_t block,
+                               int kv_heads, int head_dim, int rows) {
+    const int h = (int) blockIdx.x;
+    const bool is_v = blockIdx.y != 0;
+    const int lane = (int) threadIdx.x;
+    const uint16_t* tail = is_v ? tail_v : tail_k;
+    uint16_t* mean = is_v ? mean_v : mean_k;
+    if (tail == nullptr || mean == nullptr) return;
+    if (valid != nullptr && __ldg(valid + block) != 0) return;   // a final mean is never overwritten by a stale ring
+    const int64_t p0 = block * kManifoldBlock;
+    // The exact sinks are not part of block 0's statistics (paper 3.2): average positions 4..63 only.
+    const int r0 = block == 0 ? kManifoldNumSinks : 0;
+    const int n = rows - r0;
+    if (n <= 0) return;
+    const int slot0 = (int) (p0 % kManifoldTailSlots);
+    float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    bool ok = true;
+    for (int r = r0; r < rows; ++r) {
+        const int64_t p = p0 + r;
+        const int slot = (slot0 + r) % kManifoldTailSlots;
+        if (tag != nullptr && __ldg(tag + slot) != (int32_t) p) ok = false;
+        const uint16_t* src = tail + ((size_t) slot * kv_heads + h) * head_dim + lane * 8;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[k] += f32_from_f16(src[k]);
+    }
+    uint16_t* dst = mean + ((size_t) block * kv_heads + h) * head_dim + lane * 8;
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        dst[k] = ok ? f16_from_f32(acc[k] / (float) n) : (uint16_t) 0;
+    if (valid != nullptr && !is_v && h == 0 && lane == 0) valid[block] = 1;
 }
 
 // Gather step[kStepWidth] cells into FP16 scratch (non-fused attention / debug dump paths).
 // One block (256 threads) = one (selected_id, kv_head) pair; thread t dequantizes dim t for K and V.
+// When a mean pointer is non-null the packed scale's sign bit is the DC gate and the mean is added back for the
+// blocks below mf_flushed (a block past it keeps its plain scale: a stale mean is never added).
+__device__ __forceinline__ float mf_dequant(uint16_t d_bits, float c, const uint16_t* mean, int i, bool mean_ok) {
+    if (mean == nullptr) return c * f32_from_f16(d_bits);
+    const float d = f32_from_f16(manifold_unpack_scale_bits(d_bits));
+    if (!manifold_unpack_gate(d_bits) || !mean_ok) return d * c;
+    return d * c + f32_from_f16(mean[i]);
+}
+
 template <int BITS>
 __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, const uint8_t* __restrict__ v_mf,
                                           const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
                                           const int32_t* __restrict__ step, int kv_heads, int head_dim, int page_size,
-                                          uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch) {
+                                          uint16_t* __restrict__ k_scratch, uint16_t* __restrict__ v_scratch,
+                                          const uint16_t* __restrict__ mf_mean_k,
+                                          const uint16_t* __restrict__ mf_mean_v,
+                                          const uint8_t* __restrict__ mf_valid) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
     const long long row_idx = (long long) blockIdx.x;
     const long long total = n_ids * kv_heads;
@@ -211,14 +341,18 @@ __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, cons
     const int cell = ids[id];
     const long long page = (long long) table[cell / page_size];
     const long long row = (page * kv_heads + h) * page_size + (cell % page_size);
+    const long long mrow = ((long long) cell / kManifoldBlock) * kv_heads + h;
+    const bool mean_ok = mf_valid == nullptr || __ldg(mf_valid + cell / kManifoldBlock) != 0;
+    const uint16_t* k_mean = mf_mean_k != nullptr ? mf_mean_k + mrow * head_dim : nullptr;
+    const uint16_t* v_mean = mf_mean_v != nullptr ? mf_mean_v + mrow * head_dim : nullptr;
 
     float kv = 0.0f, vv = 0.0f;
     if constexpr (BITS == 2) {
         const block_manifold_2b* kb = reinterpret_cast<const block_manifold_2b*>(k_mf + row * (long long) sizeof(block_manifold_2b));
         const block_manifold_2b* vb = reinterpret_cast<const block_manifold_2b*>(v_mf + row * (long long) sizeof(block_manifold_2b));
         const int shift = (t & 3) * 2;
-        kv = manifold_cb2((uint8_t) ((kb->qs[t >> 2] >> shift) & 0x03u)) * f32_from_f16(kb->d);
-        vv = manifold_cb2((uint8_t) ((vb->qs[t >> 2] >> shift) & 0x03u)) * f32_from_f16(vb->d);
+        kv = mf_dequant(kb->d, manifold_cb2((uint8_t) ((kb->qs[t >> 2] >> shift) & 0x03u)), k_mean, t, mean_ok);
+        vv = mf_dequant(vb->d, manifold_cb2((uint8_t) ((vb->qs[t >> 2] >> shift) & 0x03u)), v_mean, t, mean_ok);
     } else if constexpr (BITS == 3) {
         const block_manifold_3b* kb = reinterpret_cast<const block_manifold_3b*>(k_mf + row * (long long) sizeof(block_manifold_3b));
         const block_manifold_3b* vb = reinterpret_cast<const block_manifold_3b*>(v_mf + row * (long long) sizeof(block_manifold_3b));
@@ -226,8 +360,8 @@ __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, cons
         const int m = t & 7;
         const uint32_t ku = (uint32_t) kb->qs[g * 3 + 0] | ((uint32_t) kb->qs[g * 3 + 1] << 8) | ((uint32_t) kb->qs[g * 3 + 2] << 16);
         const uint32_t vu = (uint32_t) vb->qs[g * 3 + 0] | ((uint32_t) vb->qs[g * 3 + 1] << 8) | ((uint32_t) vb->qs[g * 3 + 2] << 16);
-        kv = manifold_cb3((uint8_t) ((ku >> (m * 3)) & 0x07u)) * f32_from_f16(kb->d);
-        vv = manifold_cb3((uint8_t) ((vu >> (m * 3)) & 0x07u)) * f32_from_f16(vb->d);
+        kv = mf_dequant(kb->d, manifold_cb3((uint8_t) ((ku >> (m * 3)) & 0x07u)), k_mean, t, mean_ok);
+        vv = mf_dequant(vb->d, manifold_cb3((uint8_t) ((vu >> (m * 3)) & 0x07u)), v_mean, t, mean_ok);
     } else if constexpr (BITS == 4) {
         const block_manifold_4b* kb = reinterpret_cast<const block_manifold_4b*>(k_mf + row * (long long) sizeof(block_manifold_4b));
         const block_manifold_4b* vb = reinterpret_cast<const block_manifold_4b*>(v_mf + row * (long long) sizeof(block_manifold_4b));
@@ -235,8 +369,8 @@ __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, cons
         const uint8_t vbyte = vb->qs[t >> 1];
         const uint8_t kq = (t & 1) ? (uint8_t) (kbyte >> 4) : (uint8_t) (kbyte & 0x0Fu);
         const uint8_t vq = (t & 1) ? (uint8_t) (vbyte >> 4) : (uint8_t) (vbyte & 0x0Fu);
-        kv = manifold_cb4(kq) * f32_from_f16(kb->d);
-        vv = manifold_cb4(vq) * f32_from_f16(vb->d);
+        kv = mf_dequant(kb->d, manifold_cb4(kq), k_mean, t, mean_ok);
+        vv = mf_dequant(vb->d, manifold_cb4(vq), v_mean, t, mean_ok);
     } else {
         const block_manifold_5b* kb = reinterpret_cast<const block_manifold_5b*>(k_mf + row * (long long) sizeof(block_manifold_5b));
         const block_manifold_5b* vb = reinterpret_cast<const block_manifold_5b*>(v_mf + row * (long long) sizeof(block_manifold_5b));
@@ -248,8 +382,8 @@ __global__ void kv_gather_manifold_kernel(const uint8_t* __restrict__ k_mf, cons
         const uint64_t vu = (uint64_t) vb->qs[g * 5 + 0] | ((uint64_t) vb->qs[g * 5 + 1] << 8) |
                             ((uint64_t) vb->qs[g * 5 + 2] << 16) | ((uint64_t) vb->qs[g * 5 + 3] << 24) |
                             ((uint64_t) vb->qs[g * 5 + 4] << 32);
-        kv = manifold_cb5((uint8_t) ((ku >> (m * 5)) & 0x1Fu)) * f32_from_f16(kb->d);
-        vv = manifold_cb5((uint8_t) ((vu >> (m * 5)) & 0x1Fu)) * f32_from_f16(vb->d);
+        kv = mf_dequant(kb->d, manifold_cb5((uint8_t) ((ku >> (m * 5)) & 0x1Fu)), k_mean, t, mean_ok);
+        vv = mf_dequant(vb->d, manifold_cb5((uint8_t) ((vu >> (m * 5)) & 0x1Fu)), v_mean, t, mean_ok);
     }
     const long long dst_offset = ((id * kv_heads + h) * head_dim) + t;
     k_scratch[dst_offset] = f16_from_f32(kv);
@@ -267,62 +401,232 @@ void need_manifold_256(const QsaShapes& s, int bits, const char* what) {
     }
 }
 
+// The block-DC staging ring of one sequence/layer and its flush cursor.
+struct MfRing {
+    uint8_t* valid = nullptr;   // [max_blocks]: block b's mean is final (written by the mean kernel)
+    uint16_t* mean_k = nullptr;
+    uint16_t* mean_v = nullptr;
+    uint16_t* tail_k = nullptr;
+    uint16_t* tail_v = nullptr;
+    int32_t* tag = nullptr;
+    int64_t* flushed = nullptr;
+};
+bool mf_ring_ready(const MfRing& r) {
+    return r.mean_k != nullptr && r.mean_v != nullptr && r.tail_k != nullptr && r.tail_v != nullptr &&
+           r.tag != nullptr && r.flushed != nullptr;
+}
+
+// Mean and DC re-encode of blocks [b0, b1): the mean kernel first (same stream), then the batch append kernel
+// reading the contiguous ring slots of each block.  A block whose ring rows are gone gets a zero mean and its
+// rows are skipped by the tag guard, so the pool keeps the plain encoding it already has.
+template <int BITS>
+void mf_flush_blocks(const MfRing& r, int64_t b0, int64_t b1, const QsaShapes& s, cudaStream_t cs, uint8_t* k_mf,
+                     uint8_t* v_mf, const int32_t* table, const KvHostPools& host, const KvHostPools& stage) {
+    if (!mf_ring_ready(r)) return;
+    const size_t stride = (size_t) s.n_head_kv * (size_t) s.head_dim;
+    for (int64_t b = b0; b < b1; ++b) {
+        mf_mean_kernel<<<dim3((unsigned) s.n_head_kv, 2u, 1u), 32, 0, cs>>>(
+            r.tail_k, r.tail_v, r.tag, r.valid, r.mean_k, r.mean_v, b, (int) s.n_head_kv, (int) s.head_dim,
+            kManifoldBlock);
+        const int64_t slot0 = (b * kManifoldBlock) % kManifoldTailSlots;
+        const float* ks = reinterpret_cast<const float*>(r.tail_k + (size_t) slot0 * stride);
+        const float* vs = reinterpret_cast<const float*>(r.tail_v + (size_t) slot0 * stride);
+        kv_append_manifold_batch_kernel<BITS><<<dim3((unsigned) kManifoldBlock, (unsigned) s.n_head_kv, 2u), 32, 0, cs>>>(
+            k_mf, v_mf, table, b * kManifoldBlock, ks, vs, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, host,
+            stage, nullptr, nullptr, nullptr, r.mean_k, r.mean_v, r.tail_k, r.tail_v, r.tag, 1, 1);
+        ++*r.flushed;
+    }
+    check("kv_append_manifold flush");
+}
+
+// Flush every complete, committed block up to `limit` (a block count).  Blocks older than the two the ring can
+// still hold are not recoverable: their mean is zeroed (the gate stays off) and the cursor moves past them.
+template <int BITS>
+void mf_catch_up(const MfRing& r, int64_t limit, int64_t pos0, const QsaShapes& s, cudaStream_t cs, uint8_t* k_mf,
+                 uint8_t* v_mf, const int32_t* table, const KvHostPools& host, const KvHostPools& stage) {
+    if (!mf_ring_ready(r) || limit <= *r.flushed) return;
+    const int64_t b_ring = std::max<int64_t>(*r.flushed, pos0 / kManifoldBlock - 2);
+    if (*r.flushed < b_ring) {
+        const size_t n = (size_t) (b_ring - *r.flushed) * (size_t) s.n_head_kv * (size_t) s.head_dim;
+        cudaMemsetAsync(r.mean_k + (size_t) *r.flushed * s.n_head_kv * s.head_dim, 0, n * 2, cs);
+        cudaMemsetAsync(r.mean_v + (size_t) *r.flushed * s.n_head_kv * s.head_dim, 0, n * 2, cs);
+        *r.flushed = b_ring;
+    }
+    mf_flush_blocks<BITS>(r, *r.flushed, limit, s, cs, k_mf, v_mf, table, host, stage);
+}
+
 }  // namespace
 
 void kv_append_manifold_steps(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, const int32_t* step,
                               int step_stride, int n, const float* kcur, const float* vcur, int bits,
                               const QsaShapes& s, void* stream, const KvHostPools* host, uint16_t* mf_sink_k,
-                              uint16_t* mf_sink_v, uint32_t* mf_sink_mask) {
+                              uint16_t* mf_sink_v, uint32_t* mf_sink_mask, uint16_t* mf_mean_k, uint16_t* mf_mean_v,
+                              uint16_t* mf_tail_k, uint16_t* mf_tail_v, int32_t* mf_tail_tag, uint8_t* mf_valid,
+                              int64_t* mf_flushed, int64_t commit_len) {
     if (n <= 0) return;
     need_manifold_256(s, bits, "kv_append_manifold");
     const KvHostPools h = host != nullptr ? *host : KvHostPools{};
+    // With a staging ring the mean is applied by the block flush, never by the row append (the block's mean may
+    // not be valid yet); without one the mean is the caller's, as before the ring existed.
+    uint16_t* mk = mf_tail_k != nullptr ? nullptr : mf_mean_k;
+    uint16_t* mv = mf_tail_k != nullptr ? nullptr : mf_mean_v;
     const dim3 grid((unsigned) s.n_head_kv, 1u, (unsigned) (n * 2));
     auto launch = [&](auto tag) {
         constexpr int B = decltype(tag)::value;
         kv_append_manifold_kernel<B><<<grid, 32, 0, (cudaStream_t) stream>>>(
             k_mf, v_mf, page_table, step, step_stride, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim,
-            (int) s.page_size, h, mf_sink_k, mf_sink_v, mf_sink_mask);
+            (int) s.page_size, h, mf_sink_k, mf_sink_v, mf_sink_mask, mk, mv, mf_tail_k, mf_tail_v,
+            mf_tail_tag);
     };
     if (bits == 2) launch(std::integral_constant<int, 2>{});
     else if (bits == 3) launch(std::integral_constant<int, 3>{});
     else if (bits == 4) launch(std::integral_constant<int, 4>{});
     else launch(std::integral_constant<int, 5>{});
     check("kv_append_manifold launch");
+    // The step rows have no host position: only an explicit committed length can flush (after the append, so the
+    // rows of the block just completed are still in the ring).  commit_len < 0 flushes nothing here.
+    if (commit_len < 0) return;
+    const MfRing r{mf_valid, mf_mean_k, mf_mean_v, mf_tail_k, mf_tail_v, mf_tail_tag, mf_flushed};
+    const KvHostPools none{};
+    auto flush = [&](auto tag) {
+        constexpr int B = decltype(tag)::value;
+        mf_catch_up<B>(r, commit_len / kManifoldBlock, commit_len - n, s, (cudaStream_t) stream, k_mf, v_mf,
+                       page_table, h, none);
+    };
+    if (bits == 2) flush(std::integral_constant<int, 2>{});
+    else if (bits == 3) flush(std::integral_constant<int, 3>{});
+    else if (bits == 4) flush(std::integral_constant<int, 4>{});
+    else flush(std::integral_constant<int, 5>{});
 }
 
 void kv_append_manifold_step(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, const int32_t* step,
                              const float* kcur, const float* vcur, int bits, const QsaShapes& s, void* stream,
                              const KvHostPools* host, uint16_t* mf_sink_k, uint16_t* mf_sink_v,
-                             uint32_t* mf_sink_mask) {
+                             uint32_t* mf_sink_mask, uint16_t* mf_mean_k, uint16_t* mf_mean_v, uint16_t* mf_tail_k,
+                             uint16_t* mf_tail_v, int32_t* mf_tail_tag, uint8_t* mf_valid, int64_t* mf_flushed,
+                             int64_t commit_len) {
     kv_append_manifold_steps(k_mf, v_mf, page_table, step, 0, 1, kcur, vcur, bits, s, stream, host, mf_sink_k,
-                             mf_sink_v, mf_sink_mask);
+                             mf_sink_v, mf_sink_mask, mf_mean_k, mf_mean_v, mf_tail_k, mf_tail_v, mf_tail_tag,
+                             mf_valid, mf_flushed, commit_len);
 }
 
 void kv_append_manifold(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, int64_t pos0, int64_t T,
                         const float* K, const float* V, int bits, const QsaShapes& s, void* stream,
                         const KvHostPools* host, const KvHostPools* stage, uint16_t* mf_sink_k, uint16_t* mf_sink_v,
-                        uint32_t* mf_sink_mask) {
+                        uint32_t* mf_sink_mask, uint16_t* mf_mean_k, uint16_t* mf_mean_v, uint16_t* mf_tail_k,
+                        uint16_t* mf_tail_v, int32_t* mf_tail_tag, uint8_t* mf_valid, int64_t* mf_flushed,
+                             int64_t commit_len) {
     if (T <= 0) return;
     need_manifold_256(s, bits, "kv_append_manifold");
     const KvHostPools h = host != nullptr ? *host : KvHostPools{};
     const KvHostPools st = stage != nullptr ? *stage : KvHostPools{};
-    const dim3 grid((unsigned) T, (unsigned) s.n_head_kv, 2u);
-    auto launch = [&](auto tag) {
+    const MfRing r{mf_valid, mf_mean_k, mf_mean_v, mf_tail_k, mf_tail_v, mf_tail_tag, mf_flushed};
+    const int64_t commit = commit_len >= 0 ? commit_len : pos0 + T;
+    const int64_t row_stride = (int64_t) s.n_head_kv * s.head_dim;
+    uint16_t* mk = mf_tail_k != nullptr ? nullptr : mf_mean_k;
+    uint16_t* mv = mf_tail_k != nullptr ? nullptr : mf_mean_v;
+    auto launch_rows = [&](auto tag, int64_t at, int64_t n) {
         constexpr int B = decltype(tag)::value;
-        kv_append_manifold_batch_kernel<B><<<grid, 32, 0, (cudaStream_t) stream>>>(
-            k_mf, v_mf, page_table, pos0, K, V, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h, st,
-            mf_sink_k, mf_sink_v, mf_sink_mask);
+        kv_append_manifold_batch_kernel<B><<<dim3((unsigned) n, (unsigned) s.n_head_kv, 2u), 32, 0, (cudaStream_t) stream>>>(
+            k_mf, v_mf, page_table, at, K + (size_t) (at - pos0) * row_stride, V + (size_t) (at - pos0) * row_stride,
+            (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, h, st, mf_sink_k, mf_sink_v, mf_sink_mask,
+            mk, mv, mf_tail_k, mf_tail_v, mf_tail_tag, 0, 0);
     };
-    if (bits == 2) launch(std::integral_constant<int, 2>{});
-    else if (bits == 3) launch(std::integral_constant<int, 3>{});
-    else if (bits == 4) launch(std::integral_constant<int, 4>{});
-    else launch(std::integral_constant<int, 5>{});
+    auto catch_up = [&](auto tag, int64_t limit, int64_t at) {
+        constexpr int B = decltype(tag)::value;
+        mf_catch_up<B>(r, limit, at, s, (cudaStream_t) stream, k_mf, v_mf, page_table, h, st);
+    };
+    auto dispatch = [&](auto fn, auto... rest) {
+        if (bits == 2) fn(std::integral_constant<int, 2>{}, rest...);
+        else if (bits == 3) fn(std::integral_constant<int, 3>{}, rest...);
+        else if (bits == 4) fn(std::integral_constant<int, 4>{}, rest...);
+        else fn(std::integral_constant<int, 5>{}, rest...);
+    };
+    if (!mf_ring_ready(r)) {   // no staging ring: one launch for the whole call, exactly as before
+        dispatch(launch_rows, pos0, T);
+        check("kv_append_manifold batch launch");
+        return;
+    }
+    // Blocks complete before this call (a window's accepted prefix commits them after the fact).
+    dispatch(catch_up, std::min(commit, pos0) / kManifoldBlock, pos0);
+    // Rows, one block segment at a time, so a block is flushed while its 64 rows are still in the ring.
+    for (int64_t t = 0; t < T;) {
+        const int64_t pos = pos0 + t;
+        const int64_t seg = std::min<int64_t>(T - t, (pos / kManifoldBlock + 1) * kManifoldBlock - pos);
+        dispatch(launch_rows, pos, seg);
+        t += seg;
+        const int64_t done = pos0 + t;
+        if (done % kManifoldBlock == 0 && done <= commit) dispatch(catch_up, done / kManifoldBlock, done);
+    }
     check("kv_append_manifold batch launch");
+}
+
+void kv_manifold_flush(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, int64_t commit_len, int bits,
+                       const QsaShapes& s, void* stream, uint16_t* mf_mean_k, uint16_t* mf_mean_v,
+                       uint16_t* mf_tail_k, uint16_t* mf_tail_v, int32_t* mf_tail_tag, uint8_t* mf_valid,
+                       int64_t* mf_flushed, const KvHostPools* host) {
+    if (commit_len <= 0) return;
+    need_manifold_256(s, bits, "kv_manifold_flush");
+    const MfRing r{mf_valid, mf_mean_k, mf_mean_v, mf_tail_k, mf_tail_v, mf_tail_tag, mf_flushed};
+    if (!mf_ring_ready(r)) return;
+    const KvHostPools h = host != nullptr ? *host : KvHostPools{};
+    auto flush = [&](auto tag) {
+        constexpr int B = decltype(tag)::value;
+        mf_catch_up<B>(r, commit_len / kManifoldBlock, commit_len, s, (cudaStream_t) stream, k_mf, v_mf, page_table, h,
+                       KvHostPools{});
+    };
+    if (bits == 2) flush(std::integral_constant<int, 2>{});
+    else if (bits == 3) flush(std::integral_constant<int, 3>{});
+    else if (bits == 4) flush(std::integral_constant<int, 4>{});
+    else flush(std::integral_constant<int, 5>{});
+}
+
+void kv_manifold_flush_partial(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, int64_t commit_len,
+                               int bits, const QsaShapes& s, void* stream, uint16_t* mf_mean_k,
+                               uint16_t* mf_mean_v, uint16_t* mf_tail_k, uint16_t* mf_tail_v,
+                               int32_t* mf_tail_tag, uint8_t* mf_valid, int64_t* mf_flushed,
+                               const KvHostPools* host) {
+    const int64_t block = commit_len / kManifoldBlock, rows = commit_len % kManifoldBlock;
+    if (commit_len <= 0 || rows == 0) return;
+    need_manifold_256(s, bits, "kv_manifold_flush_partial");
+    const MfRing r{mf_valid, mf_mean_k, mf_mean_v, mf_tail_k, mf_tail_v, mf_tail_tag, mf_flushed};
+    if (!mf_ring_ready(r)) return;
+    uint8_t taken = 0;
+    if (mf_valid != nullptr) {   // the block's mean may be final already: keep it (see the header)
+        if (cudaMemcpy(&taken, mf_valid + block, 1, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void) cudaGetLastError();
+            taken = 1;   // unknown: do not rewrite rows with a mean that may miss them
+        }
+    }
+    *mf_flushed = std::max(*mf_flushed, block + 1);
+    if (taken != 0 || rows <= (block == 0 ? kManifoldNumSinks : 0)) return;
+    const KvHostPools h = host != nullptr ? *host : KvHostPools{};
+    auto flush = [&](auto tag) {
+        constexpr int B = decltype(tag)::value;
+        mf_mean_kernel<<<dim3((unsigned) s.n_head_kv, 2u, 1u), 32, 0, (cudaStream_t) stream>>>(
+            mf_tail_k, mf_tail_v, mf_tail_tag, mf_valid, mf_mean_k, mf_mean_v, block, (int) s.n_head_kv,
+            (int) s.head_dim, (int) rows);
+        const size_t stride = (size_t) s.n_head_kv * (size_t) s.head_dim;
+        const int64_t slot0 = (block * kManifoldBlock) % kManifoldTailSlots;
+        const float* ks = reinterpret_cast<const float*>(mf_tail_k + (size_t) slot0 * stride);
+        const float* vs = reinterpret_cast<const float*>(mf_tail_v + (size_t) slot0 * stride);
+        kv_append_manifold_batch_kernel<B><<<dim3((unsigned) rows, (unsigned) s.n_head_kv, 2u), 32, 0,
+                                           (cudaStream_t) stream>>>(
+            k_mf, v_mf, page_table, block * kManifoldBlock, ks, vs, (int) s.n_head_kv, (int) s.head_dim,
+            (int) s.page_size, h, KvHostPools{}, nullptr, nullptr, nullptr, mf_mean_k, mf_mean_v, mf_tail_k,
+            mf_tail_v, mf_tail_tag, 1, 1);
+    };
+    if (bits == 2) flush(std::integral_constant<int, 2>{});
+    else if (bits == 3) flush(std::integral_constant<int, 3>{});
+    else if (bits == 4) flush(std::integral_constant<int, 4>{});
+    else flush(std::integral_constant<int, 5>{});
+    check("kv_manifold partial flush");
 }
 
 void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int32_t* page_table, const int32_t* ids,
                              const int32_t* step, int64_t cap, int bits, const QsaShapes& s, uint16_t* k_scratch,
-                             uint16_t* v_scratch, void* stream) {
+                             uint16_t* v_scratch, void* stream, uint16_t* mf_mean_k, uint16_t* mf_mean_v,
+                             const uint8_t* mf_valid) {
     if (cap <= 0) return;
     need_manifold_256(s, bits, "kv_gather_manifold");
     const unsigned grid_x = (unsigned) (cap * s.n_head_kv);
@@ -330,7 +634,7 @@ void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int
         constexpr int B = decltype(tag)::value;
         kv_gather_manifold_kernel<B><<<grid_x, kManifoldDim, 0, (cudaStream_t) stream>>>(
             k_mf, v_mf, page_table, ids, step, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size, k_scratch,
-            v_scratch);
+            v_scratch, mf_mean_k, mf_mean_v, mf_valid);
     };
     if (bits == 2) launch(std::integral_constant<int, 2>{});
     else if (bits == 3) launch(std::integral_constant<int, 3>{});

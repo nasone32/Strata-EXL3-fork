@@ -26,6 +26,11 @@ namespace strata::kernels {
 
 inline constexpr int kManifoldDim = 256;
 inline constexpr int kManifoldNumSinks = 4;
+/// Tokens per block-DC mean block: block = position / kManifoldBlock.
+inline constexpr int kManifoldBlock = 64;
+/// Rows of the per-sequence staging ring the block mean is taken from: two blocks, so a block's 64 rows are
+/// contiguous (64 divides 128) and are not overwritten before the block is flushed.
+inline constexpr int kManifoldTailSlots = 128;
 
 /// 2-bit ManifoldKV block for one 256-dim rotated head: 68 bytes (4-byte aligned; 8 heads/page = 544 B, multiple of 16).
 struct block_manifold_2b {
@@ -205,6 +210,39 @@ STRATA_HD inline float manifold_optimal_scale(float yy, float cy, float cc, floa
     return (cc > 1e-12f) ? (cy / cc) : sigma;
 }
 
+/// Pack a ManifoldKV scale into the fp16 `d` field, with the DC gate in its sign bit (0 extra bytes):
+/// `(|s| clamped to [0, 65504], NaN -> 0, f16-rounded, -0.0 -> +0.0) | (gate << 15)`.
+STRATA_HD inline uint16_t manifold_pack_scale(float s, bool gate) {
+    // |s| without <cmath> so this stays device-callable everywhere: -0.0 keeps its sign here and is
+    // normalized below, and a NaN fails the >= test and becomes 0.
+    float a = s < 0.0f ? -s : s;
+    if (!(a >= 0.0f)) a = 0.0f;
+    if (a > 65504.0f) a = 65504.0f;
+    uint16_t bits = f16_from_f32(a);
+    if (bits == 0x8000u) bits = 0x0000u;
+    return (uint16_t) ((bits & 0x7FFFu) | (gate ? 0x8000u : 0u));
+}
+
+/// The DC gate is the sign bit of the packed scale.
+STRATA_HD inline bool manifold_unpack_gate(uint16_t bits) { return (bits & 0x8000u) != 0; }
+
+/// The fp16 scale bits of a packed scale (the gate bit cleared).
+STRATA_HD inline uint16_t manifold_unpack_scale_bits(uint16_t bits) { return (uint16_t) (bits & 0x7FFFu); }
+
+/// Mirror a `bits`-wide Lloyd-Max code through 0: the codebook is symmetric, so cb(mirror(q)) == -cb(q).
+STRATA_HD inline uint8_t manifold_mirror_code(int bits, uint8_t q) {
+    return (uint8_t) ((1u << bits) - 1u - q);
+}
+
+/// FP16 block-DC mean of `n` rows of `dim` floats: float32 accumulation, then one f16 rounding per element.
+inline void manifold_block_mean_host(const float* rows, int n, int dim, uint16_t* mu_fp16) {
+    for (int i = 0; i < dim; ++i) {
+        float sum = 0.0f;
+        for (int r = 0; r < n; ++r) sum += rows[(size_t) r * (size_t) dim + (size_t) i];
+        mu_fp16[i] = f16_from_f32(sum / (float) n);
+    }
+}
+
 /// Host reference quantizer for one 256-dim rotated head into `block_manifold_2b`.
 inline void quantize_block_manifold_2b_host(const float* y, block_manifold_2b& blk, bool is_value) {
     float yy = 0.0f;
@@ -352,30 +390,237 @@ inline void dequantize_block_manifold_5b_host(const block_manifold_5b& blk, floa
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------
+// Block-DC + sign-bit gate host reference (Phase 1: CPU only, no kernel uses these yet).
+//
+// mu is the FP16 block mean; the gate is the pointwise-optimal test 2<x, mu> > <mu, mu> (strict, i.e.
+// ||x - mu||^2 < ||x||^2 without the sqrt) and the encoded residual is y = x - g*mu. The scale's sign bit
+// carries g, so a negative optimal scale is folded into mirrored codes: the codebook is symmetric, so
+// s*cb(q) == (-s)*cb(mirror(q)) exactly.
+// ---------------------------------------------------------------------------------------------------------
+
+/// Shared core of the DC+gate host quantizers: gate, residual, Lloyd-Max codes and optimal scale.
+/// Returns the (non-negative) scale; `codes` are already mirrored when the raw optimal scale was negative.
+template <typename QuantFn, typename CbFn>
+inline float manifold_dc_codes_host(const float* x, const uint16_t* mu_fp16, int bits, bool is_value,
+                                   QuantFn quant, CbFn cb, uint8_t* codes, bool& gate) {
+    float mu[kManifoldDim];
+    float xmu = 0.0f, mumu = 0.0f;
+    for (int i = 0; i < kManifoldDim; ++i) {
+        mu[i] = f32_from_f16(mu_fp16[i]);
+        xmu += x[i] * mu[i];
+        mumu += mu[i] * mu[i];
+    }
+    gate = 2.0f * xmu > mumu;
+    float y[kManifoldDim];
+    float yy = 0.0f;
+    for (int i = 0; i < kManifoldDim; ++i) {
+        y[i] = gate ? x[i] - mu[i] : x[i];
+        yy += y[i] * y[i];
+    }
+    const float sigma = std::sqrt(yy * (1.0f / (float) kManifoldDim));
+    const float inv_sigma = sigma > 0.0f ? (1.0f / sigma) : 0.0f;
+    float cy = 0.0f, cc = 0.0f;
+    for (int i = 0; i < kManifoldDim; ++i) {
+        codes[i] = quant(y[i] * inv_sigma);
+        const float c = cb(codes[i]);
+        cy += c * y[i];
+        cc += c * c;
+    }
+    float s = manifold_optimal_scale(yy, cy, cc, sigma, is_value);
+    if (s < 0.0f) {
+        for (int i = 0; i < kManifoldDim; ++i) codes[i] = manifold_mirror_code(bits, codes[i]);
+        s = -s;
+    }
+    return s;
+}
+
+/// Host reference DC+gate quantizer for one 256-dim rotated head into `block_manifold_2b`.
+inline void quantize_block_manifold_2b_dc_host(const float* x, const uint16_t* mu_fp16,
+                                               block_manifold_2b& blk, bool is_value) {
+    uint8_t codes[kManifoldDim];
+    bool gate = false;
+    const float s = manifold_dc_codes_host(x, mu_fp16, 2, is_value, manifold_quant_2b, manifold_cb2, codes, gate);
+    for (int b = 0; b < 64; ++b) {
+        blk.qs[b] = (uint8_t) (codes[b * 4 + 0] | (codes[b * 4 + 1] << 2) |
+                              (codes[b * 4 + 2] << 4) | (codes[b * 4 + 3] << 6));
+    }
+    blk.d = manifold_pack_scale(s, gate);
+    blk.pad = 0;
+}
+
+/// Host reference DC+gate dequantizer for one 256-dim `block_manifold_2b`.
+inline void dequantize_block_manifold_2b_dc_host(const block_manifold_2b& blk, const uint16_t* mu_fp16, float* out) {
+    const bool gate = manifold_unpack_gate(blk.d);
+    const float d = f32_from_f16(manifold_unpack_scale_bits(blk.d));
+    for (int b = 0; b < 64; ++b) {
+        const uint8_t byte = blk.qs[b];
+        for (int k = 0; k < 4; ++k) {
+            const int i = b * 4 + k;
+            out[i] = d * manifold_cb2((uint8_t) ((byte >> (k * 2)) & 0x03u)) +
+                     (gate ? f32_from_f16(mu_fp16[i]) : 0.0f);
+        }
+    }
+}
+
+/// Host reference DC+gate quantizer for one 256-dim rotated head into `block_manifold_3b`.
+inline void quantize_block_manifold_3b_dc_host(const float* x, const uint16_t* mu_fp16,
+                                               block_manifold_3b& blk, bool is_value) {
+    uint8_t codes[kManifoldDim];
+    bool gate = false;
+    const float s = manifold_dc_codes_host(x, mu_fp16, 3, is_value, manifold_quant_3b, manifold_cb3, codes, gate);
+    for (int g = 0; g < 32; ++g) {
+        uint32_t u = 0;
+        for (int m = 0; m < 8; ++m) u |= ((uint32_t) codes[g * 8 + m]) << (m * 3);
+        blk.qs[g * 3 + 0] = (uint8_t) (u & 0xFFu);
+        blk.qs[g * 3 + 1] = (uint8_t) ((u >> 8) & 0xFFu);
+        blk.qs[g * 3 + 2] = (uint8_t) ((u >> 16) & 0xFFu);
+    }
+    blk.d = manifold_pack_scale(s, gate);
+    blk.pad = 0;
+}
+
+/// Host reference DC+gate dequantizer for one 256-dim `block_manifold_3b`.
+inline void dequantize_block_manifold_3b_dc_host(const block_manifold_3b& blk, const uint16_t* mu_fp16, float* out) {
+    const bool gate = manifold_unpack_gate(blk.d);
+    const float d = f32_from_f16(manifold_unpack_scale_bits(blk.d));
+    for (int g = 0; g < 32; ++g) {
+        const uint32_t u = (uint32_t) blk.qs[g * 3 + 0]
+                         | ((uint32_t) blk.qs[g * 3 + 1] << 8)
+                         | ((uint32_t) blk.qs[g * 3 + 2] << 16);
+        for (int m = 0; m < 8; ++m) {
+            const int i = g * 8 + m;
+            out[i] = d * manifold_cb3((uint8_t) ((u >> (m * 3)) & 0x07u)) +
+                     (gate ? f32_from_f16(mu_fp16[i]) : 0.0f);
+        }
+    }
+}
+
+/// Host reference DC+gate quantizer for one 256-dim rotated head into `block_manifold_4b`.
+inline void quantize_block_manifold_4b_dc_host(const float* x, const uint16_t* mu_fp16,
+                                               block_manifold_4b& blk, bool is_value) {
+    uint8_t codes[kManifoldDim];
+    bool gate = false;
+    const float s = manifold_dc_codes_host(x, mu_fp16, 4, is_value, manifold_quant_4b, manifold_cb4, codes, gate);
+    for (int b = 0; b < 128; ++b) blk.qs[b] = (uint8_t) (codes[b * 2] | (codes[b * 2 + 1] << 4));
+    blk.d = manifold_pack_scale(s, gate);
+    blk.pad = 0;
+}
+
+/// Host reference DC+gate dequantizer for one 256-dim `block_manifold_4b`.
+inline void dequantize_block_manifold_4b_dc_host(const block_manifold_4b& blk, const uint16_t* mu_fp16, float* out) {
+    const bool gate = manifold_unpack_gate(blk.d);
+    const float d = f32_from_f16(manifold_unpack_scale_bits(blk.d));
+    for (int b = 0; b < 128; ++b) {
+        const uint8_t byte = blk.qs[b];
+        for (int k = 0; k < 2; ++k) {
+            const int i = b * 2 + k;
+            out[i] = d * manifold_cb4((uint8_t) ((byte >> (k * 4)) & 0x0Fu)) +
+                     (gate ? f32_from_f16(mu_fp16[i]) : 0.0f);
+        }
+    }
+}
+
+/// Host reference DC+gate quantizer for one 256-dim rotated head into `block_manifold_5b`.
+inline void quantize_block_manifold_5b_dc_host(const float* x, const uint16_t* mu_fp16,
+                                               block_manifold_5b& blk, bool is_value) {
+    uint8_t codes[kManifoldDim];
+    bool gate = false;
+    const float s = manifold_dc_codes_host(x, mu_fp16, 5, is_value, manifold_quant_5b, manifold_cb5, codes, gate);
+    for (int g = 0; g < 32; ++g) {
+        uint64_t u = 0;
+        for (int m = 0; m < 8; ++m) u |= ((uint64_t) codes[g * 8 + m]) << (m * 5);
+        blk.qs[g * 5 + 0] = (uint8_t) (u & 0xFFu);
+        blk.qs[g * 5 + 1] = (uint8_t) ((u >> 8) & 0xFFu);
+        blk.qs[g * 5 + 2] = (uint8_t) ((u >> 16) & 0xFFu);
+        blk.qs[g * 5 + 3] = (uint8_t) ((u >> 24) & 0xFFu);
+        blk.qs[g * 5 + 4] = (uint8_t) ((u >> 32) & 0xFFu);
+    }
+    blk.d = manifold_pack_scale(s, gate);
+    blk.pad = 0;
+}
+
+/// Host reference DC+gate dequantizer for one 256-dim `block_manifold_5b`.
+inline void dequantize_block_manifold_5b_dc_host(const block_manifold_5b& blk, const uint16_t* mu_fp16, float* out) {
+    const bool gate = manifold_unpack_gate(blk.d);
+    const float d = f32_from_f16(manifold_unpack_scale_bits(blk.d));
+    for (int g = 0; g < 32; ++g) {
+        const uint64_t u = (uint64_t) blk.qs[g * 5 + 0]
+                         | ((uint64_t) blk.qs[g * 5 + 1] << 8)
+                         | ((uint64_t) blk.qs[g * 5 + 2] << 16)
+                         | ((uint64_t) blk.qs[g * 5 + 3] << 24)
+                         | ((uint64_t) blk.qs[g * 5 + 4] << 32);
+        for (int m = 0; m < 8; ++m) {
+            const int i = g * 8 + m;
+            out[i] = d * manifold_cb5((uint8_t) ((u >> (m * 5)) & 0x1Fu)) +
+                     (gate ? f32_from_f16(mu_fp16[i]) : 0.0f);
+        }
+    }
+}
+
+// BLOCK-DC STAGING (all trailing pointers optional; null keeps the pre-DC behavior exactly).
+// `mf_mean_k/v` is [block][kv_head][head_dim] FP16, block = pos / kManifoldBlock. `mf_tail_k/v` is the FP16
+// staging ring [kManifoldTailSlots][kv_head][head_dim], written at slot pos % kManifoldTailSlots by every appended
+// row (the K plane also writes `mf_tail_tag[slot] = pos`). Blocks whose 64 ring rows are all tagged are flushed
+// (mean computed, then the 64 rows re-encoded with DC) up to `commit_len`; `*mf_flushed` counts the leading
+// flushed blocks. `commit_len < 0` means every row of the call is committed (batch: pos0 + T; the step path has
+// no host position, so it flushes nothing). Only committed rows may flush: an uncommitted row can be rejected
+// and overwritten.
+
 /// Capturable single-token ManifoldKV append (`bits` in {2, 3, 4, 5}; kcur/vcur already rotated via `fwht256_inplace_cuda`).
 /// When `mf_sink_k`/`mf_sink_v`/`mf_sink_mask` are non-null, positions `< kManifoldNumSinks` are also preserved in exact FP16.
 void kv_append_manifold_step(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, const int32_t* step,
                              const float* kcur, const float* vcur, int bits, const QsaShapes& s, void* stream,
                              const KvHostPools* host = nullptr, uint16_t* mf_sink_k = nullptr,
-                             uint16_t* mf_sink_v = nullptr, uint32_t* mf_sink_mask = nullptr);
+                             uint16_t* mf_sink_v = nullptr, uint32_t* mf_sink_mask = nullptr,
+                             uint16_t* mf_mean_k = nullptr, uint16_t* mf_mean_v = nullptr,
+                             uint16_t* mf_tail_k = nullptr, uint16_t* mf_tail_v = nullptr,
+                             int32_t* mf_tail_tag = nullptr, uint8_t* mf_valid = nullptr, int64_t* mf_flushed = nullptr,
+                              int64_t commit_len = -1);
 
 /// Capturable `n`-token ManifoldKV append (`step` rows at stride `step_stride`).
 void kv_append_manifold_steps(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, const int32_t* step,
                               int step_stride, int n, const float* kcur, const float* vcur, int bits,
                               const QsaShapes& s, void* stream, const KvHostPools* host = nullptr,
                               uint16_t* mf_sink_k = nullptr, uint16_t* mf_sink_v = nullptr,
-                              uint32_t* mf_sink_mask = nullptr);
+                              uint32_t* mf_sink_mask = nullptr, uint16_t* mf_mean_k = nullptr,
+                              uint16_t* mf_mean_v = nullptr, uint16_t* mf_tail_k = nullptr,
+                              uint16_t* mf_tail_v = nullptr, int32_t* mf_tail_tag = nullptr, uint8_t* mf_valid = nullptr,
+                              int64_t* mf_flushed = nullptr, int64_t commit_len = -1);
 
 /// Prompt-path batch ManifoldKV append for positions `[pos0, pos0 + T)`.
 void kv_append_manifold(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, int64_t pos0, int64_t T,
                         const float* K, const float* V, int bits, const QsaShapes& s, void* stream,
                         const KvHostPools* host = nullptr, const KvHostPools* stage = nullptr,
                         uint16_t* mf_sink_k = nullptr, uint16_t* mf_sink_v = nullptr,
-                        uint32_t* mf_sink_mask = nullptr);
+                        uint32_t* mf_sink_mask = nullptr, uint16_t* mf_mean_k = nullptr,
+                        uint16_t* mf_mean_v = nullptr, uint16_t* mf_tail_k = nullptr,
+                        uint16_t* mf_tail_v = nullptr, int32_t* mf_tail_tag = nullptr, uint8_t* mf_valid = nullptr,
+                        int64_t* mf_flushed = nullptr, int64_t commit_len = -1);
+
+/// Flushes every complete, committed manifold block (`block end <= commit_len`) of one state: the host-side
+/// block-DC driver, callable outside a captured region so a window's true committed length is used.  Does nothing
+/// without the staging ring.  `k_mf`/`v_mf` are the plane pools, `page_table` their logical page map.
+void kv_manifold_flush(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, int64_t commit_len, int bits,
+                       const QsaShapes& s, void* stream, uint16_t* mf_mean_k, uint16_t* mf_mean_v,
+                       uint16_t* mf_tail_k, uint16_t* mf_tail_v, int32_t* mf_tail_tag, uint8_t* mf_valid,
+                       int64_t* mf_flushed, const KvHostPools* host = nullptr);
+
+/// Flushes the last, partial block of one state for a park: when `commit_len` is not a multiple of
+/// kManifoldBlock, computes the mean of its `commit_len % kManifoldBlock` committed rows from the staging ring and
+/// re-encodes them with it, then leaves `*mf_flushed` past that block.  A block whose mean is already valid is left
+/// alone (its later rows are plain-encoded; rewriting them with the older mean would be wrong) except that the
+/// cursor is moved past it.  Does nothing without the staging ring or when the length is block-aligned.
+void kv_manifold_flush_partial(uint8_t* k_mf, uint8_t* v_mf, const int32_t* page_table, int64_t commit_len,
+                               int bits, const QsaShapes& s, void* stream, uint16_t* mf_mean_k,
+                               uint16_t* mf_mean_v, uint16_t* mf_tail_k, uint16_t* mf_tail_v,
+                               int32_t* mf_tail_tag, uint8_t* mf_valid, int64_t* mf_flushed,
+                               const KvHostPools* host = nullptr);
 
 /// Capturable ManifoldKV gather: dequantizes selected cells into FP16 scratch (rotated domain).
 void kv_gather_manifold_step(const uint8_t* k_mf, const uint8_t* v_mf, const int32_t* page_table, const int32_t* ids,
                              const int32_t* step, int64_t cap, int bits, const QsaShapes& s, uint16_t* k_scratch,
-                             uint16_t* v_scratch, void* stream);
+                             uint16_t* v_scratch, void* stream, uint16_t* mf_mean_k = nullptr,
+                             uint16_t* mf_mean_v = nullptr, const uint8_t* mf_valid = nullptr);
 
 }  // namespace strata::kernels

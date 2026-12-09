@@ -197,7 +197,7 @@ if (!w.wants_q8k()) {        s_gemv_q8_0_split(x80, p.codes, p.scales, p.offset,
 // namespace
 void layer_set_native_bf16(bool enabled) { native_bf16_projections = enabled; }
 void layer_set_native_flash_attn_short(bool enabled) { native_flash_attn_short = enabled; }
-namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false, g_kv_int8_rot = false; int g_kv_manifold_bits = 0; }
+namespace { bool g_kv_int8 = false, g_kv_q4 = false, g_kv_hybrid = false, g_kv_int8_rot = false; int g_kv_manifold_bits = 0; bool g_kv_dc = true; }
 void qsa_set_kv_int8(bool enabled) { g_kv_int8 = enabled; }
 void qsa_set_kv_int8_rotate(bool enabled) { g_kv_int8_rot = enabled; }
 bool qsa_kv_int8() { return g_kv_int8; }
@@ -205,6 +205,8 @@ void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 bool qsa_kv_q4() { return g_kv_q4; }
 void qsa_set_kv_manifold(int bits) { g_kv_manifold_bits = (bits >= 2 && bits <= 5) ? bits : 0; }
 int qsa_kv_manifold() { return g_kv_manifold_bits; }
+void qsa_set_kv_dc(bool enabled) { g_kv_dc = enabled; }
+bool qsa_kv_dc() { return g_kv_dc; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
 uint64_t gdn_buffers_bytes(const ModelGeometry& g) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd),
@@ -713,8 +715,16 @@ uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_ro
     if (with_rope) n += (uint64_t) max_cells * (s.n_rot / 2) * 4 * 2;          // cos + sin tables
     n += strata::kernels::qsa_step_bytes() + 16;                               // counts and aligned attention status
     n += (uint64_t) s.n_head * 4;                                              // pos_dev
-    if (g_kv_manifold_bits != 0)
+    if (g_kv_manifold_bits != 0) {
         n += (uint64_t) strata::kernels::kManifoldNumSinks * s.n_head_kv * s.head_dim * 2 * 2 + 64;  // exact FP16 sinks + mask
+        if (g_kv_dc) {
+            const uint64_t blocks = (uint64_t) ((max_cells + strata::kernels::kManifoldBlock - 1) / strata::kernels::kManifoldBlock);
+            n += blocks * s.n_head_kv * s.head_dim * 2 * 2;                    // K+V block means: 32 B per token
+            n += (uint64_t) strata::kernels::kManifoldTailSlots * s.n_head_kv * s.head_dim * 2 * 2;  // staging ring K+V
+            n += (uint64_t) strata::kernels::kManifoldTailSlots * 4;           // ring position tags
+            n += blocks;                                                      // per-block mean-valid flags
+        }
+    }
     return align_up16(n) + 256;
 }
 
@@ -816,6 +826,18 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         st.mf_sink_v = c.take<uint16_t>(sink_elems);
         st.mf_sink_mask = c.take<uint32_t>(1);
         cudaMemset(st.mf_sink_mask, 0, sizeof(uint32_t));
+        st.mf_flushed = 0;
+        if (g_kv_dc) {   // block-DC means, the staging ring and its tags (kv_manifold.hpp)
+            const int64_t blocks = (max_cells + strata::kernels::kManifoldBlock - 1) / strata::kernels::kManifoldBlock;
+            st.mf_mean_k = c.take<uint16_t>((uint64_t) blocks * s.n_head_kv * s.head_dim);
+            st.mf_mean_v = c.take<uint16_t>((uint64_t) blocks * s.n_head_kv * s.head_dim);
+            st.mf_tail_k = c.take<uint16_t>((uint64_t) strata::kernels::kManifoldTailSlots * s.n_head_kv * s.head_dim);
+            st.mf_tail_v = c.take<uint16_t>((uint64_t) strata::kernels::kManifoldTailSlots * s.n_head_kv * s.head_dim);
+            st.mf_tail_tag = c.take<int32_t>((uint64_t) strata::kernels::kManifoldTailSlots);
+            cudaMemset(st.mf_tail_tag, 0xFF, (size_t) strata::kernels::kManifoldTailSlots * 4);
+            st.mf_valid = c.take<uint8_t>((uint64_t) blocks);
+            cudaMemset(st.mf_valid, 0, (size_t) blocks);
+        }
     }
     st.idx_pooled_rows = p.pooled_rows;
     st.idx_pooled = c.take<float>((uint64_t) p.pooled_rows * s.idx_dim);
@@ -902,7 +924,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     return c.used;
 }
 
-void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
+void qsa_state_zero(QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
     // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
@@ -917,6 +939,12 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
         cudaMemsetAsync(st.k_q4, 0, rows * mf_row, cs);
         cudaMemsetAsync(st.v_q4, 0, rows * mf_row, cs);
         if (st.mf_sink_mask != nullptr) cudaMemsetAsync(st.mf_sink_mask, 0, sizeof(uint32_t), cs);
+        // a fresh sequence has an empty staging ring: every mean is invalid until a block is flushed again
+        if (st.mf_tail_tag != nullptr) {
+            cudaMemsetAsync(st.mf_tail_tag, 0xFF, (size_t) strata::kernels::kManifoldTailSlots * 4, cs);
+            cudaMemsetAsync(st.mf_valid, 0, (size_t) ((st.max_cells + strata::kernels::kManifoldBlock - 1) / strata::kernels::kManifoldBlock), cs);
+        }
+        st.mf_flushed = 0;
     } else if (st.kv_q4) {
         cudaMemsetAsync(st.k_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
         cudaMemsetAsync(st.v_q4, 0, rows * strata::kernels::kv_q4_bytes_per_head((int) s.head_dim), cs);
@@ -948,6 +976,12 @@ strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {
         pools.mf_sink_k = st.mf_sink_k;
         pools.mf_sink_v = st.mf_sink_v;
         pools.mf_sink_mask = st.mf_sink_mask;
+        pools.mf_mean_k = st.mf_mean_k;
+        pools.mf_mean_v = st.mf_mean_v;
+        pools.mf_valid = st.mf_valid;
+        pools.mf_tail_k = st.mf_tail_k;
+        pools.mf_tail_v = st.mf_tail_v;
+        pools.mf_tail_tag = st.mf_tail_tag;
         pools.manifold_bits = (uint8_t) st.kv_manifold_bits;
     }
     else if (st.kv_q4) { pools.k_q4 = st.k_q4; pools.v_q4 = st.v_q4; }
@@ -1152,7 +1186,8 @@ if (st.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV
     strata::kernels::fwht256_inplace_cuda(b.vcur, g.n_head_kv, stream);
 }
 if (st.kv_manifold_bits != 0) {
-    strata::kernels::kv_append_manifold_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, st.kv_manifold_bits, s, stream, &st.host, st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask);
+    strata::kernels::kv_append_manifold_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, st.kv_manifold_bits, s, stream, &st.host, st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask,
+                                             st.mf_mean_k, st.mf_mean_v, st.mf_tail_k, st.mf_tail_v, st.mf_tail_tag, st.mf_valid, &st.mf_flushed, pos + 1);
 } else if (st.kv_q4) {
     strata::kernels::kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);
 } else if (st.kv_int8) kv_append_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host);    else kv_append_step(st.k_pool, st.v_pool, st.page_table, st.step, b.kcur, b.vcur, s, stream, &st.host); } /* not K8V4 */    {        const uint64_t nvk = (uint64_t) g.n_head_kv * g.head_dim;        const uint64_t base = (uint64_t) 2 * g.n_embd + 2 * g.hc + (uint64_t) g.n_head * g.head_dim + 2 * nvk + 8;        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.k_pool, base, nvk / 2, stream);        if (!st.kv_int8 && !st.kv_hybrid) dump_slot(dump, g, layer, (const float*) st.v_pool, base + nvk / 2, nvk / 2, stream);        dump_slot(dump, g, layer, b.vcur, base + nvk, nvk, stream);        dump_slot(dump, g, layer, b.kcur, base + 2 * nvk, nvk, stream);    }    {        const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};        if (native_qsa_indexer_enabled()) {
@@ -1204,7 +1239,7 @@ int64_t max_blocks = (st.max_cells / s.idx_block) + 2;
         strata::kernels::kv_gather_q4_step(st.v_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s,
                                            b.v_scratch, b.v_scratch, stream);
     }
-    else if (st.kv_manifold_bits != 0) strata::kernels::kv_gather_manifold_step(st.k_q4, st.v_q4, st.page_table, b.ids, st.step, cap, st.kv_manifold_bits, s, b.k_scratch, b.v_scratch, stream);
+    else if (st.kv_manifold_bits != 0) strata::kernels::kv_gather_manifold_step(st.k_q4, st.v_q4, st.page_table, b.ids, st.step, cap, st.kv_manifold_bits, s, b.k_scratch, b.v_scratch, stream, st.mf_mean_k, st.mf_mean_v, st.mf_valid);
     else if (st.kv_q4) strata::kernels::kv_gather_q4_step(st.k_q4, st.v_q4, st.page_table, b.ids, st.step, cap, s, b.k_scratch, b.v_scratch, stream);
     else if (st.kv_int8) kv_gather_q8_step(st.k_q, st.v_q, st.k_scale, st.v_scale, st.page_table, b.ids, st.step, cap, s,                                 b.k_scratch, b.v_scratch, stream);
     else kv_gather_step(st.k_pool, st.v_pool, st.page_table, b.ids, st.step, cap, s, b.k_scratch, b.v_scratch,                   stream);

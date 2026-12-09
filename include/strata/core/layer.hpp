@@ -225,6 +225,20 @@ struct QsaState {
     uint16_t* mf_sink_k = nullptr;
     uint16_t* mf_sink_v = nullptr;
     uint32_t* mf_sink_mask = nullptr;
+    /// Block-DC (kv_manifold.hpp): FP16 block means [max_blocks][n_head_kv][head_dim] per plane, the FP16 staging
+    /// ring [kManifoldTailSlots][n_head_kv][head_dim] per plane with its position tags, and the leading-block flush
+    /// cursor.  A block is flushed when all 64 of its ring rows are tagged and it is committed; mf_flushed is the
+    /// number of leading blocks with a valid mean (host).  Null when --kv-dc off.
+    uint16_t* mf_mean_k = nullptr;
+    uint16_t* mf_mean_v = nullptr;
+    uint16_t* mf_tail_k = nullptr;
+    uint16_t* mf_tail_v = nullptr;
+    int32_t* mf_tail_tag = nullptr;
+    /// [max_blocks] device flag, written by the block-mean kernel: block b's mean is final.  Attention reads it
+    /// (a pointer, so a captured graph stays right) instead of the host cursor below.
+    uint8_t* mf_valid = nullptr;
+    /// mutable: the flush cursor is cache bookkeeping the append kernel advances, even through a const state.
+    mutable int64_t mf_flushed = 0;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
     /// Uses k_q/k_scale + v_q4. Mode 0 only (no KV streaming, no ring); under this setting the MTP drafter's
     /// ring state stays plain INT8, so the block movers never see the hybrid layout.
@@ -324,6 +338,10 @@ bool qsa_kv_q4();
 /// ManifoldKV (`--kv manifold_2b | manifold_3b | manifold_4b | manifold_5b`, kv_manifold.hpp).
 void qsa_set_kv_manifold(int bits);
 int qsa_kv_manifold();
+/// ManifoldKV block-DC + gate and its staging ring (`--kv-dc on|off`, default on): A/B knob, off leaves the plain
+/// encoding and no mean buffers.
+void qsa_set_kv_dc(bool enabled);
+bool qsa_kv_dc();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
@@ -344,7 +362,7 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
                     int64_t cap, void* stream);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
-void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
+void qsa_state_zero(QsaState& st, const ModelGeometry& g, void* stream);
 
 // ================================ PER-STAGE TIMING, DEBUG ONLY ================================
 //

@@ -1445,7 +1445,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else if (st.kv_manifold_bits != 0)
                         kv_append_manifold_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b,
                                                  st.kv_manifold_bits, s, cs, &st.host, st.mf_sink_k, st.mf_sink_v,
-                                                 st.mf_sink_mask);
+                                                 st.mf_sink_mask, st.mf_mean_k, st.mf_mean_v, st.mf_tail_k,
+                                                 st.mf_tail_v, st.mf_tail_tag, st.mf_valid, &st.mf_flushed, last_pos0_);
                     else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
@@ -1475,7 +1476,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         } else if (sx.kv_manifold_bits != 0)
                             kv_append_manifold_steps(sx.k_q4, sx.v_q4, sx.page_table, step_b, kStepCount, cnt, kc_b, vc_b,
                                                      sx.kv_manifold_bits, s, cs, &sx.host, sx.mf_sink_k, sx.mf_sink_v,
-                                                     sx.mf_sink_mask);
+                                                     sx.mf_sink_mask, sx.mf_mean_k, sx.mf_mean_v, sx.mf_tail_k,
+                                                     sx.mf_tail_v, sx.mf_tail_tag, sx.mf_valid, &sx.mf_flushed, last_pos0_);
                         else if (sx.kv_q4)
                             kv_append_q4_steps(sx.k_q4, sx.v_q4, sx.page_table, step_b, kStepCount, cnt, kc_b, vc_b, s, cs,
                                                &sx.host);
@@ -1501,7 +1503,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     } else if (st.kv_manifold_bits != 0)
                         kv_append_manifold_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                                 vcur_ + t * NKV * HD, st.kv_manifold_bits, s, cs, &st.host,
-                                                st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask);
+                                                st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask, st.mf_mean_k, st.mf_mean_v,
+                                                st.mf_tail_k, st.mf_tail_v, st.mf_tail_tag, st.mf_valid, &st.mf_flushed, last_pos0_);
                     else if (st.kv_q4)
                         kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, &st.host);
@@ -2319,6 +2322,27 @@ bool Verifier::capture(int T, std::string& err) {
 
 bool Verifier::capture_commit(std::string& err) {
     if (commit_exec_ != nullptr) return true;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "verify: begin commit capture failed";
+        return false;
+    }
+    const bool ok = record_commit(err);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (!ok) {
+        if (graph) cudaGraphDestroy(graph);
+        return false;
+    }
+    if (ce != cudaSuccess || cudaGraphInstantiate(&commit_exec_, graph, 0) != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    cudaGraphDestroy(graph);
+    return true;
+}
+
+bool Verifier::record_commit(std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -2328,10 +2352,6 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin commit capture failed";
-        return false;
-    }
     bool ok = true;
     try {
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
@@ -2431,19 +2451,7 @@ bool Verifier::capture_commit(std::string& err) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
     }
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
-    if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
-        return false;
-    }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&commit_exec_, graph, 0) != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
-        err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
-        return false;
-    }
-    cudaGraphDestroy(graph);
-    return true;
+    return ok;
 }
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
@@ -2581,6 +2589,26 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+    // STRATA_KV_FLUSH_WINDOW=1 (measurement only, off by default): the ManifoldKV block flush runs as host code on
+    // every window with THIS window's committed length (pos0).  A captured window's flush is frozen at its capture
+    // (it was recorded at pos0 0), so without this the block means never reach the pool on replay.  The kernels go
+    // on the stream before the window's graph, so the window reads the re-encoded pool; the window itself is
+    // unchanged.  The ring holds the last 128 rows, so a block is recoverable only while it is at most two blocks
+    // behind pos0 - read the prompt in windows of <= 64 tokens (--short-read 64) for full prompt coverage.
+    static const bool flush_window = [] {
+        const char* v = std::getenv("STRATA_KV_FLUSH_WINDOW");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (flush_window && !batch_rec_) {
+        const QsaShapes flush_shapes = shapes_of(g);
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+            QsaState& qst = ss.qsa_states[j];
+            if (qst.kv_manifold_bits == 0 || qst.mf_tail_k == nullptr) continue;
+            kv_manifold_flush(qst.k_q4, qst.v_q4, qst.page_table, pos0, qst.kv_manifold_bits, flush_shapes, cs_, qst.mf_mean_k,
+                              qst.mf_mean_v, qst.mf_tail_k, qst.mf_tail_v, qst.mf_tail_tag, qst.mf_valid,
+                              &qst.mf_flushed, &qst.host);
+        }
+    }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
     static const bool threaded_launch = [] {
@@ -2938,7 +2966,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         // top-k comparison with another engine on the same tokens (docs/UNSLOTH_Q4.md)
         static const int topk = [] {
             const char* v = std::getenv("STRATA_LOGPOS_TOPK");
-            return v != nullptr ? std::max(0, std::min(256, std::atoi(v))) : 0;
+            return v != nullptr ? std::max(0, std::min(1024, std::atoi(v))) : 0;
         }();
         if (topk > 0) {
             std::vector<int32_t> order((size_t) n_vocab_);

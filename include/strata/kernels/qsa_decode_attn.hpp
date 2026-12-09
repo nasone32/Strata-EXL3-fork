@@ -33,6 +33,14 @@ struct QsaAttnPools {
     const uint16_t* mf_sink_k = nullptr;    ///< optional exact FP16 sinks [4][kv_head][head_dim] (rotated domain)
     const uint16_t* mf_sink_v = nullptr;
     const uint32_t* mf_sink_mask = nullptr; ///< device bitmask: bit p set iff exact sink at logical pos p is valid
+    const uint16_t* mf_mean_k = nullptr;    ///< optional FP16 block-DC means [block][kv_head][head_dim], block = cell / kManifoldBlock
+    const uint16_t* mf_mean_v = nullptr;
+    const uint8_t* mf_valid = nullptr;  ///< [max_blocks] device flag: block b's mean is final (null: every mean is)
+    /// Exact recent tail [kManifoldTailSlots][kv_head][head_dim] FP16, and its position tags [kManifoldTailSlots]:
+    /// a selected cell c >= kManifoldNumSinks is read exactly from slot c % kManifoldTailSlots when tag[slot] == c.
+    const uint16_t* mf_tail_k = nullptr;
+    const uint16_t* mf_tail_v = nullptr;
+    const int32_t* mf_tail_tag = nullptr;
     uint8_t manifold_bits = 0;          ///< 0: off, 2/3/4/5: manifold_{2,3,4,5}b (kv_manifold.hpp)
 };
 

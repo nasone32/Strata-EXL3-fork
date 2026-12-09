@@ -2954,7 +2954,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     ++gdn_index;
                 } else if (half == 0) {
                     // ======================= QSA =======================
-                    const core::QsaState& st = ss.qsa_states[qsa_index];
+                    core::QsaState& st = ss.qsa_states[qsa_index];
                     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
                                           *wik = need(v, "indexer.k_proj.weight", err),
@@ -3022,7 +3022,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             strata::kernels::kv_append_manifold(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc,
                                                                 st.kv_manifold_bits, s, m.cs, host_w,
                                                                 staged ? &m.stage : nullptr, st.mf_sink_k, st.mf_sink_v,
-                                                                st.mf_sink_mask);
+                                                                st.mf_sink_mask, st.mf_mean_k, st.mf_mean_v,
+                                                                st.mf_tail_k, st.mf_tail_v, st.mf_tail_tag,
+                                                                st.mf_valid, &st.mf_flushed);
                         else if (st.kv_q4)
                             strata::kernels::kv_append_q4(st.k_q4, st.v_q4, st.page_table, p0, T, m.Kc, m.Vc, s, m.cs,
                                                           host_w, staged ? &m.stage : nullptr);

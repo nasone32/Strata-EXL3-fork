@@ -422,6 +422,7 @@ struct Options {
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
+    bool kv_dc = true;                ///< --kv-dc on|off: ManifoldKV block-DC + gate (default on)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_resident_given = false;    ///< true when --kv-resident was explicitly set on CLI
     bool peer_prefill_pipe = false;    ///< experimental 2-GPU chunk pipeline prefill (--peer-prefill-pipe)
@@ -770,6 +771,7 @@ void usage() {
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --kv-dc on|off       ManifoldKV block-DC mean + sign-bit gate (default on; off is the A/B arm)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -2784,6 +2786,11 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
+        else if (a == "--kv-dc") {
+            const std::string v = next("--kv-dc");
+            if (v != "on" && v != "off") { std::fprintf(stderr, "strata generate: --kv-dc must be on or off\n"); return 2; }
+            o.kv_dc = v == "on";
+        }
         else if (a == "--kv-resident") { o.kv_resident = std::atoll(next("--kv-resident")); o.kv_resident_given = true; }
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
@@ -3577,6 +3584,7 @@ int main(int argc, char** argv) {
     strata::core::qsa_set_kv_int8(o.kv == "int8");
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
     strata::core::qsa_set_kv_manifold(o.kv == "manifold_2b" ? 2 : (o.kv == "manifold_3b" ? 3 : (o.kv == "manifold_4b" ? 4 : (o.kv == "manifold_5b" ? 5 : 0))));
+    strata::core::qsa_set_kv_dc(o.kv_dc);   // --kv-dc off: the A/B arm without block-DC + gate
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
@@ -13491,7 +13499,7 @@ int main(int argc, char** argv) {
                             uint64_t state = UINT64_MAX;   // unknown sizes: the preflight refuses rather than guesses
                             if (strata::core::conversation_session_sizes(g, ss, z, why)) {
                                 const uint64_t q = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0);
-                                const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos;
+                                const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos + z.mf_valid + z.mf_flushed;
                                 if (q == 0 || per <= (UINT64_MAX - z.gdn - z.ple) / q) state = z.gdn + z.ple + q * per;
                             }
                             sl.state_bytes = state;
