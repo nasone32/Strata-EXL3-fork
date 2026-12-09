@@ -239,8 +239,28 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
                 // The device valid flags, then the cursor clamped to what this checkpoint holds: blocks at or past
                 // its last block are regenerated, so their means and flags are dropped (the block holding the last
                 // token keeps its mean - its restored rows were encoded with it - and is never flushed again).
+                // Blocks below the checkpoint's end also keep a valid flag the live pools already hold: appends
+                // after the checkpoint was taken (the rest of that prompt, its decode) flushed its partial last
+                // block in the cells still resident here, and rewinding that flag to the checkpoint's snapshot
+                // would read those mean-subtracted rows without their mean (a needle in that block is lost).
+                // The merge is per block: a plain-encoded row ignores the flag (its gate bit is off), so a flag
+                // kept from the live pools can only restore the mean a flushed row here was encoded with.
+                const int64_t live_flushed = st.mf_flushed;
+                const int64_t keep = std::min<int64_t>(blocks, (int64_t) z.mf_valid);
+                std::vector<uint8_t> live_valid;
+                if (keep > 0) {
+                    live_valid.resize((size_t) keep);
+                    if (!copy(live_valid.data(), st.mf_valid, (size_t) keep, error)) return false;
+                }
                 if (!copy(st.mf_valid, c.mf_valid.data() + j * z.mf_valid, z.mf_valid, error)) return false;
-                st.mf_flushed = std::min<int64_t>(c.mf_flushed[j], blocks);
+                if (keep > 0) {
+                    std::vector<uint8_t> merged((size_t) keep);
+                    const uint8_t* saved = c.mf_valid.data() + j * z.mf_valid;
+                    for (int64_t b = 0; b < keep; ++b) merged[(size_t) b] = saved[b] | live_valid[(size_t) b];
+                    if (!copy(st.mf_valid, merged.data(), (size_t) keep, error)) return false;
+                }
+                st.mf_flushed = std::max(std::min<int64_t>(c.mf_flushed[j], blocks),
+                                         std::min<int64_t>(live_flushed, blocks));
             } else {
                 // an image without DC (an old file, --kv-dc off): no mean is added below the restored prefix, and
                 // the blocks past it flush fresh
