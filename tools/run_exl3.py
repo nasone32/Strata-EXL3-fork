@@ -80,8 +80,9 @@ def parser():
     p.add_argument("--peer-slots", type=int, default=None,
                    help="Qwen peer cap; default fills the engine's free-VRAM budget")
     p.add_argument("--max-context", type=int, help="default: Qwen 65536, MiMo 16384")
-    p.add_argument("--kv", choices=("fp16", "f16", "int8", "q8_0", "q8", "q4_0", "k8v4"), default="int8",
-                   help="Qwen KV cache storage format (default: int8 / q8_0; f16/fp16 for 16-bit)")
+    p.add_argument("--kv", choices=("fp16", "f16", "int8", "q8_0", "q8", "q4_0", "k8v4",
+                                    "manifold_2b", "manifold_3b", "manifold_4b", "manifold_5b"), default="int8",
+                   help="Qwen KV cache storage format (default: int8 / q8_0; f16/fp16 for 16-bit; manifold_*b is ManifoldKV)")
     p.add_argument("--kv-resident", type=int, default=None,
                    help="Qwen KV streaming: resident cells per QSA layer in VRAM, full KV mirrored in RAM (e.g. 131072 for 1M fp16)")
     p.add_argument("--qsa-indexer", type=int, default=None,
