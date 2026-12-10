@@ -8,6 +8,7 @@
 #include "strata/kernels/exl3_arena_layout.hpp"
 #include "strata/kernels/cpu/f16_convert.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/stream_pool.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -1495,7 +1496,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
                      impl_->frequency_every, impl_->frequency_decay, impl_->frequency_prefill ? "LFU" : "LRU");
     }
     if (cudaGetDevice(&impl_->device) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&impl_->compute_stream, cudaStreamNonBlocking) != cudaSuccess)
+        !strata::platform::create_pooled_stream(strata::platform::kExpertComputeStream, &impl_->compute_stream))
         throw std::runtime_error("exl3: cannot create expert execution context");
     impl_->workspace = std::make_unique<Exl3MoeWorkspace>();
     impl_->multi = std::make_unique<MultiBuffers>();
@@ -1651,7 +1652,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
     // the resident experts' FFN: the double-buffered workers then blocked on their own DMA events for the
     // length of that FFN (measured: the staging went from 24 to 37 ms/token).  With a stream of their own
     // the copies start at once, and the miss FFN waits on one event instead.
-    if (cudaStreamCreateWithFlags(&impl_->work_stream, cudaStreamNonBlocking) != cudaSuccess ||
+    if (!strata::platform::create_pooled_stream(strata::platform::kExpertWorkStream, &impl_->work_stream) ||
         cudaEventCreateWithFlags(&impl_->stage_done, cudaEventDisableTiming) != cudaSuccess) {
         std::fprintf(stderr, "strata generate: EXL3 expert stream: no staging stream\n");
         std::abort();
