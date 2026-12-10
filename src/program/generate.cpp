@@ -3168,7 +3168,7 @@ int main(int argc, char** argv) {
     }
     if (!o.exl3_dir.empty()) {
         strata::core::apply_exl3_defaults();
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP)
         // --gpu has already selected visible devices. Do not assume a second
         // card has the primary's architecture, or enable RDNA defaults on CUDA.
         int devices = 0;
@@ -3192,7 +3192,13 @@ int main(int argc, char** argv) {
                      {"STRATA_PF_QSA_SPLIT_NORM", "1"},
                      {"STRATA_HC_UPMIX", "1"}, {"STRATA_PF_HCDOWN", "1"}, {"STRATA_PF_PAD", "1"},
                      {"STRATA_EXL3_STAGE_INLINE", "2"}}) {
-                if (!strata::core::exl3_env(k)) setenv(k, v, 1);
+                if (!strata::core::exl3_env(k)) {
+#if defined(_WIN32)
+                    _putenv_s(k, v);
+#else
+                    setenv(k, v, 1);
+#endif
+                }
             }
         }
         if (!defaults.empty())
