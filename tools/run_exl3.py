@@ -85,6 +85,10 @@ def parser():
                    help="Qwen KV cache storage format (default: int8 / q8_0; f16/fp16 for 16-bit; manifold_*b is ManifoldKV)")
     p.add_argument("--kv-resident", type=int, default=None,
                    help="Qwen KV streaming: resident cells per QSA layer in VRAM, full KV mirrored in RAM (e.g. 131072 for 1M fp16)")
+    p.add_argument("--rope-scaling", choices=("none", "linear", "yarn"), default=None,
+                   help="context extension past the trained length (e.g. yarn with --rope-scale 2 for 512k on a 256k-native model)")
+    p.add_argument("--rope-scale", type=float, default=None,
+                   help="rope extension factor for --rope-scaling linear/yarn (512k on 256k-native: 2)")
     p.add_argument("--qsa-indexer", type=int, default=None,
                    help="Qwen QSA sparse-attention selection budget in cells/query (default: 2048; e.g. 4096)")
     p.add_argument("--prefill", type=int, help="default: Qwen 8192, MiMo 512")
@@ -334,6 +338,10 @@ def make_config(a):
             if a.kv_resident < 0:
                 raise experts.Refused("--kv-resident must be >= 0")
             args += ["--kv-resident", str(a.kv_resident)]
+        if getattr(a, "rope_scaling", None) is not None:
+            args += ["--rope-scaling", a.rope_scaling]
+        if getattr(a, "rope_scale", None) is not None:
+            args += ["--rope-scale", str(a.rope_scale)]
         if getattr(a, "qsa_indexer", None) is not None:
             if a.qsa_indexer < 256 or a.qsa_indexer > 16384 or (a.qsa_indexer % 4) != 0:
                 raise experts.Refused("--qsa-indexer must be a multiple of 4 in 256..16384 (e.g. 2048 or 4096)")
