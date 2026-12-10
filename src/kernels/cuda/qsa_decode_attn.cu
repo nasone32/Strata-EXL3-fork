@@ -76,8 +76,8 @@ __device__ __forceinline__ void load8_q4(const QsaAttnPools& p, bool value, long
         for (int k = 0; k < 8; ++k) out[k] = (float) ((int)(bytes[k] >> 4) - 8) * d;
     }
 }
-// The exact window's row for `cell` (kv_exact_window.hpp): the fork's loaders take the cell id (as the manifold
-// ones do) instead of upstream's precomputed shared wrow, and check the tag here.
+// The exact window's row for `cell` (kv_exact_window.hpp): the fork's loaders take the cell id here and check the
+// tag, instead of upstream's precomputed shared wrow array.
 __device__ __forceinline__ int win_row(const QsaAttnPools& p, int cell) {
     if (!p.win.present()) return -1;
     const int row = kv_window_row(p.win, cell);
@@ -130,7 +130,8 @@ __device__ __forceinline__ void load8_oct(const QsaAttnPools& p, bool value, lon
     }
 }
 template <int KV_MODE>
-__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out) {
+__device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long long row, int d0, float* out,
+                                     int cell = -1, int kvh = 0, int n_kv_heads = 0) {
     if constexpr (KV_MODE == 0) load8_f16(p, value, row, d0, out);
     else if constexpr (KV_MODE == 1) load8_q8(p, value, row, d0, out);
     else if constexpr (KV_MODE == 3) {
@@ -138,7 +139,7 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
         // reads the Q4_0 pool instead of dereferencing the null v_q (no call site does today; PR review)
         if (value) load8_q4(p, value, row, d0, out);
         else load8_q8(p, value, row, d0, out);
-    else if constexpr (KV_MODE == 8) load8_oct(p, value, row, cell, kvh, n_kv_heads, d0, out);
+    } else if constexpr (KV_MODE == 8) load8_oct(p, value, row, cell, kvh, n_kv_heads, d0, out);
     else load8_q4(p, value, row, d0, out);
 }
 
