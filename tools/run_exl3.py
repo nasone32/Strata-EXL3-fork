@@ -99,6 +99,10 @@ def parser():
                    help="RAM floor (MiB of MemAvailable) kept when parking/saving/restoring (engine default 2560)")
     p.add_argument("--prompt-cache", type=int, default=None,
                    help="conversation checkpoints kept between requests (engine default 6; 0 = reread every prompt)")
+    p.add_argument("--kv-dc", choices=("on", "off"), default=None,
+                   help="ManifoldKV block-DC mean + sign-bit gate (engine default on; off is the A/B arm)")
+    p.add_argument("--kv-cs", choices=("on", "off"), default=None,
+                   help="ManifoldKV Cauchy-Schwarz preconditioning (engine default off; STRATA_KV_CS=1 also turns it on)")
     p.add_argument("--qsa-indexer", type=int, default=None,
                    help="Qwen QSA sparse-attention selection budget in cells/query (default: 2048; e.g. 4096)")
     p.add_argument("--prefill", type=int, help="default: Qwen 8192, MiMo 512")
@@ -352,6 +356,10 @@ def make_config(a):
             args += ["--rope-scaling", a.rope_scaling]
         if getattr(a, "rope_scale", None) is not None:
             args += ["--rope-scale", str(a.rope_scale)]
+        for flag in ("kv_dc", "kv_cs"):
+            v = getattr(a, flag, None)
+            if v is not None:
+                args += [f"--{flag.replace('_', '-')}", v]
         for flag in ("memory_limit_mib", "conversation_cache_mib", "conversation_cache_slots",
                      "conversation_cache_min_free_mib", "prompt_cache"):
             v = getattr(a, flag, None)
