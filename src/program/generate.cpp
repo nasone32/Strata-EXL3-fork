@@ -43,6 +43,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/stream_pool.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -3167,7 +3168,7 @@ int main(int argc, char** argv) {
     }
     if (!o.exl3_dir.empty()) {
         strata::core::apply_exl3_defaults();
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP)
         // --gpu has already selected visible devices. Do not assume a second
         // card has the primary's architecture, or enable RDNA defaults on CUDA.
         int devices = 0;
@@ -3191,7 +3192,13 @@ int main(int argc, char** argv) {
                      {"STRATA_PF_QSA_SPLIT_NORM", "1"},
                      {"STRATA_HC_UPMIX", "1"}, {"STRATA_PF_HCDOWN", "1"}, {"STRATA_PF_PAD", "1"},
                      {"STRATA_EXL3_STAGE_INLINE", "2"}}) {
-                if (!strata::core::exl3_env(k)) setenv(k, v, 1);
+                if (!strata::core::exl3_env(k)) {
+#if defined(_WIN32)
+                    _putenv_s(k, v);
+#else
+                    setenv(k, v, 1);
+#endif
+                }
             }
         }
         if (!defaults.empty())
@@ -4345,7 +4352,8 @@ int main(int argc, char** argv) {
     // `bench/micro/graph_node_cost.cu` measures the same kernels on a real stream at 3.63 us ungrapped and
     // 0.805 us inside a graph.  **That is an ~8x penalty on every launch in the engine.**
     cudaStream_t main_stream = nullptr;
-    if (cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking) != cudaSuccess) {
+    // Windows HIP: a pooled stream, on a hardware queue of its own (platform/stream_pool.hpp).
+    if (!strata::platform::create_pooled_stream(strata::platform::kMainStream, &main_stream)) {
         std::fprintf(stderr, "strata generate: cannot create the main stream\n");
         return 1;
     }
