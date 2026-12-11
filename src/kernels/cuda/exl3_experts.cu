@@ -28,6 +28,35 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+// Windows: a positional read that leaves no shared file position for the workers to race on (ReadFile with an offset
+// on a synchronous handle), in pieces below 2 GiB.  The same contract as pread: the bytes read, or -1.
+static inline long long exl3_win_pread(int fd, void* buf, size_t n, unsigned long long off) {
+    const HANDLE h = (HANDLE) _get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    size_t done = 0;
+    while (done < n) {
+        const DWORD want = (DWORD) (n - done < ((size_t) 1 << 30) ? n - done : ((size_t) 1 << 30));
+        OVERLAPPED ov{};
+        const unsigned long long at = off + done;
+        ov.Offset = (DWORD) (at & 0xffffffffull);
+        ov.OffsetHigh = (DWORD) (at >> 32);
+        DWORD got = 0;
+        if (!ReadFile(h, (char*) buf + done, want, &got, &ov)) return done > 0 ? (long long) done : -1;
+        if (got == 0) break;
+        done += got;
+    }
+    return (long long) done;
+}
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1034,13 +1063,16 @@ struct Exl3ExpertStream::Impl {
             if (stg.done[b] != nullptr) staged(cudaEventRecord(stg.done[b], work_stream));
             return;
         }
-#if !defined(_WIN32)
         if (j.fd >= 0 && stg.buf[0] != nullptr) {
             const int b = stg.turn;
             stg.turn ^= 1;
             if (stg.done[b] != nullptr && !staged(cudaEventSynchronize(stg.done[b]))) return;
-            const ssize_t got = ::pread(j.fd, stg.buf[b], j.bytes, (off_t) j.off);
-            if (got == (ssize_t) j.bytes) {
+#if defined(_WIN32)
+            const long long got = exl3_win_pread(j.fd, stg.buf[b], j.bytes, (unsigned long long) j.off);
+#else
+            const long long got = (long long) ::pread(j.fd, stg.buf[b], j.bytes, (off_t) j.off);
+#endif
+            if (got == (long long) j.bytes) {
                 src = (const uint16_t*) stg.buf[b];
                 // the host cache is filled as a side effect of the read that had to happen anyway; the copy is
                 // synchronous, so it is complete before this buffer is read into again (the double buffer's
@@ -1063,9 +1095,8 @@ struct Exl3ExpertStream::Impl {
                 }
                 return;
             }
-            std::fprintf(stderr, "strata generate: EXL3 expert read: pread %zu B at %zu: %zd\n", j.bytes, j.off, got);
+            std::fprintf(stderr, "strata generate: EXL3 expert read: pread %zu B at %zu: %lld\n", j.bytes, j.off, got);
         }
-#endif
         {
             if (j.swz_bits != 0)
                 // never reachable: the ctor requires every staging buffer to exist.  Refuse
@@ -1286,12 +1317,13 @@ struct Exl3ExpertStream::Impl {
     }
 
     int fd_of(const std::string& path) {
-#if defined(_WIN32)
-        (void) path;
-        return -1;
-#else
         auto it = fds.find(path);
         if (it != fds.end()) return it->second;
+#if defined(_WIN32)
+        const int fd = ::_open(path.c_str(), _O_RDONLY | _O_BINARY | _O_RANDOM);
+        fds[path] = fd;
+        return fd;
+#else
         const int fd = ::open(path.c_str(), O_RDONLY);
         fds[path] = fd;
         return fd;
@@ -1424,7 +1456,9 @@ struct Exl3ExpertStream::Impl {
             for (uint8_t* p : st.buf) if (p != nullptr) (void) cudaFreeHost(p);
             for (cudaEvent_t e : st.done) if (e != nullptr) (void) cudaEventDestroy(e);
         }
-#if !defined(_WIN32)
+#if defined(_WIN32)
+        for (auto& kv : fds) if (kv.second >= 0) (void) ::_close(kv.second);
+#else
         for (auto& kv : fds) if (kv.second >= 0) (void) ::close(kv.second);
 #endif
         for (void* p : { (void*) d_x, (void*) d_input, (void*) d_rows, (void*) d_out, (void*) d_hit, (void*) d_miss,
