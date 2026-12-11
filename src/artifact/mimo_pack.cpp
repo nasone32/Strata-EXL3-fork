@@ -34,8 +34,33 @@
 #include <mutex>
 #include <stdexcept>
 #include <fcntl.h>
+#ifdef _WIN32
+// Windows: the pack cache's read-only mapping (mmap PROT_READ MAP_PRIVATE of a whole file) over CreateFileMapping
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <io.h>
+#define PROT_READ 0
+#define MAP_PRIVATE 0
+#define MAP_FAILED ((void*) -1)
+#ifndef O_RDONLY
+#define O_RDONLY _O_RDONLY
+#endif
+static void* mmap(void*, size_t, int, int, int fd, long long) {
+    const HANDLE h = (HANDLE) _get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) return MAP_FAILED;
+    const HANDLE m = CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (m == nullptr) return MAP_FAILED;
+    void* v = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+    CloseHandle(m);
+    return v != nullptr ? v : MAP_FAILED;
+}
+static int munmap(void* p, size_t) { return UnmapViewOfFile(p) ? 0 : -1; }
+#else
 #include <sys/mman.h>
 #include <unistd.h>
+#endif
 #include <string>
 #include <thread>
 #include <chrono>

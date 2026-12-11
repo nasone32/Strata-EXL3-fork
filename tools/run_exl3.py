@@ -38,7 +38,7 @@ def _default_engine_bin(qwen4_moe: bool = False) -> str:
 def _default_rocm_lib_dirs() -> list[str]:
     explicit = os.environ.get("STRATA_ROCM_LIB")
     if explicit:
-        return [d for d in explicit.split(":") if d and os.path.isdir(d)]
+        return [d for d in explicit.split(os.pathsep) if d and os.path.isdir(d)]
     out = []
     for d in ("/opt/rocm/lib", "/opt/rocm/lib/llvm/lib"):
         if os.path.isdir(d):
