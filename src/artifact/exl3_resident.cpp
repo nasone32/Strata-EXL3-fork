@@ -17,6 +17,68 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#else
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+// ---- Windows: the few POSIX calls this file makes (this file only) ----
+namespace {
+constexpr int PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, MAP_PRIVATE = 0, MAP_ANONYMOUS = 0, MADV_DONTNEED = 0;
+void* const MAP_FAILED = reinterpret_cast<void*>(static_cast<intptr_t>(-1));
+// An anonymous mapping: committed memory, 2 MiB aligned inside a block with 2 MiB of padding.  The padding stays
+// (VirtualFree releases whole regions only), so the caller's trimming and its final munmap are no-ops here.
+inline void* mmap(void*, size_t n, int, int, int, long long) {
+    constexpr size_t kAlign = (size_t) 2 << 20;
+    void* raw = VirtualAlloc(nullptr, n + kAlign, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (raw == nullptr) return MAP_FAILED;
+    return reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw) + kAlign - 1) & ~uintptr_t(kAlign - 1));
+}
+inline int munmap(void*, size_t) { return 0; }
+inline int mprotect(void* q, size_t n, int prot) {
+    DWORD old = 0;
+    return VirtualProtect(q, n, prot == PROT_NONE ? PAGE_NOACCESS : PAGE_READWRITE, &old) ? 0 : -1;
+}
+inline int madvise(void*, size_t, int) { return 0; }
+inline int mlock(const void*, size_t) { return -1; }      // the GPU registration (options.lock) pins what must stay
+inline int munlock(const void*, size_t) { return 0; }
+inline int posix_memalign(void** out, size_t, size_t n) { *out = std::malloc(n); return *out != nullptr ? 0 : 12; }   // freed with std::free; the alignment was for O_DIRECT
+typedef long long exl3_ssize_t;
+inline exl3_ssize_t pread(int fd, void* buf, size_t n, long long off) {   // positional, no shared file position
+    const HANDLE h = (HANDLE) _get_osfhandle(fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    size_t done = 0;
+    while (done < n) {
+        const DWORD want = (DWORD) (n - done < ((size_t) 1 << 30) ? n - done : ((size_t) 1 << 30));
+        OVERLAPPED ov{};
+        const unsigned long long at = (unsigned long long) off + done;
+        ov.Offset = (DWORD) (at & 0xffffffffull);
+        ov.OffsetHigh = (DWORD) (at >> 32);
+        DWORD got = 0;
+        if (!ReadFile(h, (char*) buf + done, want, &got, &ov)) {
+            if (GetLastError() == ERROR_HANDLE_EOF) break;
+            return done > 0 ? (exl3_ssize_t) done : -1;
+        }
+        if (got == 0) break;
+        done += got;
+    }
+    return (exl3_ssize_t) done;
+}
+inline int exl3_open(const char* path, int flags) { return ::_open(path, flags | _O_BINARY | _O_RANDOM); }
+inline int exl3_close(int fd) { return ::_close(fd); }
+}  // namespace
+#define ssize_t exl3_ssize_t
+#define off_t long long
+#define open exl3_open
+#define close exl3_close
+#ifndef O_RDONLY
+#define O_RDONLY _O_RDONLY
+#endif
 #endif
 
 namespace strata {
@@ -83,9 +145,7 @@ struct Exl3ResidentBacking::Impl {
         } else {
             if (options.check_headroom && !options.check_headroom(0, error))
                 throw std::runtime_error("resident EXL3: cannot commit expert RAM: " + error);
-#if !defined(_WIN32)
-            if (::mlock(base + e.offset, e.span) == 0) e.os_mlocked = true;
-#endif
+            if (mlock(base + e.offset, e.span) == 0) e.os_mlocked = true;
         }
         e.locked = true;
     }
@@ -98,16 +158,12 @@ struct Exl3ResidentBacking::Impl {
             e.gpu_pinned = false;
             if (registered_bytes >= e.span) registered_bytes -= e.span;
         }
-#if !defined(_WIN32)
-        if (e.os_mlocked) { (void)::munlock(base + e.offset, e.span); e.os_mlocked = false; }
-#endif
+        if (e.os_mlocked) { (void)munlock(base + e.offset, e.span); e.os_mlocked = false; }
         e.locked = false;
-#if !defined(_WIN32)
         if (madvise(base + e.offset, e.span, MADV_DONTNEED) != 0)
             throw std::runtime_error("resident EXL3: cannot release anonymous expert pages");
         if (mprotect(base + e.offset,e.span,PROT_NONE) != 0)
             throw std::runtime_error("resident EXL3: cannot protect GPU-only expert pages");
-#endif
         e.state = Expert::GPU;
     }
 };
@@ -121,11 +177,9 @@ Exl3ResidentBacking::~Exl3ResidentBacking() {
         } else {
             for (auto& [key, e] : m.experts) if (e.gpu_pinned) m.options.unlock(m.base + e.offset, e.span);
         }
-#if !defined(_WIN32)
-        for (const auto& [off, len] : m.mlock_chunks) (void)::munlock(m.base + off, len);
-        for (auto& [key, e] : m.experts) if (e.os_mlocked) (void)::munlock(m.base + e.offset, e.span);
+        for (const auto& [off, len] : m.mlock_chunks) (void)munlock(m.base + off, len);
+        for (auto& [key, e] : m.experts) if (e.os_mlocked) (void)munlock(m.base + e.offset, e.span);
         munmap(m.base, m.mapped_bytes ? m.mapped_bytes : m.bytes);
-#endif
     }
 }
 
@@ -289,9 +343,6 @@ uint64_t Exl3ResidentBacking::required_bytes(const std::vector<std::pair<int,int
 }
 
 void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, Options options) {
-#if defined(_WIN32)
-    throw std::runtime_error("resident EXL3: Windows allocation/locking not validated");
-#else
     auto& m = *impl_;
     if (m.base || m.active || !options.lock || !options.unlock)
         throw std::runtime_error("resident EXL3: activation needs fresh backing and lock/unlock callbacks");
@@ -357,7 +408,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
         }
         struct MultiFiles {
             std::vector<int> fds;
-            ~MultiFiles() { for (int f : fds) if (f >= 0) ::close(f); }
+            ~MultiFiles() { for (int f : fds) if (f >= 0) close(f); }
         } mfiles;
         mfiles.fds.resize(shard_paths.size(), -1);
         for (size_t fi = 0; fi < shard_paths.size(); ++fi) {
@@ -365,10 +416,10 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
 #if defined(O_DIRECT)
             if (m.options.direct_io) flags |= O_DIRECT;
 #endif
-            int fd = ::open(shard_paths[fi].c_str(), flags);
+            int fd = open(shard_paths[fi].c_str(), flags);
 #if defined(O_DIRECT)
             if (fd < 0 && errno == EINVAL && (flags & O_DIRECT))
-                fd = ::open(shard_paths[fi].c_str(), O_RDONLY);
+                fd = open(shard_paths[fi].c_str(), O_RDONLY);
 #endif
             if (fd < 0)
                 throw std::runtime_error("resident EXL3: load open " + shard_paths[fi] + ": " + std::strerror(errno));
@@ -413,7 +464,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                 if (want > scratch_bytes)
                     throw std::runtime_error("resident EXL3: coalesced expert read exceeds scratch");
                 ssize_t got;
-                do { got = ::pread(fd, raw_buf, want, static_cast<off_t>(start)); } while (got < 0 && errno == EINTR);
+                do { got = pread(fd, raw_buf, want, static_cast<off_t>(start)); } while (got < 0 && errno == EINTR);
                 if (got < 0 || static_cast<size_t>(got) < prefix + n)
                     throw std::runtime_error("resident EXL3: short/error load " + path + ": " + std::strerror(errno));
                 ++local_reads;
@@ -542,7 +593,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                     cv.notify_all();
                     break;
                 }
-                if (::mlock(m.base + chunk_off, chunk_bytes) == 0)
+                if (mlock(m.base + chunk_off, chunk_bytes) == 0)
                     m.mlock_chunks.emplace_back(chunk_off, chunk_bytes);
             }
             const size_t next_allow = std::min(total_exp, (c + 3) * kChunkExperts);
@@ -591,7 +642,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
             int flags = O_RDONLY;
 #if defined(O_DIRECT)
             if (m.options.direct_io) flags |= O_DIRECT;
-#else
+#elif !defined(_WIN32)
             if (m.options.direct_io) throw std::runtime_error("resident EXL3: direct loading unsupported");
 #endif
             const int fd = open(path.c_str(),flags);
@@ -661,7 +712,6 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
     std::sort(m.spans.begin(), m.spans.end());
     m.gpu_registered = m.options.gpu_registered && !m.spans.empty();
     m.immutable_all = gpu.empty();
-#endif
 }
 bool Exl3ResidentBacking::direct_dma_pinned(const void* ptr, size_t bytes) const noexcept {
     const auto& m = *impl_;
@@ -698,15 +748,11 @@ bool Exl3ResidentBacking::prepare_return(int l,int e) {
     if (!m.active) throw std::runtime_error("resident EXL3: return before activation");
     if (x.state == Expert::RAM) return false;
     if (x.state != Expert::GPU) throw std::runtime_error("resident EXL3: return already pending");
-#if !defined(_WIN32)
     if (mprotect(m.base+x.offset,x.span,PROT_READ|PROT_WRITE) != 0)
         throw std::runtime_error("resident EXL3: cannot open expert return target");
-#endif
     try { m.lock(x); }
     catch (...) {
-#if !defined(_WIN32)
         (void)mprotect(m.base+x.offset,x.span,PROT_NONE);
-#endif
         throw;
     }
     x.state = Expert::Returning;
