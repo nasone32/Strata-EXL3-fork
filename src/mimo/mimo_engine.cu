@@ -82,6 +82,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+static int strata_win_setenv(const char* k, const char* v, int overwrite) {
+    if (!overwrite && std::getenv(k) != nullptr) return 0;
+    return _putenv_s(k, v);
+}
+#else
+#define strata_win_setenv setenv
+#endif
 
 namespace {
 
@@ -4954,7 +4962,7 @@ void guard_rdna_family_switches(const std::vector<int>& expert_k) {
             std::fprintf(stderr, "strata-mimo: %s does not apply to this model's experts (K %s: %s) - "
                                  "ignored, continuing on the established path\n",
                          s.name, ks.c_str(), s.why);
-            setenv(s.name, "0", 1);
+            strata_win_setenv(s.name, "0", 1);
         }
 }
 
@@ -5157,8 +5165,8 @@ bool load_engine(const std::string& dir, int64_t ctx, int chunk, double expert_v
         error = "--dense-f16 and --dense-q8 are alternative dense modes - pick one";
         return false;
     }
-    setenv("STRATA_MIMO_DENSE_F16", dense_f16 ? "1" : "0", 1);
-    setenv("STRATA_MIMO_DENSE_Q8", dense_q8 ? "1" : "0", 1);
+    strata_win_setenv("STRATA_MIMO_DENSE_F16", dense_f16 ? "1" : "0", 1);
+    strata_win_setenv("STRATA_MIMO_DENSE_Q8", dense_q8 ? "1" : "0", 1);
     const char* dense_mode = dense_f16 ? "f16" : (dense_q8 ? "q8_0" : "trellis");
     const Clock::time_point t_pack = Clock::now();
     MimoInventory inv;
@@ -5184,7 +5192,7 @@ bool load_engine(const std::string& dir, int64_t ctx, int chunk, double expert_v
         double swept = 0;
         for (const auto& entry : std::filesystem::directory_iterator(dir))
             if (entry.path().extension() == ".safetensors") {
-                FILE* f = std::fopen(entry.path().c_str(), "rb");
+                FILE* f = std::fopen(entry.path().string().c_str(), "rb");
                 if (!f) continue;
                 char buf[1 << 20];
                 size_t n;
@@ -5681,12 +5689,12 @@ int strata::mimo::run(int argc, char** argv) {
         return 2;
     }
 #if !defined(_WIN32)
-    setenv("CUDA_MODULE_LOADING", "EAGER", 0);   // every kernel loaded with the context, not in the first prompt
+    strata_win_setenv("CUDA_MODULE_LOADING", "EAGER", 0);   // every kernel loaded with the context, not in the first prompt
 #endif
 
     if (o.mtp > 0) {
         o.chunk = std::max(o.chunk, 8);            // the drafter's cell staging uses the window buffers
-        setenv("STRATA_MIMO_LM_F16", "1", 1);      // MimoMtp argmaxes through the pack's F16 lm_head
+        strata_win_setenv("STRATA_MIMO_LM_F16", "1", 1);      // MimoMtp argmaxes through the pack's F16 lm_head
     }
     Engine E;
     std::string error;
@@ -5694,7 +5702,7 @@ int strata::mimo::run(int argc, char** argv) {
     E.dflash_tokens = o.dflash_tokens;
     // the CPU tier's refusal machinery is read by the expert stream at OPEN time (inside
     // load_engine), so the env travels before it; the tier itself registers after the load
-    if (o.cpu_tier) setenv("STRATA_EXL3_CPU_TIER", "1", 1);
+    if (o.cpu_tier) strata_win_setenv("STRATA_EXL3_CPU_TIER", "1", 1);
     if (o.diag_tf && strata::core::exl3_flag("STRATA_MIMO_WINDOW_CPU", nullptr, false)) {
         if (!E.preflight_window_cpu(error) || E.window_cpu) {
             std::fprintf(stderr, "strata-mimo: window CPU requires mapped worker service; --diag-tf unsupported: %s\n", error.c_str());
