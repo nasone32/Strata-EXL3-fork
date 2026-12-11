@@ -582,9 +582,53 @@ inline constexpr int kManifoldCsDim = kManifoldDim;
 /// The frozen Haar rotation Q, row-major dim x dim, in float64 (see above).
 inline void manifold_cs_haar_host(double* q, int dim) {
     std::vector<double> a((size_t) dim * (size_t) dim);
-    std::mt19937 rng((std::mt19937::result_type) (1337 + dim));
-    std::normal_distribution<double> nd(0.0, 1.0);
-    for (double& x : a) x = nd(rng);
+    // std::normal_distribution is implementation-defined (MS-STL vs libstdc++ draws flipped the measured
+    // CS KL), so pin libstdc++'s draw here: MT19937 + generate_canonical<double,53> + Marsaglia polar.
+    uint32_t mt[624];
+    mt[0] = (uint32_t) (1337 + dim);
+    for (int i = 1; i < 624; ++i) mt[i] = 1812433253u * (mt[i - 1] ^ (mt[i - 1] >> 30)) + (uint32_t) i;
+    int mt_idx = 624;
+    auto next_u32 = [&]() -> uint32_t {
+        if (mt_idx >= 624) {
+            for (int i = 0; i < 624; ++i) {
+                const uint32_t y = (mt[i] & 0x80000000u) | (mt[(i + 1) % 624] & 0x7fffffffu);
+                mt[i] = mt[(i + 397) % 624] ^ (y >> 1) ^ ((y & 1u) ? 0x9908b0dfu : 0u);
+            }
+            mt_idx = 0;
+        }
+        uint32_t y = mt[mt_idx++];
+        y ^= y >> 11;
+        y ^= (y << 7) & 0x9d2c5680u;
+        y ^= (y << 15) & 0xefc60000u;
+        y ^= y >> 18;
+        return y;
+    };
+    auto uniform01 = [&]() -> double {
+        for (;;) {
+            const uint64_t sum = (uint64_t) next_u32() | ((uint64_t) next_u32() << 32);
+            const double ret = (double) sum / 18446744073709551616.0;  // 2^64
+            if (ret < 1.0) return ret;
+        }
+    };
+    double saved = 0.0;
+    bool saved_avail = false;
+    for (double& x : a) {
+        if (saved_avail) {
+            saved_avail = false;
+            x = saved;
+        } else {
+            double gx, gy, r2;
+            do {
+                gx = 2.0 * uniform01() - 1.0;
+                gy = 2.0 * uniform01() - 1.0;
+                r2 = gx * gx + gy * gy;
+            } while (r2 > 1.0 || r2 == 0.0);
+            const double mult = std::sqrt(-2 * std::log(r2) / r2);
+            saved = gx * mult;
+            saved_avail = true;
+            x = gy * mult;
+        }
+    }
     // Two Gram-Schmidt passes: the first orthonormalizes, the second restores the orthogonality the first
     // loses to rounding (a Gaussian 256x256 is well conditioned, so this is belt and braces at ~10 ms once).
     for (int pass = 0; pass < 2; ++pass) {
