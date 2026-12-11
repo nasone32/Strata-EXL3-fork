@@ -96,6 +96,24 @@ cmake --build build-hip-exl3 --target strata -j4
 `-DSTRATA_GGML_DIR=/path/to/llama.cpp`. Use `-j2` or `-j4` if RAM is tight.
 Both `build-qwen4-exl3-hip/strata` and `build-hip-exl3/strata` can coexist side by side.)*
 
+**Optional: Calibrate `hipBLASLt` prefill tables for your GPU & ROCm build (`tools/tune_hipblaslt.py`):**
+- At launch, `tools/run_exl3.py` automatically loads a matching `hipBLASLt` prefill table when one exists
+  (`~/.cache/strata/hipblaslt/<arch>-hipblaslt-<version>.txt` first, then `tools/hip/<arch>-hipblaslt-<version>.txt`).
+- Shipped tables cover `gfx1100` on ROCm `core-7.14` (`100401`, 277 rows across Qwen4-35B, Qwen3.8, and MiMo)
+  and ROCm `10.2` (`100500`, 62 rows). Because `hipBLASLt` solution IDs depend on **both your GPU family**
+  (for example **RDNA4** `gfx1200`/`gfx1201` RX 9060 XT / RX 9070 XT, smaller **RDNA3** cards like `gfx1101`
+  RX 7800 XT or `gfx1102` RX 7600, or **RDNA3.5** `gfx1151`) **and your exact ROCm library build**, run the
+  one-command calibrator once (~60–90 seconds) if no table matches your machine or after upgrading ROCm:
+  ```sh
+  .venv/bin/python tools/tune_hipblaslt.py                 # calibrates Qwen4 + Qwen3.8 + MiMo into ~/.cache/strata/hipblaslt/
+  .venv/bin/python tools/tune_hipblaslt.py --preset qwen4  # or calibrate only one model family (~20s)
+  ```
+  *(Affects prompt prefill only, never decode. Measured on RX 7900 XTX, ROCm `core-7.14`: per-shape GEMMs run
+  `4.34×` median / `22.6×` max faster than plain `hipBLAS` and `1.5×–2.9×` faster than `WMMA_64` on BF16
+  projections — cutting BF16 PLE prefill time by `34–37%`, lifting BLAS-only dense prefill `2,369 → 4,444 tok/s`
+  (`+87.6%`), and nudging full `PF_GEMM` + `rmtile` 45.8K-token prefill from `4,541 → 4,583 tok/s` on Qwen4
+  `4.5 bpw` and `2,490 → 2,509 tok/s` on Qwen3.8 `4.05 bpw`. Pass `--hipblaslt-tuning off` to disable.)*
+
 **Optional Qwen3.8 drafter setup (pick MTP or EXL3 DFlash2 for ~2× faster decode):**
 - **MTP (`--mtp-dir /path/to/mtp/rt`):** uses the exact same `mtp/rt` folder as GGUF Strata (reuse
   an existing `Strata-data/mtp/rt` directly, or fetch & pack the ~4.9 GB BF16 MTP draft tensors

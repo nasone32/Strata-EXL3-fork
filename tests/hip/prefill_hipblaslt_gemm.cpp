@@ -1,9 +1,8 @@
 // Opt-in HIP smoke test for the calibrated hipBLASLt prefill route; it needs STRATA_HIPBLASLT_TUNING (SKIP otherwise).
 // It checks that the table loads for this device and hipBLASLt version, that the two rows it uses exist (bf16
-// N=48 K=2560 ldy=96 and f16 N=512 K=2560 ldy=512, T bucket 4096), and that Gemm's output matches hipBLASEx on those
-// two rows. It does NOT check the other rows, and it does not check that hipBLASLt ran the table's solution: an id
-// the library rejects falls back to hipBLASEx and the test still passes. Set STRATA_HIPBLASLT_VERBOSE=1 to read the
-// "hipBLASLt summary launches=... fallbacks=..." line.
+// N=48 K=2560 ldy=96 and f16 N=512 K=2560 ldy=512, T bucket 4096), that Gemm's output matches hipBLASEx on those
+// rows (including padded X with ldx > K on bf16), and that even with STRATA_WMMA_GEMM=1 enabled, hipBLASLt
+// actually executes (launches > 0, fallbacks == 0) for both bf16 and f16.
 #include <cuda_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -19,9 +18,18 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <random>
+#include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #define HIP_CHECK(call) do { \
     const hipError_t status_ = (call); \
@@ -47,6 +55,110 @@ struct DeviceBuffer {
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
 };
 
+void set_env_var(const char* name, const char* value) {
+#ifdef _WIN32
+    _putenv_s(name, value ? value : "");
+#else
+    if (value) setenv(name, value, 1);
+    else unsetenv(name);
+#endif
+}
+
+struct StderrCapture {
+    int saved_fd = -1;
+#ifdef _WIN32
+    FILE* tmp = nullptr;
+#else
+    int read_fd = -1;
+    std::thread reader;
+    std::string captured;
+#endif
+
+    bool start() {
+        std::fflush(stderr);
+#ifdef _WIN32
+        tmp = std::tmpfile();
+        if (!tmp) return false;
+        const int err_fd = _fileno(stderr);
+        const int tmp_fd = _fileno(tmp);
+        saved_fd = _dup(err_fd);
+        if (saved_fd < 0 || _dup2(tmp_fd, err_fd) < 0) {
+            if (saved_fd >= 0) _close(saved_fd);
+            saved_fd = -1;
+            std::fclose(tmp);
+            tmp = nullptr;
+            return false;
+        }
+        return true;
+#else
+        int pipe_fds[2] = {-1, -1};
+        if (pipe(pipe_fds) != 0) return false;
+        const int err_fd = fileno(stderr);
+        saved_fd = dup(err_fd);
+        if (saved_fd < 0 || dup2(pipe_fds[1], err_fd) < 0) {
+            if (saved_fd >= 0) close(saved_fd);
+            saved_fd = -1;
+            close(pipe_fds[0]);
+            close(pipe_fds[1]);
+            return false;
+        }
+        close(pipe_fds[1]);
+        read_fd = pipe_fds[0];
+        captured.clear();
+        reader = std::thread([this]() {
+            char buf[4096];
+            for (;;) {
+                const ssize_t n = read(read_fd, buf, sizeof(buf));
+                if (n <= 0) break;
+                captured.append(buf, (size_t) n);
+            }
+        });
+        return true;
+#endif
+    }
+
+    std::string stop() {
+        std::string out;
+#ifdef _WIN32
+        if (!tmp) return out;
+        std::fflush(stderr);
+        if (saved_fd >= 0) {
+            _dup2(saved_fd, _fileno(stderr));
+            _close(saved_fd);
+            saved_fd = -1;
+        }
+        std::rewind(tmp);
+        char buf[4096];
+        for (;;) {
+            const size_t n = std::fread(buf, 1, sizeof(buf), tmp);
+            if (n == 0) break;
+            out.append(buf, n);
+        }
+        std::fclose(tmp);
+        tmp = nullptr;
+#else
+        if (saved_fd < 0 && read_fd < 0) return out;
+        std::fflush(stderr);
+        if (saved_fd >= 0) {
+            dup2(saved_fd, fileno(stderr));
+            close(saved_fd);
+            saved_fd = -1;
+        }
+        if (reader.joinable()) reader.join();
+        if (read_fd >= 0) {
+            close(read_fd);
+            read_fd = -1;
+        }
+        out = std::move(captured);
+#endif
+        return out;
+    }
+
+    ~StderrCapture() {
+        (void) stop();
+    }
+};
+
 uint16_t encode(float value, bool bf16) {
     if (bf16) return strata::kernels::bf16_from_f32(value);
     const __half half = __float2half_rn(value);
@@ -56,13 +168,19 @@ uint16_t encode(float value, bool bf16) {
 }
 
 bool run_case(strata::prefill::Gemm& gemm, hipblasHandle_t blas, hipStream_t stream, bool bf16, int t, int n,
-              int k, int ldy, int output_offset, float beta, uint32_t seed) {
+              int k, int ldy, int output_offset, float beta, uint32_t seed, int ldx = 0) {
     std::mt19937 rng(seed);
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
-    const size_t x_count = (size_t) t * k;
+    const int eff_ldx = (ldx > k) ? ldx : k;
+    const size_t x_count = (size_t) t * eff_ldx;
     const size_t w_count = (size_t) n * k;
-    std::vector<uint16_t> x(x_count), w(w_count);
-    for (auto& value : x) value = encode(dist(rng), bf16);
+    const uint16_t x_canary = encode(17.5f, bf16);
+    std::vector<uint16_t> x(x_count, x_canary), w(w_count);
+    for (int row = 0; row < t; ++row) {
+        for (int col = 0; col < k; ++col) {
+            x[(size_t) row * eff_ldx + col] = encode(dist(rng), bf16);
+        }
+    }
     for (auto& value : w) value = encode(dist(rng), bf16);
 
     const size_t output_count = (size_t) output_offset + (size_t) t * ldy + 8;
@@ -86,12 +204,12 @@ bool run_case(strata::prefill::Gemm& gemm, hipblasHandle_t blas, hipStream_t str
 
     const hipDataType type = bf16 ? HIP_R_16BF : HIP_R_16F;
     const float alpha = 1.0f;
-    HIPBLAS_CHECK(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, n, t, k, &alpha, dw.p, type, k, dx.p, type, k,
+    HIPBLAS_CHECK(hipblasGemmEx(blas, HIPBLAS_OP_T, HIPBLAS_OP_N, n, t, k, &alpha, dw.p, type, k, dx.p, type, eff_ldx,
                                 &beta, (float*) dref.p + output_offset, HIP_R_32F, ldy, HIPBLAS_COMPUTE_32F,
                                 HIPBLAS_GEMM_DEFAULT));
     if (bf16) {
         gemm.bf16((const uint16_t*) dx.p, (const uint16_t*) dw.p, (float*) dy.p + output_offset, t, n, k, ldy,
-                  beta);
+                  beta, ldx);
     } else {
         gemm.f16((const uint16_t*) dx.p, (const uint16_t*) dw.p, (float*) dy.p + output_offset, t, n, k, ldy,
                  beta);
@@ -109,8 +227,8 @@ bool run_case(strata::prefill::Gemm& gemm, hipblasHandle_t blas, hipStream_t str
             const size_t index = (size_t) output_offset + (size_t) row * ldy + col;
             active[index] = 1;
             if (!std::isfinite(got[index]) || !std::isfinite(ref[index])) {
-                std::fprintf(stderr, "non-finite output dtype=%s T=%d N=%d K=%d beta=%.1f index=%zu\n",
-                             bf16 ? "bf16" : "f16", t, n, k, beta, index);
+                std::fprintf(stderr, "non-finite output dtype=%s T=%d N=%d K=%d ldx=%d beta=%.1f index=%zu\n",
+                             bf16 ? "bf16" : "f16", t, n, k, eff_ldx, beta, index);
                 return false;
             }
             const double delta = (double) got[index] - ref[index];
@@ -121,15 +239,15 @@ bool run_case(strata::prefill::Gemm& gemm, hipblasHandle_t blas, hipStream_t str
     }
     for (size_t i = 0; i < initial.size(); ++i) {
         if (!active[i] && (got[i] != initial[i] || ref[i] != initial[i])) {
-            std::fprintf(stderr, "output touched padding/guard dtype=%s T=%d N=%d K=%d beta=%.1f index=%zu got=%.9g\n",
-                         bf16 ? "bf16" : "f16", t, n, k, beta, i, got[i]);
+            std::fprintf(stderr, "output touched padding/guard dtype=%s T=%d N=%d K=%d ldx=%d beta=%.1f index=%zu got=%.9g\n",
+                         bf16 ? "bf16" : "f16", t, n, k, eff_ldx, beta, i, got[i]);
             return false;
         }
     }
     const double relative_l2 = std::sqrt(diff2 / std::max(ref2, 1e-300));
     const bool passed = relative_l2 <= 1e-4 && max_abs <= 5e-3;
-    std::printf("case dtype=%s T=%d N=%d K=%d ldy=%d output_offset=%d beta=%.1f relative_l2=%.9g max_abs=%.9g %s\n",
-                bf16 ? "bf16" : "f16", t, n, k, ldy, output_offset, beta, relative_l2, max_abs,
+    std::printf("case dtype=%s T=%d N=%d K=%d ldy=%d ldx=%d output_offset=%d beta=%.1f relative_l2=%.9g max_abs=%.9g %s\n",
+                bf16 ? "bf16" : "f16", t, n, k, ldy, eff_ldx, output_offset, beta, relative_l2, max_abs,
                 passed ? "PASS" : "FAIL");
     return passed;
 }
@@ -166,32 +284,121 @@ int main() {
         return 1;
     }
 
+    // Default STRATA_WMMA_GEMM=1 when unset so plain invocations verify that calibrated hipBLASLt takes priority
+    // over strata_wmma_gemm_{bf16,f16}; explicit caller values are preserved.
+    if (std::getenv("STRATA_WMMA_GEMM") == nullptr) {
+        set_env_var("STRATA_WMMA_GEMM", "1");
+    }
+    const char* orig_verbose = std::getenv("STRATA_HIPBLASLT_VERBOSE");
+    const bool caller_verbose = orig_verbose != nullptr;
+    if (!caller_verbose) {
+        set_env_var("STRATA_HIPBLASLT_VERBOSE", "1");
+    }
+
     hipStream_t stream = nullptr;
     HIP_CHECK(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking));
     bool ok = true;
+    std::string captured_stderr;
     {
-        std::string init_error;
-        strata::prefill::Gemm gemm;
-        if (!gemm.init((void*) stream, 0, init_error)) {
-            std::fprintf(stderr, "Gemm init failed: %s\n", init_error.c_str());
+        StderrCapture capture;
+        if (!capture.start()) {
+            std::fprintf(stderr, "failed to capture stderr for hipBLASLt launch verification\n");
             HIP_CHECK(hipStreamDestroy(stream));
             return 2;
         }
-        hipblasHandle_t blas = nullptr;
-        HIPBLAS_CHECK(hipblasCreate(&blas));
-        HIPBLAS_CHECK(hipblasSetStream(blas, stream));
+        {
+            std::string init_error;
+            strata::prefill::Gemm gemm;
+            if (!gemm.init((void*) stream, 0, init_error)) {
+                captured_stderr = capture.stop();
+                if (!captured_stderr.empty()) std::fwrite(captured_stderr.data(), 1, captured_stderr.size(), stderr);
+                std::fprintf(stderr, "Gemm init failed: %s\n", init_error.c_str());
+                HIP_CHECK(hipStreamDestroy(stream));
+                return 2;
+            }
+            hipblasHandle_t blas = nullptr;
+            HIPBLAS_CHECK(hipblasCreate(&blas));
+            HIPBLAS_CHECK(hipblasSetStream(blas, stream));
 
-        // T=4096 is an exact calibrated bucket; T=37 resolves to the same T=4096 row (the closest bucket), validates the
-        // actual shape before launch, and tests a non-tile-multiple tail. So the four cases use two table rows.
-        ok &= run_case(gemm, blas, stream, true, 4096, 48, 2560, 96, 0, 0.0f, 101);
-        ok &= run_case(gemm, blas, stream, true, 37, 48, 2560, 96, 48, 1.0f, 102);
-        ok &= run_case(gemm, blas, stream, false, 4096, 512, 2560, 512, 0, 0.0f, 103);
-        ok &= run_case(gemm, blas, stream, false, 37, 512, 2560, 512, 7, 1.0f, 104);
-        HIPBLAS_CHECK(hipblasDestroy(blas));
+            // T=4096 is an exact calibrated bucket; T=37 resolves to the same T=4096 row (the closest bucket),
+            // validates the actual shape before launch, and tests a non-tile-multiple tail (and on f16, T < 64
+            // declines strata_pf_gemm_f16 so hipBLASLt runs even if STRATA_PF_GEMM=1). The ldx=2624 (K+64) bf16
+            // cases verify padded-X stride handling in both matmulIsAlgoSupported and hipblasLtMatmul.
+            ok &= run_case(gemm, blas, stream, true, 4096, 48, 2560, 96, 0, 0.0f, 101);
+            ok &= run_case(gemm, blas, stream, true, 37, 48, 2560, 96, 48, 1.0f, 102);
+            ok &= run_case(gemm, blas, stream, true, 37, 48, 2560, 96, 48, 0.0f, 105, 2624);
+            ok &= run_case(gemm, blas, stream, true, 4096, 48, 2560, 96, 0, 1.0f, 106, 2624);
+            ok &= run_case(gemm, blas, stream, false, 4096, 512, 2560, 512, 0, 0.0f, 103);
+            ok &= run_case(gemm, blas, stream, false, 37, 512, 2560, 512, 7, 1.0f, 104);
+            HIPBLAS_CHECK(hipblasDestroy(blas));
+        }
+        captured_stderr = capture.stop();
+    }
+    if (!caller_verbose) {
+        set_env_var("STRATA_HIPBLASLT_VERBOSE", nullptr);
     }
     HIP_CHECK(hipStreamDestroy(stream));
-    std::printf("smoke test: 4 cases on 2 of the table's %zu rows; %s\n", table.rows().size(),
-                ok ? "outputs match hipBLASEx (solution ids are not verified; see STRATA_HIPBLASLT_VERBOSE)"
-                   : "FAILED");
+
+    bool saw_summary = false;
+    unsigned long long launches = 0;
+    unsigned long long fallbacks = 0;
+    int bf16_lt_hits = 0;
+    int bf16_padded_lt_hits = 0;
+    int f16_lt_hits = 0;
+    std::istringstream log_stream(captured_stderr);
+    std::string line;
+    while (std::getline(log_stream, line)) {
+        unsigned long long l = 0, f = 0;
+        if (std::sscanf(line.c_str(), "prefill gemm: hipBLASLt summary launches=%llu fallbacks=%llu", &l, &f) == 2) {
+            saw_summary = true;
+            launches = l;
+            fallbacks = f;
+        }
+        if (line.find("prefill gemm: Lt solution=") != std::string::npos) {
+            if (line.find("dtype=bf16") != std::string::npos) {
+                ++bf16_lt_hits;
+                if (line.find("ldb=2624") != std::string::npos) ++bf16_padded_lt_hits;
+            } else if (line.find("dtype=f16") != std::string::npos) {
+                ++f16_lt_hits;
+            }
+        }
+    }
+
+    const char* wmma_bf16_env = std::getenv("STRATA_WMMA_BF16");
+    const char* wmma_f16_env = std::getenv("STRATA_WMMA_F16");
+    const bool bf16_forced_wmma = wmma_bf16_env && std::strcmp(wmma_bf16_env, "2") == 0;
+    const bool f16_forced_wmma = wmma_f16_env && std::strcmp(wmma_f16_env, "2") == 0;
+
+    if (!saw_summary) {
+        std::fprintf(stderr, "FAIL: missing hipBLASLt summary line in stderr output\n");
+        ok = false;
+    } else {
+        if (!bf16_forced_wmma && !f16_forced_wmma && (launches == 0 || fallbacks != 0)) {
+            std::fprintf(stderr, "FAIL: expected hipBLASLt launches > 0 and fallbacks == 0, got launches=%llu fallbacks=%llu\n",
+                         launches, fallbacks);
+            ok = false;
+        }
+        if (!bf16_forced_wmma && bf16_lt_hits == 0) {
+            std::fprintf(stderr, "FAIL: hipBLASLt did not execute for bf16 (blocked by WMMA or rejected)\n");
+            ok = false;
+        }
+        if (!bf16_forced_wmma && bf16_padded_lt_hits == 0) {
+            std::fprintf(stderr, "FAIL: hipBLASLt did not execute for padded-X bf16 (ldb=2624)\n");
+            ok = false;
+        }
+        if (!f16_forced_wmma && f16_lt_hits == 0) {
+            std::fprintf(stderr, "FAIL: hipBLASLt did not execute for f16 (blocked by WMMA or rejected)\n");
+            ok = false;
+        }
+    }
+
+    if ((caller_verbose || !ok) && !captured_stderr.empty()) {
+        std::fwrite(captured_stderr.data(), 1, captured_stderr.size(), stderr);
+        std::fflush(stderr);
+    }
+
+    std::printf("smoke test: 6 cases on 2 of the table's %zu rows (launches=%llu fallbacks=%llu bf16_lt=%d bf16_padded_lt=%d f16_lt=%d); %s\n",
+                table.rows().size(), launches, fallbacks, bf16_lt_hits, bf16_padded_lt_hits, f16_lt_hits,
+                ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

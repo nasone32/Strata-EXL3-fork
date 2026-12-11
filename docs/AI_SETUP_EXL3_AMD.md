@@ -361,6 +361,30 @@ Optional fast launcher self-test (no GPU or model download needed):
 PYTHONPATH=tools python tools/test_run_exl3.py
 ```
 
+### Calibrating `hipBLASLt` Prefill Tables When Not Present for the User's GPU / ROCm Build
+
+`tools/run_exl3.py` automatically searches `~/.cache/strata/hipblaslt/` first and `tools/hip/` second
+for a `<arch>-hipblaslt-<version>.txt` prefill table matching the primary GPU and installed `hipBLASLt`
+(`--hipblaslt-tuning auto`, default).
+
+- **When to run calibration:**
+  - The PC uses **RDNA4** (`gfx1200` RX 9060 XT, `gfx1201` RX 9070 / 9070 XT / R9700 — existing `gfx120*`
+    tables only carry `2560`-dim Qwen3.8 shapes, not `2048`-dim Qwen4 shapes), a smaller **RDNA3** card
+    (`gfx1101` RX 7800 XT / 7700 XT, `gfx1102` RX 7600, where CU count differs from 96-CU `gfx1100`),
+    **RDNA3.5** (`gfx1151` Strix Halo), or a ROCm / `hipBLASLt` version with no matching file in `tools/hip/`.
+  - Or the engine log prints `hipBLASLt solution ... was rejected by this ROCm build` (two ROCm builds
+    sharing a version number can index internal kernels differently; the engine falls back safely to its
+    built-in WMMA kernels until calibrated).
+- **One-command calibration (~20–90 seconds, writes to `~/.cache/strata/hipblaslt/` so `git pull` stays clean):**
+  ```sh
+  .venv/bin/python tools/tune_hipblaslt.py                 # all presets (Qwen4 + Qwen3.8 + MiMo)
+  .venv/bin/python tools/tune_hipblaslt.py --preset qwen4  # faster (~20s): Qwen4-35B shapes only
+  .venv/bin/python tools/tune_hipblaslt.py --preset qwen38 # faster (~25s): Qwen3.8 shapes only
+  ```
+  *(Automatically builds `tune_hipblaslt` in the existing CMake build folder if needed; pass `--gpu N` if
+  the primary inference card is not HIP device `0`. Only affects Qwen/MiMo prompt prefill, never decode or
+  `strata-hy4`.)*
+
 ### Option B: Building for Tencent Hy4-Flash EXL3 (`strata-hy4`)
 
 `strata-hy4` builds in seconds without llama.cpp and reads the tokenizer and EXL3 DFly2

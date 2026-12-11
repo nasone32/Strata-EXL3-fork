@@ -114,11 +114,12 @@ struct HipLtCallKey {
     int n;
     int k;
     int ldy;
+    int ldb;
     uint32_t beta_bits;
 
     bool operator<(const HipLtCallKey& other) const {
-        return std::tie(type, n, k, ldy, t, beta_bits) <
-               std::tie(other.type, other.n, other.k, other.ldy, other.t, other.beta_bits);
+        return std::tie(type, n, k, ldy, ldb, t, beta_bits) <
+               std::tie(other.type, other.n, other.k, other.ldy, other.ldb, other.t, other.beta_bits);
     }
 };
 
@@ -132,6 +133,8 @@ struct HipLtState {
     hipblasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     size_t workspace_bytes = 0;
+    std::string table_path;
+    bool warned_incompatible = false;
     strata::prefill::hipblaslt::TuningTable table;
     std::map<HipLtCallKey, HipLtCachedAlgo> cache;
     uint64_t lt_launches = 0;
@@ -190,6 +193,7 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
     auto state = std::make_unique<HipLtState>();
     state->workspace = workspace;
     state->workspace_bytes = workspace_bytes;
+    state->table_path = path;
     if (hipblasLtCreate(&state->handle) != HIPBLAS_STATUS_SUCCESS) {
         std::fprintf(stderr, "prefill gemm: hipBLASLt handle creation failed; using hipBLASEx\n");
         return nullptr;
@@ -221,11 +225,12 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
 }
 
 HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipblaslt::InputType type, int t,
-                                       int n, int k, int ldy, float beta) {
+                                       int n, int k, int ldy, float beta, int ldx = 0) {
+    const int eff_ldb = (ldx > k) ? ldx : k;
     uint32_t beta_bits = 0;
     static_assert(sizeof(beta_bits) == sizeof(beta));
     std::memcpy(&beta_bits, &beta, sizeof(beta));
-    const HipLtCallKey key{type, t, n, k, ldy, beta_bits};
+    const HipLtCallKey key{type, t, n, k, ldy, eff_ldb, beta_bits};
     const auto cached = state.cache.find(key);
     if (cached != state.cache.end()) return cached->second;
 
@@ -242,7 +247,7 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
 
     HipLtDescriptors desc;
     const hipDataType input_type = type == strata::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
-    if (!desc.init(input_type, t, n, k, ldy)) {
+    if (!desc.init(input_type, t, n, k, ldy, eff_ldb)) {
         return state.cache.emplace(key, resolved).first->second;
     }
 
@@ -252,8 +257,14 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
         candidates.empty() || candidates.front().state != HIPBLAS_STATUS_SUCCESS ||
         hipblaslt_ext::getIndexFromAlgo(candidates.front().algo) != row->solution_id) {
         if (verbose) {
-            std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d unavailable for T=%d N=%d K=%d ldy=%d\n",
-                         row->solution_id, t, n, k, ldy);
+            std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d unavailable for T=%d N=%d K=%d ldy=%d ldb=%d\n",
+                         row->solution_id, t, n, k, ldy, eff_ldb);
+        }
+        if (!state.warned_incompatible) {
+            state.warned_incompatible = true;
+            std::fprintf(stderr,
+                         "prefill gemm: note: hipBLASLt solution %d in %s was rejected by this ROCm build (falling back to built-in GEMM; run 'python tools/tune_hipblaslt.py' to calibrate this machine)\n",
+                         row->solution_id, state.table_path.c_str());
         }
         return state.cache.emplace(key, resolved).first->second;
     }
@@ -264,8 +275,15 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
     if (hipblaslt_ext::matmulIsAlgoSupported(state.handle, desc.op, &alpha, desc.a, desc.b, &beta, desc.c, desc.c,
                                              algo, required_workspace) != HIPBLAS_STATUS_SUCCESS) {
         if (verbose) {
-            std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d rejects actual T=%d N=%d K=%d ldy=%d beta=%.9g\n",
-                         row->solution_id, t, n, k, ldy, beta);
+            std::fprintf(stderr,
+                         "prefill gemm: Lt fallback; solution %d rejects actual T=%d N=%d K=%d ldy=%d ldb=%d beta=%.9g\n",
+                         row->solution_id, t, n, k, ldy, eff_ldb, beta);
+        }
+        if (!state.warned_incompatible) {
+            state.warned_incompatible = true;
+            std::fprintf(stderr,
+                         "prefill gemm: note: hipBLASLt solution %d in %s was rejected by this ROCm build (falling back to built-in GEMM; run 'python tools/tune_hipblaslt.py' to calibrate this machine)\n",
+                         row->solution_id, state.table_path.c_str());
         }
         return state.cache.emplace(key, resolved).first->second;
     }
@@ -275,19 +293,21 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
     resolved.workspace_bytes = required_workspace;
     if (verbose) {
         std::fprintf(stderr,
-                     "prefill gemm: Lt solution=%d dtype=%s T=%d N=%d K=%d ldy=%d beta=%.9g workspace=%zu\n",
+                     "prefill gemm: Lt solution=%d dtype=%s T=%d N=%d K=%d ldy=%d ldb=%d beta=%.9g workspace=%zu\n",
                      row->solution_id, type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n,
-                     k, ldy, beta, required_workspace);
+                     k, ldy, eff_ldb, beta, required_workspace);
     }
     return state.cache.emplace(key, resolved).first->second;
 }
 
 // the hipBLASLt solution index the tuning table gives this call (-1: none / unsupported)
 int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::InputType type, int64_t t, int64_t n, int64_t k,
-                           int64_t ldy, float beta) {
+                           int64_t ldy, float beta, int64_t ldx = 0) {
     auto* state = static_cast<HipLtState*>(opaque_state);
-    if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX || ldy < n) return -1;
-    const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta);
+    if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX ||
+        ldy < n || ldx > INT_MAX) return -1;
+    const int eff_ldb = (ldx > k) ? (int) ldx : (int) k;
+    const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta, eff_ldb);
     if (!resolved.supported || resolved.workspace_bytes > state->workspace_bytes) return -1;
     auto algo = resolved.algo;
     return hipblaslt_ext::getIndexFromAlgo(algo);
@@ -298,10 +318,11 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
                    void* stream, int64_t ldx = 0) {
     auto* state = static_cast<HipLtState*>(opaque_state);
     if (!state || t <= 0 || n <= 0 || k <= 0 || t > INT_MAX || n > INT_MAX || k > INT_MAX || ldy > INT_MAX ||
-        ldy < n) {
+        ldy < n || ldx > INT_MAX) {
         return false;
     }
-    const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta);
+    const int eff_ldb = (ldx > k) ? (int) ldx : (int) k;
+    const auto resolved = resolve_hipblaslt_algo(*state, type, (int) t, (int) n, (int) k, (int) ldy, beta, eff_ldb);
     if (!resolved.supported) {
         ++state->fallbacks;
         state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
@@ -319,7 +340,7 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
 
     HipLtDescriptors desc;
     const hipDataType input_type = type == strata::prefill::hipblaslt::InputType::bf16 ? HIP_R_16BF : HIP_R_16F;
-    if (!desc.init(input_type, (int) t, (int) n, (int) k, (int) ldy, (int) ldx)) return false;
+    if (!desc.init(input_type, (int) t, (int) n, (int) k, (int) ldy, eff_ldb)) return false;
     const float alpha = 1.0f;
     const hipblasStatus_t status = hipblasLtMatmul(state->handle, desc.op, &alpha, w, desc.a, x, desc.b, &beta, y,
                                                    desc.c, y, desc.c, &resolved.algo, state->workspace,
@@ -337,7 +358,8 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
     auto* mutable_state = static_cast<HipLtState*>(opaque_state);
     uint32_t beta_bits = 0;
     std::memcpy(&beta_bits, &beta, sizeof(beta_bits));
-    auto cached = mutable_state->cache.find(HipLtCallKey{type, (int) t, (int) n, (int) k, (int) ldy, beta_bits});
+    auto cached = mutable_state->cache.find(
+        HipLtCallKey{type, (int) t, (int) n, (int) k, (int) ldy, eff_ldb, beta_bits});
     if (cached != mutable_state->cache.end()) cached->second.supported = false;
     ++mutable_state->fallbacks;
     mutable_state->fallback_shapes.emplace(type, (int) t, (int) n, (int) k, (int) ldy);
@@ -605,7 +627,7 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
     }
     // The kernel copies hipBLASLt solution 1176 / 1177's summation order, which is only true of the library build the
     // table was calibrated with: take it only when the table makes hipBLASLt pick one of those two for this T.
-    const int id = hipblaslt_solution_for(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, T, N, K, N, 0.0f);
+    const int id = hipblaslt_solution_for(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, T, N, K, N, 0.0f, ldx);
     if (id != 1176 && id != 1177) {
         if (T >= 4096 && !told.exchange(true))   // (a short chunk may legitimately get another solution: not worth a line)
             std::fprintf(stderr, "strata: STRATA_HCD_EXACT: the tuning table gives the hyper-connection down projection (N 320, K 10240) "
@@ -626,16 +648,6 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
-#ifdef STRATA_USE_HIP
-    // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
-    // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
-    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
-    static const bool bf16_on = [] { const char* v = std::getenv("STRATA_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
-    if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
-        strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
-        return;
-    }
-#endif
 #if defined(__HIPCC__)
     if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
         // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
@@ -650,11 +662,33 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         return;
     }
 #endif
+#ifdef STRATA_USE_HIP
+    // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16: 0 disables, unset/1 uses as fast fallback after hipBLASLt,
+    // 2 forces ahead of hipBLASLt for A/B): RDNA3 / RDNA3.5 / RDNA4 WMMA dense GEMM.
+    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
+    static const int bf16_mode = [] {
+        const char* v = std::getenv("STRATA_WMMA_BF16");
+        if (!v) return 1;
+        if (v[0] == '\0' || v[0] == '0') return 0;
+        if (v[0] == '2' && v[1] == '\0') return 2;
+        return 1;
+    }();
+    if (wmma_on && bf16_mode == 2 && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+        strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
+        return;
+    }
+#endif
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, X, W, Y, T, N, K, ldy,
                       beta, stream_, ldx)) {
         STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt bf16");
+        return;
+    }
+#endif
+#ifdef STRATA_USE_HIP
+    if (wmma_on && bf16_mode == 1 && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+        strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
 #endif
@@ -730,24 +764,41 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
-    // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
+    // S23 (STRATA_PF_GEMM=1) runs first on wide shapes (T >= 64, N >= 512).
+    // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_F16: 0 disables, unset/1 uses as fast fallback after hipBLASLt,
+    // 2 forces ahead of hipBLASLt for A/B): RDNA3 / RDNA3.5 / RDNA4 WMMA dense GEMM.
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
+    static const int f16_wmma_mode = [] {
+        const char* v = std::getenv("STRATA_WMMA_F16");
+        if (!v) return 1;
+        if (v[0] == '\0' || v[0] == '0') return 0;
+        if (v[0] == '2' && v[1] == '\0') return 2;
+        return 1;
+    }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
     if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
-    if (wmma_on && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
-        strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
-        return;
-    }
 #endif
 #if defined(__HIPCC__)
     if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy); return; }
+#endif
+#ifdef STRATA_USE_HIP
+    if (wmma_on && f16_wmma_mode == 2 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+        strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
+        return;
+    }
 #endif
     const float alpha = 1.0f;
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, X, W, Y, T, N, K, ldy,
                       beta, stream_)) {
         STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt f16");
+        return;
+    }
+#endif
+#ifdef STRATA_USE_HIP
+    if (wmma_on && f16_wmma_mode == 1 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+        strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
 #endif
@@ -938,12 +989,19 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         for (int64_t r0 = 0; r0 < N; r0 += rows) {
             const int64_t n = (N - r0 < rows) ? N - r0 : rows;
             strata::kernels::dequant_f16(ggml_type, W_blocks, r0, n, K, scratch_, stream_);
+#if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
+            if (try_hipblaslt(hipblaslt_state_, strata::prefill::hipblaslt::InputType::f16, X, scratch_, Y + r0,
+                              T, n, K, ldy, beta, stream_, ldx)) {
+                STRATA_ABSORB_HIPBLAS_STICKY("hipBLASLt f16 (padded X fallback)");
+                continue;
+            }
+#endif
             ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) T, (int) K, &alpha,
                             scratch_, CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) ldx, &beta, Y + r0, CUDA_R_32F,
                             (int) ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                "cublasGemmEx f16 (padded X fallback)");
+            STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16 (padded X fallback)");
         }
-        STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx f16 (padded X fallback)");
         return;
     }
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)

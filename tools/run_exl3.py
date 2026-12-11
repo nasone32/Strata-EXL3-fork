@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """Portable EXL3 server entry point. No machine-specific model paths or presets."""
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -44,6 +47,275 @@ def _default_rocm_lib_dirs() -> list[str]:
         if os.path.isdir(d):
             out.append(d)
     return out
+
+
+_RDNA3_FAMILY = ("gfx1100", "gfx1101", "gfx1102")
+_RDNA4_FAMILY = ("gfx1201", "gfx1200")
+
+
+def _arch_family(arch: str) -> tuple[str, ...]:
+    if arch in _RDNA3_FAMILY:
+        return _RDNA3_FAMILY
+    if arch in _RDNA4_FAMILY:
+        return _RDNA4_FAMILY
+    return (arch,)
+
+
+def _arch_candidates(arch: str) -> list[str]:
+    fam = _arch_family(arch)
+    return [arch] + [a for a in fam if a != arch]
+
+
+def _remap_visible_devices(items: list[str], env_val: str | None) -> list[str]:
+    if not env_val:
+        return items
+    parts = [x.strip() for x in env_val.split(",") if x.strip()]
+    if not parts:
+        return items
+    try:
+        indices = [int(x) for x in parts]
+    except ValueError:
+        return items
+    return [items[i] for i in indices if 0 <= i < len(items)]
+
+
+def _kfd_gpu_arches(sysfs: str | Path = "/sys") -> list[str]:
+    base = Path(sysfs) / "class" / "kfd" / "kfd" / "topology" / "nodes"
+    if not base.is_dir():
+        return []
+    try:
+        nodes = sorted((p for p in base.iterdir() if p.name.isdigit()), key=lambda p: int(p.name))
+    except OSError:
+        return []
+    found: list[str] = []
+    for node in nodes:
+        try:
+            props: dict[str, str] = {}
+            for line in (node / "properties").read_text(encoding="utf-8", errors="ignore").splitlines():
+                k, _, v = line.partition(" ")
+                if k:
+                    props[k] = v.strip()
+            simd = int(props.get("simd_count") or 0)
+            ver = int(props.get("gfx_target_version") or 0)
+            if simd <= 0 or ver <= 0:
+                continue
+        except (OSError, ValueError):
+            continue
+        found.append(f"gfx{ver // 10000}{(ver // 100) % 100:x}{ver % 100:x}")
+    return found
+
+
+def _rocminfo_gpu_arches() -> list[str]:
+    rocminfo = os.environ.get("STRATA_EXPERTS_ROCMINFO") or shutil.which("rocminfo") or "/opt/rocm/bin/rocminfo"
+    if not (rocminfo and os.path.isfile(rocminfo) and os.access(rocminfo, os.X_OK)):
+        return []
+    try:
+        out = subprocess.run([rocminfo], capture_output=True, text=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    agents: list[str] = []
+    cur_gpu = False
+    cur_name: str | None = None
+    for raw in out.splitlines():
+        line = raw.strip()
+        if line.startswith("Agent "):
+            if cur_gpu and cur_name:
+                agents.append(cur_name)
+            cur_gpu = False
+            cur_name = None
+        elif line.startswith("Device Type:"):
+            cur_gpu = line.endswith("GPU")
+        elif line.startswith("Name:") and cur_name is None:
+            cur_name = line.split(":", 1)[1].strip().split(":", 1)[0]
+    if cur_gpu and cur_name:
+        agents.append(cur_name)
+    return [a for a in agents if a.startswith("gfx")]
+
+
+def detect_hip_arch(gpu_ordinal: int = 0, *, sysfs: str | Path = "/sys") -> str | None:
+    """Detect the gfx arch name (e.g. gfx1100) of HIP ordinal `gpu_ordinal` without creating a GPU context."""
+    if gpu_ordinal < 0:
+        return None
+    arches = _kfd_gpu_arches(sysfs)
+    if arches:
+        arches = _remap_visible_devices(arches, os.environ.get("ROCR_VISIBLE_DEVICES"))
+        arches = _remap_visible_devices(arches, os.environ.get("HIP_VISIBLE_DEVICES"))
+    else:
+        arches = _rocminfo_gpu_arches()
+        # rocminfo already applies ROCR_VISIBLE_DEVICES internally, not HIP_VISIBLE_DEVICES.
+        arches = _remap_visible_devices(arches, os.environ.get("HIP_VISIBLE_DEVICES"))
+    if 0 <= gpu_ordinal < len(arches):
+        return arches[gpu_ordinal]
+    return None
+
+
+def _parse_hipblaslt_version_header(path: Path) -> int | None:
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+    m_maj = re.search(r"#define\s+HIPBLASLT_VERSION_MAJOR\s+(\d+)", text)
+    m_min = re.search(r"#define\s+HIPBLASLT_VERSION_MINOR\s+(\d+)", text)
+    m_pat = re.search(r"#define\s+HIPBLASLT_VERSION_PATCH\s+(\d+)", text)
+    if not (m_maj and m_min and m_pat):
+        return None
+    return int(m_maj.group(1)) * 100000 + int(m_min.group(1)) * 100 + int(m_pat.group(1))
+
+
+def _hipblaslt_search_lib_dirs() -> list[Path]:
+    raw_dirs: list[str] = []
+    for var in ("STRATA_ROCM_LIB", "LD_LIBRARY_PATH"):
+        val = os.environ.get(var, "")
+        if val:
+            raw_dirs.extend(d for d in val.split(":") if d)
+    rocm_path = os.environ.get("ROCM_PATH", "")
+    if rocm_path:
+        raw_dirs.append(str(Path(rocm_path) / "lib"))
+    raw_dirs.append("/opt/rocm/lib")
+    rocm_opt = Path("/opt/rocm")
+    if rocm_opt.is_dir():
+        for core_lib in sorted(rocm_opt.glob("core-*/lib"), reverse=True):
+            raw_dirs.append(str(core_lib))
+    seen: set[str] = set()
+    out: list[Path] = []
+    for d in raw_dirs:
+        if d not in seen:
+            seen.add(d)
+            out.append(Path(d))
+    return out
+
+
+def _detect_hipblaslt_version_ctypes(lib_dirs: list[Path]) -> int | None:
+    candidates: list[str] = []
+    for d in lib_dirs:
+        for name in ("libhipblaslt.so", "libhipblaslt.so.1"):
+            p = d / name
+            if p.is_file():
+                candidates.append(str(p))
+    candidates.extend(("libhipblaslt.so", "libhipblaslt.so.1"))
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        try:
+            lib = ctypes.CDLL(cand)
+            handle = ctypes.c_void_p()
+            if lib.hipblasLtCreate(ctypes.byref(handle)) != 0:
+                continue
+            try:
+                ver = ctypes.c_int(0)
+                if lib.hipblasLtGetVersion(handle, ctypes.byref(ver)) == 0 and ver.value > 0:
+                    return int(ver.value)
+            finally:
+                try:
+                    lib.hipblasLtDestroy(handle)
+                except Exception:
+                    pass
+        except (OSError, AttributeError):
+            continue
+    return None
+
+
+def detect_hipblaslt_version(*, allow_ctypes: bool = True) -> int | None:
+    """Detect the installed hipBLASLt version (MAJOR*100000 + MINOR*100 + PATCH).
+
+    Reads hipblaslt-version.h first to avoid creating a HIP context in Python;
+    falls back to ctypes libhipblaslt.so only if headers are absent.
+    """
+    lib_dirs = _hipblaslt_search_lib_dirs()
+    checked_roots: set[Path] = set()
+    for d in lib_dirs:
+        roots = [d.parent]
+        try:
+            resolved = d.resolve()
+            if resolved.parent != d.parent:
+                roots.append(resolved.parent)
+        except OSError:
+            pass
+        for root in roots:
+            if root in checked_roots:
+                continue
+            checked_roots.add(root)
+            for rel in ("include/hipblaslt/hipblaslt-version.h", "include/hipblaslt-version.h"):
+                ver = _parse_hipblaslt_version_header(root / rel)
+                if ver is not None:
+                    return ver
+    if allow_ctypes:
+        return _detect_hipblaslt_version_ctypes(lib_dirs)
+    return None
+
+
+def _valid_tuning_table(path: Path, arch: str, ver: int) -> bool:
+    if not path.is_file():
+        return False
+    allowed = set(_arch_family(arch))
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split()
+                return (
+                    len(parts) == 3
+                    and parts[0] == "STRATA_HIPBLASLT_TUNING_V1"
+                    and parts[1] in allowed
+                    and parts[2] == str(ver)
+                )
+    except OSError:
+        return False
+    return False
+
+
+def resolve_hipblaslt_tuning(a, gpu_ids: list[int]) -> str | None:
+    """Resolve STRATA_HIPBLASLT_TUNING for Qwen/MiMo EXL3 launches.
+
+    Returns:
+      - resolved table path string when enabled and found
+      - "" when explicitly disabled (`off`/`0`/`none`) while an inherited env var is set
+      - None when unset / not found
+    """
+    raw = getattr(a, "hipblaslt_tuning", None)
+    if raw is None:
+        raw = os.environ.get("STRATA_HIPBLASLT_TUNING") or "auto"
+    mode = str(raw).strip()
+    low = mode.lower()
+    if low in ("off", "0", "none"):
+        return "" if os.environ.get("STRATA_HIPBLASLT_TUNING") else None
+    if low != "auto":
+        path = Path(mode).expanduser()
+        if not path.is_file():
+            raise experts.Refused(f"--hipblaslt-tuning file not found: {path}")
+        return str(path.resolve())
+    inherited = os.environ.get("STRATA_HIPBLASLT_TUNING", "").strip()
+    if inherited and inherited.lower() not in ("auto", "off", "0", "none"):
+        return inherited
+    if not gpu_ids:
+        return None
+    arch = detect_hip_arch(gpu_ids[0])
+    ver = detect_hipblaslt_version()
+    if not arch or not ver:
+        return None
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        cache_base: Path | None = Path(xdg).expanduser()
+    else:
+        try:
+            cache_base = Path.home() / ".cache"
+        except RuntimeError:
+            cache_base = None
+    search_dirs: list[Path] = []
+    if cache_base is not None:
+        search_dirs.append(cache_base / "strata" / "hipblaslt")
+    search_dirs.append(ROOT / "tools" / "hip")
+    cand_arches = _arch_candidates(arch)
+    for directory in search_dirs:
+        for cand_arch in cand_arches:
+            table = directory / f"{cand_arch}-hipblaslt-{ver}.txt"
+            if _valid_tuning_table(table, arch, ver):
+                return str(table.resolve())
+    return None
 
 
 def parser():
@@ -88,6 +360,8 @@ def parser():
     p.add_argument("--qsa-indexer", type=int, default=None,
                    help="Qwen QSA sparse-attention selection budget in cells/query (default: 2048; e.g. 4096)")
     p.add_argument("--prefill", type=int, help="default: Qwen 8192, MiMo 512")
+    p.add_argument("--hipblaslt-tuning", default=os.environ.get("STRATA_HIPBLASLT_TUNING") or "auto",
+                   help="hipBLASLt prefill tuning table: auto (default), off, or path to a table")
     p.add_argument("--prompt-cache", type=int, default=None,
                    help="retained prompt checkpoints; omit for engine default, 0 disables")
     p.add_argument("--prompt-cache-every", type=int, default=None,
@@ -340,6 +614,9 @@ def make_config(a):
         env["STRATA_MIMO_CPU_WORKERS" if a.family == "mimo" else "STRATA_EXL3_CPU_THREADS"] = str(workers)
     if a.aux_cpus is not None:
         env["STRATA_AUX_CPUS"] = a.aux_cpus
+    lt_tuning = resolve_hipblaslt_tuning(a, gpus)
+    if lt_tuning is not None:
+        env["STRATA_HIPBLASLT_TUNING"] = lt_tuning
     args = ["--exl3", str(model)]
     if a.family == "qwen":
         if a.resident == "peer":
