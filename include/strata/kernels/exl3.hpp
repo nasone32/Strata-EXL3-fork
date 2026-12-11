@@ -29,7 +29,8 @@ void exl3_peer_output_copy(const Exl3PeerOutputRecord* record, const uint16_t* r
                           uint32_t ring, void* stream, bool fused = false);
 
 // Direct bidirectional BAR1 P2P + uncached VRAM doorbell primitives for speculative verify windows.
-static constexpr int kExl3P2pMaxRoutes = 128;
+// 8 verify rows x 32 routes: --experts up to 32 (8 x 16 = 128 was the k <= 16 window; the P2P kernels take the route count at run time)
+static constexpr int kExl3P2pMaxRoutes = 256;
 void exl3_p2p_latch_window_gen(const uint32_t* mapped_gen, uint32_t* dev_gen, void* stream);
 void exl3_p2p_publish_x16(const float* xm, const int32_t* ids, int n_elems, int n_routes,
                           uint16_t* prim_x16_uncached, uint16_t* peer_x16_uncached,

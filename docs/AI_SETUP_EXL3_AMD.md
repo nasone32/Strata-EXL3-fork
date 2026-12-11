@@ -8,17 +8,20 @@ Supported models in this fork:
 1. **Qwen4-35B-A3B EXL3** ([`3.05 bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-3.05bpw)
    and [`4.5 bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw)), with its
    **bundled EXL3 MTP** drafter (`--spec 3` default, tunable via `--spec N`), fast direct-SSD
-   128-D PLE n-gram reads (`--ple-io direct`), automatic 100%-VRAM residency when VRAM fits,
-   automatic `1M`-context RAM KV streaming (`--kv-resident 131072` default, `65536` for low-VRAM
-   cards), and optional experimental 2-GPU chunk pipeline prefill (`--peer-prefill-pipe`).
-2. **Qwen3.8-Flash-Next EXL3** (`3.05 bpw` and `4.05 bpw`), with either **MTP** or the
-   direct-compressed **EXL3 DFlash2** drafter.
+   128-D PLE n-gram reads (`--ple-io direct`), Hadamard-rotated **`--kv q8_0`** by default,
+   automatic 100%-VRAM residency when VRAM fits, automatic `1M`-context RAM KV streaming
+   (`--kv-resident` auto-sized across `131072` / `65536` / `32768`), multi-slot `--parallel 2..8`,
+   optional experimental 2-GPU chunk pipeline prefill (`--peer-prefill-pipe`), and highly
+   experimental `--experts 16` (`1..32`).
+2. **Qwen3.8-Flash-Next EXL3** (`3.05 bpw` and `4.05 bpw`), with Hadamard-rotated **`--kv q8_0`**
+   by default, automatic long-context `--kv-resident`, multi-slot `--parallel 2..8` (with MTP),
+   and either **MTP** or the direct-compressed **EXL3 DFlash2** drafter.
 3. **Tencent Hy4-Flash EXL3** (`3.08 bpw` and
    [`3.56 bpw`](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.5)), with its
    bundled **EXL3 DFly2** drafter, embedded tokenizer, and default-on PCIe-aware
    **`--expert-adapt`** (`strata-hy4` engine). Recommend **`--kv q8_0`** (Hadamard-rotated
-   INT8 MLA KV latent + FP16 RoPE) to save ~2.72 GiB VRAM at 500k context with minimal
-   perplexity impact (`--kv fp16` remains default when omitted).
+   8-bit MLA KV latent + FP16 RoPE) to save ~2.72 GiB VRAM at 500k context with minimal
+   perplexity impact (`--kv fp16` remains default on Hy4 when omitted).
 4. **MiMo-V2.6-Flash-MOPD EXL3** (`2.20 bpw`, experimental).
 
 All RDNA3/RDNA4 speed optimizations (`fdot2` trellis GEMVs, `DualGU` fused MoE chains,
@@ -91,7 +94,7 @@ If an integrated GPU (`gfx1036` on Ryzen 7000/9000 CPUs) appears as ROCm device 
 
 - **When VRAM (within `--reserve`) fits all routed experts:** `strata` automatically keeps **100%
   of routed experts in GPU VRAM** (`0 GiB` RAM expert arena, CPU tier skipped). For example:
-  - **Qwen4-35B `3.05 bpw` on 1× 24 GB GPU** (with standard `64K`–`200K` `int8`/`q8_0` KV) fits all
+  - **Qwen4-35B `3.05 bpw` on 1× 24 GB GPU** (with standard `64K`–`200K` `q8_0` KV) fits all
     `40×256` experts (~11.5 GiB) inside VRAM with `0 GiB` expert RAM!
   - **Qwen4-35B `4.5 bpw` on 2× 24 GB GPUs** fits ~`220–226` hottest experts/layer on GPU 0 and
     **only the remaining ~`30–36` overflow experts/layer (~2 GiB)** on Peer GPU 1, using `0 GiB`
@@ -147,11 +150,24 @@ If an integrated GPU (`gfx1036` on Ryzen 7000/9000 CPUs) appears as ROCm device 
 - **Display GPU (connected to a screen / desktop):** use **`--reserve 1700`** (or
   `--peer-reserve 1700`) so the desktop compositor has plenty of free VRAM.
 - **Automatic Long-Context KV-to-RAM Streaming (`--kv-resident`):**
-  - If `--max-context` (e.g. `1048576` / `1M` with `--kv fp16` or `--kv q8_0`) exceeds GPU 0's
-    available VRAM budget, `strata` automatically enables lossless QSA KV streaming from pinned
-    RAM with **`131072` (`128K`)** cells/layer fixed resident in VRAM (`--kv-resident 131072`).
-  - **On low-VRAM GPUs (8–16 GB, or tight 24 GB setups):** recommend passing **`--kv-resident 65536`**
-    (`64K` fixed resident cells/layer in VRAM) to save ~1 GiB of VRAM for extra resident experts.
+  - Without `--kv-resident`, `strata` automatically sizes QSA KV streaming whenever `--max-context`
+    (above `32768`, including any `--parallel` slots) would leave too little VRAM on GPU 0 for a
+    healthy expert cache. Assuming free system RAM can hold the full-context KV copy (plus `4 GiB`
+    headroom), it picks the largest of `131072`, `65536`, or `32768` resident cells/layer in VRAM
+    that preserves expert-cache room (while `32–48 GB` cards or shorter contexts automatically keep
+    larger or full KV in VRAM).
+  - Pass **`--kv-resident N`** explicitly (for example `131072`, `65536`, or `32768`) whenever the
+    user wants to pin a specific VRAM KV window.
+- **`--kv` formats on Qwen EXL3:**
+  - **`--kv q8_0` (default, alias `q8`):** 8-bit K/V with per-64 FP16 scales stored through a
+    256-dim Walsh-Hadamard rotation — half the memory of `fp16` while dispersing outlier channels.
+    This is the default whenever the user wants a leaner KV cache.
+  - **`--kv fp16`:** 16-bit K/V (2× the memory of `q8_0`).
+  - **`--kv k8v4` and `--kv q4_0`:** Even smaller KV footprints per token (`k8v4` pairs 8-bit K
+    with Hadamard-rotated 4-bit V; `q4_0` uses Hadamard-rotated 4-bit K and V) when VRAM per slot
+    or context is tight.
+  - Conversation caches record the KV format and rotation automatically, so caches saved under
+    another format are never mixed.
 - **Smaller VRAM cards (8–16 GB, e.g. RX 7600, RX 7700 XT, RX 7800 XT, RX 9060 XT, RX 9070):**
   - Never hardcode 24 GB slot counts. Leave `--expert-cache auto` (and `--peer-slots` unset).
   - On **8–12 GB** cards, lower context & prefill chunk size unless using `--kv-resident 65536`:
@@ -231,6 +247,31 @@ server answers one request at a time and the others wait in a queue.
     comes back after its sub-agents ran continues from where it left off: measured in an opencode run
     (parent, three sub-agents, then the parent again) the parent's second request read `140` of its
     `7,064` prompt tokens in `255 ms`, against `7,053` tokens in `1,984 ms` before.
+  - **Qwen3.8-Flash-Next EXL3 `4.05 bpw` with `--parallel` (measured 2026-12-10, 2× RX 7900 XTX,
+    `--kv q8_0`, MTP, automatic `--kv-resident`):**
+
+    | Launch | One request alone | 2 at once | 3 or 4 at once |
+    | --- | ---: | ---: | ---: |
+    | 2 GPUs, `4.05 bpw`, `--parallel 3 --max-context 250000 --kv q8_0` | 71.9 tok/s | 70.8 tok/s (79.4 decode) | 74.5 tok/s (88.8 decode, 3 slots) |
+    | 2 GPUs, `4.05 bpw`, `--parallel 4 --max-context 250000 --kv q8_0` | 69.5 tok/s | 62.1 tok/s (76.5 decode) | 78.2 tok/s (90.6 decode, 4 slots) |
+    | 2 GPUs, `4.05 bpw`, `--parallel 4 --max-context 65536 --kv q8_0` | 69+ tok/s | 66.6 tok/s | 83.3 tok/s (95.0 decode, 4 slots) |
+
+- **Customization levers for `--parallel` (Qwen4-35B & Qwen3.8-Flash-Next):**
+  - **`--parallel N` (`2..8`, aliases `--slots N` / `--batch N`):** Set to the actual number of
+    concurrent conversations or sub-agents needed. Each extra slot takes VRAM (and pinned RAM when
+    streaming long-context KV).
+  - **`--kv q8_0` (default) | `k8v4` | `q4_0` | `fp16`:** Controls per-slot KV memory (`q8_0` is
+    the default Hadamard-rotated 8-bit KV; `k8v4` and `q4_0` save additional VRAM/RAM per slot;
+    `fp16` uses 16-bit KV).
+  - **`--max-context TOKENS` & `--kv-resident CELLS`:** Leave `--kv-resident` unset for automatic
+    VRAM/RAM KV sizing across slots, or pass `--kv-resident 131072` / `65536` / `32768` to force a
+    specific VRAM KV window per layer.
+  - **`--reserve MIB` & `--peer-reserve MIB`:** Free-VRAM headroom (`512` headless, `1700` display).
+  - **`--no-batch-mtp`:** Per-slot MTP drafting is enabled automatically when MTP is active; pass
+    `--no-batch-mtp` to turn per-slot drafting off.
+  - **`--prefill TOKENS` & `--prompt-cache N` / `--prompt-cache-every TOKENS`:** Prompt chunk size
+    (`8192` default on Qwen; lower on 8–12 GB GPUs) and retained conversation checkpoints for
+    multi-turn agent workflows.
 - **Not supported together with `--parallel`:** `--peer-prefill-pipe`, `--resident peer`,
   `--draft dflash2`, and models other than the Qwen EXL3 ones. The launcher refuses these combinations
   and names the flag; do not work around it.
@@ -406,6 +447,13 @@ Always test with `--dry-run` first, then start the server cleanly:
 # 2 GPUs (fastest PCIe x16 slot first; overflow-only peer + auto BAR1 P2P):
 ./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3
 
+# Highly experimental (--experts 16, range 1..32, default 8): routes 16 experts per token/layer to explore
+# higher quality at the expense of speed (~2× routed-expert work per token). Do NOT enable unless the user asks.
+# Measured on RX 7900 XTX (2026-12-11): 82.4 tok/s on 1 GPU (3.05 bpw), 86.2 tok/s on 1 GPU (4.5 bpw),
+# and 67.7 tok/s solo / 131.5 tok/s aggregate across 4 slots on 2 GPUs (4.5 bpw, --parallel 4).
+./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3 --experts 16
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3 --experts 16
+
 # Optional experimental 2-GPU chunk pipeline prefill:
 ./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3 --peer-prefill-pipe
 ```
@@ -415,6 +463,7 @@ Always test with `--dry-run` first, then start the server cleanly:
 ```sh
 ./examples/qwen-exl3-1gpu.sh --model-dir /path/to/qwen-exl3 --mtp-dir /path/to/mtp/rt
 ./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-exl3 --mtp-dir /path/to/mtp/rt
+./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-exl3 --mtp-dir /path/to/mtp/rt --parallel 4 --max-context 250000
 ```
 
 ### Images with Qwen4 and Qwen3.8 EXL3

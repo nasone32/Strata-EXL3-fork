@@ -1214,7 +1214,9 @@ other files in those folders, and not the path, so a moved model folder still ma
 change in the middle of a file that keeps its size is not seen: do not change model files while their sessions are
 kept. The config fingerprint covers the engine version string (another version is refused; two builds of the same version
 are not told apart - there is no build hash), CUDA or HIP,
-`--kv`, `STRATA_KV_ROT`, `--kv-resident`, `--max-context`, `--mtp-window`, the resolved rope configuration (type,
+`--kv` and whether 8-bit K/V is Hadamard-rotated as it is stored (`--kv q8_0`; the flag is read from the session's
+own state, so a file written with another rotation is not reused), `--kv-resident`, `--max-context`, `--mtp-window`,
+the resolved rope configuration (type,
 base, factor, freq scale, original context, the YaRN knobs - the cached K is post-RoPE), the loaded control vector (a
 digest of the tables uploaded: every file's content times its exact scale, the mode, the layer range and the
 direction) and the arithmetic switches (`--native-*`, `--no-ple`, the A/B arms). Sampling, seeds, draft tuning and

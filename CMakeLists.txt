@@ -852,6 +852,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME hip_prefill_hcd_exact_parity COMMAND hip_prefill_hcd_exact_parity)
     set_tests_properties(hip_prefill_hcd_exact_parity PROPERTIES SKIP_RETURN_CODE 77)
     list(APPEND _strata_hip_tests hip_prefill_hcd_exact_parity)
+    # The prompt path's route / MoE combines at a runtime routes-per-token (--experts): the artifact's k, 16 and
+    # the other values of 1..32 against a host replay of each contract
+    add_executable(hip_prefill_runtime_k_test tests/hip/prefill_runtime_k_test.cpp)
+    target_link_libraries(hip_prefill_runtime_k_test PRIVATE strata_prefill strata_hip_runtime)
+    add_test(NAME hip_prefill_runtime_k_test COMMAND hip_prefill_runtime_k_test)
+    list(APPEND _strata_hip_tests hip_prefill_runtime_k_test)
     # S6: the AMD fast router against the portable kernel, bitwise
     add_executable(hip_router_fast tests/hip/router_fast.cpp)
     target_link_libraries(hip_router_fast PRIVATE strata_kernels strata_hip_runtime)

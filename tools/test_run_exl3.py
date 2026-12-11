@@ -42,6 +42,64 @@ class Launch(unittest.TestCase):
         self.assertNotIn('STRATA_EXL3_PEER_PREFILL_BORROW', c['env'])
         self.assertEqual(c['args'][c['args'].index('--prefill') + 1], '8192')
 
+    def test_experts_count_single_gpu(self):
+        """--experts 16 on one GPU: the engine gets the count and the launcher sees NO packed descriptor, so the
+        in-RAM Band-8 / Avx2Swz2 autodetect still runs."""
+        with patch.object(run.experts, 'probe_avx512bw', return_value=False), \
+                patch.object(run.experts, 'probe_avx2', return_value=True):
+            c = self.config('--experts', '16')
+            self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+            self.assertEqual(c['gpu'], [0])
+            self.assertEqual(c['env']['STRATA_QWEN_AVX2_SWZ2'], 'memory')
+            self.assertEqual(c['env']['STRATA_EXL3_RESIDENT'], 'all')
+        with patch.object(run.experts, 'probe_avx512bw', return_value=True):
+            c = self.config('--experts', '8')
+            self.assertEqual(c['args'][c['args'].index('--experts') + 1], '8')
+            self.assertNotIn('STRATA_QWEN_AVX2_SWZ2', c['env'])
+        with patch.object(run.experts, 'probe_gfx11', return_value=True), \
+                patch.object(run.experts, 'probe_avx512bw', return_value=True):
+            c = self.config('--experts', '16', '--repack-in-memory')
+            self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+        with patch.dict(os.environ, {'STRATA_EXPERTS': '16'}):
+            c = run.make_config(run.parser().parse_args(["--model-dir", str(self.model)]))
+            self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+        self.assertNotIn('--experts', self.config()['args'])   # the default path is unchanged
+
+    def test_experts_count_two_gpus(self):
+        """--experts 16 with main + peer: both reach the engine, and the packed-expert refusal for two GPUs
+        (a legacy descriptor) does not fire."""
+        for extra in ((), ('--peer-p2p', 'auto'), ('--resident', 'peer'), ('--spec', '4')):
+            with self.subTest(extra=extra):
+                c = self.config('--gpu', '0,1', '--peer-device', '1', '--experts', '16', *extra)
+                self.assertEqual(c['gpu'], [0, 1])
+                self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+                self.assertEqual(c['args'][c['args'].index('--peer-device') + 1], '1')
+
+    def test_experts_count_refused(self):
+        for bad in ('0', '-1', '33', '64'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(run.experts.Refused, r'1\.\.32'):
+                self.config('--experts', bad)
+
+    def test_experts_legacy_descriptor_path(self):
+        """A non-integer --experts is still the legacy .strata-experts.json descriptor: it is NOT sent to the
+        engine as a count and stays on the namespace for strata_experts.cmd_launch to validate."""
+        path = "/mnt/bigssd/qwen4-35b.strata-experts.json"
+        a = run.parser().parse_args(["--model-dir", str(self.model), "--experts", path, "--peer-device", "1"])
+        self.assertEqual(run.make_config(a), run.make_config(a))   # no refusal at this stage
+        self.assertEqual(a.experts, path)
+        self.assertNotIn('--experts', run.make_config(a)['args'])
+        self.assertEqual(run.experts_count(a), None)
+        self.assertEqual(a.experts, path)
+
+    def test_experts_count_is_qwen_only(self):
+        mimo = Path(self.tmp.name) / "mimo"
+        make_mimo_model(mimo)
+        (mimo / "tokenizer").mkdir()
+        (mimo / "tokenizer/vocab.json").write_text('{}')
+        with self.assertRaisesRegex(run.experts.Refused, 'only supported on --family qwen'):
+            run.make_config(run.parser().parse_args(
+                ["--model-dir", str(mimo), "--family", "mimo", "--experts", "8"]))
+
     def test_peer_defaults(self):
         c = self.config('--peer-device', '1')
         self.assertEqual(c['gpu'], [0, 1])
@@ -59,6 +117,20 @@ class Launch(unittest.TestCase):
         self.assertNotIn("log", self.config())
         self.assertEqual(self.config("--engine-log", str(path))["log"], str(path.resolve()))
         self.assertFalse(path.exists())
+
+    def test_prompt_checkpoints_are_opt_in(self):
+        args = self.config()['args']
+        self.assertNotIn('--prompt-cache', args)
+        self.assertNotIn('--prompt-cache-every', args)
+        args = self.config('--prompt-cache', '12', '--prompt-cache-every', '8192')['args']
+        self.assertEqual(args[args.index('--prompt-cache') + 1], '12')
+        self.assertEqual(args[args.index('--prompt-cache-every') + 1], '8192')
+        for flag in ('--prompt-cache', '--prompt-cache-every'):
+            with self.subTest(flag=flag):
+                args = self.config(flag, '0')['args']
+                self.assertEqual(args[args.index(flag) + 1], '0')
+                with self.assertRaisesRegex(run.experts.Refused, 'non-negative'):
+                    self.config(flag, '-1')
 
     def test_model_name_is_opt_in(self):
         self.assertNotIn("model_name", self.config())
@@ -95,6 +167,23 @@ class Launch(unittest.TestCase):
         for bad in ("0", "2047", "32768"):
             with self.subTest(bad=bad), self.assertRaises(run.experts.Refused):
                 self.config("--qsa-indexer", bad)
+
+    def test_kv_q8_0_is_passed_through(self):
+        # --kv q8_0 (the launcher default, and its alias q8) reaches the engine as q8_0 (Hadamard-rotated 8-bit K/V).
+        # Legacy --kv int8 remains accepted in code and passes through unchanged.
+        default = self.config()["args"]
+        self.assertEqual(default[default.index("--kv") + 1], "q8_0")
+        plain = self.config("--kv", "int8")["args"]
+        self.assertEqual(plain[plain.index("--kv") + 1], "int8")
+        for asked in ("q8_0", "q8"):
+            with self.subTest(asked=asked):
+                args = self.config("--kv", asked)["args"]
+                self.assertEqual(args[args.index("--kv") + 1], "q8_0")
+                self.assertEqual(args.count("--kv"), 1)
+        for raw in ("fp16", "q4_0", "k8v4"):
+            with self.subTest(raw=raw):
+                args = self.config("--kv", raw)["args"]
+                self.assertEqual(args[args.index("--kv") + 1], raw)
 
     def test_cpu_and_affinity(self):
         c = self.config('--peer-device', '1', '--cpu', 'on', '--cpu-threads', '3', '--aux-cpus', 'off')
@@ -236,7 +325,7 @@ class Launch(unittest.TestCase):
         tuned = run.make_config(run.parser().parse_args(
             ['--model-dir', str(q4), '--dry-run', '--spec', '4', '--kv', 'q8_0', '--kv-resident', '65536']))['args']
         self.assertEqual(tuned[tuned.index('--spec') + 1], '4')
-        self.assertEqual(tuned[tuned.index('--kv') + 1], 'int8')
+        self.assertEqual(tuned[tuned.index('--kv') + 1], 'q8_0')
         self.assertEqual(tuned[tuned.index('--kv-resident') + 1], '65536')
 
         no_mtp = run.make_config(run.parser().parse_args(['--model-dir', str(q4), '--no-mtp']))['args']
@@ -274,6 +363,7 @@ class Launch(unittest.TestCase):
         self.assertIn('--peer-device', par_peer['args'])
         self.assertIn('--batch-mtp', par_peer['args'])
         self.assertEqual(par_peer['args'][par_peer['args'].index('--kv-resident') + 1], '131072')
+        self.assertEqual(par_peer['args'][par_peer['args'].index('--kv') + 1], 'q8_0')
 
         for bad in (
             ['--parallel', '0'],

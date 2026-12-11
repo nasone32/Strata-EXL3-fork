@@ -80,13 +80,18 @@ def parser():
     p.add_argument("--peer-slots", type=int, default=None,
                    help="Qwen peer cap; default fills the engine's free-VRAM budget")
     p.add_argument("--max-context", type=int, help="default: Qwen 65536, MiMo 16384")
-    p.add_argument("--kv", choices=("fp16", "f16", "int8", "q8_0", "q8", "q4_0", "k8v4"), default="int8",
-                   help="Qwen KV cache storage format (default: int8 / q8_0; f16/fp16 for 16-bit)")
+    p.add_argument("--kv", choices=("fp16", "f16", "int8", "q8_0", "q8", "q4_0", "k8v4"), default="q8_0",
+                   help="Qwen KV cache storage format (default: q8_0, Hadamard-rotated 8-bit; f16/fp16 for 16-bit; "
+                        "k8v4 or q4_0 for tighter VRAM)")
     p.add_argument("--kv-resident", type=int, default=None,
                    help="Qwen KV streaming: resident cells per QSA layer in VRAM, full KV mirrored in RAM (e.g. 131072 for 1M fp16)")
     p.add_argument("--qsa-indexer", type=int, default=None,
                    help="Qwen QSA sparse-attention selection budget in cells/query (default: 2048; e.g. 4096)")
     p.add_argument("--prefill", type=int, help="default: Qwen 8192, MiMo 512")
+    p.add_argument("--prompt-cache", type=int, default=None,
+                   help="retained prompt checkpoints; omit for engine default, 0 disables")
+    p.add_argument("--prompt-cache-every", type=int, default=None,
+                   help="periodic checkpoint interval in prompt tokens; omit for engine default")
     p.add_argument("--qwen-16k-peer", action="store_true",
                    help="native 4.05 bpw on 2×7900 XTX: 16384-token prefill, 7200 peer slots, prompt loan")
     p.add_argument("--expert-vram", type=float, help="MiMo: primary expert budget, GiB")
@@ -117,7 +122,10 @@ def parser():
                    help="disable per-slot MTP drafting in batched windows")
     p.add_argument("--drafter", help="MiMo DFlash directory (optional)")
     p.add_argument("--experts", default=os.environ.get("STRATA_EXPERTS") or None,
-                   help="(deprecated) legacy .strata-experts.json disk pack; prefer default in-RAM Band-8")
+                   help="(highly experimental) N (1..32): routed experts per token and layer on --family qwen to "
+                        "explore higher quality at the expense of speed, e.g. --experts 16 on Qwen4-35B (default: "
+                        "the model's 8); 1 GPU or main + peer. STRATA_EXPERTS=N likewise. A non-integer is the "
+                        "(deprecated) legacy .strata-experts.json disk pack path")
     p.add_argument("--repack-in-memory", dest="repack_in_memory", action="store_true", default=None,
                    help="permute routed experts into Band-8 in RAM at startup (auto on 1-GPU Qwen with AVX-512BW)")
     p.add_argument("--no-repack-in-memory", dest="repack_in_memory", action="store_false",
@@ -157,7 +165,27 @@ def draft_args(a):
     return ["--draft", "dflash2", "--draft-model", str(Path(a.dflash2_dir).expanduser()), "--spec", str(a.spec)]
 
 
+def experts_count(a):
+    """--experts is either an integer count of routed experts per token/layer (--experts 16) or the path of a
+    legacy .strata-experts.json disk pack.  An integer (any sign, so `--experts 0` is a refused count, not a
+    file named "0") is validated here and cleared from `a.experts`: the engine gets `--experts N` and the
+    packed-expert gates in strata_experts see no descriptor."""
+    if a.experts is None:
+        return None
+    try:
+        n = int(str(a.experts).strip())
+    except ValueError:
+        return None   # a legacy descriptor path
+    if a.family != "qwen":
+        raise experts.Refused("--experts <count> is only supported on --family qwen")
+    if not 1 <= n <= 32:
+        raise experts.Refused("--experts count must be in 1..32")
+    a.experts = None
+    return n
+
+
 def make_config(a):
+    experts_used = experts_count(a)
     qwen_16k_peer = getattr(a, "qwen_16k_peer", False)
     if qwen_16k_peer:
         if (a.family != "qwen" or a.peer_device is None or a.experts or a.repack_in_memory
@@ -324,11 +352,15 @@ def make_config(a):
         if ple is None or not ple.is_file():
             raise experts.Refused("Qwen's n-gram table is missing; download the complete quant "
                                   "or pass --ple-file")
-        raw_kv = getattr(a, "kv", "int8")
-        kv_fmt = "fp16" if raw_kv == "f16" else ("int8" if raw_kv in ("q8_0", "q8") else raw_kv)
+        # --kv q8_0 (the default; alias q8) reaches the engine as q8_0: Hadamard-rotated 8-bit K/V.
+        # Legacy --kv int8 remains accepted in code and passes through unrotated.
+        raw_kv = getattr(a, "kv", "q8_0")
+        kv_fmt = "fp16" if raw_kv == "f16" else ("q8_0" if raw_kv == "q8" else raw_kv)
         args += ["--ple-exl3", str(ple), "--ple-io", a.ple_io, "--expert-cache", a.expert_cache,
                  "--prefill", str(a.prefill), "--max-context", str(a.max_context), "--kv", kv_fmt,
                  "--vram-reserve-mib", str(a.reserve)]
+        if experts_used is not None:
+            args += ["--experts", str(experts_used)]
         if getattr(a, "kv_resident", None) is not None:
             if a.kv_resident < 0:
                 raise experts.Refused("--kv-resident must be >= 0")
@@ -451,6 +483,13 @@ def make_config(a):
             env["STRATA_MIMO_PEER_RESERVE_MIB"] = str(a.peer_reserve)
     if vision:
         args.append("--vision")
+    for name in ("prompt_cache", "prompt_cache_every"):
+        value = getattr(a, name, None)
+        if value is not None:
+            flag = "--" + name.replace("_", "-")
+            if value < 0:
+                raise experts.Refused(f"{flag} must be non-negative")
+            args += [flag, str(value)]
     engine_log = getattr(a, "engine_log", None)
     model_name = getattr(a, "model_name", None)
     return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),

@@ -6078,8 +6078,11 @@ __global__ __launch_bounds__(256) void exl3_ar_plan_x16_kernel(
                              *reinterpret_cast<const uint32_t*>(&h1));
     }
 
-    __shared__ int s_ids[128], s_geid[128], s_gfirst[128], s_grows[128], s_in_rows[128], s_dest[128];
-    __shared__ uint8_t s_done[128];
+    // 8 rows x 32 routes: the launch refuses more (exl3_ar_launch_grouped), the block's 256 threads cover each route once
+    constexpr int kArMaxRoutes = 256;
+    __shared__ int s_ids[kArMaxRoutes], s_geid[kArMaxRoutes], s_gfirst[kArMaxRoutes], s_grows[kArMaxRoutes],
+        s_in_rows[kArMaxRoutes], s_dest[kArMaxRoutes];
+    __shared__ uint8_t s_done[kArMaxRoutes];
     __shared__ int s_ngroups;
 
     const int routes = n_tok * k;
@@ -6224,7 +6227,7 @@ void exl3_ar_launch_grouped(const Exl3Mat* d_layer_table, int layer_bits, int la
     cudaStream_t st = (cudaStream_t) stream;
     const int routes = n_tok * k;
     const int width = n_tok <= 2 ? n_tok : 4;
-    if (n_experts < 1 || routes > 128) {
+    if (n_experts < 1 || routes > 256) {
         std::fprintf(stderr, "exl3_ar_launch_grouped: n_experts=%d routes=%d\n", n_experts, routes);
         std::abort();
     }

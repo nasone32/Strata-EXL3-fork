@@ -16,8 +16,10 @@ bool native_router_enabled();
 void native_router_top10(const float* logits, int32_t* ids, float* weights, void* stream);
 /// n_tok rows at once (logits [n,512], ids/weights [n,10]); each row exactly as the single call.
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream);
-/// The same contract for a model family's (experts, top-k): 512 / 10 (Flash-Next: the two calls above, unchanged) and
-/// 256 / 8 (Qwen3.6-35B-A3B).  logits [n_tok, n_expert], ids / weights [n_tok, k].  CUDA / HIP.
+/// The same contract for a model family's (experts, top-k): 512 / 10 (Flash-Next: the two calls above, unchanged),
+/// 256 / 8 (Qwen4-35B-A3B) and 256 / 16, 512 / 16 (the --experts 16 launches), plus any other k of 1..32 on 256 or
+/// 512 experts through the runtime-k kernel (the same arithmetic, one warp per token).  logits [n_tok, n_expert],
+/// ids / weights [n_tok, k].  CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream);
 /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
