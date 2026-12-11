@@ -476,6 +476,14 @@ struct DoorbellCtrl {
 
 constexpr uint32_t kHy4P2pProbeMaxSpins = 400000u;
 
+// A word the other GPU writes while this kernel runs: a plain load from a `const __restrict__`
+// pointer at a wave-uniform address can compile as a scalar load (s_load_b32), and a system-scope
+// acquire on gfx11 invalidates vector caches rather than the scalar cache. A relaxed system-scope
+// atomic load always compiles as a vector load.
+__device__ __forceinline__ uint32_t hy4_p2p_load32_rlx(const uint32_t* p) {
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
 __global__ __launch_bounds__(256) void hy4_p2p_probe_ping_kernel(
         uint4* __restrict__ peer_buf_uncached, int act_vec4, uint32_t* __restrict__ peer_seq_uncached,
         const uint4* __restrict__ prim_ret_uncached, int ret_vec4, const uint32_t* __restrict__ prim_seq_uncached,
@@ -507,11 +515,11 @@ __global__ __launch_bounds__(256) void hy4_p2p_probe_ping_kernel(
             }
             if (!ab) {
                 __threadfence_system();
-                const uint4 u0 = prim_ret_uncached[0];
-                const uint4 u1 = prim_ret_uncached[ret_vec4 - 1];
+                const uint32_t u0 = hy4_p2p_load32_rlx(&prim_ret_uncached[0].x);
+                const uint32_t u1 = hy4_p2p_load32_rlx(&prim_ret_uncached[ret_vec4 - 1].x);
                 const uint32_t want0 = seed ^ 0xA5A55A5Au;
                 const uint32_t want1 = (seed ^ uint32_t(ret_vec4 - 1)) ^ 0xA5A55A5Au;
-                if (u0.x != want0 || u1.x != want1) {
+                if (u0 != want0 || u1 != want1) {
                     __hip_atomic_store(prim_ok_uncached, 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
                     ab = 1;
                 }
@@ -542,8 +550,8 @@ __global__ __launch_bounds__(256) void hy4_p2p_probe_pong_kernel(
             }
             __threadfence_system();
             if (ok) {
-                const uint32_t b0 = peer_buf_uncached[0].x;
-                const uint32_t b1 = peer_buf_uncached[act_vec4 - 1].x;
+                const uint32_t b0 = hy4_p2p_load32_rlx(&peer_buf_uncached[0].x);
+                const uint32_t b1 = hy4_p2p_load32_rlx(&peer_buf_uncached[act_vec4 - 1].x);
                 s_seed = (b1 == (b0 ^ uint32_t(act_vec4 - 1))) ? b0 : 0u;
             }
             s_ok = ok;

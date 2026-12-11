@@ -45,9 +45,9 @@ peer access, ReBAR and IOMMU passthrough are already in place, the probe itself 
 problem on gfx11 builds before the fix below: the ping/pong kernels read the peer-written
 sentinels through a `const __restrict__` pointer at a wave-uniform address, the compiler
 emitted scalar loads (`s_load_b32`), and a system-scope acquire on gfx11 does not invalidate
-the scalar cache, so the next round could read the previous round's value. The probe kernels
-now read those words with relaxed system-scope atomic loads, which are always vector loads.
-`--peer-p2p on` does not bypass a failed integrity probe.
+the scalar cache, so the next round could read the previous round's value. Both `strata` and
+`strata-hy4` probe kernels now read those words with relaxed system-scope atomic loads, which
+are always vector loads. `--peer-p2p on` does not bypass a failed integrity probe.
 
 ## First hardware measurements
 
