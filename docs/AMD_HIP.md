@@ -572,7 +572,14 @@ Shipped tables:
   library. On this ROCm the engine refuses the 100100/100200 tables (version mismatch) and prefills on plain
   hipBLAS; with this table a 0.1.38-lineage nightly engine prefills a 131071-token prompt at 1687 tok/s vs 926
   without it (median of 3 clean runs each, greedy; decode unchanged). Per-run data and the calibration command:
-  the `2026-10-04-community-rx7900xtx-hipblaslt-100500` folder of PR #745.
+  the `2026-10-04-community-rx7900xtx-hipblaslt-100500` folder of PR #745. The 2026-12-09 revision adds 30
+  Qwen4-35B-A3B rows (62 total) on top of the original 32: the Flash-Next geometries match no Qwen4 shape, so
+  every Qwen4 prefill GEMM ran untuned. Measured on RX 7900 XTX + this fork's run script: fresh ~67.7K-token
+  prompts, median 3541 -> 4142 tok/s prefill (+17.0 %, 3 runs per arm, no rep overlap); cold 22.7K-token
+  prompts on a DFlash2-Q8 deployment measured 4650 -> 5241 (+12.7 %, 5/5 seed separation). Decode
+  unchanged in both (the table is the prefill GEMM path only). Each solution verified rel L2 <= 1e-4
+  against the hipblasGemmEx baseline during tuning; a tuned solution changes accumulation order, so outputs
+  shift at rounding level, not bit-for-bit. Regeneration command: the comment block in the file.
 - `gfx1201-hipblaslt-100500.txt`: Radeon AI PRO R9700 (gfx1201, 32 GB), calibrated with ROCm 10.2.0a20260914
   (AMD's `gfx120X-all` nightly, hipBLASLt 1.5.0, library build `d3164197`). 16 dense GEMM geometries at T=4096 and
   T=8192, 32 rows. setup uses it only when the installed hipBLASLt reports 1.5.0 (it is found in `/opt/rocm`
