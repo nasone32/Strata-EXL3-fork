@@ -153,8 +153,8 @@ void native_moe_combine_set_enabled(bool value) { enabled.store(value, std::memo
 bool native_moe_combine_enabled() { return enabled.load(std::memory_order_relaxed); }
 void native_moe_combine(const float* parts, const float* weights, const float* shared,
                         float* output, int64_t n_embd, int64_t k, void* stream) {
-    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 15)
-        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..15 experts");
+    if (!stream || n_embd <= 0 || n_embd > std::numeric_limits<int>::max() || k < 1 || k > 64)
+        throw std::invalid_argument("native MoE combine requires a stream, positive width and 1..64 experts");
     const size_t row_bytes = size_t(n_embd) * sizeof(float);
     const size_t part_bytes = row_bytes * size_t(k), weight_bytes = size_t(k) * sizeof(float);
     if (!valid_span(parts, part_bytes) || !valid_span(weights, weight_bytes) || !valid_span(output, row_bytes)
@@ -170,8 +170,12 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             combine_k10_vec4<10><<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
                 reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
                 reinterpret_cast<float4*>(output), n4);
-        else
+        else if (k == 8)
             combine_k10_vec4<8><<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4);
+        else   // k == 16 (--experts 16): the same kernel, 16 parts
+            combine_k10_vec4<16><<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
                 reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
                 reinterpret_cast<float4*>(output), n4);
     } else {
@@ -182,17 +186,21 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 bool native_moe_combine_hits_supported(const float* parts, const float* shared, const float* output, int64_t n_embd, int64_t k, int n_tok) {
-    return (k == 10 || k == 8) && shared != nullptr && n_tok >= 1 && n_tok <= 8 && n_embd > 0 && (n_embd & 3) == 0 &&
+    return (k == 10 || k == 8 || k == 16) && shared != nullptr && n_tok >= 1 && n_tok <= 8 && n_embd > 0 && (n_embd & 3) == 0 &&
            (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0;
 }
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
                                          const float* weights, const float* shared, float* output, int64_t n_embd, int64_t k,
                                          int n_tok, void* stream) {
     if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
-        throw std::invalid_argument("native MoE combine (hits added) requires k = 8 or 10, aligned spans, 1..8 tokens");
+        throw std::invalid_argument("native MoE combine (hits added) requires k = 8, 10 or 16, aligned spans, 1..8 tokens");
     const int64_t n4 = n_embd >> 2;
     if (k == 10)
         combine_k10_vec4_hits<10><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+            reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
+            reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
+    else if (k == 16)
+        combine_k10_vec4_hits<16><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
             reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
             reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
     else
@@ -204,8 +212,8 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
 }
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
-        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
+    if (!stream || n_embd <= 0 || k < 1 || k > 64 || n_tok < 1)
+        throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..64 experts, tokens");
     if ((k == 10 || k == 8) && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
@@ -213,8 +221,12 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
             combine_k10_vec4<10><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
                 reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
                 reinterpret_cast<float4*>(output), n4);
-        else
+        else if (k == 8)
             combine_k10_vec4<8><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4);
+        else   // k == 16 (--experts 16): the same kernel, 16 parts
+            combine_k10_vec4<16><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
                 reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
                 reinterpret_cast<float4*>(output), n4);
     } else {
@@ -227,8 +239,8 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
 void native_moe_combine_multi_hits_gated(const float* hits, const float* weights, const float* shared,
                                          const float* shared_gate, float* output, int64_t n_embd, int64_t k, int n_tok,
                                          void* stream) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1 || !shared || !shared_gate)
-        throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..15 experts, tokens");
+    if (!stream || n_embd <= 0 || k < 1 || k > 64 || n_tok < 1 || !shared || !shared_gate)
+        throw std::invalid_argument("native MoE combine (hits, gated) requires a stream, width, 1..64 experts, tokens");
     combine<true, true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         hits, weights, shared, output, n_embd, int(k), shared_gate);
     const auto error = cudaGetLastError();
@@ -236,8 +248,8 @@ void native_moe_combine_multi_hits_gated(const float* hits, const float* weights
 }
 void native_moe_combine_multi_hits(const float* hits, const float* weights, const float* shared, float* output,
                                    int64_t n_embd, int64_t k, int n_tok, void* stream) {
-    if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
-        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..15 experts, tokens");
+    if (!stream || n_embd <= 0 || k < 1 || k > 64 || n_tok < 1)
+        throw std::invalid_argument("native MoE combine (hits) requires a stream, width, 1..64 experts, tokens");
     combine<true><<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         hits, weights, shared, output, n_embd, int(k));
     const auto error = cudaGetLastError();

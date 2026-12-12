@@ -994,7 +994,7 @@ class StrataEngine:
                 except OSError:
                     pass
                 break                           # publish EOF, never the trailing DONE
-            if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
+            if line.startswith(("BT ", "BDONE ", "BLP ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     slot_q[int(line.split()[1])].put(line)
                     continue
@@ -1161,6 +1161,9 @@ class StrataEngine:
     @staticmethod
     def sampling_keys(sampling: dict) -> str:
         keys = ""
+        k = top_logprobs(sampling)
+        if k is not None:
+            keys += f" logprobs={k}"
         t = sampling.get("temperature")
         if isinstance(t, (int, float)) and float(t) > 0.0:
             keys += f" temperature={float(t)!r}"
@@ -1243,7 +1246,7 @@ class StrataEngine:
         except (OSError, AttributeError):                # the pipe is gone (or a restart's close() took the process):
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
-    def _control(self, cancel, on_token, stop_when=None, on_quiet=None):
+    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, on_lp=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
@@ -1270,6 +1273,10 @@ class StrataEngine:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
             if not line.startswith(("PP ", "INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
+            if line.startswith("LP "):
+                if on_lp is not None:
+                    on_lp(line)
+                continue
             if line.startswith("T "):
                 on_token(int(line[2:]))
                 if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
@@ -1651,6 +1658,7 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
+        on_lp = lp_sink(sampling)
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
@@ -1702,7 +1710,7 @@ class StrataEngine:
                                     self.slot_claims.add(reserved)
                             if reserved is not None:
                                 self._send(f"BYIELD {reserved}")
-                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way):
+                    for x in self._control(cancel, pending.append, stop_when=others, on_quiet=give_way, on_lp=on_lp):
                         while pending:
                             t = pending.pop(0)
                             out.append(t)
@@ -1816,7 +1824,7 @@ class StrataEngine:
                             self._send(f"BYIELD {slot}")
                             asked = True
                     try:
-                        for x in self._control(cancel, pending.append, on_quiet=ask):
+                        for x in self._control(cancel, pending.append, on_quiet=ask, on_lp=on_lp):
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
@@ -1875,6 +1883,10 @@ class StrataEngine:
                     if line is None:
                         phase = "none"
                         raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
+                    if line.startswith("BLP "):
+                        if on_lp is not None:
+                            on_lp("LP " + line.split(" ", 2)[2])   # "BLP <slot> <id> ..." -> "LP <id> ..."
+                        continue
                     if line.startswith("BT "):
                         t = int(line.split()[2])
                         out.append(t)
@@ -2108,6 +2120,7 @@ class StrataEngine:
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        on_lp = lp_sink(sampling)
         try:
             proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             proc.stdin.flush()
@@ -2159,6 +2172,10 @@ class StrataEngine:
                 beat = heard
                 if stall_state:
                     stall_state.clear()
+                if line.startswith("LP "):
+                    if on_lp is not None:
+                        on_lp(line)
+                    continue
                 if line.startswith("T "):
                     allow = silence
                     if cancel.is_set():
@@ -5000,6 +5017,40 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
+def top_logprobs(req: dict):
+    """The K for the engine's logprobs=K, or None when the request did not ask (OpenAI: logprobs=true, top_logprobs
+    0..20; the legacy completions form, logprobs=N, is taken as N)."""
+    lp = (req or {}).get("logprobs")
+    if lp is True:
+        k = req.get("top_logprobs")
+        return max(0, min(20, int(k))) if isinstance(k, int) and not isinstance(k, bool) else 0
+    if isinstance(lp, int) and not isinstance(lp, bool) and lp >= 0:
+        return min(20, lp)
+    return None
+
+
+def lp_sink(sampling):
+    """Where an engine generator puts the request's logprobs lines ("LP <id> <logprob> [id:logprob ...]", written by the
+    engine BEFORE the token's own line): the list openai_chunks hung on the request, or None when it did not ask."""
+    sink = (sampling or {}).get("strata_logprobs")
+    return sink.append if isinstance(sink, list) else None
+
+
+def logprob_entry(tok, line: str):
+    """One OpenAI logprobs `content` item from an "LP <id> <logprob> [id:logprob ...]" line, or None for
+    "LP <id> nan" (the engine could not read that row)."""
+    f = line.split()
+    if len(f) < 3 or f[2] == "nan":
+        return None
+
+    def item(i, lp):
+        b = tok.token_bytes(i) if hasattr(tok, "token_bytes") else tok.decode([i]).encode()
+        return {"token": b.decode("utf-8", "replace"), "logprob": lp, "bytes": list(b)}
+    e = item(int(f[1]), float(f[2]))
+    e["top_logprobs"] = [item(int(i), float(v)) for i, _, v in (x.partition(":") for x in f[3:])]
+    return e
+
+
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
@@ -5008,6 +5059,26 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
     # that does not.  Strata already sends a keep-alive comment on every PP line, so this only fills that line in.
     want_progress = bool(req.get("return_progress"))
+    # logprobs: the engine generators put the request's LP lines in this list (lp_sink), and each text chunk takes the
+    # ones that arrived before it - the tokens it was decoded from, give or take a token the parser still holds
+    lps = None
+    if top_logprobs(req) is not None and run is None:
+        lps = req["strata_logprobs"] = []
+    lp_at = 0
+
+    def with_lp(c, key):
+        nonlocal lp_at
+        if lps is None:
+            return c
+        got = []
+        while lp_at < len(lps):
+            e = logprob_entry(svc.tok, lps[lp_at])
+            lp_at += 1
+            if e is not None and int(lps[lp_at - 1].split()[1]) not in svc.stop_ids:   # OpenAI lists no stop token
+                got.append(e)
+        if got:
+            c["choices"][0]["logprobs"] = {key: got}
+        return c
 
     def chunk(delta, finish=None):
         return {"id": cid, "object": "chat.completion.chunk", "created": created, "model": model,
@@ -5030,9 +5101,9 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         elif kind == "event":
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
-                yield chunk({"reasoning_content": ev.text})
+                yield with_lp(chunk({"reasoning_content": ev.text}), "reasoning_content")
             elif ev.kind == "content" and ev.text:
-                yield chunk({"content": ev.text})
+                yield with_lp(chunk({"content": ev.text}), "content")
             elif ev.kind == "tool_start":
                 streamed[ev.call.id] = calls
                 calls += 1
@@ -5051,7 +5122,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             # a streamed call without its final tool_call is one the output ended inside: not "tool_calls" (#211)
             whole = calls and streamed.keys() <= finished
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
-            last = chunk({}, finish)
+            last = with_lp(chunk({}, finish), "content")   # what no text chunk took (a tool call's tokens, a held tail)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
                              "total_tokens": pt + x["completion_tokens"],
@@ -5072,9 +5143,13 @@ def _is_json(text: str) -> bool:
 
 def openai_collect(chunks) -> dict:
     content, reasoning, by_index, last, mcp = [], [], {}, None, []
+    lp = None                                      # logprobs, when the chunks carry them
     for c in chunks:
         if c is None:                              # a heartbeat
             continue
+        for k, v in (c["choices"][0].get("logprobs") or {}).items():
+            lp = lp or {"content": [], "reasoning_content": []}
+            lp[k].extend(v)
         if c.get("strata_mcp"):
             mcp.append(c["strata_mcp"])
         d = c["choices"][0]["delta"]
@@ -5101,6 +5176,9 @@ def openai_collect(chunks) -> dict:
     out = {"id": last["id"], "object": "chat.completion", "created": last["created"], "model": last["model"],
            "choices": [{"index": 0, "message": msg, "finish_reason": last["choices"][0]["finish_reason"]}],
            "usage": last["usage"]}
+    if lp is not None:
+        out["choices"][0]["logprobs"] = {"content": lp["content"]} | (
+            {"reasoning_content": lp["reasoning_content"]} if lp["reasoning_content"] else {})
     if last.get("timings"):
         out["timings"] = last["timings"]
     return out
@@ -5125,8 +5203,11 @@ def structured_chunks(chunks, validator):
         delta = {"content": content}
         if choice["message"].get("reasoning_content"):
             delta["reasoning_content"] = choice["message"]["reasoning_content"]
-        yield {**buffered[0], "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
-        yield buffered[-1]
+        one = {"index": 0, "delta": delta, "finish_reason": None}
+        if choice.get("logprobs"):
+            one["logprobs"] = choice["logprobs"]   # logprobs: the buffered chunks' own, merged
+        yield {**buffered[0], "choices": [one]}
+        yield {**buffered[-1], "choices": [{k: v for k, v in buffered[-1]["choices"][0].items() if k != "logprobs"}]}
     finally:
         chunks.close()
 

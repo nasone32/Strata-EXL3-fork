@@ -366,6 +366,40 @@ void check_all() {
         reference("moe_hit_grouped_s2_multi (4 tokens, 29 hits)", r, s, ent, x, &xs);
     }
 
+    // ---- 3b. moe_hit_select_multi itself: 1..256 routed entries (128 = 8 rows x 16 routes, 256 = 8 x 32 with
+    // --experts): the resident ids compacted in entry order, slot = the resident row, dst = the entry
+    {
+        int bad = 0, cases = 0;
+        for (int n : {1, 31, 32, 33, 100, 128, 129, 200, 256}) {
+            std::vector<int32_t> ids((size_t) n), res((size_t) fx.nb + 3, -1), slot(n), dst(n);
+            for (int i = 0; i < n; ++i) ids[i] = (int32_t) (rng() % (fx.nb + 3));
+            for (int e = 0; e < fx.nb; ++e) res[(size_t) e] = (int32_t) ((e * 7 + 3) % 1000);
+            std::vector<int32_t> want_slot, want_dst;
+            for (int i = 0; i < n; ++i)
+                if (res[(size_t) ids[i]] >= 0) { want_slot.push_back(res[(size_t) ids[i]]); want_dst.push_back(i); }
+            int32_t* d_ids = dalloc<int32_t>(n);
+            int32_t* d_res = dalloc<int32_t>(res.size());
+            int32_t* d_slot = dalloc<int32_t>(n);
+            int32_t* d_dst = dalloc<int32_t>(n);
+            int32_t* d_count = dalloc<int32_t>(1);
+            up(d_ids, ids); up(d_res, res);
+            k::moe_hit_select_multi(d_ids, d_res, n, (int) res.size(), d_slot, d_dst, d_count, nullptr);
+            ck(cudaDeviceSynchronize(), "hit_select_multi");
+            const int count = down(d_count, 1)[0];
+            const auto gs = down(d_slot, (size_t) std::max(count, 0)), gd = down(d_dst, (size_t) std::max(count, 0));
+            ++cases;
+            if (count != (int) want_slot.size() || !std::equal(want_slot.begin(), want_slot.end(), gs.begin()) ||
+                !std::equal(want_dst.begin(), want_dst.end(), gd.begin())) {
+                std::printf("    *** moe_hit_select_multi n=%d: count %d, want %d (first mismatch at %zu) ***\n", n, count,
+                            (int) want_slot.size(), std::mismatch(gs.begin(), gs.end(), want_slot.begin()).first - gs.begin());
+                ++bad;
+            }
+            cudaFree(d_ids); cudaFree(d_res); cudaFree(d_slot); cudaFree(d_dst); cudaFree(d_count);
+        }
+        std::printf("  %-44s %s (%d sizes)\n", "moe_hit_select_multi, 1..256 entries", bad ? "*** NO ***" : "entry order", cases);
+        g_fail += bad;
+    }
+
     // ---- 4. moe_grouped_s2: 8 tokens x 10 entries in groups of 1..8, one group on a mapped host blob
     {
         const int T = 8, n = T * K;

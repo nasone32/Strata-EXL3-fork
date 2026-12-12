@@ -1498,9 +1498,11 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
 }
 
 // ---------------------------------------------------------------- MoE
-template <int REG>
+// KT: the top-k as a compile-time bound (the artifact's), or 0 = the runtime `k_top` (1..32: a session's --experts).
+// One warp per token either way, so the same arithmetic for each k.
+template <int REG, int KT = 0>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
-                             int64_t T) {
+                             int64_t T, int k_top = KT) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
@@ -1519,7 +1521,8 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
 #pragma unroll
     for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
     float selected = 0.0f, selected_sum = 0.0f;
-    for (int rank = 0; rank < K_TOP; ++rank) {
+    const int K = KT ? KT : k_top;
+    for (int rank = 0; rank < K; ++rank) {
         float best = v[0];
         int ex = lane;
 #pragma unroll
@@ -1531,11 +1534,11 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
             if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
         }
         if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; selected_sum += best; }
-        if (lane == 0) ids[t * K_TOP + rank] = ex;
+        if (lane == 0) ids[t * K + rank] = ex;
         if (rank == lane) selected = best;
     }
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
-    if (lane < K_TOP) wout[t * K_TOP + lane] = selected / selected_sum;
+    if (lane < K) wout[t * K + lane] = selected / selected_sum;
 }
 // Strata blob: gate/up codes [1280][640 B], down codes [2560][160 B], gate/up scales [1280][40] f16, down scales [2560][10] f16
 template <bool HALF>
@@ -1585,25 +1588,29 @@ __global__ void gather_rows16_kernel(const uint16_t* __restrict__ x, const int32
     const int64_t r = i / per, j = i % per;
     reinterpret_cast<uint4*>(dst)[r * per + j] = reinterpret_cast<const uint4*>(x)[(int64_t) src[r] * per + j];
 }
+// KT as in route_kernel: the compile-time k (8, 10, 16) or 0 = the runtime `k_top` (1..32)
+template <int KT = 0>
 __global__ void moe_combine_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                    const float* __restrict__ w, const float* __restrict__ shared,
                                    const float* __restrict__ sg, float* __restrict__ bo, int64_t T,
-                                   const float* __restrict__ row_sd) {
+                                   const float* __restrict__ row_sd, int k_top = KT) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
+    const int K = KT ? KT : k_top;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < K_TOP; ++k) {
-        const int64_t r = slot[t * K_TOP + k];
+    for (int k = 0; k < K; ++k) {
+        const int64_t r = slot[t * K + k];
         const float v = row_sd ? Dm[r * N + d] * row_sd[r] : Dm[r * N + d];   // the product scale_down_rows stored
-        s = fmaf(w[t * K_TOP + k], v, s);
+        s = fmaf(w[t * K + k], v, s);
     }
     bo[i] = s + shared[i] * sigm(sg[t]);
 }
 
 // W (X5): four columns per thread, one float4 load per slot; the per-element expression and the k order are unchanged
 // (bitwise equal to moe_combine_kernel). Needs 16-byte aligned Dm / shared / bo (N * 4 bytes per row is a multiple of 16).
+template <int KT>
 __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                     const float* __restrict__ w, const float4* __restrict__ shared,
                                     const float* __restrict__ sg, float4* __restrict__ bo, int64_t T,
@@ -1612,12 +1619,12 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
     if (i >= T * (N / 4)) return;
     const int64_t t = i / (N / 4), d = (i % (N / 4)) * 4;
     float4 s = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 v[K_TOP];
-    float ww[K_TOP];
+    float4 v[KT];
+    float ww[KT];
 #pragma unroll
-    for (int k = 0; k < K_TOP; ++k) {
-        ww[k] = w[t * K_TOP + k];
-        const int64_t r = slot[t * K_TOP + k];
+    for (int k = 0; k < KT; ++k) {
+        ww[k] = w[t * KT + k];
+        const int64_t r = slot[t * KT + k];
         v[k] = *reinterpret_cast<const float4*>(Dm + r * N + d);
         if (row_sd) {   // NVFP4 in MMQ: the row's s_down, as moe_combine_kernel applies it
             const float sd = row_sd[r];
@@ -1625,7 +1632,7 @@ __global__ void moe_combine4_kernel(const float* __restrict__ Dm, const int32_t*
         }
     }
 #pragma unroll
-    for (int k = 0; k < K_TOP; ++k) {
+    for (int k = 0; k < KT; ++k) {
         s.x = fmaf(ww[k], v[k].x, s.x); s.y = fmaf(ww[k], v[k].y, s.y);
         s.z = fmaf(ww[k], v[k].z, s.z); s.w = fmaf(ww[k], v[k].w, s.w);
     }
@@ -2095,13 +2102,24 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 #endif
     gdn_recurrence_variant(use_head ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16);
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
-    if (n_expert == 512)
-        route_kernel<16><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (n_expert == 256)
-        route_kernel<8><<<(unsigned) ((T + 7) / 8), 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int64_t k_top) {
+    // the compiled k keeps its kernel; 16 has its own; any other runtime k of 1..32 (a session's --experts) takes the
+    // runtime one, and anything else the generic host-callable router
+    const unsigned blocks = (unsigned) ((T + 7) / 8);
+    if (n_expert == 512 && k_top == K_TOP)
+        route_kernel<16, K_TOP><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+    else if (n_expert == 256 && k_top == K_TOP)
+        route_kernel<8, K_TOP><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+    else if (k_top == 16 && n_expert == 512)
+        route_kernel<16, 16><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+    else if (k_top == 16 && n_expert == 256)
+        route_kernel<8, 16><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
+    else if (n_expert == 512 && k_top >= 1 && k_top <= 32)
+        route_kernel<16><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k_top);
+    else if (n_expert == 256 && k_top >= 1 && k_top <= 32)
+        route_kernel<8><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k_top);
     else
-        strata::kernels::router_top10(logits, (int) T, (int) n_expert, K_TOP, ids, weights, stream);
+        strata::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k_top, ids, weights, stream);
     check("route");
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {
@@ -2152,42 +2170,49 @@ void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int
     check("gather_rows16");
 }
 namespace {
+// KT: the compile-time k, or 0 = the runtime `k_top` (as route_kernel)
+template <int KT = 0>
 __global__ void moe_combine_peer_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                         const float* __restrict__ w, const float* __restrict__ shared,
                                         const float* __restrict__ sg, const float* __restrict__ peer, int64_t rows_local,
-                                        float* __restrict__ bo, int64_t T) {
+                                        float* __restrict__ bo, int64_t T, int k_top = KT) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
+    const int K = KT ? KT : k_top;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < K_TOP; ++k) {
-        const int32_t r = slot[t * K_TOP + k];
-        if (r < rows_local) s = fmaf(w[t * K_TOP + k], Dm[(int64_t) r * N + d], s);
+    for (int k = 0; k < K; ++k) {
+        const int32_t r = slot[t * K + k];
+        if (r < rows_local) s = fmaf(w[t * K + k], Dm[(int64_t) r * N + d], s);
     }
     bo[i] = (s + peer[i]) + shared[i] * sigm(sg[t]);
 }
+template <int KT = 0>
 __global__ void peer_scatter_add_kernel(float* __restrict__ sum, const float* __restrict__ rows,
-                                        const float* __restrict__ wk, const int32_t* __restrict__ pair, int64_t n) {
+                                        const float* __restrict__ wk, const int32_t* __restrict__ pair, int64_t n,
+                                        int k_top = KT) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * N) return;
     const int64_t r = i / N, d = i % N;
     const int32_t p = pair[r];
-    float* o = sum + (int64_t) (p / K_TOP) * N + d;
+    float* o = sum + (int64_t) (p / (KT ? KT : k_top)) * N + d;
     *o = fmaf(wk[p], rows[i], *o);
 }
+template <int KT = 0>
 __global__ void moe_combine_peer16_kernel(const float* __restrict__ Dm, const int32_t* __restrict__ slot,
                                           const float* __restrict__ w, const float* __restrict__ shared,
                                           const float* __restrict__ sg, const uint16_t* __restrict__ peer16,
-                                          int64_t rows_local, float* __restrict__ bo, int64_t T) {
+                                          int64_t rows_local, float* __restrict__ bo, int64_t T, int k_top = KT) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= T * N) return;
     const int64_t t = i / N, d = i % N;
+    const int K = KT ? KT : k_top;
     float s = 0.0f;
 #pragma unroll
-    for (int k = 0; k < K_TOP; ++k) {
-        const int32_t r = slot[t * K_TOP + k];
-        if (r < rows_local) s = fmaf(w[t * K_TOP + k], Dm[(int64_t) r * N + d], s);
+    for (int k = 0; k < K; ++k) {
+        const int32_t r = slot[t * K + k];
+        if (r < rows_local) s = fmaf(w[t * K + k], Dm[(int64_t) r * N + d], s);
     }
     bo[i] = (s + __half2float(__ushort_as_half(peer16[i]))) + shared[i] * sigm(sg[t]);
 }
@@ -2221,9 +2246,17 @@ __global__ void f16_to_f32_wide_kernel(float4* __restrict__ dst, const uint4* __
 }
 }  // namespace
 void moe_combine_peer16(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
-                        const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream) {
-    moe_combine_peer16_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer16,
-                                                                                      rows_local, bo, T);
+                        const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream, int64_t k_top) {
+    // the compiled k keeps its kernel; a runtime k (--experts) takes the runtime one
+    if (k_top == K_TOP)
+        moe_combine_peer16_kernel<K_TOP><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(
+            Dm, slot, w, shared, sg, peer16, rows_local, bo, T);
+    else if (k_top == 16)
+        moe_combine_peer16_kernel<16><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(
+            Dm, slot, w, shared, sg, peer16, rows_local, bo, T);
+    else
+        moe_combine_peer16_kernel<><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(
+            Dm, slot, w, shared, sg, peer16, rows_local, bo, T, (int) k_top);
     check("moe_combine_peer16");
 }
 void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk, const int32_t* pair, const int32_t* tok,
@@ -2245,27 +2278,59 @@ void f16_to_f32_wide(float* dst, const uint16_t* src, int64_t n, void* stream) {
     check("f16_to_f32_wide");
 }
 void moe_combine_peer(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg,
-                      const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream) {
-    moe_combine_peer_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, peer, rows_local,
-                                                                                    bo, T);
+                      const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream, int64_t k_top) {
+    if (k_top == K_TOP)
+        moe_combine_peer_kernel<K_TOP><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(
+            Dm, slot, w, shared, sg, peer, rows_local, bo, T);
+    else if (k_top == 16)
+        moe_combine_peer_kernel<16><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(
+            Dm, slot, w, shared, sg, peer, rows_local, bo, T);
+    else
+        moe_combine_peer_kernel<><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(
+            Dm, slot, w, shared, sg, peer, rows_local, bo, T, (int) k_top);
     check("moe_combine_peer");
 }
-void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream) {
+void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream,
+                      int64_t k_top) {
     if (n <= 0) return;
-    peer_scatter_add_kernel<<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, wk, pair, n);
+    if (k_top == K_TOP)
+        peer_scatter_add_kernel<K_TOP><<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, wk, pair, n);
+    else
+        peer_scatter_add_kernel<><<<blocks_for(n * N), 256, 0, (cudaStream_t) stream>>>(sum, rows, wk, pair, n, (int) k_top);
     check("peer_scatter_add");
 }
 void moe_combine(const float* Dm, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream, const float* row_sd) {
+                 int64_t T, void* stream, const float* row_sd, int64_t k_top) {
 #ifndef STRATA_W_NO_COMB
     if (((reinterpret_cast<uintptr_t>(Dm) | reinterpret_cast<uintptr_t>(shared) | reinterpret_cast<uintptr_t>(bo)) & 15) == 0) {
-        moe_combine4_kernel<<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
-            Dm, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T, row_sd);
+        // four columns per thread for the compiled k and for 16 (--experts 16); another runtime k takes the scalar
+        // kernel below (the same per-element expression and k order: bitwise equal)
+        if (k_top == K_TOP) {
+            moe_combine4_kernel<K_TOP><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+                Dm, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T, row_sd);
+            check("moe_combine");
+            return;
+        }
+        if (k_top == 16) {
+            moe_combine4_kernel<16><<<blocks_for(T * (N / 4)), 256, 0, (cudaStream_t) stream>>>(
+                Dm, slot, w, reinterpret_cast<const float4*>(shared), sg, reinterpret_cast<float4*>(bo), T, row_sd);
+            check("moe_combine");
+            return;
+        }
+    }
+#endif
+    if (k_top == K_TOP) {
+        moe_combine_kernel<K_TOP><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
         check("moe_combine");
         return;
     }
-#endif
-    moe_combine_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
+    if (k_top == 16) {
+        moe_combine_kernel<16><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd);
+        check("moe_combine");
+        return;
+    }
+    moe_combine_kernel<><<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(Dm, slot, w, shared, sg, bo, T, row_sd,
+                                                                      (int) k_top);
     check("moe_combine");
 }
 void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream) {

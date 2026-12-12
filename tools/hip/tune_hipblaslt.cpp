@@ -8,6 +8,8 @@
 #include <hipblaslt/hipblaslt-ext.hpp>
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +21,9 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <map>
+#include <set>
+#include <tuple>
 #include <random>
 #include <regex>
 #include <sstream>
@@ -33,12 +38,25 @@ namespace {
 #define LT_CHECK(call) do { const hipblasStatus_t e = (call); if (e != HIPBLAS_STATUS_SUCCESS) { \
     std::fprintf(stderr, "hipBLASLt %s:%d: %s: status=%d\n", __FILE__, __LINE__, #call, (int)e); std::exit(2); } } while (0)
 
+// A grow-only device allocation.  One Buffer per role is reused by every shape of a run: hipMalloc/hipFree
+// cost tens of milliseconds each on ROCm, and allocating five per shape made a 200-shape run spend more time
+// in the allocator than in the GEMMs.
 struct Buffer {
     void *p = nullptr;
-    explicit Buffer(size_t bytes) { if (bytes) HIP_CHECK(hipMalloc(&p, bytes)); }
+    size_t bytes = 0;
+    Buffer() = default;
+    explicit Buffer(size_t b) { ensure(b); }
     ~Buffer() { if (p) (void)hipFree(p); }
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
+    // Grows to at least `b` bytes; a no-op when the buffer is already large enough.
+    void ensure(size_t b) {
+        if (b <= bytes) return;
+        if (p) (void)hipFree(p);
+        p = nullptr; bytes = 0;
+        HIP_CHECK(hipMalloc(&p, b));
+        bytes = b;
+    }
 };
 struct Events {
     hipEvent_t a = nullptr, b = nullptr;
@@ -47,12 +65,24 @@ struct Events {
 };
 
 struct Shape { int t, n, k, ldy; bool bf16; };
+struct RowKey {
+    bool bf16;
+    int n, k, ldy, t;
+    bool operator<(const RowKey &o) const {
+        const int a_ord = bf16 ? 0 : 1;
+        const int b_ord = o.bf16 ? 0 : 1;
+        return std::tie(a_ord, n, k, ldy, t) < std::tie(b_ord, o.n, o.k, o.ldy, o.t);
+    }
+};
 struct Options {
     size_t workspace = 32U * 1024U * 1024U;
     std::vector<Shape> shapes;
     std::vector<int> tokens{4096, 8192};
-    std::string shapes_file, tuning_out;
+    std::string shapes_file, tuning_out, merge;
     bool explicit_shapes = false;
+    int device = 0;      // --device N: hipSetDevice before anything touches the GPU
+    int reps = 3;        // --reps N
+    int warmups = 2;     // --warmups N
 };
 struct Err { double rel_l2, max_abs; bool finite; size_t padding_writes; };
 struct Best {
@@ -64,9 +94,8 @@ struct Best {
     std::string solution, kernel, config;
 };
 
-constexpr int WARMUPS = 2;
-constexpr int REPS = 3;
 constexpr int MAX_ALGOS = 16;
+constexpr int MAX_REPS = 64;   // the fixed-size rep arrays; --reps is 1..MAX_REPS
 constexpr double REL_L2_TOL = 1e-4;
 constexpr double MAX_ABS_TOL = 1e-2;
 constexpr float PADDING_CANARY = 123456.25f;
@@ -106,46 +135,123 @@ uint16_t input_bits(float x, bool bf16) {
     std::memcpy(&bits, &half, sizeof(bits));
     return bits;
 }
-void fill(std::vector<uint16_t> &v, uint32_t seed, bool bf16) {
-    std::mt19937 rng(seed);
-    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
-    for (auto &x : v) x = input_bits(dist(rng), bf16);
-}
-float time_call(hipStream_t stream, const std::function<void()> &f) {
+struct Scratch {
+    Buffer da, db, dc, dy, dws;
     Events ev;
+    std::vector<uint16_t> htmp;
+    std::vector<float> ref, checked_y;
+    std::array<uint16_t, 4096> lut_f16{}, lut_bf16{};
+    int loaded_dtype = -1; // -1 none, 0 f16, 1 bf16
+    size_t loaded_na = 0, loaded_nb = 0;
+    uint32_t rng_a = 0, rng_b = 0;
+    int canary_bits = 0;
+
+    Scratch(size_t max_na, size_t max_nb, size_t max_out, size_t ws)
+        : da(max_na * sizeof(uint16_t)),
+          db(max_nb * sizeof(uint16_t)),
+          dc(max_out * sizeof(float)),
+          dy(max_out * sizeof(float)),
+          dws(ws),
+          ref(max_out),
+          checked_y(max_out) {
+        std::memcpy(&canary_bits, &PADDING_CANARY, sizeof(canary_bits));
+        std::mt19937 rng(0x5A17C3U);
+        std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+        for (size_t i = 0; i < lut_f16.size(); ++i) {
+            const float x = dist(rng);
+            lut_f16[i] = input_bits(x, false);
+            lut_bf16[i] = input_bits(x, true);
+        }
+    }
+
+    static uint32_t next_u32(uint32_t &s) {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return s;
+    }
+
+    void fill_slice(void *dev_dst, size_t &loaded, size_t need, uint32_t &rng_state,
+                    const std::array<uint16_t, 4096> &lut, hipStream_t stream) {
+        if (need <= loaded) return;
+        const size_t count = need - loaded;
+        if (htmp.size() < count) htmp.resize(count);
+        uint32_t st = rng_state;
+        for (size_t i = 0; i < count; ++i) htmp[i] = lut[next_u32(st) & 4095U];
+        rng_state = st;
+        auto *dst = static_cast<uint16_t *>(dev_dst) + loaded;
+        HIP_CHECK(hipMemcpyAsync(dst, htmp.data(), count * sizeof(uint16_t), hipMemcpyHostToDevice, stream));
+        loaded = need;
+    }
+
+    void ensure_inputs(bool bf16, size_t na, size_t nb, hipStream_t stream) {
+        const int want = bf16 ? 1 : 0;
+        if (loaded_dtype != want) {
+            loaded_dtype = want;
+            loaded_na = 0;
+            loaded_nb = 0;
+            rng_a = 0x5A17C3U ^ (bf16 ? 0xB16U : 0xF16U);
+            rng_b = rng_a ^ 0x9E3779B9U;
+        }
+        const auto &lut = bf16 ? lut_bf16 : lut_f16;
+        fill_slice(da.p, loaded_na, na, rng_a, lut, stream);
+        fill_slice(db.p, loaded_nb, nb, rng_b, lut, stream);
+    }
+
+    void poison_output(void *dev_dst, size_t elems, hipStream_t stream) const {
+        HIP_CHECK(hipMemsetD32Async(dev_dst, canary_bits, elems, stream));
+    }
+};
+float time_call(hipStream_t stream, Events &ev, const std::function<void()> &f) {
     HIP_CHECK(hipEventRecord(ev.a, stream));
     f();
     HIP_CHECK(hipEventRecord(ev.b, stream));
     HIP_CHECK(hipEventSynchronize(ev.b));
-    HIP_CHECK(hipDeviceSynchronize());
     float ms = 0;
     HIP_CHECK(hipEventElapsedTime(&ms, ev.a, ev.b));
     return ms;
 }
 Err compare(const std::vector<float> &ref, const std::vector<float> &got, int n, int t, int ld) {
-    long double d2 = 0, r2 = 0; double max_abs = 0; bool finite = true;
-    for (int col = 0; col < t; ++col) for (int row = 0; row < n; ++row) {
-        const size_t i = (size_t)col * ld + row;
-        const double r = ref[i], g = got[i];
-        if (!std::isfinite(r) || !std::isfinite(g)) { finite = false; continue; }
-        const double d = g - r;
-        if (!std::isfinite(d)) { finite = false; continue; }
-        d2 += (long double)d * d; r2 += (long double)r * r;
-        max_abs = std::max(max_abs, std::abs(d));
+    long double d2 = 0, r2 = 0;
+    double max_abs = 0;
+    bool finite = true;
+    for (int col = 0; col < t; ++col) {
+        const float *rp = ref.data() + (size_t)col * ld;
+        const float *gp = got.data() + (size_t)col * ld;
+        double col_d2 = 0, col_r2 = 0, col_max = 0;
+        for (int row = 0; row < n; ++row) {
+            const double r = rp[row], g = gp[row];
+            const double d = g - r;
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(d)) {
+                finite = false;
+                continue;
+            }
+            col_d2 += d * d;
+            col_r2 += r * r;
+            const double ad = std::abs(d);
+            if (ad > col_max) col_max = ad;
+        }
+        d2 += col_d2;
+        r2 += col_r2;
+        if (col_max > max_abs) max_abs = col_max;
     }
     if (!finite) return {std::numeric_limits<double>::infinity(),
                          std::numeric_limits<double>::infinity(), false, 0};
     return {std::sqrt((double)(d2 / std::max(r2, 1e-300L))), max_abs, true, 0};
 }
 size_t padding_writes(const std::vector<float> &got, int n, int t, int ld) {
+    if (n == ld) return 0;
     size_t writes = 0;
     for (int col = 0; col < t; ++col) for (int row = n; row < ld; ++row)
         if (got[(size_t)col * ld + row] != PADDING_CANARY) ++writes;
     return writes;
 }
-bool accuracy_ok(const Err &e) {
+double max_abs_tol(int k) {
+    return MAX_ABS_TOL * std::sqrt(std::max(1.0, (double)k / 4096.0));
+}
+bool accuracy_ok(const Err &e, int k) {
     return e.finite && e.padding_writes == 0 &&
-           e.rel_l2 <= REL_L2_TOL && e.max_abs <= MAX_ABS_TOL;
+           e.rel_l2 <= REL_L2_TOL && e.max_abs <= max_abs_tol(k);
 }
 std::vector<std::string> csv(const std::string &s) {
     std::vector<std::string> out; size_t b = 0;
@@ -155,6 +261,13 @@ std::vector<std::string> csv(const std::string &s) {
         if (p == std::string::npos) return out;
         b = p + 1;
     }
+}
+int nonnegative(const std::string &s, const char *label) {
+    char *e = nullptr; const long v = std::strtol(s.c_str(), &e, 10);
+    if (s.empty() || !e || *e || v < 0 || v > std::numeric_limits<int>::max()) {
+        std::fprintf(stderr, "invalid %s: %s\n", label, s.c_str()); std::exit(2);
+    }
+    return (int)v;
 }
 int positive(const std::string &s, const char *label) {
     char *e = nullptr; const long v = std::strtol(s.c_str(), &e, 10);
@@ -166,6 +279,111 @@ int positive(const std::string &s, const char *label) {
 void add(Options &o, bool bf16, int t, int n, int k, int ldy) {
     if (ldy < n) { std::fprintf(stderr, "ldy must be >= N\n"); std::exit(2); }
     o.shapes.push_back({t,n,k,ldy,bf16});
+}
+// Model presets: every prefill GEMM shape (N, K, ldy) of a family, each at its token buckets T.  A row is
+// keyed by (dtype, N, K, ldy, T); dedup() drops duplicates after option parsing, so presets may overlap freely.
+struct NKL { int n, k, ldy; };
+void add_family(Options &o, bool bf16, const std::vector<int> &ts, const std::vector<NKL> &sh) {
+    for (int t : ts) for (const auto &s : sh) add(o, bf16, t, s.n, s.k, s.ldy);
+}
+// The T buckets a prefill chunk lands in: the engine's prefill sizes (512 .. 16384) and, for the shapes a
+// SHORT follow-up turn hits (64-256 tokens: the prompt cache keeps the earlier chunks), tighter small buckets.
+const std::vector<int> kT_long{512, 2048, 4096, 8192, 16384};
+const std::vector<int> kT_short{64, 128};
+const std::vector<int> kT_dense{32, 128, 512, 2048, 4096, 8192, 16384};
+const std::vector<int> kT_experts{16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192};
+
+// Qwen4-35B-A3B (2048-dim; EXL3, GGUF and the MTP drafter's draft_kv): BF16 head.
+void preset_qwen4(Options &o) {
+    // Shapes a short follow-up turn reaches: the same rows at T=64 and T=128 as well.
+    const std::vector<NKL> bf16_short{
+        {2048, 2048, 2048},   // PLE value
+        {512, 2048, 512},     // indexer q / kv
+        {256, 2048, 256},     // router
+        {128, 2048, 128},     // PLE key / indexer k
+        {32, 2048, 64},       // GDN ssm_alpha / ssm_beta (ldy = 64)
+        {1, 2048, 1},         // shared-expert scalar gate
+    };
+    const std::vector<NKL> bf16_long{
+        {2048, 2048, 2048}, {8192, 2048, 8192},   // BF16 qkv / q
+        {512, 2048, 512}, {256, 2048, 256}, {128, 2048, 128}, {32, 2048, 64}, {1, 2048, 1},
+        {256, 8192, 256},    // HC down / MTP draft_kv
+        {8192, 256, 8192},   // HC up / MTP draft_kv
+        {4, 8192, 4},        // HC inject
+    };
+    add_family(o, true, kT_short, bf16_short);
+    add_family(o, true, kT_long, bf16_long);
+    const std::vector<NKL> f16_dense{
+        {8192, 2048, 8192},   // GDN qkv / QSA q
+        {4096, 2048, 4096},   // GDN gate
+        {2048, 4096, 2048},   // GDN / QSA out
+        {2048, 2048, 2048},   // MTP draft_kv fc_embd / fc_hidden
+        {512, 2048, 512},     // QSA k/v, MTP k/v, shared gate/up
+    };
+    add_family(o, false, kT_dense, f16_dense);
+    const std::vector<NKL> f16_experts{
+        {1024, 2048, 1024},   // routed gate+up
+        {2048, 512, 2048},    // shared down & routed down
+    };
+    add_family(o, false, kT_experts, f16_experts);
+}
+// Qwen3.8-Flash-Next (2560-dim; EXL3, GGUF and MTP draft_kv).
+void preset_qwen38(Options &o) {
+    const std::vector<NKL> bf16_small{
+        {2560, 2560, 2560}, {512, 2560, 512}, {128, 2560, 128},
+        {48, 2560, 96},      // GDN ssm_alpha / ssm_beta (ldy = 96)
+        {1, 2560, 1},
+    };
+    add_family(o, true, kT_short, bf16_small);
+    add_family(o, true, kT_long, bf16_small);
+    const std::vector<NKL> bf16_big{
+        {10240, 2560, 10240}, {320, 10240, 320}, {10240, 320, 10240}, {4, 10240, 4},
+    };
+    add_family(o, true, kT_long, bf16_big);
+    const std::vector<NKL> f16_dense{
+        {10240, 2560, 10240}, {12288, 2560, 12288}, {6144, 2560, 6144}, {2560, 6144, 2560},
+        {2560, 2560, 2560},   // MTP draft_kv
+        {512, 2560, 512},     // MTP k/v, shared gate/up
+        {640, 2560, 640},
+    };
+    add_family(o, false, kT_dense, f16_dense);
+    const std::vector<NKL> f16_experts{
+        {1280, 2560, 1280},   // routed gate+up
+        {2560, 640, 2560},    // shared down & routed down
+    };
+    add_family(o, false, kT_experts, f16_experts);
+}
+// MiMo-V2.6-Flash (4096-dim): the F16 projections.
+void preset_mimo(Options &o) {
+    const std::vector<NKL> f16{
+        {12288, 4096, 12288}, {1536, 4096, 1536}, {1024, 4096, 1024}, {768, 4096, 768}, {512, 4096, 512},
+        {4096, 8192, 4096},   {256, 4096, 256},   {16384, 4096, 16384}, {4096, 16384, 4096},
+    };
+    add_family(o, false, {32, 128, 512, 2048}, f16);
+}
+// --preset <name>: all | qwen (qwen4,qwen38) | qwen4 | qwen38 | mimo; repeatable, or comma-separated.
+void add_preset(Options &o, const std::string &names) {
+    for (const auto &raw : csv(names)) {
+        std::string name = raw;
+        for (auto &c : name) c = (char)std::tolower((unsigned char)c);
+        if (name == "all") { preset_qwen4(o); preset_qwen38(o); preset_mimo(o); }
+        else if (name == "qwen") { preset_qwen4(o); preset_qwen38(o); }
+        else if (name == "qwen4") preset_qwen4(o);
+        else if (name == "qwen38") preset_qwen38(o);
+        else if (name == "mimo") preset_mimo(o);
+        else { std::fprintf(stderr,"unknown preset: %s (all, qwen, qwen4, qwen38, mimo)\n",raw.c_str()); std::exit(2); }
+        o.explicit_shapes = true;
+    }
+}
+// Drops rows that repeat a (dtype, N, K, ldy, T) key, keeping the first occurrence's order.
+void dedup(std::vector<Shape> &shapes) {
+    std::set<RowKey> seen;
+    std::vector<Shape> out;
+    out.reserve(shapes.size());
+    for (const auto &s : shapes) {
+        if (seen.insert(RowKey{s.bf16, s.n, s.k, s.ldy, s.t}).second) out.push_back(s);
+    }
+    shapes.swap(out);
 }
 void add_shape(Options &o, const std::string &v) {
     const auto f = csv(v);
@@ -205,9 +423,15 @@ void load_shapes(Options &o) {
     o.explicit_shapes=true;
 }
 void usage(const char *p) {
-    std::printf("Usage: %s [--workspace-mib N] [--shape T,N,K]... [--case dtype,T,N,K,ldy]...\n",p);
-    std::printf("       [--shapes-file PATH [--tokens T1,T2,...]] [--tuning-out PATH]\n");
-    std::printf("Defaults: original three shapes, f16+bf16, T=8192, workspace=32 MiB.\n");
+    std::printf("Usage: %s [--preset NAME]... [--device N] [--workspace-mib N] [--reps N] [--warmups N]\n",p);
+    std::printf("       [--shape T,N,K]... [--case dtype,T,N,K,ldy]... [--shapes-file PATH [--tokens T1,T2,...]]\n");
+    std::printf("       [--tuning-out PATH] [--merge PATH]\n");
+    std::printf("Presets: all (default shapes below), qwen (= qwen4,qwen38), qwen4, qwen38, mimo; repeatable or\n");
+    std::printf("         comma-separated.  A preset tunes every prefill GEMM shape of that model at its token buckets.\n");
+    std::printf("--merge PATH: keep the rows of an existing table (same arch + hipBLASLt version) that this run\n");
+    std::printf("         does not tune, so a partial preset never discards the other rows.\n");
+    std::printf("Defaults without --preset/--shape/--case/--shapes-file: the original six shapes at T=8192;\n");
+    std::printf("         reps=3, warmups=2, workspace=32 MiB.\n");
 }
 Options options(int argc,char **argv) {
     Options o;
@@ -224,9 +448,22 @@ Options options(int argc,char **argv) {
         else if(a=="--shapes-file"){o.shapes_file=next();o.explicit_shapes=true;}
         else if(a=="--tokens") o.tokens=parse_tokens(next());
         else if(a=="--tuning-out") o.tuning_out=next();
+        else if(a=="--merge") o.merge=next();
+        else if(a=="--device") o.device=nonnegative(next(),"device");
+        else if(a=="--reps"){
+            const int v=positive(next(),"reps");
+            if(v>MAX_REPS){std::fprintf(stderr,"--reps must be <= %d\n",MAX_REPS);std::exit(2);}
+            o.reps=v;
+        } else if(a=="--warmups"){
+            const int v=nonnegative(next(),"warmups");
+            if(v>MAX_REPS){std::fprintf(stderr,"--warmups must be <= %d\n",MAX_REPS);std::exit(2);}
+            o.warmups=v;
+        }
+        else if(a=="--preset") add_preset(o,next());
         else {std::fprintf(stderr,"unknown option: %s\n",a.c_str());usage(argv[0]);std::exit(2);}
     }
     if(!o.shapes_file.empty()) load_shapes(o);
+    dedup(o.shapes);
     if(!o.explicit_shapes) {
         struct DefaultShape { int n,k,ldy; bool bf16; };
         const DefaultShape defs[]={{10240,2560,10240,false},{320,10240,320,false},{2560,320,2560,false},
@@ -247,7 +484,7 @@ void emit_candidate(const Shape &s,size_t workspace,int h,int id,size_t req,size
       <<",\"required_workspace_bytes\":"<<req<<",\"algo_max_workspace_bytes\":"<<algows
       <<",\"finite\":"<<(error.finite?"true":"false")<<",\"padding_writes\":"<<error.padding_writes
       <<",\"relative_l2\":"<<std::setprecision(12)<<error.rel_l2<<",\"max_abs\":"<<error.max_abs
-      <<",\"relative_l2_tolerance\":"<<REL_L2_TOL<<",\"max_abs_tolerance\":"<<MAX_ABS_TOL
+      <<",\"relative_l2_tolerance\":"<<REL_L2_TOL<<",\"max_abs_tolerance\":"<<max_abs_tol(s.k)
       <<",\"mean_ms\":"<<std::setprecision(9)<<ms<<",\"solution_name\":"<<json(sol)
       <<",\"kernel_name\":"<<json(kernel)<<",\"algo_config_hex\":"<<json(config)<<"}\n";
 }
@@ -261,26 +498,20 @@ void emit_best(const Best &b,size_t workspace,const std::string &arch,int versio
       <<",\"algo_max_workspace_bytes\":"<<b.algo_workspace<<",\"mean_ms\":"<<std::setprecision(9)<<b.mean_ms
       <<",\"finite\":"<<(b.error.finite?"true":"false")<<",\"padding_writes\":"<<b.error.padding_writes
       <<",\"relative_l2\":"<<std::setprecision(12)<<b.error.rel_l2<<",\"max_abs\":"<<b.error.max_abs
-      <<",\"relative_l2_tolerance\":"<<REL_L2_TOL<<",\"max_abs_tolerance\":"<<MAX_ABS_TOL
+      <<",\"relative_l2_tolerance\":"<<REL_L2_TOL<<",\"max_abs_tolerance\":"<<max_abs_tol(s.k)
       <<",\"solution_name\":"<<json(b.solution)<<",\"kernel_name\":"<<json(b.kernel)
       <<",\"algo_config_hex\":"<<json(b.config)<<"}\n";
 }
 
-void run_case(hipblasHandle_t blas,hipblasLtHandle_t lt,const Shape&s,int case_id,size_t ws,hipStream_t stream,
-              const std::string&arch,int version,int hipver,std::vector<Best>&bests) {
+void run_case(hipblasHandle_t blas,hipblasLtHandle_t lt,const Shape&s,size_t ws,int warmups,int reps,hipStream_t stream,
+              Scratch&sc,const std::string&arch,int version,int hipver,std::vector<Best>&bests) {
     const size_t na=(size_t)s.k*s.n, nb=(size_t)s.k*s.t, out_elems=(size_t)s.ldy*s.t;
     const hipDataType it=s.bf16?HIP_R_16BF:HIP_R_16F;
     const hipblasOperation_t ta=HIPBLAS_OP_T,tb=HIPBLAS_OP_N;
     const int m=s.n,n=s.t,k=s.k,lda=s.k,ldb=s.k,ldc=s.ldy;
     const float alpha=1.f,beta=0.f;
-    std::vector<uint16_t> ha(na),hb(nb);
-    uint32_t seed=0x5A17C3U+(uint32_t)case_id*0x10001U+(s.bf16?0xB16U:0xF16U);
-    fill(ha,seed,s.bf16);fill(hb,seed^0x9E3779B9U,s.bf16);
-    Buffer da(na*sizeof(uint16_t)),db(nb*sizeof(uint16_t)),dc(out_elems*sizeof(float)),dy(out_elems*sizeof(float)),dws(ws);
-    const std::vector<float> canary(out_elems,PADDING_CANARY);
-    HIP_CHECK(hipMemcpyAsync(dc.p,canary.data(),out_elems*sizeof(float),hipMemcpyHostToDevice,stream));
-    HIP_CHECK(hipMemcpyAsync(da.p,ha.data(),na*sizeof(uint16_t),hipMemcpyHostToDevice,stream));
-    HIP_CHECK(hipMemcpyAsync(db.p,hb.data(),nb*sizeof(uint16_t),hipMemcpyHostToDevice,stream));
+    sc.ensure_inputs(s.bf16,na,nb,stream);
+    sc.poison_output(sc.dc.p,out_elems,stream);
     HIP_CHECK(hipStreamSynchronize(stream));
 
     hipblasLtMatmulDesc_t op=nullptr;
@@ -297,22 +528,24 @@ void run_case(hipblasHandle_t blas,hipblasLtHandle_t lt,const Shape&s,int case_i
     LT_CHECK(hipblasLtMatmulPreferenceSetAttribute(pref,HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,&limit,sizeof(limit)));
 
     BLAS_CHECK(hipblasSetStream(blas,stream));
-    auto base=[&]{BLAS_CHECK(hipblasGemmEx(blas,ta,tb,m,n,k,&alpha,da.p,it,lda,db.p,it,ldb,&beta,dc.p,HIP_R_32F,ldc,HIPBLAS_COMPUTE_32F,HIPBLAS_GEMM_DEFAULT));};
-    for(int i=0;i<WARMUPS;++i){base();HIP_CHECK(hipDeviceSynchronize());}
-    float base_ms[REPS]{};
-    for(int i=0;i<REPS;++i)base_ms[i]=time_call(stream,base);
-    std::vector<float> ref(out_elems);
-    HIP_CHECK(hipMemcpyAsync(ref.data(),dc.p,out_elems*sizeof(float),hipMemcpyDeviceToHost,stream));
+    auto base=[&]{BLAS_CHECK(hipblasGemmEx(blas,ta,tb,m,n,k,&alpha,sc.da.p,it,lda,sc.db.p,it,ldb,&beta,sc.dc.p,HIP_R_32F,ldc,HIPBLAS_COMPUTE_32F,HIPBLAS_GEMM_DEFAULT));};
+    for(int i=0;i<warmups;++i){base();HIP_CHECK(hipStreamSynchronize(stream));}
+    float base_ms[MAX_REPS]{};
+    double base_sum=0.0;
+    for(int i=0;i<reps;++i){base_ms[i]=time_call(stream,sc.ev,base);base_sum+=base_ms[i];}
+    HIP_CHECK(hipMemcpyAsync(sc.ref.data(),sc.dc.p,out_elems*sizeof(float),hipMemcpyDeviceToHost,stream));
     HIP_CHECK(hipStreamSynchronize(stream));
-    const size_t baseline_padding=padding_writes(ref,s.n,s.t,s.ldy);
+    const size_t baseline_padding=padding_writes(sc.ref,s.n,s.t,s.ldy);
     std::printf("baseline dtype=%s T=%d N=%d K=%d ldy=%d padding_writes=%zu\n",dtype(s.bf16),s.t,s.n,s.k,s.ldy,baseline_padding);
-    float base_mean=(base_ms[0]+base_ms[1]+base_ms[2])/REPS;
+    const float base_mean=(float)(base_sum/reps);
 
     hipblasLtMatmulHeuristicResult_t hs[MAX_ALGOS]{};
     int count=0;
     const hipblasStatus_t query=hipblasLtMatmulAlgoGetHeuristic(lt,op,ad,bd,cd,cd,pref,MAX_ALGOS,hs,&count);
-    std::printf("case dtype=%s T=%d N=%d K=%d ldy=%d workspace_limit_bytes=%zu baseline=hipblasGemmEx rep1_ms=%.4f rep2_ms=%.4f rep3_ms=%.4f mean_ms=%.4f\n",
-      dtype(s.bf16),s.t,s.n,s.k,s.ldy,ws,base_ms[0],base_ms[1],base_ms[2],base_mean);
+    std::printf("case dtype=%s T=%d N=%d K=%d ldy=%d workspace_limit_bytes=%zu baseline=hipblasGemmEx",
+      dtype(s.bf16),s.t,s.n,s.k,s.ldy,ws);
+    for(int i=0;i<reps;++i)std::printf(" rep%d_ms=%.4f",i+1,base_ms[i]);
+    std::printf(" mean_ms=%.4f\n",base_mean);
     if(query!=HIPBLAS_STATUS_SUCCESS||count==0){
         std::printf("lt_unsupported dtype=%s T=%d N=%d K=%d ldy=%d status=%s(%d) heuristic_count=%d\n",
           dtype(s.bf16),s.t,s.n,s.k,s.ldy,status_name(query),(int)query,count);
@@ -331,43 +564,44 @@ void run_case(hipblasHandle_t blas,hipblasLtHandle_t lt,const Shape&s,int case_i
             const std::string sol=hipblaslt_ext::getSolutionNameFromAlgo(lt,algo);
             const std::string kernel=hipblaslt_ext::getKernelNameFromAlgo(lt,algo);
             const std::string config=config_hex(algo);
-            auto run=[&]{LT_CHECK(hipblasLtMatmul(lt,op,&alpha,da.p,ad,db.p,bd,&beta,dy.p,cd,dy.p,cd,&algo,dws.p,ws,stream));};
+            auto run=[&]{LT_CHECK(hipblasLtMatmul(lt,op,&alpha,sc.da.p,ad,sc.db.p,bd,&beta,sc.dy.p,cd,sc.dy.p,cd,&algo,sc.dws.p,ws,stream));};
 
-            HIP_CHECK(hipMemcpyAsync(dy.p,canary.data(),out_elems*sizeof(float),hipMemcpyHostToDevice,stream));
-            HIP_CHECK(hipStreamSynchronize(stream));
-            const hipblasStatus_t check_status=hipblasLtMatmul(lt,op,&alpha,da.p,ad,db.p,bd,&beta,dy.p,cd,dy.p,cd,&algo,dws.p,ws,stream);
+            sc.poison_output(sc.dy.p,out_elems,stream);
+            const hipblasStatus_t check_status=hipblasLtMatmul(lt,op,&alpha,sc.da.p,ad,sc.db.p,bd,&beta,sc.dy.p,cd,sc.dy.p,cd,&algo,sc.dws.p,ws,stream);
             if(check_status!=HIPBLAS_STATUS_SUCCESS){
                 std::printf("lt_unsupported dtype=%s T=%d N=%d K=%d ldy=%d heuristic_index=%d solution_id=%d status=%s(%d) phase=accuracy_check\n",
                   dtype(s.bf16),s.t,s.n,s.k,s.ldy,h,id,status_name(check_status),(int)check_status);continue;
             }
+            HIP_CHECK(hipMemcpyAsync(sc.checked_y.data(),sc.dy.p,out_elems*sizeof(float),hipMemcpyDeviceToHost,stream));
             HIP_CHECK(hipStreamSynchronize(stream));
-            std::vector<float> checked_y(out_elems);
-            HIP_CHECK(hipMemcpyAsync(checked_y.data(),dy.p,out_elems*sizeof(float),hipMemcpyDeviceToHost,stream));
-            HIP_CHECK(hipStreamSynchronize(stream));
-            Err error=compare(ref,checked_y,s.n,s.t,s.ldy);
-            error.padding_writes=padding_writes(checked_y,s.n,s.t,s.ldy);
-            if(!accuracy_ok(error)){
+            Err error=compare(sc.ref,sc.checked_y,s.n,s.t,s.ldy);
+            error.padding_writes=padding_writes(sc.checked_y,s.n,s.t,s.ldy);
+            if(!accuracy_ok(error, s.k)){
                 std::printf("lt_reject dtype=%s T=%d N=%d K=%d ldy=%d heuristic_index=%d solution_id=%d finite=%s relative_l2=%.12g relative_l2_tolerance=%.3g max_abs=%.12g max_abs_tolerance=%.3g padding_writes=%zu reason=accuracy_gate\n",
                   dtype(s.bf16),s.t,s.n,s.k,s.ldy,h,id,error.finite?"true":"false",
-                  error.rel_l2,REL_L2_TOL,error.max_abs,MAX_ABS_TOL,error.padding_writes);continue;
+                  error.rel_l2,REL_L2_TOL,error.max_abs,max_abs_tol(s.k),error.padding_writes);continue;
             }
 
             bool failed=false;
-            for(int i=0;i<WARMUPS;++i){
-                const hipblasStatus_t st=hipblasLtMatmul(lt,op,&alpha,da.p,ad,db.p,bd,&beta,dy.p,cd,dy.p,cd,&algo,dws.p,ws,stream);
+            for(int i=0;i<warmups;++i){
+                const hipblasStatus_t st=hipblasLtMatmul(lt,op,&alpha,sc.da.p,ad,sc.db.p,bd,&beta,sc.dy.p,cd,sc.dy.p,cd,&algo,sc.dws.p,ws,stream);
                 if(st!=HIPBLAS_STATUS_SUCCESS){
                     std::printf("lt_unsupported dtype=%s T=%d N=%d K=%d ldy=%d heuristic_index=%d solution_id=%d status=%s(%d)\n",
                       dtype(s.bf16),s.t,s.n,s.k,s.ldy,h,id,status_name(st),(int)st);failed=true;break;
                 }
-                HIP_CHECK(hipDeviceSynchronize());
+                HIP_CHECK(hipStreamSynchronize(stream));
             }
             if(failed)continue;
-            float ms[REPS]{};
-            for(int i=0;i<REPS;++i)ms[i]=time_call(stream,run);
-            const float mean=(ms[0]+ms[1]+ms[2])/REPS;
-            std::printf("lt dtype=%s T=%d N=%d K=%d ldy=%d heuristic_index=%d solution_id=%d solution=%s kernel=%s algo_config_hex=%s required_workspace_bytes=%zu algo_max_workspace_bytes=%zu finite=%s relative_l2=%.12g max_abs=%.12g padding_writes=%zu rep1_ms=%.4f rep2_ms=%.4f rep3_ms=%.4f mean_ms=%.4f\n",
+            float ms[MAX_REPS]{};
+            double sum=0.0;
+            for(int i=0;i<reps;++i){ms[i]=time_call(stream,sc.ev,run);sum+=ms[i];}
+            const float mean=(float)(sum/reps);
+            std::printf("lt dtype=%s T=%d N=%d K=%d ldy=%d heuristic_index=%d solution_id=%d solution=%s kernel=%s algo_config_hex=%s required_workspace_bytes=%zu algo_max_workspace_bytes=%zu finite=%s relative_l2=%.12g max_abs=%.12g padding_writes=%zu",
               dtype(s.bf16),s.t,s.n,s.k,s.ldy,h,id,sol.c_str(),kernel.c_str(),config.c_str(),hs[h].workspaceSize,algo.max_workspace_bytes,
-              error.finite?"true":"false",error.rel_l2,error.max_abs,error.padding_writes,ms[0],ms[1],ms[2],mean);
+              error.finite?"true":"false",error.rel_l2,error.max_abs,error.padding_writes);
+            for(int i=0;i<reps;++i)std::printf(" rep%d_ms=%.4f",i+1,ms[i]);
+            std::printf(" mean_ms=%.4f\n",mean);
+            std::fflush(stdout);
             emit_candidate(s,ws,h,id,hs[h].workspaceSize,algo.max_workspace_bytes,mean,error,arch,version,sol,kernel,config);
             if(mean<best_ms){
                 best_h=h;best_id=id;best_ms=mean;best_req=hs[h].workspaceSize;best_maxws=algo.max_workspace_bytes;
@@ -379,28 +613,78 @@ void run_case(hipblasHandle_t blas,hipblasLtHandle_t lt,const Shape&s,int case_i
         else{
             Best b{s,best_h,best_id,best_req,best_maxws,best_ms,best_error,best_sol,best_kernel,best_config};
             bests.push_back(b);
+            const float speedup=best_ms>0.0f?(base_mean/best_ms):0.0f;
             std::printf("lt_best dtype=%s T=%d N=%d K=%d ldy=%d heuristic_index=%d solution_id=%d solution=%s kernel=%s algo_config_hex=%s required_workspace_bytes=%zu algo_max_workspace_bytes=%zu mean_ms=%.4f speedup_vs_blas=%.4fx finite=%s relative_l2=%.9g max_abs=%.9g padding_writes=%zu\n",
-              dtype(s.bf16),s.t,s.n,s.k,s.ldy,best_h,best_id,best_sol.c_str(),best_kernel.c_str(),best_config.c_str(),best_req,best_maxws,best_ms,base_mean/best_ms,
+              dtype(s.bf16),s.t,s.n,s.k,s.ldy,best_h,best_id,best_sol.c_str(),best_kernel.c_str(),best_config.c_str(),best_req,best_maxws,best_ms,speedup,
               best_error.finite?"true":"false",best_error.rel_l2,best_error.max_abs,best_error.padding_writes);
+            std::fflush(stdout);
             emit_best(b,ws,arch,version,hipver);
         }
     }
+    std::fflush(stdout);
+    std::cout.flush();
     (void)hipblasLtMatmulPreferenceDestroy(pref);
     (void)hipblasLtMatrixLayoutDestroy(cd);(void)hipblasLtMatrixLayoutDestroy(bd);(void)hipblasLtMatrixLayoutDestroy(ad);
     (void)hipblasLtMatmulDescDestroy(op);
 }
-void tuning_file(const std::string &path,const std::string &arch,int version,const std::vector<Best>&rows){
+void load_merge(const std::string &path,const std::string &arch,int version,std::map<RowKey,int> &merged){
     if(path.empty())return;
+    std::ifstream in(path);
+    if(!in)return;
+    bool saw_header=false;
+    std::string line;
+    size_t loaded=0;
+    while(std::getline(in,line)){
+        const auto first=line.find_first_not_of(" \t\r\n");
+        if(first==std::string::npos||line[first]=='#')continue;
+        std::istringstream row(line.substr(first));
+        if(!saw_header){
+            std::string magic,f_arch,extra; int f_ver=0;
+            if(!(row>>magic>>f_arch>>f_ver)||(row>>extra)||magic!="STRATA_HIPBLASLT_TUNING_V1"){
+                std::fprintf(stderr,"merge_skip path=%s reason=invalid_header\n",path.c_str());
+                return;
+            }
+            if(f_arch!=arch||f_ver!=version){
+                std::fprintf(stderr,"merge_skip path=%s reason=header_mismatch file=%s/%d runtime=%s/%d\n",
+                  path.c_str(),f_arch.c_str(),f_ver,arch.c_str(),version);
+                return;
+            }
+            saw_header=true;
+            continue;
+        }
+        std::string type_name,extra;
+        int n=0,k=0,ldy=0,t=0,sol=0;
+        if(!(row>>type_name>>n>>k>>ldy>>t>>sol)||(row>>extra)||
+           (type_name!="f16"&&type_name!="bf16")||n<=0||k<=0||ldy<n||t<=0||sol<0){
+            continue;
+        }
+        merged[RowKey{type_name=="bf16",n,k,ldy,t}]=sol;
+        ++loaded;
+    }
+    if(saw_header)std::printf("merge_loaded path=%s rows=%zu\n",path.c_str(),loaded);
+}
+void tuning_file(const std::string &path,const std::string &merge_path,const std::string &arch,int version,
+                 const std::vector<Shape>&tuned_shapes,const std::vector<Best>&rows){
+    if(path.empty())return;
+    std::map<RowKey,int> table;
+    load_merge(merge_path,arch,version,table);
+    for(const auto &s:tuned_shapes)table.erase(RowKey{s.bf16,s.n,s.k,s.ldy,s.t});
+    for(const auto &b:rows)table[RowKey{b.s.bf16,b.s.n,b.s.k,b.s.ldy,b.s.t}]=b.solution_id;
     std::ofstream f(path);
     if(!f){std::fprintf(stderr,"cannot write tuning output: %s\n",path.c_str());std::exit(2);}
     f<<"# solution IDs are scoped to this hipBLASLt version and device architecture\n";
     f<<"STRATA_HIPBLASLT_TUNING_V1 "<<arch<<" "<<version<<"\n";
-    for(const auto &b:rows)f<<dtype(b.s.bf16)<<" "<<b.s.n<<" "<<b.s.k<<" "<<b.s.ldy<<" "<<b.s.t<<" "<<b.solution_id<<"\n";
+    for(const auto &kv:table){
+        const auto &k=kv.first;
+        f<<dtype(k.bf16)<<" "<<k.n<<" "<<k.k<<" "<<k.ldy<<" "<<k.t<<" "<<kv.second<<"\n";
+    }
 }
 } // namespace
 
 int main(int argc,char **argv){
+    std::setvbuf(stdout,nullptr,_IOLBF,0);
     Options o=options(argc,argv);
+    HIP_CHECK(hipSetDevice(o.device));
     hipblasHandle_t blas=nullptr;hipblasLtHandle_t lt=nullptr;
     BLAS_CHECK(hipblasCreate(&blas));LT_CHECK(hipblasLtCreate(&lt));
     int device=0,hipver=0,version=0;hipDeviceProp_t prop{};
@@ -408,12 +692,21 @@ int main(int argc,char **argv){
     const hipblasStatus_t vs=hipblasLtGetVersion(lt,&version);
     if(vs!=HIPBLAS_STATUS_SUCCESS){std::fprintf(stderr,"hipblasLtGetVersion failed: %d\n",(int)vs);return 2;}
     const std::string arch=arch_name(prop.gcnArchName);
-    std::printf("meta device_arch=%s hipblaslt_version=%d hipblaslt_header_version=%d.%d.%d hip_runtime_version=%d\n",
-      arch.c_str(),version,HIPBLASLT_VERSION_MAJOR,HIPBLASLT_VERSION_MINOR,HIPBLASLT_VERSION_PATCH,hipver);
+    std::printf("meta device_arch=%s hipblaslt_version=%d hipblaslt_header_version=%d.%d.%d hip_runtime_version=%d device=%d total_shapes=%zu\n",
+      arch.c_str(),version,HIPBLASLT_VERSION_MAJOR,HIPBLASLT_VERSION_MINOR,HIPBLASLT_VERSION_PATCH,hipver,device,o.shapes.size());
+    std::fflush(stdout);
+    size_t max_na=0,max_nb=0,max_out=0;
+    for(const auto &s:o.shapes){
+        max_na=std::max(max_na,(size_t)s.k*s.n);
+        max_nb=std::max(max_nb,(size_t)s.k*s.t);
+        max_out=std::max(max_out,(size_t)s.ldy*s.t);
+    }
+    Scratch sc(max_na,max_nb,max_out,o.workspace);
     hipStream_t stream=nullptr;HIP_CHECK(hipStreamCreateWithFlags(&stream,hipStreamNonBlocking));
     std::vector<Best>bests;
-    for(size_t i=0;i<o.shapes.size();++i)run_case(blas,lt,o.shapes[i],(int)i,o.workspace,stream,arch,version,hipver,bests);
-    tuning_file(o.tuning_out,arch,version,bests);
+    bests.reserve(o.shapes.size());
+    for(size_t i=0;i<o.shapes.size();++i)run_case(blas,lt,o.shapes[i],o.workspace,o.warmups,o.reps,stream,sc,arch,version,hipver,bests);
+    tuning_file(o.tuning_out,o.merge,arch,version,o.shapes,bests);
     HIP_CHECK(hipStreamSynchronize(stream));HIP_CHECK(hipStreamDestroy(stream));
     LT_CHECK(hipblasLtDestroy(lt));BLAS_CHECK(hipblasDestroy(blas));
     return 0;

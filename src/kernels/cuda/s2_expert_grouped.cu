@@ -672,12 +672,12 @@ __global__ void hit_select_kernel(const int32_t* __restrict__ ids, const int32_t
     if (lane == 0) *count = __popc(hit);
 }
 
-// Plan v0.3 P6: the same for up to 128 routed entries (a verify window of T tokens x k): four warps, ballots
-// compacted in entry order.
+// Plan v0.3 P6: the same for up to 256 routed entries (a verify window of T tokens x k: 8 x 16 = 128 as before,
+// 8 x 32 with --experts): four warps (eight past 128 entries), ballots compacted in entry order.
 __global__ void hit_select_multi_kernel(const int32_t* __restrict__ ids, const int32_t* __restrict__ res_row, int n,
                                         int n_expert, int32_t* __restrict__ slot, int32_t* __restrict__ dst,
                                         int32_t* __restrict__ count) {
-    __shared__ int warp_count[4];
+    __shared__ int warp_count[8];
     const int i = threadIdx.x, lane = i & 31, warp = i >> 5;
     int s = -1;
     if (i < n) {
@@ -686,6 +686,8 @@ __global__ void hit_select_multi_kernel(const int32_t* __restrict__ ids, const i
     }
     const unsigned hit = __ballot_sync(0xffffffffu, s >= 0);
     if (lane == 0) warp_count[warp] = __popc(hit);
+    // the warps a 128-thread launch does not have: their counts are zero (never written by a live warp)
+    if (warp == 0 && lane >= 4 && (lane << 5) >= (int) blockDim.x) warp_count[lane] = 0;
     __syncthreads();
     int before = 0;
     for (int w = 0; w < warp; ++w) before += warp_count[w];
@@ -694,7 +696,9 @@ __global__ void hit_select_multi_kernel(const int32_t* __restrict__ ids, const i
         slot[at] = s;
         dst[at] = i;
     }
-    if (i == 0) *count = warp_count[0] + warp_count[1] + warp_count[2] + warp_count[3];
+    if (i == 0)
+        *count = (warp_count[0] + warp_count[1]) + (warp_count[2] + warp_count[3]) +
+                 (warp_count[4] + warp_count[5]) + (warp_count[6] + warp_count[7]);
 }
 
 __global__ void add_hits_kernel(float* __restrict__ parts, const float* __restrict__ hit_out,
@@ -746,8 +750,9 @@ void moe_hit_grouped_s2_dev(const uint8_t* blob_base, const int32_t* slot_index,
 
 void moe_hit_select_multi(const int32_t* ids, const int32_t* res_row, int n, int n_expert, int32_t* slot, int32_t* dst,
                           int32_t* count, void* stream) {
-    if (n < 1 || n > 128) { std::fprintf(stderr, "moe_hit_select_multi: n must be 1..128\n"); std::exit(1); }
-    hit_select_multi_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, res_row, n, n_expert, slot, dst, count);
+    if (n < 1 || n > 256) { std::fprintf(stderr, "moe_hit_select_multi: n must be 1..256\n"); std::exit(1); }
+    // 128 threads (the four warps of the T x k <= 128 windows, as before) or 256 past that
+    hit_select_multi_kernel<<<1, n <= 128 ? 128 : 256, 0, (cudaStream_t) stream>>>(ids, res_row, n, n_expert, slot, dst, count);
     check("moe_hit_select_multi", stream);
 }
 
