@@ -1112,7 +1112,12 @@ struct Exl3ExpertStream::Impl {
         }
         // (an Avx2Swz2 piece ALWAYS takes this branch: the per-plane mmap-pointer form would
         // otherwise DMA the CPU tier's host order straight from the arena - see copy_packed_expert)
-        if ((j.ram_src != nullptr || (pinned_mmap && j.fd < 0) || j.fd == -2 || j.swz_bits != 0) &&
+#if defined(_WIN32)
+        const bool win_mmap_src = j.fd >= 0;
+#else
+        const bool win_mmap_src = false;
+#endif
+        if ((j.ram_src != nullptr || (pinned_mmap && j.fd < 0) || j.fd == -2 || j.swz_bits != 0 || win_mmap_src) &&
                 stg.buf[0] != nullptr) {
             // **A HIT GOES THROUGH THE PINNED BUFFER TOO.**  `cudaMemcpyAsync` from pageable memory is
             // synchronous: it would stall each worker for the length of the copy, which is exactly what the
@@ -4602,11 +4607,30 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                             cudaMemcpyAsync(batch.destinations.p, pinned_dest, (size_t) total_routes * sizeof(int),
                                             cudaMemcpyHostToDevice, st) != cudaSuccess)
                             throw std::runtime_error("exl3: pinned route upload failed");
-                    } else if (cudaMemcpyAsync(batch.input_rows.p, input_rows.data(), (size_t) total_routes * sizeof(int),
-                                               cudaMemcpyHostToDevice, st) != cudaSuccess ||
-                               cudaMemcpyAsync(batch.destinations.p, plan.destinations.data() + route_base,
-                                               (size_t) total_routes * sizeof(int), cudaMemcpyHostToDevice, st) != cudaSuccess) {
-                        throw std::runtime_error("exl3: route upload failed");
+                    } else {
+                        if (bank.pinned_routes == nullptr || bank.pinned_routes_cap < (size_t) total_routes) {
+                            if (bank.pinned_routes != nullptr) (void) cudaFreeHost(bank.pinned_routes);
+                            bank.pinned_routes = nullptr;
+                            bank.pinned_routes_cap = 0;
+                            const size_t cap = std::max<size_t>((size_t) total_routes, 81920);
+                            if (cudaHostAlloc((void**) &bank.pinned_routes, 2 * cap * sizeof(int),
+                                              cudaHostAllocDefault) != cudaSuccess) {
+                                (void) cudaGetLastError();
+                                bank.pinned_routes = nullptr;
+                                throw std::runtime_error("exl3: pinned route staging failed");
+                            }
+                            bank.pinned_routes_cap = cap;
+                        }
+                        int* pinned_rows = bank.pinned_routes;
+                        int* pinned_dest = bank.pinned_routes + bank.pinned_routes_cap;
+                        std::memcpy(pinned_rows, input_rows.data(), (size_t) total_routes * sizeof(int));
+                        std::memcpy(pinned_dest, plan.destinations.data() + route_base,
+                                    (size_t) total_routes * sizeof(int));
+                        if (cudaMemcpyAsync(batch.input_rows.p, pinned_rows, (size_t) total_routes * sizeof(int),
+                                            cudaMemcpyHostToDevice, st) != cudaSuccess ||
+                            cudaMemcpyAsync(batch.destinations.p, pinned_dest, (size_t) total_routes * sizeof(int),
+                                            cudaMemcpyHostToDevice, st) != cudaSuccess)
+                            throw std::runtime_error("exl3: route upload failed");
                     }
                 }
             }
