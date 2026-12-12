@@ -13,6 +13,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_octave.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -40,7 +41,8 @@ template <typename T> T* up(const std::vector<T>& h) {
 float h2f(uint16_t b) { __half h; *reinterpret_cast<uint16_t*>(&h) = b; return __half2float(h); }
 uint16_t f2h(float f) { __half h = __float2half(f); return *reinterpret_cast<uint16_t*>(&h); }
 
-int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0
+int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2 q4_0, 3 oct3, 4 oct3 + exact window,
+// 5 oct3+winEq (window values := the dequantized codes, addressing isolation)
 #if !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
     if (fmt == 2) {   // mode 4 (Q4_0 KV) runs on sm_80 and newer only: below that the dispatcher keeps the old kernel
         int dev = 0, major = 0;
@@ -65,6 +67,11 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     std::vector<uint16_t> ks, vs, kh, vh;
     std::vector<uint8_t> k4, v4;   // q4_0: 8 blocks of {fp16 d, 16 code bytes} per row (kv_q4.hpp)
     constexpr int64_t B4 = 18, ROW4 = 8 * B4;
+    std::vector<uint8_t> ko, vo;   // oct3: 8 blocks of {fp16 d, 12 code bytes} per row (kv_octave.hpp)
+    constexpr int64_t BO = 14, ROWO = 8 * BO;
+    std::vector<uint16_t> wink, winv;   // fmt 4's exact window (4 sinks + 1024 tail), independent random values
+    std::vector<int32_t> wintag;
+    constexpr int64_t WIN_SINKS = 4, WIN_TAIL = 1024;
     if (fmt == 2) {
         std::uniform_int_distribution<int> byte(0, 255);
         // the scales as a q4_0 pool holds them: signed (ggml's d = max / -8) and spread over two decades, so a chunk's
@@ -78,6 +85,29 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 std::memcpy(pool->data() + b * B4, &d, 2);
                 for (int j = 0; j < 16; ++j) (*pool)[b * B4 + 2 + j] = (uint8_t) byte(rng);
             }
+    } else if (fmt >= 3 && fmt <= 5) {   // oct3 blocks from Gaussian groups through the host quantizer (real scales/codes)
+        ko.resize(rows * ROWO); vo.resize(rows * ROWO);
+        float gx[32];
+        for (auto* pool : {&ko, &vo})
+            for (int64_t b = 0; b < rows * 8; ++b) {
+                for (int j = 0; j < 32; ++j) gx[j] = nd(rng) * (pool == &ko ? 1.5f : 1.0f);
+                k::block_oct3 blk;
+                k::kv_oct_quantize_group_host(gx, blk);
+                std::memcpy(pool->data() + b * BO, &blk, BO);
+            }
+        if (fmt >= 4) {   // sinks 0..3 and the last WIN_TAIL positions before ctx, in the window's row formula
+            const int64_t wrows = WIN_SINKS + WIN_TAIL;
+            wink.assign((size_t) (wrows * NKV * HD), 0);
+            winv.assign((size_t) (wrows * NKV * HD), 0);
+            wintag.assign((size_t) wrows, -1);
+            for (auto& x : wink) x = f2h(nd(rng) * 1.5f);
+            for (auto& x : winv) x = f2h(nd(rng));
+            for (int64_t pos = 0; pos < WIN_SINKS && pos < ctx; ++pos) wintag[pos] = (int32_t) pos;
+            for (int64_t pos = ctx - WIN_TAIL; pos < ctx; ++pos) {
+                if (pos < 0) continue;
+                wintag[WIN_SINKS + (pos - WIN_SINKS) % WIN_TAIL] = (int32_t) pos;
+            }
+        }
     } else if (fmt == 1) {
         kq.resize(rows * HD); vq.resize(rows * HD); ks.resize(rows * 4); vs.resize(rows * 4);
         for (auto& x : kq) x = (int8_t) code(rng);
@@ -181,8 +211,36 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                         su * grp / sw, 100.0 * su / sw, grp);
         }
     }
+    if (fmt == 5) {   // winEq: window values := the dequantized codes of the cell each row holds, so the exact-W
+        // paths and the code paths must agree element for element (isolates addressing/weights from path choice)
+        float dv[32];
+        for (size_t wr = 0; wr < wintag.size(); ++wr) {
+            const int64_t pos = wintag[wr];
+            if (pos < 0) continue;
+            for (int64_t kvh = 0; kvh < NKV; ++kvh) {
+                const int64_t row = ((int64_t) table[pos / PS] * NKV + kvh) * PS + pos % PS;
+                for (int64_t g = 0; g < HD / 32; ++g) {
+                    k::block_oct3 bk, bv;
+                    std::memcpy(&bk, ko.data() + row * ROWO + g * BO, BO);
+                    std::memcpy(&bv, vo.data() + row * ROWO + g * BO, BO);
+                    k::kv_oct_dequantize_group_host(bk, dv);
+                    for (int j = 0; j < 32; ++j) wink[(wr * NKV + kvh) * HD + g * 32 + j] = f2h(dv[j]);
+                    k::kv_oct_dequantize_group_host(bv, dv);
+                    for (int j = 0; j < 32; ++j) winv[(wr * NKV + kvh) * HD + g * 32 + j] = f2h(dv[j]);
+                }
+            }
+        }
+    }
     k::QsaAttnPools pl;
     if (fmt == 2) { pl.k_q4 = up(k4); pl.v_q4 = up(v4); }
+    else if (fmt >= 3) {
+        pl.oct3 = true; pl.k_q4 = up(ko); pl.v_q4 = up(vo);
+        if (fmt >= 4) {
+            pl.win.k = up(wink); pl.win.v = up(winv); pl.win.tag = up(wintag);
+            pl.win.layers = 1; pl.win.sinks = (int) WIN_SINKS; pl.win.tail = (int) WIN_TAIL;
+            pl.win.n_head_kv = (int) NKV; pl.win.head_dim = (int) HD;
+        }
+    }
     else if (fmt == 1) { pl.k_q = up(kq); pl.v_q = up(vq); pl.k_scale = up(ks); pl.v_scale = up(vs); }
     else { pl.k_pool = up(kh); pl.v_pool = up(vh); }
     // a q4_0 value: block d / 32 of the row, element j = d % 32 in the low nibble of byte j (j < 16), else the high
@@ -194,6 +252,23 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         const int j = (int) (d % 32);
         const int code = j < 16 ? (blk[2 + j] & 0x0F) : (blk[2 + j - 16] >> 4);
         return (double) (code - 8) * h2f(sc);
+    };
+    // an oct3 value: the exact window where its tag still holds the cell (fmt 4), else the 3-bit code's level
+    auto octv = [&](const std::vector<uint8_t>& pool, const std::vector<uint16_t>& winpool, int64_t row, int64_t d,
+                    int64_t cell, int64_t kvh) {
+        if (fmt >= 4) {
+            const int64_t wr = cell < WIN_SINKS ? cell : WIN_SINKS + (cell - WIN_SINKS) % WIN_TAIL;
+            if (wr >= 0 && wr < (int64_t) wintag.size() && wintag[wr] == cell)
+                return (double) h2f(winpool[((size_t) wr * NKV + kvh) * HD + d]);
+        }
+        const uint8_t* blk = pool.data() + row * ROWO + (d / 32) * BO;
+        uint16_t sc;
+        std::memcpy(&sc, blk, 2);
+        uint32_t w[3];
+        std::memcpy(w, blk + 2, 12);
+        const int j = (int) (d % 32);
+        const int code = (int) (((w[0] >> j) & 1u) | (((w[1] >> j) & 1u) << 1) | (((w[2] >> j) & 1u) << 2));
+        return (double) k::kOctLevel[code] * (1.0 / 32.0) * h2f(sc);
     };
     pl.page_table = up(table);
     const int32_t* d_ids = up(ids);
@@ -239,7 +314,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
                 double a = 0;
                 for (int64_t d = 0; d < HD; ++d) {
-                    const double kv = fmt == 2 ? q4v(k4, row, d)
+                    const double kv = fmt >= 3 ? octv(ko, wink, row, d, cell, kvh)
+                                      : fmt == 2 ? q4v(k4, row, d)
                                       : fmt == 1 ? (double) kq[row * HD + d] * h2f(ks[row * 4 + d / 64]) : h2f(kh[row * HD + d]);
                     a += (double) q[(i * NH + h) * HD + d] * kv;
                 }
@@ -252,7 +328,8 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
                 double a = 0;
                 for (int64_t c = 0; c < w; ++c) {
                     const int64_t cell = sel[c], row = ((int64_t) table[cell / PS] * NKV + kvh) * PS + cell % PS;
-                    const double vv = fmt == 2 ? q4v(v4, row, d)
+                    const double vv = fmt >= 3 ? octv(vo, winv, row, d, cell, kvh)
+                                      : fmt == 2 ? q4v(v4, row, d)
                                       : fmt == 1 ? (double) vq[row * HD + d] * h2f(vs[row * 4 + d / 64]) : h2f(vh[row * HD + d]);
                     a += sco[c] * vv;
                 }
@@ -289,13 +366,15 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
     const bool ok2 = diff <= 1e-4 * scale;
     std::printf("%s %s ctx %lld, %lld queries: vs FP64 old %.3g new %.3g (output scale %.3g); new vs old %.3g (%.2g of "
                 "scale); %.3f -> %.3f ms per chunk (%.2fx)\n",
-                ok1 && ok2 ? "PASS" : "FAIL", fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,
+                ok1 && ok2 ? "PASS" : "FAIL",
+                fmt == 5 ? "oct3+winEq" : fmt == 4 ? "oct3+win" : fmt == 3 ? "oct3" : fmt == 2 ? "q4_0" : fmt == 1 ? "int8" : "fp16", (long long) ctx, (long long) nq, err_old,
                 err_new, ref_scale, diff, diff / scale, ms_old / reps, ms_new / reps, ms_old / ms_new);
     cudaFree((void*) d_ids); cudaFree((void*) d_steps); cudaFree((void*) d_q); cudaFree(d_old); cudaFree(d_new);
     cudaFree(scratch);
     cudaFree((void*) pl.k_q); cudaFree((void*) pl.v_q); cudaFree((void*) pl.k_scale); cudaFree((void*) pl.v_scale);
     cudaFree((void*) pl.k_pool); cudaFree((void*) pl.v_pool); cudaFree((void*) pl.page_table);
     cudaFree((void*) pl.k_q4); cudaFree((void*) pl.v_q4);
+    cudaFree((void*) pl.win.k); cudaFree((void*) pl.win.v); cudaFree((void*) pl.win.tag);
     return ok1 && ok2 ? 0 : 1;
 }
 }  // namespace
@@ -313,8 +392,10 @@ int main(int argc, char** argv) {
         }
 #if defined(_WIN32)
         _putenv_s("STRATA_HIP_WMMA", "1");
+        _putenv_s("STRATA_PA_OCT", "1");   // the oct3 arms below; the gate otherwise keeps qsa_prompt_attn_batch off oct3
 #else
         setenv("STRATA_HIP_WMMA", "1", 1);
+        setenv("STRATA_PA_OCT", "1", 1);
 #endif
     }
 #endif
@@ -328,6 +409,15 @@ int main(int argc, char** argv) {
     fails += run(2, 1500, std::min<int64_t>(nq, 1500), reps);
     fails += run(1, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: the selection is every cell
     fails += run(1, 2100, std::min<int64_t>(nq, 256), reps);    // the identity-to-sparse edge
+#if defined(__HIP_PLATFORM_AMD__)
+    fails += run(3, ctx, nq, reps);    // oct3 (STRATA_PA_OCT=1): matrix cores vs chunk path and FP64
+    fails += run(4, ctx, nq, reps);    // oct3 + exact window (4 sinks + 1024 tail): hits mixed with misses
+    fails += run(4, 2100, std::min<int64_t>(nq, 256), reps);
+    fails += run(5, ctx, nq, reps);    // oct3 + window whose values equal the codes (addressing isolation)
+    fails += run(3, 1500, std::min<int64_t>(nq, 1500), reps);   // short context: every cell selected
+#else
+    std::printf("SKIP oct3 / oct3+win: the matrix-core oct3 arm is HIP-only (CUDA keeps the chunk path)\n");
+#endif
     std::printf("FAILURES: %d\n", fails);
     return fails;
 }

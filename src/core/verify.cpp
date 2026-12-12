@@ -33,6 +33,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_octave.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
@@ -1441,7 +1442,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
                                            mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
+                    } else if (st.kv_oct) {
+                        kv_append_oct_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
+                                            &st.host);
+                        // the exact window: the same rotated K/V, fp16, for the cells it keeps (kv_exact_window.hpp)
+                        strata::kernels::kv_exact_window_append(st.win, 0, step_b, kc_b, vc_b, n, cs);
+                    }
+                    else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
                     else if (st.kv_int8)
@@ -1467,6 +1474,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                kc_b, kc_b, (int) (NKV * HD), cnt, s, cs, mirror ? &hk : nullptr);
                             kv_append_q4_steps(sx.v_q4, sx.v_q4, sx.page_table, step_b, kStepCount, cnt, vc_b, vc_b, s, cs,
                                                mirror ? &hv : nullptr);
+                        } else if (sx.kv_oct) {
+                            kv_append_oct_steps(sx.k_q4, sx.v_q4, sx.page_table, step_b, kStepCount, cnt, kc_b, vc_b, s, cs,
+                                                &sx.host);
+                            strata::kernels::kv_exact_window_append(sx.win, 0, step_b, kc_b, vc_b, cnt, cs);
                         } else if (sx.kv_q4)
                             kv_append_q4_steps(sx.k_q4, sx.v_q4, sx.page_table, step_b, kStepCount, cnt, kc_b, vc_b, s, cs,
                                                &sx.host);
@@ -1489,7 +1500,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
+                    } else if (st.kv_oct) {
+                        kv_append_oct_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
+                                           vcur_ + t * NKV * HD, s, cs, &st.host);
+                        strata::kernels::kv_exact_window_append(st.win, 0, step_t, kcur_ + t * NKV * HD,
+                                                               vcur_ + t * NKV * HD, 1, cs);
+                    }
+                    else if (st.kv_q4)
                         kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, &st.host);
                     else if (st.kv_int8)
