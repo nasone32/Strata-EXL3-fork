@@ -59,6 +59,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
@@ -461,6 +462,9 @@ struct Options {
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
+    bool kv_dc = true;                ///< --kv-dc on|off: ManifoldKV block-DC + gate (default on)
+    bool kv_cs = false;               ///< --kv-cs on|off: ManifoldKV CS preconditioning (default off; STRATA_KV_CS=1)
+    bool kv_cs_given = false;         ///< --kv-cs was on the command line (the environment supplies the default)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_resident_given = false;    ///< true when --kv-resident was explicitly set on CLI
     bool peer_prefill_pipe = false;    ///< experimental 2-GPU chunk pipeline prefill (--peer-prefill-pipe)
@@ -810,6 +814,9 @@ void usage() {
                  "                       slightly lower precision (see bench/results/2026-09-27-kv-q4)\n"
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
+                 "  --kv-dc on|off       ManifoldKV block-DC mean + sign-bit gate (default on; off is the A/B arm)\n"
+                 "  --kv-cs on|off       ManifoldKV Cauchy-Schwarz preconditioning (Haar Q + d*, default off;\n"
+                 "                       STRATA_KV_CS=1 also turns it on)\n"
                  "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
@@ -2855,6 +2862,17 @@ int main(int argc, char** argv) {
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") o.kv = next("--kv");
+        else if (a == "--kv-dc") {
+            const std::string v = next("--kv-dc");
+            if (v != "on" && v != "off") { std::fprintf(stderr, "strata generate: --kv-dc must be on or off\n"); return 2; }
+            o.kv_dc = v == "on";
+        }
+        else if (a == "--kv-cs") {
+            const std::string v = next("--kv-cs");
+            if (v != "on" && v != "off") { std::fprintf(stderr, "strata generate: --kv-cs must be on or off\n"); return 2; }
+            o.kv_cs = v == "on";
+            o.kv_cs_given = true;
+        }
         else if (a == "--kv-resident") { o.kv_resident = std::atoll(next("--kv-resident")); o.kv_resident_given = true; }
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
@@ -3654,12 +3672,18 @@ int main(int argc, char** argv) {
     const bool kv_q8_rot_requested = o.kv == "q8_0" || o.kv == "q8";
     if (o.kv == "q4") o.kv = "q4_0";
     if (kv_q8_rot_requested) o.kv = "int8";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8 (q8_0), q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" &&
+        o.kv != "manifold_2b" && o.kv != "manifold_3b" && o.kv != "manifold_4b" && o.kv != "manifold_5b") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8 (q8_0), q4_0, k8v4, manifold_2b, manifold_3b, manifold_4b or manifold_5b\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_manifold(o.kv == "manifold_2b" ? 2 : (o.kv == "manifold_3b" ? 3 : (o.kv == "manifold_4b" ? 4 : (o.kv == "manifold_5b" ? 5 : 0))));
+    strata::core::qsa_set_kv_dc(o.kv_dc);   // --kv-dc off: the A/B arm without block-DC + gate
+    if (o.kv_cs_given) strata::core::qsa_set_kv_cs(o.kv_cs);   // --kv-cs; unset: STRATA_KV_CS supplies the default
+    if (strata::core::qsa_kv_cs() && strata::core::qsa_kv_manifold() != 0)
+        std::fprintf(stderr, "strata generate: CS preconditioning: Haar Q + d* replace the Hadamard rotation on the Q/K paths\n");
     // STRATA_KV_ROT is the override either way: 1 rotates a plain --kv int8 too, 0 keeps --kv q8_0 unrotated.
     // Opt-in for int8: first-token KL to fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
@@ -5234,9 +5258,10 @@ int main(int argc, char** argv) {
                 const int64_t r = (std::max(kv_res, strata::core::qsa_kv_resident_min(g.idx_top_k)) + s.page_size - 1) / s.page_size;
                 if (r < pages) mode = 1;
             }
-            const bool q4 = strata::core::qsa_kv_q4();
-            const bool hyb = strata::core::qsa_kv_hybrid();
-            const bool i8 = strata::core::qsa_kv_int8() && !q4;
+            const int mf = strata::core::qsa_kv_manifold();
+            const bool q4 = strata::core::qsa_kv_q4() && mf == 0;
+            const bool hyb = strata::core::qsa_kv_hybrid() && mf == 0;
+            const bool i8 = strata::core::qsa_kv_int8() && !q4 && mf == 0;
             std::vector<strata::core::QsaState> qs((size_t) g.n_qsa_layers());
             for (int64_t j = 0; j < g.n_qsa_layers(); ++j) {
                 qs[(size_t) j].max_cells = o.max_context;
@@ -5244,6 +5269,7 @@ int main(int argc, char** argv) {
                 qs[(size_t) j].n_pages = pages;
                 qs[(size_t) j].kv_int8 = i8;
                 qs[(size_t) j].kv_q4 = q4;
+                qs[(size_t) j].kv_manifold_bits = mf;
                 qs[(size_t) j].kv_hybrid = hyb;
             }
             strata::core::SessionState ss{};
@@ -13796,7 +13822,7 @@ int main(int argc, char** argv) {
                             uint64_t state = UINT64_MAX;   // unknown sizes: the preflight refuses rather than guesses
                             if (strata::core::conversation_session_sizes(g, ss, z, why)) {
                                 const uint64_t q = (uint64_t) std::max<int64_t>(ss.qsa_alloc, 0);
-                                const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos;
+                                const uint64_t per = (uint64_t) z.tail + z.dead + z.block_pos + z.mf_valid + z.mf_flushed;
                                 if (q == 0 || per <= (UINT64_MAX - z.gdn - z.ple) / q) state = z.gdn + z.ple + q * per;
                             }
                             sl.state_bytes = state;
@@ -13880,8 +13906,11 @@ int main(int argc, char** argv) {
                             const auto mem = strata::core::sample_host_memory();
                             const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
                             if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
-                            why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
-                                  std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " +
+                            // The read is transient: the image is restored into the session pools and freed
+                            // (retained only while the floor holds, at the restore below), so the floor need
+                            // not hold during the read - only its peak must fit in the RAM free now.
+                            if (mem && mem->available >= need) return true;
+                            why = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB needed, " +
                                   ram_note(mem) + ")";
                             return false;
                         };
@@ -14470,7 +14499,16 @@ int main(int argc, char** argv) {
                 cvec_cached = incoming->cvec;
                 resume = parked.tokens;
                 from_live = parked.live;
-                if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                // Retaining the restored K/V for the next park of this conversation keeps its bytes resident:
+                // skip it while RAM is below the floor (the image is freed just after, handing the RAM back).
+                bool retain_ok = std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr;
+                if (retain_ok) {
+                    const auto rmem = strata::core::sample_host_memory();
+                    retain_ok = strata::core::conversation_memory_admit(
+                        rmem ? std::optional<uint64_t>(rmem->available) : std::nullopt, 0,
+                        (uint64_t) o.conversation_cache_min_free_mib * 1024 * 1024);
+                }
+                if (retain_ok) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv));
@@ -16451,7 +16489,10 @@ int main(int argc, char** argv) {
                 auto kv_arrays = [&](const strata::core::QsaState& st) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
-                    if (st.kv_q4) {
+                    if (st.kv_manifold_bits != 0) {
+                        const int64_t mfb = (int64_t) strata::kernels::kv_manifold_bytes_per_head((int) qs.head_dim, st.kv_manifold_bits);
+                        a = {{h ? st.host.k_q4 : st.k_q4, mfb}, {h ? st.host.v_q4 : st.v_q4, mfb}};
+                    } else if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
                         a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
                     } else if (st.kv_hybrid) {

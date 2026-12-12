@@ -73,6 +73,8 @@ inline ConversationCheckpoint copy_checkpoint_beating(const ConversationCheckpoi
     o.tails = copy_beating(c.tails);
     o.dead = copy_beating(c.dead);
     o.block_pos = copy_beating(c.block_pos);
+    o.mf_valid = copy_beating(c.mf_valid);
+    o.mf_flushed = copy_beating(c.mf_flushed);
     o.used = c.used;
     o.pinned = c.pinned;
     o.stage_parts.reserve(c.stage_parts.size());

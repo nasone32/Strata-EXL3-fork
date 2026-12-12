@@ -352,11 +352,30 @@ def parser():
     p.add_argument("--peer-slots", type=int, default=None,
                    help="Qwen peer cap; default fills the engine's free-VRAM budget")
     p.add_argument("--max-context", type=int, help="default: Qwen 65536, MiMo 16384")
-    p.add_argument("--kv", choices=("fp16", "f16", "int8", "q8_0", "q8", "q4_0", "k8v4"), default="q8_0",
+    p.add_argument("--kv", choices=("fp16", "f16", "int8", "q8_0", "q8", "q4_0", "k8v4",
+                                    "manifold_2b", "manifold_3b", "manifold_4b", "manifold_5b"), default="q8_0",
                    help="Qwen KV cache storage format (default: q8_0, Hadamard-rotated 8-bit; f16/fp16 for 16-bit; "
-                        "k8v4 or q4_0 for tighter VRAM)")
+                         "k8v4 or q4_0 for tighter VRAM; manifold_*b is ManifoldKV)")
     p.add_argument("--kv-resident", type=int, default=None,
                    help="Qwen KV streaming: resident cells per QSA layer in VRAM, full KV mirrored in RAM (e.g. 131072 for 1M fp16)")
+    p.add_argument("--rope-scaling", choices=("none", "linear", "yarn"), default=None,
+                   help="context extension past the trained length (e.g. yarn with --rope-scale 2 for 512k on a 256k-native model)")
+    p.add_argument("--rope-scale", type=float, default=None,
+                   help="rope extension factor for --rope-scaling linear/yarn (512k on 256k-native: 2)")
+    p.add_argument("--memory-limit-mib", type=int, default=None,
+                   help="total RAM (MiB) the engine may use; its parking/save/restore admission guard keeps its floor under it")
+    p.add_argument("--conversation-cache-mib", type=int, default=None,
+                   help="RAM budget (MiB) for parked conversations in the serve cache (default: engine default, parking off at 0)")
+    p.add_argument("--conversation-cache-slots", type=int, default=None,
+                   help="at most N parked conversations (engine default 4)")
+    p.add_argument("--conversation-cache-min-free-mib", type=int, default=None,
+                   help="RAM floor (MiB of MemAvailable) kept when parking/saving/restoring (engine default 2560)")
+    p.add_argument("--prompt-cache", type=int, default=None,
+                   help="conversation checkpoints kept between requests (engine default 6; 0 = reread every prompt)")
+    p.add_argument("--kv-dc", choices=("on", "off"), default=None,
+                   help="ManifoldKV block-DC mean + sign-bit gate (engine default on; off is the A/B arm)")
+    p.add_argument("--kv-cs", choices=("on", "off"), default=None,
+                   help="ManifoldKV Cauchy-Schwarz preconditioning (engine default off; STRATA_KV_CS=1 also turns it on)")
     p.add_argument("--qsa-indexer", type=int, default=None,
                    help="Qwen QSA sparse-attention selection budget in cells/query (default: 2048; e.g. 4096)")
     p.add_argument("--prefill", type=int, help="default: Qwen 8192, MiMo 512")
@@ -642,6 +661,21 @@ def make_config(a):
             if a.kv_resident < 0:
                 raise experts.Refused("--kv-resident must be >= 0")
             args += ["--kv-resident", str(a.kv_resident)]
+        if getattr(a, "rope_scaling", None) is not None:
+            args += ["--rope-scaling", a.rope_scaling]
+        if getattr(a, "rope_scale", None) is not None:
+            args += ["--rope-scale", str(a.rope_scale)]
+        for flag in ("kv_dc", "kv_cs"):
+            v = getattr(a, flag, None)
+            if v is not None:
+                args += [f"--{flag.replace('_', '-')}", v]
+        for flag in ("memory_limit_mib", "conversation_cache_mib", "conversation_cache_slots",
+                     "conversation_cache_min_free_mib", "prompt_cache"):
+            v = getattr(a, flag, None)
+            if v is not None:
+                if v < 0:
+                    raise experts.Refused(f"--{flag.replace('_', '-')} must be >= 0")
+                args += [f"--{flag.replace('_', '-')}", str(v)]
         if getattr(a, "qsa_indexer", None) is not None:
             if a.qsa_indexer < 256 or a.qsa_indexer > 16384 or (a.qsa_indexer % 4) != 0:
                 raise experts.Refused("--qsa-indexer must be a multiple of 4 in 256..16384 (e.g. 2048 or 4096)")

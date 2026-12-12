@@ -33,6 +33,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
@@ -1337,6 +1338,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 *wqn = need(v, "attn_q_norm.weight", err), *wkn = need(v, "attn_k_norm.weight", err),
                                 *wiqn = need(v, "indexer.q_norm.weight", err), *wikn = need(v, "indexer.k_norm.weight", err);
                 if (!wik || !wq || !wk || !wv || !wo || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+                const bool cs_on = st.cs_d != nullptr;   // --kv-cs: the CS preconditioner on the Q/K rotation only
+                // once per layer visit, before any branch rotates: every site below uses this same d*
+                if (cs_on) strata::kernels::kv_cs_gain_build_cuda((const float*) wqn->data,
+                                                                 (const float*) wkn->data, st.cs_d, st.cs_dinv,
+                                                                 (int) s.n_rot, (int) s.head_dim, cs);
                 if (!native_of(wq, v.name("attn_q.weight"), err) || !native_of(wk, v.name("attn_k.weight"), err) ||
                     !native_of(wv, v.name("attn_v.weight"), err) || !native_of(wo, v.name("attn_output.weight"), err))
                     return false;
@@ -1379,7 +1385,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
                                       df_side_[0]);
                     norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
-                    if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
+                    if (st.kv_rot) {   // <Hq, Hk> = <q, k>; CS: <diag(d) Q q, diag(d^-1) Q k> = <q, k>
+                        if (cs_on) kv_cs_rotate_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, st.cs_d, st.cs_q, df_side_[0]);
+                        else fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);
+                    }
                     fork(1);
                     bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                               IQ * ID, N, IQ * ID, n, df_side_[1]);
@@ -1412,7 +1421,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 }
                 if (st.kv_rot) {   // K and V rotated before they are stored (kv_q4.hpp)
-                    fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
+                    if (cs_on) kv_cs_rotate_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, st.cs_dinv, st.cs_q, cs);
+                    else fwht256_inplace_cuda(kcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
                 } else if (st.kv_hybrid) {   // K8V4: only V is rotated
                     fwht256_inplace_cuda(vcur_ + tb * NKV * HD, (int64_t) n * NKV, cs);
@@ -1441,7 +1451,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
                                            mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
+                    } else if (st.kv_manifold_bits != 0)
+                        kv_append_manifold_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b,
+                                                 st.kv_manifold_bits, s, cs, &st.host, st.mf_sink_k, st.mf_sink_v,
+                                                 st.mf_sink_mask, st.mf_mean_k, st.mf_mean_v, st.mf_tail_k,
+                                                 st.mf_tail_v, st.mf_tail_tag, st.mf_valid, &st.mf_flushed, last_pos0_);
+                    else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
                     else if (st.kv_int8)
@@ -1467,7 +1482,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                                kc_b, kc_b, (int) (NKV * HD), cnt, s, cs, mirror ? &hk : nullptr);
                             kv_append_q4_steps(sx.v_q4, sx.v_q4, sx.page_table, step_b, kStepCount, cnt, vc_b, vc_b, s, cs,
                                                mirror ? &hv : nullptr);
-                        } else if (sx.kv_q4)
+                        } else if (sx.kv_manifold_bits != 0)
+                            kv_append_manifold_steps(sx.k_q4, sx.v_q4, sx.page_table, step_b, kStepCount, cnt, kc_b, vc_b,
+                                                     sx.kv_manifold_bits, s, cs, &sx.host, sx.mf_sink_k, sx.mf_sink_v,
+                                                     sx.mf_sink_mask, sx.mf_mean_k, sx.mf_mean_v, sx.mf_tail_k,
+                                                     sx.mf_tail_v, sx.mf_tail_tag, sx.mf_valid, &sx.mf_flushed, last_pos0_);
+                        else if (sx.kv_q4)
                             kv_append_q4_steps(sx.k_q4, sx.v_q4, sx.page_table, step_b, kStepCount, cnt, kc_b, vc_b, s, cs,
                                                &sx.host);
                         else if (sx.kv_int8)
@@ -1489,7 +1509,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                           kcur_ + t * NKV * HD, kcur_ + t * NKV * HD, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
+                    } else if (st.kv_manifold_bits != 0)
+                        // the window form even for one row: the device flush takes the commit position from
+                        // the step row with verify's bias (0), never decode's (+1) (kv_manifold.cu)
+                        kv_append_manifold_steps(st.k_q4, st.v_q4, st.page_table, step_t, kStepCount, 1, kcur_ + t * NKV * HD,
+                                                 vcur_ + t * NKV * HD, st.kv_manifold_bits, s, cs, &st.host,
+                                                 st.mf_sink_k, st.mf_sink_v, st.mf_sink_mask, st.mf_mean_k, st.mf_mean_v,
+                                                 st.mf_tail_k, st.mf_tail_v, st.mf_tail_tag, st.mf_valid, &st.mf_flushed, last_pos0_);
+                    else if (st.kv_q4)
                         kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kcur_ + t * NKV * HD,
                                           vcur_ + t * NKV * HD, s, cs, &st.host);
                     else if (st.kv_int8)
@@ -1541,7 +1568,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         copy_rows_strided(qcur_ + f * NH * HD, qfull_ + f * NH * 2 * HD, (int64_t) c * NH, HD, 2 * HD, cs);
                         norm_rope(qcur_ + f * NH * HD, wqn, (int) (c * NH), (int) HD, pos_ + f * NH);
                         }
-                        if (st.kv_rot) fwht256_inplace_cuda(qcur_ + f * NH * HD, (int64_t) c * NH, cs);   // <Hq, Hk> = <q, k>
+                        if (st.kv_rot) {   // <Hq, Hk> = <q, k>; CS: <diag(d) Q q, diag(d^-1) Q k> = <q, k>
+                            if (cs_on) kv_cs_rotate_cuda(qcur_ + f * NH * HD, (int64_t) c * NH, st.cs_d, st.cs_q, cs);
+                            else fwht256_inplace_cuda(qcur_ + f * NH * HD, (int64_t) c * NH, cs);
+                        }
                         bf16_gemv_fp32_mmvf_multi(mixed_ + f * N, N, (const uint16_t*) wiq->data, qidx_ + f * IQ * ID, IQ * ID,
                                                   N, IQ * ID, c, cs);
                         norm_rope(qidx_ + f * IQ * ID, wiqn, (int) (c * IQ), (int) ID, pos_i + f * IQ);
@@ -1563,7 +1593,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     }
                     norm_rope(qc, wqn, (int) NH, (int) HD, pos_ + t * NH);
                     }
-                    if (st.kv_rot) fwht256_inplace_cuda(qc, NH, cs);   // <Hq, Hk> = <q, k>
+                    if (st.kv_rot) {   // <Hq, Hk> = <q, k>; CS: <diag(d) Q q, diag(d^-1) Q k> = <q, k>
+                        if (cs_on) kv_cs_rotate_cuda(qc, NH, st.cs_d, st.cs_q, cs);
+                        else fwht256_inplace_cuda(qc, NH, cs);
+                    }
                 }
                 for (int t = tb; t < te; ++t) {
                     float* qx = qidx_ + t * IQ * ID;
@@ -2306,6 +2339,27 @@ bool Verifier::capture(int T, std::string& err) {
 
 bool Verifier::capture_commit(std::string& err) {
     if (commit_exec_ != nullptr) return true;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "verify: begin commit capture failed";
+        return false;
+    }
+    const bool ok = record_commit(err);
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (!ok) {
+        if (graph) cudaGraphDestroy(graph);
+        return false;
+    }
+    if (ce != cudaSuccess || cudaGraphInstantiate(&commit_exec_, graph, 0) != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
+        return false;
+    }
+    cudaGraphDestroy(graph);
+    return true;
+}
+
+bool Verifier::record_commit(std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -2315,10 +2369,6 @@ bool Verifier::capture_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin commit capture failed";
-        return false;
-    }
     bool ok = true;
     try {
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
@@ -2418,19 +2468,7 @@ bool Verifier::capture_commit(std::string& err) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
     }
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
-    if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
-        return false;
-    }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&commit_exec_, graph, 0) != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
-        err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
-        return false;
-    }
-    cudaGraphDestroy(graph);
-    return true;
+    return ok;
 }
 
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
@@ -2568,6 +2606,26 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     // 0.1.43: with the all-resident graph the host serves no layer, so nothing can hold a layer back: every copy first
     if (adapt_gate_ != nullptr && adapt_gate_->active.load(std::memory_order_acquire) && ar_on() &&
         !adapt_gate_wait((int32_t) g.n_layers, err)) return false;
+    // STRATA_KV_FLUSH_WINDOW=1 (measurement only, off by default): the ManifoldKV block flush runs as host code on
+    // every window with THIS window's committed length (pos0).  A captured window's flush is frozen at its capture
+    // (it was recorded at pos0 0), so without this the block means never reach the pool on replay.  The kernels go
+    // on the stream before the window's graph, so the window reads the re-encoded pool; the window itself is
+    // unchanged.  The ring holds the last 128 rows, so a block is recoverable only while it is at most two blocks
+    // behind pos0 - read the prompt in windows of <= 64 tokens (--short-read 64) for full prompt coverage.
+    static const bool flush_window = [] {
+        const char* v = std::getenv("STRATA_KV_FLUSH_WINDOW");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (flush_window && !batch_rec_) {
+        const QsaShapes flush_shapes = shapes_of(g);
+        for (int64_t j = 0; j < ss.qsa_alloc; ++j) {
+            QsaState& qst = ss.qsa_states[j];
+            if (qst.kv_manifold_bits == 0 || qst.mf_tail_k == nullptr) continue;
+            kv_manifold_flush(qst.k_q4, qst.v_q4, qst.page_table, pos0, qst.kv_manifold_bits, flush_shapes, cs_, qst.mf_mean_k,
+                              qst.mf_mean_v, qst.mf_tail_k, qst.mf_tail_v, qst.mf_tail_tag, qst.mf_valid,
+                              &qst.mf_flushed, &qst.host);
+        }
+    }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     // A blocking instrumented launch cannot also serve the graph's CPU doorbells.
     static const bool threaded_launch = [] {
@@ -2925,7 +2983,7 @@ bool Verifier::window_logprobs(const int32_t* targets, int T, int64_t pos0, int3
         // top-k comparison with another engine on the same tokens (docs/UNSLOTH_Q4.md)
         static const int topk = [] {
             const char* v = std::getenv("STRATA_LOGPOS_TOPK");
-            return v != nullptr ? std::max(0, std::min(256, std::atoi(v))) : 0;
+            return v != nullptr ? std::max(0, std::min(1024, std::atoi(v))) : 0;
         }();
         if (topk > 0) {
             std::vector<int32_t> order((size_t) n_vocab_);
