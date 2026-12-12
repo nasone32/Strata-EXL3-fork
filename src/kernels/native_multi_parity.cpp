@@ -127,10 +127,62 @@ int main(int argc, char**) {
         cudaFree(d_l); cudaFree(d_i); cudaFree(d_w);
     }
 
+    // ---- native_router_topk: the compiled shapes (256 / 8, 512 / 10) and the runtime k of --experts (16 in its own
+    // template, the rest through route_topk_dyn): the host reference's ids in order with its renormalised softmax
+    // weights, for every k of 1..32 on both expert counts
+    for (int NE : {256, 512})
+        for (int K = 1; K <= 32; ++K) {
+            const int n = 5;
+            std::vector<float> lg((size_t) n * NE);
+            for (auto& v : lg) v = gauss(rng) * 2.0f;
+            for (int t = 0; t < n; ++t)
+                for (size_t i = (size_t) t * NE; i < (size_t) t * NE + 40; ++i)
+                    lg[i] = (float) (int) (lg[i] * 2.0f) * 0.5f;   // coarse logits: exact ties among the top
+            float* d_l = up(lg);
+            int32_t* d_i = nullptr;
+            float* d_w = nullptr;
+            check(cudaMalloc(&d_i, (size_t) n * K * 4), "i");
+            check(cudaMalloc(&d_w, (size_t) n * K * 4), "w");
+            if (!native_router_topk_supported(NE, K)) { std::printf("    *** native_router_topk_supported(%d, %d) = false ***\n", NE, K); ++bad; }
+            native_router_topk(d_l, d_i, d_w, NE, K, n, st);
+            check(cudaDeviceSynchronize(), "sync");
+            const auto gi = down(d_i, (size_t) n * K);
+            const auto gw = down(d_w, (size_t) n * K);
+            int rbad = 0;
+            for (int t = 0; t < n; ++t) {
+                std::vector<int> ord(NE);
+                for (int i = 0; i < NE; ++i) ord[i] = i;
+                const float* row = lg.data() + (size_t) t * NE;
+                std::sort(ord.begin(), ord.end(), [&](int a, int b) { return row[a] != row[b] ? row[a] > row[b] : a < b; });
+                // the router's arithmetic: softmax over the row, the top k of it, renormalised over their sum
+                float mx = -INFINITY;
+                for (int i = 0; i < NE; ++i) mx = std::fmax(mx, row[i]);
+                std::vector<float> p(NE);
+                float sum = 0.0f;
+                for (int i = 0; i < NE; ++i) { p[i] = std::exp(row[i] - mx); sum += p[i]; }
+                const float rcp = 1.0f / sum;
+                for (int i = 0; i < NE; ++i) p[i] *= rcp;
+                float ssum = 0.0f;
+                for (int j = 0; j < K; ++j) ssum += p[ord[j]];
+                ssum = std::fmax(ssum, 6.103515625e-5f);
+                for (int j = 0; j < K; ++j) {
+                    const float want = p[ord[j]] / ssum;
+                    if (gi[(size_t) t * K + j] != ord[j] || std::fabs(gw[(size_t) t * K + j] - want) > 2e-6f) ++rbad;
+                }
+            }
+            if (rbad) std::printf("    *** native_router_topk (%d experts, k=%d): %d wrong entries ***\n", NE, K, rbad);
+            bad += rbad;
+            cudaFree(d_l); cudaFree(d_i); cudaFree(d_w);
+        }
+    std::printf("  %-52s %s\n", "native_router_topk, 256 and 512 experts, k = 1..32", "checked against the host reference");
+
     // ---- the combine
     struct Cfg { const char* name; int k; bool shared; int out_off; };
     const Cfg cfgs[] = {{"k=10 + shared (float4 kernel)", 10, true, 0}, {"k=10 + shared, output misaligned", 10, true, 1},
-                        {"k=10 without shared", 10, false, 0}, {"k=9 + shared", 9, true, 0}};
+                        {"k=10 without shared", 10, false, 0}, {"k=9 + shared", 9, true, 0},
+                        {"k=16 + shared (float4 kernel, --experts 16)", 16, true, 0}, {"k=16 + shared, output misaligned", 16, true, 1},
+                        {"k=8 + shared (float4 kernel)", 8, true, 0}, {"k=17 + shared (scalar)", 17, true, 0},
+                        {"k=32 + shared (scalar)", 32, true, 0}, {"k=64 + shared (scalar)", 64, true, 0}};
     const int N = 2048;
     for (const Cfg& c : cfgs) {
         int cfg_bad = 0, cases = 0;

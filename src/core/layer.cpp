@@ -709,6 +709,21 @@ void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0;
 int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min(int64_t idx_top_k) { return 10 * std::max<int64_t>(2048, idx_top_k); }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
+// Pure arithmetic, for a sizing that runs BEFORE any state exists: the pinned host bytes `qsa_state_init` takes
+// for the main-layer states of [layer_lo, layer_hi) at `max_cells`, with the KV format and the resident size set
+// now.  The same two counts (kv_plan, then pages x kv_block_bytes per streamed layer); 0 when nothing streams.
+uint64_t qsa_kv_host_bytes_est(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo, int64_t layer_hi) {
+    if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
+    if (layer_lo < 0) layer_lo = 0;
+    const QsaShapes s = qsa_shapes(g);
+    const KvPlan p = kv_plan(s, max_cells, 0);
+    if (p.mode == 0) return 0;
+    const int fmt = g_kv_hybrid ? strata::kernels::kKvHybrid : g_kv_q4 ? strata::kernels::kKvQ4
+                  : g_kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
+    const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
+    const int64_t n = std::max<int64_t>(layer_hi / I - layer_lo / I, 0);
+    return (uint64_t) n * ((uint64_t) p.pages * strata::kernels::kv_block_bytes(s, fmt) + 4 * 256);
+}
 
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);

@@ -108,6 +108,21 @@ public:
     bool draft_first(int T, const float* R_row, int32_t token, int64_t cell, int32_t* drafts, std::string& err,
                      float* probs = nullptr, float min_p = 0.0f, int* n_drafts = nullptr);
 
+    /// OVERLAPPED SLOT DRAFTING (--batch-mtp): draft_launch() stages the round and queues its graphs on the
+    /// drafter's stream WITHOUT waiting, draft_wait() then waits and reads the drafts - the same tokens as
+    /// draft() with min_p 0 (the argmax graphs), so A slot drafters' rounds run on the card together and the
+    /// host pays one wait per window instead of one per slot.  Everything a round writes is the drafter's own
+    /// (stream, K/V state, arena, mapped staging, residual rows); only the weights and the draft head are
+    /// shared, and only read.  Argmax rounds only: a coupled drafter keeps draft().  Between the two calls
+    /// nothing else may use this drafter.
+    bool draft_launch(int T, const int32_t* tokens, int64_t p, int a, std::string& err);
+    bool draft_wait(int32_t* drafts, std::string& err, float* probs = nullptr, int* n_drafts = nullptr);
+    /// True while a draft_launch() has not been waited for.
+    bool draft_pending() const { return pend_.live; }
+    /// STRATA_DRAFT_TIMING / STRATA_MTP_PROFILE take their timings from one round at a time: the caller keeps
+    /// slot drafting serial while either is on (the stamps of two overlapped rounds would mix).
+    static bool diagnostics_on();
+
     /// COUPLED DRAFT SAMPLING (core/coupled_draft.hpp; STRATA_SPEC_COUPLED=1, set up by bind()): the request's
     /// sampling.  A sampled request (temperature > 0, not greedy) then drafts by SAMPLING with the target's chain and
     /// the target's Philox draw for the verifying row, and `probs` is the draft's probability under that chain; a
@@ -223,6 +238,16 @@ private:
     std::vector<float> lg_host_;
     // --pipeline-windows 2 (chain_launch)
     bool stage_source_R(int T, std::string& err);   ///< set_source_R's rows into the bound buffer
+    /// draft() and draft_launch(): the round's inputs on the host - the tokens, the cells (step rows 0..T-1),
+    /// draft 0's cell (step row 2*max_t-1), the steps' cells (rows max_t..), the outputs to -1, the selected row
+    void stage_round_inputs(int T, const int32_t* tokens, int64_t p, int a, int max_steps);
+    struct Pending {                 ///< the round draft_launch() queued and draft_wait() has not read
+        const int32_t* tokens = nullptr;
+        int64_t p = 0;
+        int T = 0, a = 0, steps = 0;
+        double ms = 0;               ///< the host time launch spent (added to ms_draft by the wait)
+        bool live = false;
+    } pend_;
     bool force_on_ = false, chain_live_ = false;
     const float* src_R_ = nullptr;
     int32_t *h_force_ = nullptr, *m_force_ = nullptr;   ///< the forced tokens (mapped), -1 = the step's own pick

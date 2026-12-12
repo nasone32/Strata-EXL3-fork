@@ -205,6 +205,62 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < K) weights[lane] = selected * inverse_selected_sum;
 }
+// The same contract with the runtime k (1..32): one warp per token, NE = 256 or 512 experts.  The fixed-k template
+// above stays on its (256, 8), (256, 16), (512, 16) shapes; every other k of --experts takes this one.
+template <int NE>
+__launch_bounds__(256, 1)
+__global__ void route_topk_dyn(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                               float* __restrict__ weights, int n_tok, int k) {
+    static_assert(NE % 32 == 0, "experts in whole warps");
+    constexpr int V = NE / 32;
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    logits += (size_t) tk * NE; ids += (size_t) tk * k; weights += (size_t) tk * k;
+    const int lane = threadIdx.x;
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float selected = 0.0f, selected_sum = 0.0f;
+    for (int rank = 0; rank < k; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            ids[rank] = expert;
+            selected_sum += best;
+        }
+        if (rank == lane) selected = best;
+    }
+    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    if (lane < k) weights[lane] = selected * inverse_selected_sum;
+}
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -233,7 +289,12 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-bool native_router_topk_supported(int n_expert, int k) { return (n_expert == 512 && k == 10) || (n_expert == 256 && k == 8); }
+// 512 / 10 (Flash-Next) and 256 / 8 (Qwen4-35B): the compiled shapes, exactly as before.  The template kernels
+// take any k of 1..32 on 256 or 512 experts (one warp per token: `lane < K`), so a runtime --experts k in that
+// range is supported too; 16 has its own launch, the rest take route_topk_dyn.
+bool native_router_topk_supported(int n_expert, int k) {
+    return (n_expert == 256 || n_expert == 512) && k >= 1 && k <= 32;
+}
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
     if (n_expert == 512 && k == 10) {   // Flash-Next: the pinned kernels above, unchanged
         if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
@@ -244,8 +305,18 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
         !valid(weights, (size_t) n_tok * k * 4))
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
-    route_topk<256, 8><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
-        logits, ids, weights, n_tok);
+    const unsigned blocks = (unsigned) ((n_tok + 7) / 8);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (n_expert == 256 && k == 8)                    // the compiled Qwen4-35B shape, unchanged
+        route_topk<256, 8><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok);
+    else if (n_expert == 256 && k == 16)
+        route_topk<256, 16><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok);
+    else if (n_expert == 512 && k == 16)
+        route_topk<512, 16><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok);
+    else if (n_expert == 256)
+        route_topk_dyn<256><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok, k);
+    else
+        route_topk_dyn<512><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok, k);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

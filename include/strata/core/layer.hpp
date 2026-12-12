@@ -332,6 +332,10 @@ int64_t qsa_kv_resident();
 int64_t qsa_kv_resident_min(int64_t idx_top_k = 2048);
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
+/// The same bytes as pure arithmetic for a session that does not exist yet: the pinned host copies of the main-layer
+/// states of [layer_lo, layer_hi) at `max_cells`, with the KV format and the resident size set now.  0 when nothing
+/// streams.
+uint64_t qsa_kv_host_bytes_est(const ModelGeometry& g, int64_t max_cells, int64_t layer_lo = 0, int64_t layer_hi = -1);
 /// Plan v0.3 P7: store K/V as INT8 with FP16 scales per 64 values (half the VRAM of FP16). Set before sizing and
 /// initializing the session; default off until gate G-C accepts it.
 void qsa_set_kv_int8(bool enabled);

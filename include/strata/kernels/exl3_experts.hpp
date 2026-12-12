@@ -204,6 +204,15 @@ public:
     // refresh runs before launch; publish snapshots/pins the routes before hits and host
     // miss service overlap. copy_misses follows its wait; begin/end bracket host service.
     void enable_verify_graph(int max_tokens, int k);
+
+    // STRATA_EXL3_BATCH_COLD_SCRATCH armed on this stream (a cache that cannot hold a whole
+    // layer): the stream then ages its per-expert frequency count itself, inside every
+    // run/run_multi window, so a caller's observe_decode_window must NOT add to the same array.
+    bool batch_cold_armed() const;
+    // Setup-time configuration for --batch >= 2: records whether batch windows interleave
+    // (committed, MTP draft) row pairs, lowers the default protection threshold to 2 rows so
+    // 2..8-slot batch windows protect hot experts, and tops up the scratch pool to 8 * routed_k.
+    void configure_batch_cold_scratch(bool interleaved_drafts, int routed_k);
     // `window_tokens` > 1 additionally arms THIS refresh's tables for multirow handoff
     // windows: set_window_graph_hits(true) must have armed the mode, and the tables are
     // published for windows of <= window_tokens rows only while the ACTIVE cache holds

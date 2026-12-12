@@ -504,6 +504,39 @@ struct Exl3ExpertStream::Impl {
     bool cold_adapt = false;
     bool cold_scratch = false;
     float cold_init_freq = 1.5f;
+    // STRATA_EXL3_BATCH_COLD_SCRATCH: wide (multi-slot / speculative) windows protect the
+    // globally hot experts.  The stream keeps a cheap per-window frequency count for every
+    // window, and a window with more than `batch_cold_tokens` rows serves a miss colder than
+    // the least-used resident expert from the pre-sized scratch instead of evicting it; a
+    // repeatedly requested expert's count climbs and it is admitted ("promoted") as today.
+    bool batch_cold_scratch = false;     // armed: the flag is on and the cache cannot hold a layer
+    bool batch_cold_tokens_explicit = false;
+    bool batch_mtp_interleaved = true;   // true when odd rows in wide batch windows are MTP drafts
+    int batch_cold_tokens = 4;           // STRATA_EXL3_BATCH_COLD_TOKENS: rows a window may have untouched
+    float batch_draft_w = 0.5f;          // STRATA_EXL3_BATCH_FREQ_DRAFT_W: an odd (draft) row's weight
+    float batch_decay = 0.9f;            // STRATA_EXL3_BATCH_FREQ_DECAY: every window's aging of the count
+    // A RECENCY x FREQUENCY count: every window ages all 512 counts by `batch_decay`, then adds
+    // this window's rows.  A one-off sits at 1.0 when it is requested and falls under a fresh
+    // miss after ONE window (0.9), so it is replaced, never frozen in the cache; an expert used
+    // every window settles at 1/(1 - decay) and one used every p windows at 1/(1 - decay^p),
+    // which stays above a fresh one-off for any period.  (Without the per-window aging a
+    // resident keeps the score it was admitted with, every later one-off is "colder", and the
+    // cache stops turning over: measured, hit rate 80.4% -> 75.4%.)
+    void observe_batch(Layer& lay, const int32_t* ids, int tokens, int k) {
+        ++lay.frequency.windows;
+        for (auto& c : lay.frequency.count) c *= batch_decay;
+        for (int t = 0; t < tokens; ++t) {
+            // With --batch-mtp, wide windows interleave (committed, draft) row pairs; without
+            // --batch-mtp every row in a multi-slot window is a committed slot token (weight 1.0).
+            const float w = tokens > batch_cold_tokens
+                ? ((batch_mtp_interleaved && (t & 1)) ? batch_draft_w : 1.0f)
+                : (t == 0) ? 1.0f : (t == 1) ? 0.5f : 0.25f;
+            for (int j = 0; j < k; ++j) {
+                const int e = ids[t * k + j];
+                if (e >= 0 && e < (int) lay.frequency.count.size()) lay.frequency.count[(size_t) e] += w;
+            }
+        }
+    }
     int pre_observed_layer = -1;
     long long cold_scratch_bypasses = 0;
     long long hot_promotions = 0;
@@ -515,15 +548,18 @@ struct Exl3ExpertStream::Impl {
         if (frequency_policy && layer >= 0 && layer < (int) layers.size())
             layers[layer].frequency.observe(ids, count, frequency_every, frequency_decay, 1.f / tokens);
     }
+    // (batch_cold_scratch too: an armed stream's wide window selects by these scores, and
+    // they must be real for its bypass test - an all-zero array can never be colder than a miss)
     std::array<float, 512> slot_scores(const Layer& layer) const {
         std::array<float, 512> score{};
-        if (frequency_policy)
+        if (frequency_policy || batch_cold_scratch)
             for (const auto& entry : layer.at) score[entry.second] = layer.frequency.count[entry.first];
         return score;
     }
-    bool prefer_victim(const Layer& layer, const std::array<float, 512>& score, int a, int b) const {
+    bool prefer_victim(const Layer& layer, const std::array<float, 512>& score, int a, int b,
+                       bool by_frequency) const {
         if (b < 0) return true;
-        if (frequency_policy && score[a] != score[b]) return score[a] < score[b];
+        if (by_frequency && score[a] != score[b]) return score[a] < score[b];
         return layer.tick[a] < layer.tick[b];
     }
     bool arena_requested = false;      // PREFILL_BORROW currently selects backing only, no loan
@@ -563,6 +599,78 @@ struct Exl3ExpertStream::Impl {
             (pending_table && layer >= 0 && layer < own_layers && expert >= 0 && expert < own_expert &&
              pending_table[(size_t) layer * own_expert + expert] != 0);
     }
+    // STRATA_EXL3_BATCH_COLD_SCRATCH: the scratch pool with ONE allocation per slot, the nine
+    // planes of gate, up and down consecutive in the order queue_expert pushes them - the
+    // cache arena's layout.  queue_expert collapses an expert into one packed job (or one
+    // direct-arena DMA) only when those destinations are consecutive; with the three separate
+    // per-projection allocations every scratch-staged expert was nine copy-and-DMA jobs
+    // (measured, 8-row windows: upload 101 -> 121 ms per window for 13% FEWER bytes).  Set
+    // only when the flag is on beside a slot cache; every other stream keeps its allocations.
+    bool scratch_contiguous = false;
+    void scratch_plane_sizes(size_t (&trb)[3], size_t (&suhb)[3], size_t (&svhb)[3], Exl3Linear (&L)[3]) {
+        static const char* projs[3] = {"gate_proj", "up_proj", "down_proj"};
+        for (int p = 0; p < 3; ++p) {
+            L[p] = capacity(expert_prefix + std::to_string(layer_lo) + ".mlp.experts.0." + projs[p]);
+            trb[p] = suhb[p] = svhb[p] = 0;
+            for (int l = layer_lo; l < layer_hi; ++l) {
+                const auto Sz = capacity(expert_prefix + std::to_string(l) + ".mlp.experts.0." + projs[p]);
+                trb[p] = std::max(trb[p], (size_t) Sz.ki * Sz.nj * (2 * Sz.words()));
+                suhb[p] = std::max(suhb[p], (size_t) Sz.in() * 2);
+                svhb[p] = std::max(svhb[p], (size_t) Sz.out() * 2);
+            }
+        }
+    }
+    // the contiguous pool's slots [g.size(), count): all-or-nothing like grow_scratch
+    bool alloc_scratch_contiguous(int count, std::string* err) {
+        const int from = (int) scratch.g.size();
+        if (count <= from) return true;
+        size_t trb[3], suhb[3], svhb[3];
+        Exl3Linear L[3];
+        scratch_plane_sizes(trb, suhb, svhb, L);
+        size_t per = 0;
+        for (int p = 0; p < 3; ++p) per += trb[p] + suhb[p] + svhb[p];
+        std::vector<void*> owned;
+        auto release = [&]() { for (void* q : owned) (void) cudaFree(q); };
+        try {
+            for (int i = from; i < count; ++i) {
+                uint16_t* buf = nullptr;
+                if (cudaMalloc((void**) &buf, per) != cudaSuccess) { release(); if (err) *err = "exl3: scratch growth failed"; return false; }
+                owned.push_back(buf);
+                Slot sg{}, su{}, sd{};
+                Exl3Mat mg{}, mu{}, md{};
+                uint8_t* at = (uint8_t*) buf;
+                for (int p = 0; p < 3; ++p) {
+                    Slot& s = p == 0 ? sg : p == 1 ? su : sd;
+                    Exl3Mat& m = p == 0 ? mg : p == 1 ? mu : md;
+                    s.tr = (uint16_t*) at; at += trb[p];
+                    s.suh = (uint16_t*) at; at += suhb[p];
+                    s.svh = (uint16_t*) at; at += svhb[p];
+                    s.trb = trb[p]; s.suhb = suhb[p]; s.svhb = svhb[p];
+                    m.trellis = s.tr; m.suh = s.suh; m.svh = s.svh;
+                    m.ki = L[p].ki; m.nj = L[p].nj; m.bits = L[p].bits; m.frac = L[p].frac; m.cb = L[p].cb;
+                    m.layout = gpu_layout(L[p]);
+                }
+                scratch.g.push_back(sg); scratch.u.push_back(su); scratch.d.push_back(sd);
+                scratch.gm.push_back(mg); scratch.um.push_back(mu); scratch.dm.push_back(md);
+            }
+        } catch (...) {
+            scratch.g.resize((size_t) from); scratch.u.resize((size_t) from); scratch.d.resize((size_t) from);
+            scratch.gm.resize((size_t) from); scratch.um.resize((size_t) from); scratch.dm.resize((size_t) from);
+            release();
+            if (err) *err = "exl3: scratch growth failed";
+            return false;
+        }
+        if (pipe_stage)
+            for (size_t i = scratch.used.size(); i < (size_t) count; ++i) {
+                cudaEvent_t e = nullptr;
+                if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+                    if (err) *err = "exl3: scratch slot event failed";
+                    return false;
+                }
+                scratch.used.push_back(e);
+            }
+        return true;
+    }
     // grow the scratch blocks to `count` slots (owned-elsewhere fallback compute needs a whole
     // wave's worth; setup time only - never in a callback).  On failure the stream requires
     // DESTRUCTION (partial successful allocations are retained until then; there is no
@@ -576,6 +684,7 @@ struct Exl3ExpertStream::Impl {
             if (!complete && err) *err = "exl3: scratch growth incomplete (destroy the stream)";
             return complete;
         }
+        if (scratch_contiguous) return alloc_scratch_contiguous(count, err);
         const std::string b0 = expert_prefix + std::to_string(layer_lo) + ".mlp.experts.0.";
         auto grow = [&](std::vector<Slot>& slots, std::vector<Exl3Mat>& mats, const char* proj) -> bool {
             Exl3Linear L = capacity(b0 + proj);
@@ -933,6 +1042,8 @@ struct Exl3ExpertStream::Impl {
     int stage_inline = 0;            // STRATA_EXL3_STAGE_INLINE (default 2, "0" off): small host-decode
                                       // waves avoid waking the full pool
     bool stage_wake_limit = false;
+    int stage_inline_memcpy = 1;       // STRATA_EXL3_STAGE_INLINE_MEMCPY: host-gather jobs allowed inline
+    long long inline_serial_skips = 0; // multi-gather waves handed to the worker pool instead
     long long limited_waves = 0, skipped_acks = 0;
     long long inline_waves = 0, inline_jobs = 0;
     long long prof_stage_jobs[7] = {}; // 0,1,2,3,4,5..8,>8 jobs per host wave
@@ -1317,8 +1428,20 @@ struct Exl3ExpertStream::Impl {
             std::all_of(stage.begin(), stage.end(), [](const Stage& s) { return s.buf[0] && s.buf[1]; });
         bool all_ram_packed = host_decode && stage_inline > 0 && have_all_pinned &&
                               jobs.size() <= stage.size() * 2;
-        for (size_t i = 0; all_ram_packed && i < jobs.size(); ++i)
+        // Only a direct-arena DMA job (fd == -3, see stage_one) is a bare enqueue.  Every
+        // other job gathers ~2.4 MiB on the calling thread first (an unregistered plane, a
+        // packed expert, an Avx2Swz2 unpermute): inline-staging several of those serialises
+        // them on ONE core where the worker pool would run them in parallel.  At most
+        // STRATA_EXL3_STAGE_INLINE_MEMCPY (default 1) such jobs go inline.
+        int inline_memcpy = 0;
+        for (size_t i = 0; all_ram_packed && i < jobs.size(); ++i) {
+            if (jobs[i].fd != -3 && ++inline_memcpy > stage_inline_memcpy) {
+                all_ram_packed = false;
+                ++inline_serial_skips;
+                break;
+            }
             all_ram_packed = (jobs[i].fd == -2 || jobs[i].fd == -3);
+        }
         const bool small_inline = (host_decode && stage_inline > 0 && jobs.size() <= (size_t)stage_inline) ||
                                   all_direct || all_ram_packed;
         if (workers.empty() || small_inline) {
@@ -1391,6 +1514,9 @@ struct Exl3ExpertStream::Impl {
         if (inline_waves)
             std::fprintf(stderr, "exl3 inline stage: cap=%d, %lld host-decode waves / %lld jobs bypassed worker wake/join\n",
                          stage_inline, inline_waves, inline_jobs);
+        if (inline_serial_skips)
+            std::fprintf(stderr, "exl3 inline stage: %lld multi-gather waves (%d+ host-copy jobs) dispatched to the workers\n",
+                         inline_serial_skips, stage_inline_memcpy + 1);
         if (limited_waves)
             std::fprintf(stderr, "exl3 stage wake limit: %lld waves, %lld idle-worker acknowledgements avoided\n",
                          limited_waves, skipped_acks);
@@ -1439,8 +1565,13 @@ struct Exl3ExpertStream::Impl {
         for (Layer& l : layers)
             for (cudaEvent_t e : l.used) if (e != nullptr) (void) cudaEventDestroy(e);
         if (work_stream != nullptr) (void) cudaStreamDestroy(work_stream);
-        for (auto& v : { &scratch.g, &scratch.u, &scratch.d })
-            for (Slot& s : *v) { (void) cudaFree(s.tr); (void) cudaFree(s.suh); (void) cudaFree(s.svh); }
+        // the contiguous pool carves every plane of a slot out of ONE allocation, owned by the
+        // gate slot's `tr`: free that once per slot (the up/down `tr` pointers are interior)
+        if (scratch_contiguous)
+            for (Slot& s : scratch.g) (void) cudaFree(s.tr);
+        else
+            for (auto& v : { &scratch.g, &scratch.u, &scratch.d })
+                for (Slot& s : *v) { (void) cudaFree(s.tr); (void) cudaFree(s.suh); (void) cudaFree(s.svh); }
         for (Layer& l : layers)
             for (void* p : l.allocs) (void) cudaFree(p);
         if (arena) (void) cudaFree(arena);
@@ -1473,6 +1604,19 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
     impl_->smart_hybrid = strata::core::exl3_flag("STRATA_EXL3_SMART_HYBRID", nullptr, true);
     impl_->cold_adapt = strata::core::exl3_flag("STRATA_EXL3_COLD_ADAPT", nullptr, false);
     impl_->cold_scratch = strata::core::exl3_flag("STRATA_EXL3_COLD_SCRATCH", nullptr, impl_->cold_adapt);
+    impl_->batch_cold_scratch = strata::core::exl3_flag("STRATA_EXL3_BATCH_COLD_SCRATCH", nullptr, false);
+    if (const char* v = std::getenv("STRATA_EXL3_BATCH_COLD_TOKENS")) {
+        impl_->batch_cold_tokens = std::max(1, std::atoi(v));
+        impl_->batch_cold_tokens_explicit = true;
+    }
+    if (const char* v = std::getenv("STRATA_EXL3_BATCH_FREQ_DRAFT_W")) impl_->batch_draft_w = std::strtof(v, nullptr);
+    if (const char* v = std::getenv("STRATA_EXL3_BATCH_FREQ_DECAY")) impl_->batch_decay = std::strtof(v, nullptr);
+    if (!(impl_->batch_decay > 0.f && impl_->batch_decay < 1.f)) {
+        impl_->batch_decay = 0.9f;
+        std::fprintf(stderr, "exl3 batch cold scratch: STRATA_EXL3_BATCH_FREQ_DECAY must be in (0,1); using 0.9\n");
+    }
+    if (impl_->cold_adapt) impl_->batch_cold_tokens = std::min(impl_->batch_cold_tokens, 1);
+    impl_->scratch_contiguous = impl_->batch_cold_scratch && slots_per_layer != 0;
     if (impl_->cold_adapt) {
         impl_->frequency_policy = true;
         impl_->frequency_every = 128;
@@ -1669,6 +1813,8 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         }
     (void) stream;
     // The staging workers: enough to saturate the host's memory bandwidth on the miss reads, not more.
+    if (const char* v = std::getenv("STRATA_EXL3_STAGE_INLINE_MEMCPY"); v && v[0])
+        impl_->stage_inline_memcpy = std::max(0, std::min(64, std::atoi(v)));
     const char* nw = std::getenv("STRATA_EXL3_WORKERS");
     impl_->n_workers = nw != nullptr ? std::atoi(nw) : 4;
     if (impl_->n_workers < 0 || impl_->n_workers > 32)
@@ -1781,9 +1927,14 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             mats[(size_t) i].layout = impl_->gpu_layout(L);
         }
     };
+    if (impl_->scratch_contiguous) {
+        // STRATA_EXL3_BATCH_COLD_SCRATCH's pool (see Impl::scratch_contiguous); same abort as `alloc`
+        if (!impl_->alloc_scratch_contiguous(mk, nullptr)) std::abort();
+    } else {
     setup_scratch(impl_->scratch.g, impl_->scratch.gm, "gate_proj");
     setup_scratch(impl_->scratch.u, impl_->scratch.um, "up_proj");
     setup_scratch(impl_->scratch.d, impl_->scratch.dm, "down_proj");
+    }
     // STRATA_EXL3_PIPE: the slots' last-reader events (the native prefill ring's `used`).  Created
     // only when the arm is on: the default path allocates nothing new and stays byte-identical.
     auto make_used = [](Impl::Blocks& blocks, size_t n) {
@@ -1858,11 +2009,59 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             if (cnt > 0) max_layer_experts = cnt;
         }
         impl_->max_layer_experts = (int) max_layer_experts;
+        if (impl_->batch_cold_scratch && slots >= (int) max_layer_experts) {
+            impl_->batch_cold_scratch = false;   // a complete cache never evicts: nothing to protect
+            static const bool reported = (std::fprintf(stderr, "exl3 batch cold scratch: the cache holds a whole layer; off\n"), true);
+            (void) reported;
+        }
         for (int l = layer_lo; l < layer_hi; ++l) {
             const std::string b = impl_->expert_prefix + std::to_string(l) + ".mlp.experts.0.";
             for (const char* p : {"gate_proj", "up_proj", "down_proj"}) {
                 Exl3Linear L = impl_->capacity(b + p);
                 per_slot += (size_t) L.ki * L.nj * (2 * L.words()) + (size_t) (L.in() + L.out()) * 2;
+            }
+        }
+        // STRATA_EXL3_BATCH_COLD_SCRATCH: the bypass pool is sized HERE, at construction, BEFORE
+        // the cache auto-sizing below reads the free VRAM - the cache absorbs its bytes and a
+        // decode window never allocates (a cudaMalloc under the verify graph's host-flag spin
+        // deadlocks; a window's bypasses are bounded by the pool they find).  One pool serves
+        // every layer: a slot is one expert's planes, reused layer to layer behind each window's
+        // barrier.  The envelope is the widest graph-coexisting window (8 rows x k).  k is the
+        // model's routed count, which the stream learns only from enable_verify_graph; until
+        // then the k-independent envelope (8 rows x max_k = 512) is taken ONLY where it costs
+        // less than one cache rank (a one-layer model): on a 48-layer model it is 1209 MiB, ten
+        // slots per layer of cache, for a k=10 window that needs 80 slots (189 MiB).  Else the
+        // stream stays armed with at least 32 slots and enable_verify_graph tops the pool up to
+        // 8 rows x k, still at setup.  Armed only where the cache cannot hold a whole layer; an
+        // auto-sized cache is unknown here, so the flag is disarmed above if it is complete.
+        if (impl_->batch_cold_scratch && slots_per_layer != 0) {
+            const int have_slots = (int) impl_->scratch.g.size();
+            size_t one = 0, free_b = 0, total_b = 0;
+            for (const std::vector<Impl::Slot>* v : {&impl_->scratch.g, &impl_->scratch.u, &impl_->scratch.d})
+                if (!v->empty()) one += (*v)[0].trb + (*v)[0].suhb + (*v)[0].svhb;   // ONE slot's three planes
+            const int want = std::max(32, 8 * mk);
+            (void) cudaMemGetInfo(&free_b, &total_b);
+            int fit = have_slots;
+            if (one) {
+                const size_t budget = std::min(per_slot, free_b > reserve_device_bytes + (256u << 20)
+                                               ? free_b - reserve_device_bytes - (256u << 20) : 0);
+                fit = (int) std::min<size_t>((size_t) want, (size_t) have_slots + budget / one);
+            }
+            static bool batch_reported = false;   // one line per process: every stream sizes the same pool
+            const int grown = fit >= want && impl_->grow_scratch(want, nullptr) ? want : have_slots;
+            if (grown < 32) {
+                // nothing was allocated: the pool is all-or-nothing, never a partial growth
+                impl_->batch_cold_scratch = false;
+            }
+            if (!batch_reported) {
+                batch_reported = true;
+                if (impl_->batch_cold_scratch)
+                    std::fprintf(stderr, "exl3 batch cold scratch: pool of %d expert slots (%.0f MiB%s); windows of more than %d rows protect the hot experts\n",
+                                 grown, double(grown) * double(one) / 1048576.0,
+                                 grown >= want ? "" : "; enable_verify_graph tops it up to the routed k",
+                                 impl_->batch_cold_tokens);
+                else
+                    std::fprintf(stderr, "exl3 batch cold scratch: only %d pool slots and no room for 32; off\n", grown);
             }
         }
         const auto fit_with = [&](size_t free, size_t keep) {
@@ -2080,7 +2279,8 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
 }
 
 Exl3ExpertStream::~Exl3ExpertStream() {
-    if (impl_ && impl_->cold_adapt && (impl_->hot_promotions > 0 || impl_->cold_scratch_bypasses > 0))
+    if (impl_ && (impl_->cold_adapt || impl_->batch_cold_scratch) &&
+        (impl_->hot_promotions > 0 || impl_->cold_scratch_bypasses > 0))
         std::fprintf(stderr, "exl3 cold-adapt: %lld hot promotions admitted to VRAM, %lld cold misses bypassed via scratch\n",
                      impl_->hot_promotions, impl_->cold_scratch_bypasses);
     delete impl_;
@@ -2283,7 +2483,7 @@ bool Exl3ExpertStream::warmup_fill(const std::vector<std::pair<int32_t, int32_t>
                 }
                 lay.at[e] = s;
                 lay.tick[(size_t) s] = ++lay.clock;
-                if (impl_->frequency_policy && impl_->cold_adapt && impl_->cold_init_freq > 0.f &&
+                if ((impl_->cold_adapt || impl_->batch_cold_scratch) && impl_->cold_init_freq > 0.f &&
                     e >= 0 && e < (int) lay.frequency.count.size()) {
                     const float r_frac = active > 1 ? float(active - 1 - s) / float(active - 1) : 0.f;
                     lay.frequency.count[(size_t) e] = impl_->cold_init_freq * (1.0f + r_frac);
@@ -2574,6 +2774,30 @@ void Exl3ExpertStream::enable_verify_graph(int max_tokens, int k) {
     if (impl_->verify_graph) return;
     if (max_tokens < 1 || max_tokens > 8 || k < 1 || k > impl_->max_k)
         throw std::invalid_argument("exl3: invalid verifier graph capacity");
+    // STRATA_EXL3_BATCH_COLD_SCRATCH: the constructor sized the pool for the k-independent
+    // envelope (8 rows x max_k) or kept at least 32 slots; now the real window is known, so
+    // top the pool up to 8 rows x this k - SETUP time, before any graph exists, never in a
+    // window.  A top-up that would not leave 256 MiB is skipped: the window's bypasses are
+    // bounded by the pool they find, so a short pool only means fewer protected misses.
+    if (impl_->batch_cold_scratch) {
+        const int want = std::max(32, 8 * k);
+        const int have = (int) impl_->scratch.g.size();
+        if (want > have) {
+            size_t one = 0, free_b = 0, total_b = 0;
+            for (const std::vector<Impl::Slot>* v : {&impl_->scratch.g, &impl_->scratch.u, &impl_->scratch.d})
+                if (!v->empty()) one += (*v)[0].trb + (*v)[0].suhb + (*v)[0].svhb;   // ONE slot's three planes
+            (void) cudaMemGetInfo(&free_b, &total_b);
+            if (free_b > (size_t) (want - have) * one + (256u << 20)) {
+                if (impl_->grow_scratch(want, nullptr))
+                    std::fprintf(stderr, "exl3 batch cold scratch: pool topped up to %d expert slots (%.0f MiB) for 8 rows x k=%d\n",
+                                 want, double(want) * double(one) / 1048576.0, k);
+                else
+                    impl_->batch_cold_scratch = false;   // incomplete growth: the stream needs destruction
+            } else
+                std::fprintf(stderr, "exl3 batch cold scratch: no room to top the pool up from %d to %d slots; keeping %d\n",
+                             have, want, have);
+        }
+    }
     auto v = std::make_unique<VerifyGraphBuffers>();
     v->max_tokens = max_tokens; v->k = k;
     v->native_rates.resize(impl_->n_layers, 0);
@@ -2780,7 +3004,7 @@ bool Exl3ExpertStream::verify_graph_host_active() const {
 bool Exl3ExpertStream::enable_all_resident_graph(int max_tokens, int k) {
     const std::lock_guard<std::mutex> lock(impl_->run_mu);
     if (impl_->ar_graph) return refresh_all_resident_graph(nullptr);
-    if (!exl3_ar_device_supported() || max_tokens < 1 || max_tokens > 8 || k < 1 || max_tokens * k > 128)
+    if (!exl3_ar_device_supported() || max_tokens < 1 || max_tokens > 8 || k < 1 || max_tokens * k > 256)
         return false;
     if (impl_->cache <= 0 || impl_->min_layer_cap < impl_->max_layer_experts ||
         impl_->own_table != nullptr || impl_->pending_table != nullptr)
@@ -3249,7 +3473,8 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
                                 pinned |= at != cache->at.end() && at->second == candidate;
                             }
                         }
-                        if (!pinned && impl_->prefer_victim(*cache, score, candidate, s)) s = candidate;
+                        // (the single-token path keeps its policy: frequency only under CACHE_POLICY/COLD_ADAPT)
+                        if (!pinned && impl_->prefer_victim(*cache, score, candidate, s, impl_->frequency_policy)) s = candidate;
                     }
                     if (s < 0) throw std::runtime_error("exl3: no unpinned decode admission slot");
                     for (auto victim = cache->at.begin(); victim != cache->at.end(); ++victim)
@@ -3378,6 +3603,33 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
 bool Exl3ExpertStream::run_multi(int layer, const float* x_f32, const int32_t* ids, int tokens, int k,
                                 float* out, void* stream, uint8_t* cpu_rows) {
     return run_multi_impl(layer, x_f32, ids, tokens, k, out, stream, false, cpu_rows, false, nullptr, false);
+}
+
+bool Exl3ExpertStream::batch_cold_armed() const { return impl_ != nullptr && impl_->batch_cold_scratch; }
+
+void Exl3ExpertStream::configure_batch_cold_scratch(bool interleaved_drafts, int routed_k) {
+    if (!impl_) return;
+    impl_->batch_mtp_interleaved = interleaved_drafts;
+    if (!impl_->batch_cold_scratch) return;
+    if (!impl_->batch_cold_tokens_explicit)
+        impl_->batch_cold_tokens = 2;   // protect 3..8-row multi-slot windows (including 2-slot --batch-mtp)
+    if (routed_k >= 1 && routed_k <= impl_->max_k) {
+        const int want = std::max(32, 8 * routed_k);
+        const int have = (int) impl_->scratch.g.size();
+        if (want > have) {
+            size_t one = 0, free_b = 0, total_b = 0;
+            for (const std::vector<Impl::Slot>* v : {&impl_->scratch.g, &impl_->scratch.u, &impl_->scratch.d})
+                if (!v->empty()) one += (*v)[0].trb + (*v)[0].suhb + (*v)[0].svhb;
+            (void) cudaMemGetInfo(&free_b, &total_b);
+            if (one > 0 && free_b > (size_t) (want - have) * one + (256u << 20)) {
+                if (impl_->grow_scratch(want, nullptr))
+                    std::fprintf(stderr, "exl3 batch cold scratch: pool topped up to %d expert slots (%.0f MiB) for 8 rows x k=%d (protecting >%d rows)\n",
+                                 want, double(want) * double(one) / 1048576.0, routed_k, impl_->batch_cold_tokens);
+                else
+                    impl_->batch_cold_scratch = false;
+            }
+        }
+    }
 }
 
 bool Exl3ExpertStream::cold_adapt_enabled() const {
@@ -3648,11 +3900,25 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                          layer, tokens, k, plan.experts.size(), (int) small_m_on);
         impl_->cur_layer = layer;
         auto* cache = impl_->cache > 0 ? &impl_->layers[(size_t) layer] : nullptr;
-        const bool frequency_selection = impl_->frequency_policy && (!device_io || impl_->frequency_prefill);
-        if (cache && !verify_graph_host_active()) {
+        // STRATA_EXL3_BATCH_COLD_SCRATCH: a wide window of an armed stream selects victims by
+        // frequency and may serve a cold miss from scratch.  The count is a host array the GPU
+        // never reads, so an armed stream updates it under the verify graph too (<= rows x k
+        // increments in L1); without the flag the graph's window observes nothing, as before.
+        const bool batch_cold = cache != nullptr && impl_->batch_cold_scratch;
+        const bool batch_select = batch_cold && tokens > impl_->batch_cold_tokens;
+        const bool frequency_selection = batch_select ||
+            (impl_->frequency_policy && (!device_io || impl_->frequency_prefill || window_device));
+        if (cache && batch_cold && !impl_->frequency_policy) {
+            // an armed stream keeps this count itself, with the per-window aging above (the
+            // caller's observe_decode_window is told not to add its own, see batch_cold_armed)
+            if (!device_io && impl_->pre_observed_layer == layer) impl_->pre_observed_layer = -1;
+            impl_->observe_batch(*cache, ids, tokens, k);
+        } else if (cache && impl_->frequency_policy) {
+            bool observed = false;
             if (!device_io && impl_->pre_observed_layer == layer) {
                 impl_->pre_observed_layer = -1;
-            } else if (!device_io && impl_->cold_adapt) {
+                observed = true;                      // the caller's observe_decode_window did it
+            } else if (!device_io && impl_->cold_adapt && !verify_graph_host_active()) {
                 if (++cache->frequency.windows % impl_->frequency_every == 0)
                     for (auto& c : cache->frequency.count) c *= impl_->frequency_decay;
                 for (int t = 0; t < tokens; ++t) {
@@ -3662,9 +3928,12 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         if (e >= 0 && e < (int) cache->frequency.count.size()) cache->frequency.count[(size_t) e] += w;
                     }
                 }
-            } else {
+                observed = true;
+            } else if (impl_->frequency_policy && !verify_graph_host_active()) {
                 impl_->observe_frequency(layer, ids, tokens * k, tokens);
+                observed = true;
             }
+            if (batch_cold && !observed) impl_->observe_batch(*cache, ids, tokens, k);
         }
         // A loan's lent tail is outside every scan below: waves, fills and evictions only ever see
         // the active prefix, so staging never targets a rank the borrower owns.
@@ -4058,13 +4327,16 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         } else {
                             slot = -1;
                             for (int s = 0; s < active; ++s)
-                                if (!pinned[(size_t) s] && impl_->prefer_victim(*cache, score, s, slot))
+                                if (!pinned[(size_t) s] && impl_->prefer_victim(*cache, score, s, slot, frequency_selection))
                                     slot = s;
                             if (slot < 0) throw std::runtime_error("exl3: all expert slots pinned");
                             const int grp_rows = plan.offsets[group + 1] - plan.offsets[group];
                             const float miss_score = frequency_selection
                                 ? cache->frequency.count[expert] + (grp_rows >= 2 ? 0.75f : 0.f) : 0.f;
-                            if (!device_io && impl_->cold_scratch && frequency_selection &&
+                            // (a device-IO PREFILL window never bypasses: its ring may pipeline scratch
+                            // slots; the window complement, host or P2P, is the host bracket's shape)
+                            if ((!device_io || window_device) && (impl_->cold_scratch || batch_select) &&
+                                frequency_selection &&
                                 miss_score < score[(size_t) slot] &&
                                 scratch_slot < (int) impl_->scratch.gm.size()) {
                                 blocks = &impl_->scratch;
@@ -4095,7 +4367,11 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     ++impl_->misses;
                     if (own) {
                         ++impl_->own_excl;
-                        slot = scratch_slot++;   // bounded: grow_scratch sized the scratch for a wave
+                        // bounded: grow_scratch sized the scratch for a wave (and the batch pool
+                        // for a whole 8 x k window).  Refuse rather than index past the pool.
+                        if (scratch_slot >= (int) impl_->scratch.gm.size())
+                            throw std::runtime_error("exl3: a window has more non-cache groups than scratch slots");
+                        slot = scratch_slot++;
                     }
                     impl_->prepare_expert(impl_->scratch, slot, expert, !skip_owned && !verify_graph_host_active());
                 }

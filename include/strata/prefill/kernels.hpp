@@ -6,6 +6,7 @@
 #pragma once
 
 #include "strata/kernels/kv_stream.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 
 #include <cstdint>
@@ -71,8 +72,12 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
                             void* stream, int64_t ld16 = 0);
 
 // ---- MoE
+// `k_top`: the routes per token.  The artifact's k (the default) keeps the compiled kernels; a session's --experts k
+// passes its own (1..32 on 256 or 512 experts), and every buffer the kernels index is [T, k_top].
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream);
+/// logits [T, n_expert], ids / weights [T, k_top].
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream,
+           int64_t k_top = strata::core::kCompiledGeometry.n_expert_used);
 /// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
@@ -88,17 +93,21 @@ void copy_f32_wide(float* dst, const float* src, int64_t n, void* stream);
 /// Gather rows: dst16[i, :] = x16[src[i], :] (n rows of `width` BF16).
 void gather_rows16(const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream);
 /// bo[t, :] = shared[t, :] * sigmoid(sg[t]) + sum_k w[t, k] * D[slot[t, k], :]
+/// slot / w are [T, k_top].
 void moe_combine(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo,
-                 int64_t T, void* stream, const float* row_sd = nullptr);
+                 int64_t T, void* stream, const float* row_sd = nullptr,
+                 int64_t k_top = strata::core::kCompiledGeometry.n_expert_used);
 /// --peer-device's prompt share as sums: bo[t, :] = (sum over the k with slot[t, k] < rows_local of w[t, k] *
 /// D[slot[t, k], :], in k order) + peer[t, :] + shared[t, :] * sigmoid(sg[t]).  `peer` (the peer's per-token sums)
 /// may be mapped host memory.
 void moe_combine_peer(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg,
-                      const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream);
-/// sum[t, :] += wk[p] * rows[r, :] with p = pair[r], t = p / 10 (the routed pair's token), for n rows of ONE expert
+                      const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream,
+                      int64_t k_top = strata::core::kCompiledGeometry.n_expert_used);
+/// sum[t, :] += wk[p] * rows[r, :] with p = pair[r], t = p / k_top (the routed pair's token), for n rows of ONE expert
 /// (no token twice: launches in a fixed expert order make the sums repeatable).  After eddoursul/Strata's
 /// moe_scatter_add (f8de703).
-void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream);
+void peer_scatter_add(float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream,
+                      int64_t k_top = strata::core::kCompiledGeometry.n_expert_used);
 /// The same for a group of experts in one launch (a token may recur): token tok[b] adds its rows list[start[b] ..
 /// start[b + 1]) in that order (the experts' order), row r at rows[r - r0]: bitwise the per-expert launches'.
 /// eddoursul/Strata's moe_gather_add, with the weight looked up through the row's pair.
@@ -106,7 +115,8 @@ void peer_gather_add(float* sum, const float* rows, int64_t r0, const float* wk,
                      const int32_t* start, const int32_t* list, int64_t n_tok, void* stream);
 /// moe_combine_peer with the peer's sums in FP16 (`peer16`, may be mapped host memory)
 void moe_combine_peer16(const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg,
-                        const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream);
+                         const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream,
+                         int64_t k_top = strata::core::kCompiledGeometry.n_expert_used);
 /// y = FP16 bits of x, saturated at +-65504 (the peer's sums on their way back; eddoursul/Strata 2acfac4)
 void sums_to_f16(const float* x, uint16_t* y, int64_t n, void* stream);
 /// dst[0, n) = FP32 of the FP16 src[0, n) (n a multiple of 8, 16-byte aligned; src may be mapped host memory)

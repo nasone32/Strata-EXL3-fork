@@ -24,6 +24,13 @@ class Launch(unittest.TestCase):
         self.env = patch.dict(os.environ, {}, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
+        # Keep existing launcher tests independent of the host's GPU / ROCm install.
+        self._arch_patch = patch.object(run, "detect_hip_arch", return_value=None)
+        self._ver_patch = patch.object(run, "detect_hipblaslt_version", return_value=None)
+        self._arch_patch.start()
+        self._ver_patch.start()
+        self.addCleanup(self._arch_patch.stop)
+        self.addCleanup(self._ver_patch.stop)
 
     def config(self, *args):
         return run.make_config(run.parser().parse_args(["--model-dir", str(self.model), *args]))
@@ -42,6 +49,64 @@ class Launch(unittest.TestCase):
         self.assertNotIn('STRATA_EXL3_PEER_PREFILL_BORROW', c['env'])
         self.assertEqual(c['args'][c['args'].index('--prefill') + 1], '8192')
 
+    def test_experts_count_single_gpu(self):
+        """--experts 16 on one GPU: the engine gets the count and the launcher sees NO packed descriptor, so the
+        in-RAM Band-8 / Avx2Swz2 autodetect still runs."""
+        with patch.object(run.experts, 'probe_avx512bw', return_value=False), \
+                patch.object(run.experts, 'probe_avx2', return_value=True):
+            c = self.config('--experts', '16')
+            self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+            self.assertEqual(c['gpu'], [0])
+            self.assertEqual(c['env']['STRATA_QWEN_AVX2_SWZ2'], 'memory')
+            self.assertEqual(c['env']['STRATA_EXL3_RESIDENT'], 'all')
+        with patch.object(run.experts, 'probe_avx512bw', return_value=True):
+            c = self.config('--experts', '8')
+            self.assertEqual(c['args'][c['args'].index('--experts') + 1], '8')
+            self.assertNotIn('STRATA_QWEN_AVX2_SWZ2', c['env'])
+        with patch.object(run.experts, 'probe_gfx11', return_value=True), \
+                patch.object(run.experts, 'probe_avx512bw', return_value=True):
+            c = self.config('--experts', '16', '--repack-in-memory')
+            self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+        with patch.dict(os.environ, {'STRATA_EXPERTS': '16'}):
+            c = run.make_config(run.parser().parse_args(["--model-dir", str(self.model)]))
+            self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+        self.assertNotIn('--experts', self.config()['args'])   # the default path is unchanged
+
+    def test_experts_count_two_gpus(self):
+        """--experts 16 with main + peer: both reach the engine, and the packed-expert refusal for two GPUs
+        (a legacy descriptor) does not fire."""
+        for extra in ((), ('--peer-p2p', 'auto'), ('--resident', 'peer'), ('--spec', '4')):
+            with self.subTest(extra=extra):
+                c = self.config('--gpu', '0,1', '--peer-device', '1', '--experts', '16', *extra)
+                self.assertEqual(c['gpu'], [0, 1])
+                self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+                self.assertEqual(c['args'][c['args'].index('--peer-device') + 1], '1')
+
+    def test_experts_count_refused(self):
+        for bad in ('0', '-1', '33', '64'):
+            with self.subTest(bad=bad), self.assertRaisesRegex(run.experts.Refused, r'1\.\.32'):
+                self.config('--experts', bad)
+
+    def test_experts_legacy_descriptor_path(self):
+        """A non-integer --experts is still the legacy .strata-experts.json descriptor: it is NOT sent to the
+        engine as a count and stays on the namespace for strata_experts.cmd_launch to validate."""
+        path = "/mnt/bigssd/qwen4-35b.strata-experts.json"
+        a = run.parser().parse_args(["--model-dir", str(self.model), "--experts", path, "--peer-device", "1"])
+        self.assertEqual(run.make_config(a), run.make_config(a))   # no refusal at this stage
+        self.assertEqual(a.experts, path)
+        self.assertNotIn('--experts', run.make_config(a)['args'])
+        self.assertEqual(run.experts_count(a), None)
+        self.assertEqual(a.experts, path)
+
+    def test_experts_count_is_qwen_only(self):
+        mimo = Path(self.tmp.name) / "mimo"
+        make_mimo_model(mimo)
+        (mimo / "tokenizer").mkdir()
+        (mimo / "tokenizer/vocab.json").write_text('{}')
+        with self.assertRaisesRegex(run.experts.Refused, 'only supported on --family qwen'):
+            run.make_config(run.parser().parse_args(
+                ["--model-dir", str(mimo), "--family", "mimo", "--experts", "8"]))
+
     def test_peer_defaults(self):
         c = self.config('--peer-device', '1')
         self.assertEqual(c['gpu'], [0, 1])
@@ -59,6 +124,20 @@ class Launch(unittest.TestCase):
         self.assertNotIn("log", self.config())
         self.assertEqual(self.config("--engine-log", str(path))["log"], str(path.resolve()))
         self.assertFalse(path.exists())
+
+    def test_prompt_checkpoints_are_opt_in(self):
+        args = self.config()['args']
+        self.assertNotIn('--prompt-cache', args)
+        self.assertNotIn('--prompt-cache-every', args)
+        args = self.config('--prompt-cache', '12', '--prompt-cache-every', '8192')['args']
+        self.assertEqual(args[args.index('--prompt-cache') + 1], '12')
+        self.assertEqual(args[args.index('--prompt-cache-every') + 1], '8192')
+        for flag in ('--prompt-cache', '--prompt-cache-every'):
+            with self.subTest(flag=flag):
+                args = self.config(flag, '0')['args']
+                self.assertEqual(args[args.index(flag) + 1], '0')
+                with self.assertRaisesRegex(run.experts.Refused, 'non-negative'):
+                    self.config(flag, '-1')
 
     def test_model_name_is_opt_in(self):
         self.assertNotIn("model_name", self.config())
@@ -95,6 +174,23 @@ class Launch(unittest.TestCase):
         for bad in ("0", "2047", "32768"):
             with self.subTest(bad=bad), self.assertRaises(run.experts.Refused):
                 self.config("--qsa-indexer", bad)
+
+    def test_kv_q8_0_is_passed_through(self):
+        # --kv q8_0 (the launcher default, and its alias q8) reaches the engine as q8_0 (Hadamard-rotated 8-bit K/V).
+        # Legacy --kv int8 remains accepted in code and passes through unchanged.
+        default = self.config()["args"]
+        self.assertEqual(default[default.index("--kv") + 1], "q8_0")
+        plain = self.config("--kv", "int8")["args"]
+        self.assertEqual(plain[plain.index("--kv") + 1], "int8")
+        for asked in ("q8_0", "q8"):
+            with self.subTest(asked=asked):
+                args = self.config("--kv", asked)["args"]
+                self.assertEqual(args[args.index("--kv") + 1], "q8_0")
+                self.assertEqual(args.count("--kv"), 1)
+        for raw in ("fp16", "q4_0", "k8v4"):
+            with self.subTest(raw=raw):
+                args = self.config("--kv", raw)["args"]
+                self.assertEqual(args[args.index("--kv") + 1], raw)
 
     def test_cpu_and_affinity(self):
         c = self.config('--peer-device', '1', '--cpu', 'on', '--cpu-threads', '3', '--aux-cpus', 'off')
@@ -236,7 +332,7 @@ class Launch(unittest.TestCase):
         tuned = run.make_config(run.parser().parse_args(
             ['--model-dir', str(q4), '--dry-run', '--spec', '4', '--kv', 'q8_0', '--kv-resident', '65536']))['args']
         self.assertEqual(tuned[tuned.index('--spec') + 1], '4')
-        self.assertEqual(tuned[tuned.index('--kv') + 1], 'int8')
+        self.assertEqual(tuned[tuned.index('--kv') + 1], 'q8_0')
         self.assertEqual(tuned[tuned.index('--kv-resident') + 1], '65536')
 
         no_mtp = run.make_config(run.parser().parse_args(['--model-dir', str(q4), '--no-mtp']))['args']
@@ -274,6 +370,7 @@ class Launch(unittest.TestCase):
         self.assertIn('--peer-device', par_peer['args'])
         self.assertIn('--batch-mtp', par_peer['args'])
         self.assertEqual(par_peer['args'][par_peer['args'].index('--kv-resident') + 1], '131072')
+        self.assertEqual(par_peer['args'][par_peer['args'].index('--kv') + 1], 'q8_0')
 
         for bad in (
             ['--parallel', '0'],
@@ -297,6 +394,179 @@ class Launch(unittest.TestCase):
         self.assertEqual(c['env']['STRATA_MIMO_WINDOW_DEVICE_MISSES'], '1')
         self.assertNotIn('--peer-reserve-mib', c['args'])
         self.assertNotIn('STRATA_MIMO_BAND8', c['env'])
+
+    def _write_table(self, path: Path, arch: str, ver: int, body: str = "bf16 2048 2048 2048 4096 604\n"):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# test table\nSTRATA_HIPBLASLT_TUNING_V1 {arch} {ver}\n{body}", encoding="utf-8")
+        return path
+
+    def test_hipblaslt_tuning_cache_precedence_and_repo_fallback(self):
+        fake_root = Path(self.tmp.name) / "repo"
+        fake_cache = Path(self.tmp.name) / "cache"
+        repo_tbl = self._write_table(fake_root / "tools/hip/gfx1100-hipblaslt-100401.txt", "gfx1100", 100401)
+        cache_tbl = self._write_table(fake_cache / "strata/hipblaslt/gfx1100-hipblaslt-100401.txt", "gfx1100", 100401)
+
+        with patch.object(run, "ROOT", fake_root), \
+                patch.object(run, "detect_hip_arch", return_value="gfx1100"), \
+                patch.object(run, "detect_hipblaslt_version", return_value=100401), \
+                patch.dict(os.environ, {"XDG_CACHE_HOME": str(fake_cache)}):
+            # User-calibrated cache beats repo table.
+            c = self.config()
+            self.assertEqual(c["env"]["STRATA_HIPBLASLT_TUNING"], str(cache_tbl.resolve()))
+
+            # Removing cache falls back to repo table (for both Qwen and MiMo).
+            cache_tbl.unlink()
+            c_qwen = self.config()
+            self.assertEqual(c_qwen["env"]["STRATA_HIPBLASLT_TUNING"], str(repo_tbl.resolve()))
+
+            mimo = Path(self.tmp.name) / "mimo_lt"
+            make_mimo_model(mimo)
+            (mimo / "vocab.json").write_text("{}")
+            c_mimo = run.make_config(run.parser().parse_args(["--family", "mimo", "--model-dir", str(mimo)]))
+            self.assertEqual(c_mimo["env"]["STRATA_HIPBLASLT_TUNING"], str(repo_tbl.resolve()))
+
+    def test_hipblaslt_tuning_sibling_fallback_and_header_validation(self):
+        fake_root = Path(self.tmp.name) / "repo_sib"
+        fake_cache = Path(self.tmp.name) / "cache_sib"
+        rdna3_tbl = self._write_table(fake_root / "tools/hip/gfx1100-hipblaslt-100401.txt", "gfx1100", 100401)
+        rdna4_tbl = self._write_table(fake_root / "tools/hip/gfx1201-hipblaslt-100500.txt", "gfx1201", 100500)
+
+        with patch.object(run, "ROOT", fake_root), \
+                patch.dict(os.environ, {"XDG_CACHE_HOME": str(fake_cache)}):
+            # RDNA3 sibling: gfx1101 -> gfx1100, gfx1102 -> gfx1100.
+            for arch in ("gfx1101", "gfx1102"):
+                with self.subTest(arch=arch), \
+                        patch.object(run, "detect_hip_arch", return_value=arch), \
+                        patch.object(run, "detect_hipblaslt_version", return_value=100401):
+                    c = self.config()
+                    self.assertEqual(c["env"]["STRATA_HIPBLASLT_TUNING"], str(rdna3_tbl.resolve()))
+
+            # Exact arch wins over sibling in same dir.
+            exact_1101 = self._write_table(fake_root / "tools/hip/gfx1101-hipblaslt-100401.txt", "gfx1101", 100401)
+            with patch.object(run, "detect_hip_arch", return_value="gfx1101"), \
+                    patch.object(run, "detect_hipblaslt_version", return_value=100401):
+                self.assertEqual(self.config()["env"]["STRATA_HIPBLASLT_TUNING"], str(exact_1101.resolve()))
+
+            # RDNA4 sibling: gfx1200 -> gfx1201.
+            with patch.object(run, "detect_hip_arch", return_value="gfx1200"), \
+                    patch.object(run, "detect_hipblaslt_version", return_value=100500):
+                self.assertEqual(self.config()["env"]["STRATA_HIPBLASLT_TUNING"], str(rdna4_tbl.resolve()))
+
+            # Strix Halo (gfx1151) does NOT fall back to RDNA3 dGPU gfx1100.
+            with patch.object(run, "detect_hip_arch", return_value="gfx1151"), \
+                    patch.object(run, "detect_hipblaslt_version", return_value=100401):
+                self.assertNotIn("STRATA_HIPBLASLT_TUNING", self.config()["env"])
+
+            # Corrupt/mismatched cache file is ignored so valid repo table still loads.
+            bad_cache = self._write_table(fake_cache / "strata/hipblaslt/gfx1100-hipblaslt-100401.txt", "gfx1100", 999999)
+            self.assertTrue(bad_cache.is_file())
+            with patch.object(run, "detect_hip_arch", return_value="gfx1100"), \
+                    patch.object(run, "detect_hipblaslt_version", return_value=100401):
+                self.assertEqual(self.config()["env"]["STRATA_HIPBLASLT_TUNING"], str(rdna3_tbl.resolve()))
+
+    def test_hipblaslt_tuning_off_explicit_inherited_and_missing(self):
+        fake_root = Path(self.tmp.name) / "repo_flags"
+        fake_cache = Path(self.tmp.name) / "cache_flags"
+        repo_tbl = self._write_table(fake_root / "tools/hip/gfx1100-hipblaslt-100401.txt", "gfx1100", 100401)
+        custom_tbl = self._write_table(Path(self.tmp.name) / "custom.txt", "gfx1100", 100401)
+
+        with patch.object(run, "ROOT", fake_root), \
+                patch.object(run, "detect_hip_arch", return_value="gfx1100"), \
+                patch.object(run, "detect_hipblaslt_version", return_value=100401), \
+                patch.dict(os.environ, {"XDG_CACHE_HOME": str(fake_cache)}):
+            # off / 0 / none omit STRATA_HIPBLASLT_TUNING when env is clean.
+            for val in ("off", "0", "none"):
+                with self.subTest(off_val=val):
+                    self.assertNotIn("STRATA_HIPBLASLT_TUNING", self.config("--hipblaslt-tuning", val)["env"])
+
+            # Explicit path resolves and sets STRATA_HIPBLASLT_TUNING.
+            c = self.config("--hipblaslt-tuning", str(custom_tbl))
+            self.assertEqual(c["env"]["STRATA_HIPBLASLT_TUNING"], str(custom_tbl.resolve()))
+
+            # Non-existent explicit path is refused.
+            with self.assertRaisesRegex(run.experts.Refused, "not found"):
+                self.config("--hipblaslt-tuning", str(Path(self.tmp.name) / "missing.txt"))
+
+            # Inherited STRATA_HIPBLASLT_TUNING is preserved by default, and cleared to "" by --hipblaslt-tuning off.
+            with patch.dict(os.environ, {"STRATA_HIPBLASLT_TUNING": str(custom_tbl)}):
+                self.assertEqual(self.config()["env"]["STRATA_HIPBLASLT_TUNING"], str(custom_tbl.resolve()))
+                self.assertEqual(self.config("--hipblaslt-tuning", "off")["env"]["STRATA_HIPBLASLT_TUNING"], "")
+
+            # Missing table for detected version is a clean no-op.
+            with patch.object(run, "detect_hipblaslt_version", return_value=109999):
+                self.assertNotIn("STRATA_HIPBLASLT_TUNING", self.config()["env"])
+            self.assertTrue(repo_tbl.is_file())
+
+
+class HipBlasLtDetection(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.env = patch.dict(os.environ, {}, clear=True)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_detect_hip_arch_kfd_visible_devices_and_rocminfo(self):
+        fake_sys = Path(self.tmp.name) / "sysfs"
+        nodes = [
+            (0, 0, 0),         # CPU node: skipped
+            (110000, 192, 1),  # gfx1100 -> GPU 0
+            (110001, 120, 2),  # gfx1101 -> GPU 1
+            (110501, 80, 3),   # gfx1151 -> GPU 2
+            (120001, 128, 4),  # gfx1201 -> GPU 3
+        ]
+        for idx, (ver, simd, _minor) in enumerate(nodes):
+            nd = fake_sys / "class/kfd/kfd/topology/nodes" / str(idx)
+            nd.mkdir(parents=True)
+            (nd / "properties").write_text(f"simd_count {simd}\ngfx_target_version {ver}\n", encoding="utf-8")
+
+        self.assertEqual(run.detect_hip_arch(0, sysfs=fake_sys), "gfx1100")
+        self.assertEqual(run.detect_hip_arch(1, sysfs=fake_sys), "gfx1101")
+        self.assertEqual(run.detect_hip_arch(2, sysfs=fake_sys), "gfx1151")
+        self.assertEqual(run.detect_hip_arch(3, sysfs=fake_sys), "gfx1201")
+        self.assertIsNone(run.detect_hip_arch(4, sysfs=fake_sys))
+
+        with patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "3,1"}):
+            self.assertEqual(run.detect_hip_arch(0, sysfs=fake_sys), "gfx1201")
+            self.assertEqual(run.detect_hip_arch(1, sysfs=fake_sys), "gfx1101")
+        with patch.dict(os.environ, {"HIP_VISIBLE_DEVICES": "2"}):
+            self.assertEqual(run.detect_hip_arch(0, sysfs=fake_sys), "gfx1151")
+        with patch.dict(os.environ, {"ROCR_VISIBLE_DEVICES": "3,2,1", "HIP_VISIBLE_DEVICES": "2,0"}):
+            self.assertEqual(run.detect_hip_arch(0, sysfs=fake_sys), "gfx1101")
+            self.assertEqual(run.detect_hip_arch(1, sysfs=fake_sys), "gfx1201")
+
+        # Fallback to rocminfo when KFD sysfs is missing.
+        fake_rocminfo = Path(self.tmp.name) / "rocminfo"
+        fake_rocminfo.write_text(
+            "#!/bin/sh\n"
+            "cat <<'EOF'\n"
+            "Agent 1\n  Name: CPU\n  Device Type: CPU\n"
+            "Agent 2\n  Name: gfx1101\n  Device Type: GPU\n"
+            "Agent 3\n  Name: gfx1200:xnack-\n  Device Type: GPU\n"
+            "EOF\n",
+            encoding="utf-8",
+        )
+        fake_rocminfo.chmod(0o755)
+        empty_sys = Path(self.tmp.name) / "empty_sys"
+        with patch.dict(os.environ, {"STRATA_EXPERTS_ROCMINFO": str(fake_rocminfo)}):
+            self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1101")
+            self.assertEqual(run.detect_hip_arch(1, sysfs=empty_sys), "gfx1200")
+        with patch.dict(os.environ, {"STRATA_EXPERTS_ROCMINFO": str(fake_rocminfo), "HIP_VISIBLE_DEVICES": "1"}):
+            self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1200")
+
+    def test_detect_hipblaslt_version_header(self):
+        fake_rocm = Path(self.tmp.name) / "rocm"
+        (fake_rocm / "lib").mkdir(parents=True)
+        hdr = fake_rocm / "include/hipblaslt/hipblaslt-version.h"
+        hdr.parent.mkdir(parents=True)
+        hdr.write_text(
+            "#define HIPBLASLT_VERSION_MAJOR 1\n"
+            "#define HIPBLASLT_VERSION_MINOR 5\n"
+            "#define HIPBLASLT_VERSION_PATCH 2\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"STRATA_ROCM_LIB": str(fake_rocm / "lib")}):
+            self.assertEqual(run.detect_hipblaslt_version(allow_ctypes=False), 100502)
 
 
 if __name__ == '__main__':

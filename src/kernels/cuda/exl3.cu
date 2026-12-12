@@ -126,6 +126,17 @@ __device__ __forceinline__ uint32_t p2p_load32_acq(const uint32_t* p) {
     return v;
 #endif
 }
+// A word the other GPU writes while this kernel runs. A plain load from a `const __restrict__` pointer at a
+// wave-uniform address may be emitted as a scalar load (s_load), which reads through the scalar cache; the
+// acquire above invalidates only the vector caches on gfx11, so the scalar cache can still hold the last round's
+// value. A relaxed system-scope atomic is always a vector load.
+__device__ __forceinline__ uint32_t p2p_load32_rlx(const uint32_t* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    return *(const volatile uint32_t*)p;
+#endif
+}
 __device__ __forceinline__ void p2p_store32_rel(uint32_t* p, uint32_t v) {
 #if defined(__HIP_PLATFORM_AMD__)
     __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -351,11 +362,11 @@ __global__ __launch_bounds__(256) void p2p_probe_ping_kernel(
             }
             if (!ab) {
                 __threadfence_system();
-                const uint4 u0 = prim_ret_uncached[0];
-                const uint4 u1 = prim_ret_uncached[ret_vec4 - 1];
+                const uint32_t u0 = p2p_load32_rlx(&prim_ret_uncached[0].x);
+                const uint32_t u1 = p2p_load32_rlx(&prim_ret_uncached[ret_vec4 - 1].x);
                 const uint32_t want0 = seed ^ 0xA5A55A5Au;
                 const uint32_t want1 = (seed ^ (uint32_t)(ret_vec4 - 1)) ^ 0xA5A55A5Au;
-                if (u0.x != want0 || u1.x != want1) {
+                if (u0 != want0 || u1 != want1) {
                     p2p_store32_rel(prim_ok_uncached, 0u);
                     ab = 1;
                 }
@@ -384,8 +395,8 @@ __global__ __launch_bounds__(256) void p2p_probe_pong_kernel(
             }
             __threadfence_system();
             if (ok) {
-                const uint32_t b0 = peer_buf_uncached[0].x;
-                const uint32_t b1 = peer_buf_uncached[act_vec4 - 1].x;
+                const uint32_t b0 = p2p_load32_rlx(&peer_buf_uncached[0].x);
+                const uint32_t b1 = p2p_load32_rlx(&peer_buf_uncached[act_vec4 - 1].x);
                 s_seed = (b1 == (b0 ^ (uint32_t)(act_vec4 - 1))) ? b0 : 0u;
             }
             s_ok = ok;
@@ -6078,8 +6089,11 @@ __global__ __launch_bounds__(256) void exl3_ar_plan_x16_kernel(
                              *reinterpret_cast<const uint32_t*>(&h1));
     }
 
-    __shared__ int s_ids[128], s_geid[128], s_gfirst[128], s_grows[128], s_in_rows[128], s_dest[128];
-    __shared__ uint8_t s_done[128];
+    // 8 rows x 32 routes: the launch refuses more (exl3_ar_launch_grouped), the block's 256 threads cover each route once
+    constexpr int kArMaxRoutes = 256;
+    __shared__ int s_ids[kArMaxRoutes], s_geid[kArMaxRoutes], s_gfirst[kArMaxRoutes], s_grows[kArMaxRoutes],
+        s_in_rows[kArMaxRoutes], s_dest[kArMaxRoutes];
+    __shared__ uint8_t s_done[kArMaxRoutes];
     __shared__ int s_ngroups;
 
     const int routes = n_tok * k;
@@ -6224,7 +6238,7 @@ void exl3_ar_launch_grouped(const Exl3Mat* d_layer_table, int layer_bits, int la
     cudaStream_t st = (cudaStream_t) stream;
     const int routes = n_tok * k;
     const int width = n_tok <= 2 ? n_tok : 4;
-    if (n_experts < 1 || routes > 128) {
+    if (n_experts < 1 || routes > 256) {
         std::fprintf(stderr, "exl3_ar_launch_grouped: n_experts=%d routes=%d\n", n_experts, routes);
         std::abort();
     }
