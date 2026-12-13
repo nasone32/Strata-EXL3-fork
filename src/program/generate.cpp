@@ -16614,9 +16614,34 @@ int main(int argc, char** argv) {
                              (unsigned long long) h_stale, (unsigned long long) h_dead,
                              (unsigned long long) h_pool_full, ss.ple_prev[0], ss.ple_prev[1]);
             }
-            const int64_t req_hits = drive.d.cache_hits - decode_hits0;
-            const int64_t req_look = (drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused) - decode_look0;
+            int64_t req_hits = drive.d.cache_hits - decode_hits0;
+            int64_t req_look = (drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused) - decode_look0;
             const int64_t req_offload = drive.d.offload_entries - offload0;
+            int64_t exl3_r_tot = 0, exl3_r_main = 0, exl3_r_peer = 0, exl3_r_cpu = 0;
+            bool exl3_all_res = false;
+            char vram_txt[96] = "";
+            if (!o.exl3_dir.empty() && produced_n > 0 && req_look == 0) {
+                const auto exl3_after = exl3_drive.profile_snapshot();
+                exl3_r_tot = exl3_after.routes - exl3_profile_before.routes;
+                exl3_r_main = exl3_after.main_vram_rows - exl3_profile_before.main_vram_rows;
+                exl3_r_peer = exl3_after.peer_rows - exl3_profile_before.peer_rows;
+                exl3_r_cpu = exl3_after.cpu_rows - exl3_profile_before.cpu_rows;
+                if (exl3_r_tot > 0) {
+                    req_hits = std::min(exl3_r_tot, exl3_r_main + exl3_r_peer);
+                    req_look = exl3_r_tot;
+                    if (exl3_drive.peer != nullptr || exl3_r_peer > 0)
+                        std::snprintf(vram_txt, sizeof(vram_txt), " vram=%lld+%lld/%lld",
+                                      (long long) exl3_r_main, (long long) exl3_r_peer, (long long) exl3_r_tot);
+                    else
+                        std::snprintf(vram_txt, sizeof(vram_txt), " vram=%lld/%lld",
+                                      (long long) exl3_r_main, (long long) exl3_r_tot);
+                } else if (exl3_stream && exl3_stream->slots_per_layer() >= g.n_expert) {
+                    exl3_all_res = true;
+                    req_hits = 1;
+                    req_look = 1;
+                    std::snprintf(vram_txt, sizeof(vram_txt), " vram=1/1");
+                }
+            }
             // #471: the prompt tokens this request read - all the fresh ones, or as far as the prompt pass got when a
             // cancel stopped it part-way (a cancelled request used to be logged and counted as having read them all)
             const int64_t fresh = n - resume;
@@ -16628,18 +16653,19 @@ int main(int argc, char** argv) {
             //                    not in [lookups])
             //      [lookup-chain accepted] [lookup-chain offered] [suffix accepted] [suffix offered] [windows]
             //      (only with --lookup-chain)
+            //      [vram=main[+peer]/total]   (EXL3 decode VRAM hit breakdown)
             char chain_txt[128] = "";
             if (o.lookup_chain > 0)
                 std::snprintf(chain_txt, sizeof(chain_txt), " %lld %lld %lld %lld %lld", (long long) chain_ok,
                               (long long) chain_drafts, (long long) sfx_ok, (long long) sfx_drafts, (long long) dec_windows);
             if (yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
-            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s\n",
+            std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld%s%s\n",
                         (long long) produced_n,
                         (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
                         (long long) resume, (long long) req_hits, (long long) req_look,
                         (long long) (src.ram_reads() - ram0), (long long) (src.file_reads() - files0),
                         (double) (src.file_read_bytes() - file_bytes0) / 1e6, (long long) read_n,
-                        (long long) req_offload, chain_txt);
+                        (long long) req_offload, chain_txt, vram_txt);
             std::fflush(stdout);
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
@@ -16707,7 +16733,7 @@ int main(int argc, char** argv) {
             // the VRAM share of the experts the pool looked up while decoding; experts it sent over PCIe for the GPU
             // to read (--pcie-frac) are in neither count - #588: so that share is said beside it (raising --pcie-frac
             // raises the hit rate while the PCIe reads may make the decode slower)
-            if (req_look > 0) {
+            if (o.exl3_dir.empty() && req_look > 0) {
                 char off[160] = "";
                 if (req_offload > 0)
                     std::snprintf(off, sizeof off, "; %lld more read by the GPU over PCIe or from another GPU (%.1f%% of "
@@ -16718,25 +16744,20 @@ int main(int argc, char** argv) {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             } else if (!o.exl3_dir.empty() && produced_n > 0) {
-                const auto exl3_after = exl3_drive.profile_snapshot();
-                const int64_t r_tot = exl3_after.routes - exl3_profile_before.routes;
-                const int64_t r_main = exl3_after.main_vram_rows - exl3_profile_before.main_vram_rows;
-                const int64_t r_peer = exl3_after.peer_rows - exl3_profile_before.peer_rows;
-                const int64_t r_cpu = exl3_after.cpu_rows - exl3_profile_before.cpu_rows;
-                if (r_tot > 0) {
-                    const int64_t r_vram = std::min(r_tot, r_main + r_peer);
-                    if (exl3_drive.peer != nullptr || r_peer > 0) {
+                if (exl3_r_tot > 0) {
+                    const int64_t r_vram = std::min(exl3_r_tot, exl3_r_main + exl3_r_peer);
+                    if (exl3_drive.peer != nullptr || exl3_r_peer > 0) {
                         std::fprintf(stderr, "strata serve: decode VRAM hit rate: %.1f%% (main %.1f%% + peer %.1f%%; %lld+%lld / %lld routes, cpu %lld)\n",
-                                     100.0 * (double) r_vram / (double) r_tot,
-                                     100.0 * (double) r_main / (double) r_tot,
-                                     100.0 * (double) r_peer / (double) r_tot,
-                                     (long long) r_main, (long long) r_peer, (long long) r_tot, (long long) r_cpu);
+                                     100.0 * (double) r_vram / (double) exl3_r_tot,
+                                     100.0 * (double) exl3_r_main / (double) exl3_r_tot,
+                                     100.0 * (double) exl3_r_peer / (double) exl3_r_tot,
+                                     (long long) exl3_r_main, (long long) exl3_r_peer, (long long) exl3_r_tot, (long long) exl3_r_cpu);
                     } else {
                         std::fprintf(stderr, "strata serve: decode VRAM hit rate: %.1f%% (main %lld / %lld routes, cpu %lld)\n",
-                                     100.0 * (double) r_main / (double) r_tot,
-                                     (long long) r_main, (long long) r_tot, (long long) r_cpu);
+                                     100.0 * (double) exl3_r_main / (double) exl3_r_tot,
+                                     (long long) exl3_r_main, (long long) exl3_r_tot, (long long) exl3_r_cpu);
                     }
-                } else if (exl3_stream && exl3_stream->slots_per_layer() >= g.n_expert) {
+                } else if (exl3_all_res) {
                     std::fprintf(stderr, "strata serve: decode VRAM hit rate: 100.0%% (all-resident main GPU)\n");
                 }
             }

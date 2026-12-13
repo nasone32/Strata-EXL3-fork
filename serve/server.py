@@ -1126,6 +1126,20 @@ class StrataEngine:
             self.last.update(prompt_read=int(f[14]))
         if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
             self.last.update(offloaded=int(f[15]))
+        for tok in f[16:]:
+            if tok.startswith("vram="):
+                spec = tok[5:]
+                nums, _, tot_s = spec.partition("/")
+                try:
+                    tot = int(tot_s)
+                    if tot > 0:
+                        if "+" in nums:
+                            m_s, p_s = nums.split("+", 1)
+                            self.last.update(vram_main=int(m_s), vram_peer=int(p_s), vram_total=tot)
+                        else:
+                            self.last.update(vram_main=int(nums), vram_total=tot)
+                except ValueError:
+                    pass
 
     def vram(self, reserve_mib: int | None, timeout: float = 120.0) -> dict:
         """#533: `VRAM <reserve_mib>` between requests (the caller holds the service's FIFO): the engine shrinks its
@@ -4764,9 +4778,19 @@ class Service:
                             el = now - st.get("started", now)
                             ft = st.get("first_token")
                             rate = n / max(1e-6, now - ft) if ft else 0.0
-                            hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
-                            if hit_msg and pcie_share:
-                                hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
+                            if last.get("vram_total"):
+                                vt = last["vram_total"]
+                                vm = last.get("vram_main", 0)
+                                vp = last.get("vram_peer")
+                                if vp is not None:
+                                    hit_msg = (f", VRAM {min(vt, vm + vp) * 100.0 / vt:.1f}% hit "
+                                               f"(main {vm * 100.0 / vt:.1f}% + peer {vp * 100.0 / vt:.1f}%)")
+                                else:
+                                    hit_msg = f", VRAM {vm * 100.0 / vt:.1f}% hit (main)"
+                            else:
+                                hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
+                                if hit_msg and pcie_share:
+                                    hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
                             if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
