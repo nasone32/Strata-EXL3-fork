@@ -5,7 +5,8 @@ one or two AMD RDNA3/RDNA4 graphics cards (or NVIDIA on upstream GGUF paths) plu
 
 ## Installing Strata for a user
 
-- **For EXL3 on AMD ROCm (Qwen4-35B-A3B, Qwen3.8-Flash-Next, Hy4-Flash, MiMo):** follow
+- **For native Windows EXL3 on AMD (Qwen4-35B-A3B, Qwen3.8-Flash-Next, Hy4-Flash; MiMo is Linux-only):** follow [docs/AI_SETUP_EXL3_WINDOWS.md](docs/AI_SETUP_EXL3_WINDOWS.md).
+- **For Linux EXL3 on AMD ROCm (Qwen4-35B-A3B, Qwen3.8-Flash-Next, Hy4-Flash, MiMo):** follow
   **[docs/AI_SETUP_EXL3_AMD.md](docs/AI_SETUP_EXL3_AMD.md)** — inspect the PC (`rocminfo`, `free -h`, `lscpu`), build
   `strata` (`-DSTRATA_QWEN4_35B=ON` into `build-qwen4-exl3-hip` for Qwen4-35B, or default into `build-hip-exl3` for
   Qwen3.8) or `strata-hy4` for the user's exact `gfx11*` or `gfx12*` target, and start on `127.0.0.1:8085` with the

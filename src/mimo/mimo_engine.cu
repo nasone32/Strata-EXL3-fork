@@ -5190,13 +5190,13 @@ bool load_engine(const std::string& dir, int64_t ctx, int chunk, double expert_v
                             // would fault 80 GB of a format the run never reads.
         const auto t_w = Clock::now();
         double swept = 0;
+        std::vector<char> buf(1 << 20);
         for (const auto& entry : std::filesystem::directory_iterator(dir))
             if (entry.path().extension() == ".safetensors") {
                 FILE* f = std::fopen(entry.path().string().c_str(), "rb");
                 if (!f) continue;
-                char buf[1 << 20];
                 size_t n;
-                while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) swept += (double)n;
+                while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) swept += (double)n;
                 std::fclose(f);
             }
         std::fprintf(stderr, "strata-mimo: warmup: %.1f GiB swept in %.1f s\n", swept / 1073741824.0,
@@ -5253,15 +5253,15 @@ bool load_engine(const std::string& dir, int64_t ctx, int chunk, double expert_v
             // page cache is simply left alone (no claim it is empty, no flush/fadvise of
             // anything unrelated).
             const auto t_w = Clock::now();
+            std::vector<char> buf(4 << 20);
             FILE* f = std::fopen(store->payload_path().c_str(), "rb");
             if (f == nullptr) {
                 error = "band8 warmup: cannot open the payload " + store->payload_path();
                 return false;
             }
             double swept = 0;
-            char buf[4 << 20];
             size_t n;
-            while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) swept += (double)n;
+            while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0) swept += (double)n;
             const bool bad = std::ferror(f) != 0;
             std::fclose(f);
             if (bad || (uintmax_t) swept != payload_bytes) {

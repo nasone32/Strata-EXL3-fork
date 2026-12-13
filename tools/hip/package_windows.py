@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
-"""Package the Windows HIP engine as the ready-made zip setup.py downloads (strata-windows-x64-hip.zip).
+"""Package the Windows HIP GGUF engine as the zip setup.py downloads (strata-windows-x64-hip.zip).
+
+For this fork's EXL3 setup, see docs/AI_SETUP_EXL3_WINDOWS.md.
 
     python tools/hip/package_windows.py --build build-hip-win --rocm <rocm-sdk path --root> \\
         --archs "gfx1100;gfx1201" --rocm-version 10.2.0a20260930 --out dist

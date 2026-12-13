@@ -1,7 +1,11 @@
 # Installing Strata
 
+> These are the inherited **GGUF** installation instructions. For this fork's
+> EXL3 engines, use [Linux AMD setup](AI_SETUP_EXL3_AMD.md) or
+> [Windows AMD setup](AI_SETUP_EXL3_WINDOWS.md).
+
 Everything about installing, starting, updating and configuring Strata, on Windows and Linux, with an NVIDIA or an
-AMD graphics card. The short version is in the [README](../README.md#install); an AI coding assistant can do all of
+AMD graphics card. The short version is in the [upstream README](UPSTREAM_README.md#install); an AI coding assistant can do all of
 this for you with [AI_SETUP.md](AI_SETUP.md).
 
 > **On this page:** [What you need](#what-you-need) · [Windows](#windows) · [Linux](#linux) ·

@@ -3251,17 +3251,22 @@ int main(int argc, char** argv) {
     }
     if (!o.exl3_dir.empty()) {
         strata::core::apply_exl3_defaults();
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP)
         // --gpu has already selected visible devices. Do not assume a second
         // card has the primary's architecture, or enable RDNA defaults on CUDA.
         int devices = 0;
-        bool measured = cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
+#if defined(_WIN32)
+        const bool fast_defaults = strata::core::exl3_flag("STRATA_EXL3_WINDOWS_FAST_DEFAULTS", nullptr, false);
+#else
+        constexpr bool fast_defaults = true;
+#endif
+        bool measured = fast_defaults && cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
         for (int d = 0; measured && d < devices; ++d) {
             cudaDeviceProp p{};
             measured = cudaGetDeviceProperties(&p, d) == cudaSuccess &&
                        strata::kernels::gfx_arch_is_rdna34_wmma(p.gcnArchName);
         }
-        if (!measured) (void) cudaGetLastError();
+        if (fast_defaults && !measured) (void) cudaGetLastError();
         const char* band8 = strata::core::exl3_env("STRATA_QWEN_BAND8");
         const bool is_band8 = band8 && std::strcmp(band8, "0") != 0;
         const bool native_serial = o.layer_split.empty() && !is_band8;
@@ -3275,7 +3280,13 @@ int main(int argc, char** argv) {
                      {"STRATA_PF_QSA_SPLIT_NORM", "1"},
                      {"STRATA_HC_UPMIX", "1"}, {"STRATA_PF_HCDOWN", "1"}, {"STRATA_PF_PAD", "1"},
                      {"STRATA_EXL3_STAGE_INLINE", "2"}}) {
-                if (!strata::core::exl3_env(k)) setenv(k, v, 1);
+                if (!strata::core::exl3_env(k)) {
+#if defined(_WIN32)
+                    _putenv_s(k, v);
+#else
+                    setenv(k, v, 1);
+#endif
+                }
             }
         }
         if (!defaults.empty())
@@ -4555,6 +4566,13 @@ int main(int argc, char** argv) {
                 // (STRATA_PLE_AUTO_MMAP=1, the 0.1.42 behaviour); otherwise the slow probe warns and direct is kept.
                 bool auto_mmap = !o.ple_io_explicit;
                 if (const char* am = std::getenv("STRATA_PLE_AUTO_MMAP"); am == nullptr || std::atoi(am) == 0) auto_mmap = false;
+#if defined(_WIN32)
+                if (!o.ple_exl3.empty()) {
+                    std::fprintf(stderr, "strata generate: WARNING: EXL3 PLE direct reads measure %.0f rows/s. "
+                                         "A slow drive can stall the prompt; use a local SSD for the PLE table "
+                                         "(only --ple-io direct is available for EXL3 on Windows).\n", rps);
+                } else
+#endif
                 if (auto_mmap) {
                     std::fprintf(stderr, "strata generate: --ple-io direct measures slow here (%.0f rows/s, about %.0f MB/s of "
                                          "random 4 KiB reads): using --ple-io mmap instead (the OS file cache holds the pages; "

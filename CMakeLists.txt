@@ -278,12 +278,12 @@ target_link_libraries(exl3_band8_build PRIVATE strata_exl3_band8_store strata_wa
 add_executable(strata-gguf src/artifact/gguf_reader.cpp)
 target_link_libraries(strata-gguf PRIVATE strata_artifact)
 
-option(STRATA_ENABLE_HY4 "Build the experimental native Hy4 Flash text runner (Linux x86-64 AVX2)" OFF)
+option(STRATA_ENABLE_HY4 "Build the experimental native Hy4 Flash text runner (x86-64 AVX2)" OFF)
 option(STRATA_HY4_ONLY "Build only the experimental Hy4 runner and its GGUF reader, without ggml" OFF)
 if(STRATA_ENABLE_HY4 OR STRATA_HY4_ONLY)
-  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$"
-     OR STRATA_ISA_FLOOR)
-    message(FATAL_ERROR "The experimental Hy4 runner requires Linux x86-64 with AVX2/FMA/F16C")
+  if((NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT (WIN32 AND STRATA_ENABLE_HIP))
+     OR NOT CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$" OR STRATA_ISA_FLOOR)
+    message(FATAL_ERROR "The experimental Hy4 runner requires Linux or Windows HIP on x86-64 with AVX2/FMA/F16C")
   endif()
   find_package(OpenMP REQUIRED COMPONENTS CXX)
   # The runner also opens an EXL3 checkpoint DIRECTORY (config.json + safetensors, the same architecture as the

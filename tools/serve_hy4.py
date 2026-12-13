@@ -173,12 +173,13 @@ def _default_hy4_engine() -> Path:
     env = os.environ.get("STRATA_HY4_ENGINE") or os.environ.get("HY4_ENGINE")
     if env:
         return Path(env)
+    suffix = ".exe" if os.name == "nt" else ""
     for rel in ("build-hy4-exl3-hip/strata-hy4", "build-hy4-exl3-peer/strata-hy4",
                 "build-hip-exl3/strata-hy4", "build/strata-hy4"):
-        cand = ROOT / rel
+        cand = ROOT / (rel + suffix)
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand
-    return ROOT / "build-hy4-exl3-hip/strata-hy4"
+    return ROOT / ("build-hy4-exl3-hip/strata-hy4" + suffix)
 
 
 def _host_mem_available_mib() -> int | None:
@@ -365,11 +366,17 @@ def main() -> int:
     env = os.environ.copy()
     env.setdefault("OMP_PROC_BIND", "close")
     env.setdefault("OMP_PLACES", "cores")
-    rocm_lib = os.environ.get("STRATA_ROCM_LIB", "/opt/rocm/lib")
-    if os.path.isdir(rocm_lib):
-        cur_ld = env.get("LD_LIBRARY_PATH", "")
-        if rocm_lib not in cur_ld.split(":"):
-            env["LD_LIBRARY_PATH"] = f"{rocm_lib}:{cur_ld}" if cur_ld else rocm_lib
+    if os.name == "nt":
+        from run_exl3 import _default_rocm_lib_dirs
+        lib_dirs = _default_rocm_lib_dirs()
+        if lib_dirs:
+            env["PATH"] = os.pathsep.join(lib_dirs + [env.get("PATH", "")])
+    else:
+        rocm_lib = os.environ.get("STRATA_ROCM_LIB", "/opt/rocm/lib")
+        if os.path.isdir(rocm_lib):
+            cur_ld = env.get("LD_LIBRARY_PATH", "")
+            if rocm_lib not in cur_ld.split(":"):
+                env["LD_LIBRARY_PATH"] = f"{rocm_lib}:{cur_ld}" if cur_ld else rocm_lib
 
     if a.dry_run:
         out = {

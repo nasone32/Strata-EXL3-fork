@@ -682,7 +682,7 @@ void tuning_file(const std::string &path,const std::string &merge_path,const std
 } // namespace
 
 int main(int argc,char **argv){
-    std::setvbuf(stdout,nullptr,_IOLBF,0);
+    std::setvbuf(stdout,nullptr,_IONBF,0);   // unbuffered, as the rest of the tree's tools: this UCRT aborts on a null buffer with _IOLBF
     Options o=options(argc,argv);
     HIP_CHECK(hipSetDevice(o.device));
     hipblasHandle_t blas=nullptr;hipblasLtHandle_t lt=nullptr;

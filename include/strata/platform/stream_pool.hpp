@@ -54,6 +54,8 @@ inline bool create_pooled_stream(int role, cudaStream_t* out) {
         }
         (void) cudaGetLastError();
     }
+#else
+    (void) role;
 #endif
     return cudaStreamCreateWithFlags(out, cudaStreamNonBlocking) == cudaSuccess;
 }

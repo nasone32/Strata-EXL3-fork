@@ -18,62 +18,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #else
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <fcntl.h>
-#include <io.h>
+#include "strata/platform/windows_file.hpp"
 // ---- Windows: the few POSIX calls this file makes (this file only) ----
 namespace {
-constexpr int PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2, MAP_PRIVATE = 0, MAP_ANONYMOUS = 0, MADV_DONTNEED = 0;
-void* const MAP_FAILED = reinterpret_cast<void*>(static_cast<intptr_t>(-1));
-// An anonymous mapping: committed memory, 2 MiB aligned inside a block with 2 MiB of padding.  The padding stays
-// (VirtualFree releases whole regions only), so the caller's trimming and its final munmap are no-ops here.
-inline void* mmap(void*, size_t n, int, int, int, long long) {
-    constexpr size_t kAlign = (size_t) 2 << 20;
-    void* raw = VirtualAlloc(nullptr, n + kAlign, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-    if (raw == nullptr) return MAP_FAILED;
-    return reinterpret_cast<void*>((reinterpret_cast<uintptr_t>(raw) + kAlign - 1) & ~uintptr_t(kAlign - 1));
-}
-inline int munmap(void*, size_t) { return 0; }
+constexpr int PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2;
 inline int mprotect(void* q, size_t n, int prot) {
-    DWORD old = 0;
-    return VirtualProtect(q, n, prot == PROT_NONE ? PAGE_NOACCESS : PAGE_READWRITE, &old) ? 0 : -1;
+    if (prot == PROT_NONE) return VirtualFree(q, n, MEM_DECOMMIT) ? 0 : -1;
+    return VirtualAlloc(q, n, MEM_COMMIT, PAGE_READWRITE) == q ? 0 : -1;
 }
-inline int madvise(void*, size_t, int) { return 0; }
 inline int mlock(const void*, size_t) { return -1; }      // the GPU registration (options.lock) pins what must stay
 inline int munlock(const void*, size_t) { return 0; }
-inline int posix_memalign(void** out, size_t, size_t n) { *out = std::malloc(n); return *out != nullptr ? 0 : 12; }   // freed with std::free; the alignment was for O_DIRECT
-typedef long long exl3_ssize_t;
-inline exl3_ssize_t pread(int fd, void* buf, size_t n, long long off) {   // positional, no shared file position
-    const HANDLE h = (HANDLE) _get_osfhandle(fd);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    size_t done = 0;
-    while (done < n) {
-        const DWORD want = (DWORD) (n - done < ((size_t) 1 << 30) ? n - done : ((size_t) 1 << 30));
-        OVERLAPPED ov{};
-        const unsigned long long at = (unsigned long long) off + done;
-        ov.Offset = (DWORD) (at & 0xffffffffull);
-        ov.OffsetHigh = (DWORD) (at >> 32);
-        DWORD got = 0;
-        if (!ReadFile(h, (char*) buf + done, want, &got, &ov)) {
-            if (GetLastError() == ERROR_HANDLE_EOF) break;
-            return done > 0 ? (exl3_ssize_t) done : -1;
-        }
-        if (got == 0) break;
-        done += got;
-    }
-    return (exl3_ssize_t) done;
-}
-inline int exl3_open(const char* path, int flags) { return ::_open(path, flags | _O_BINARY | _O_RANDOM); }
+inline int posix_memalign(void** out, size_t, size_t n) { *out = std::malloc(n); return *out != nullptr ? 0 : ENOMEM; }
+inline int exl3_open(const char* path, int) { return strata::platform::open_read_only(path); }
 inline int exl3_close(int fd) { return ::_close(fd); }
 }  // namespace
-#define ssize_t exl3_ssize_t
+#define ssize_t int64_t
 #define off_t long long
+#define pread strata::platform::read_at
 #define open exl3_open
 #define close exl3_close
 #ifndef O_RDONLY
@@ -113,7 +74,11 @@ struct Exl3ResidentBacking::Impl {
     size_t swz2_planes = 0, swz2_experts = 0;   // planes / whole experts converted to Avx2Swz2
     uint8_t* base = nullptr;
     size_t bytes = 0;
+#if defined(_WIN32)
+    void* reservation = nullptr;
+#else
     size_t mapped_bytes = 0;
+#endif
     bool active = false;
     Options options;
     uint64_t reads = 0, read_bytes = 0, returned = 0, released = 0;
@@ -160,8 +125,10 @@ struct Exl3ResidentBacking::Impl {
         }
         if (e.os_mlocked) { (void)munlock(base + e.offset, e.span); e.os_mlocked = false; }
         e.locked = false;
+#if !defined(_WIN32)
         if (madvise(base + e.offset, e.span, MADV_DONTNEED) != 0)
             throw std::runtime_error("resident EXL3: cannot release anonymous expert pages");
+#endif
         if (mprotect(base + e.offset,e.span,PROT_NONE) != 0)
             throw std::runtime_error("resident EXL3: cannot protect GPU-only expert pages");
         e.state = Expert::GPU;
@@ -179,8 +146,13 @@ Exl3ResidentBacking::~Exl3ResidentBacking() {
         }
         for (const auto& [off, len] : m.mlock_chunks) (void)munlock(m.base + off, len);
         for (auto& [key, e] : m.experts) if (e.os_mlocked) (void)munlock(m.base + e.offset, e.span);
+#if !defined(_WIN32)
         munmap(m.base, m.mapped_bytes ? m.mapped_bytes : m.bytes);
+#endif
     }
+#if defined(_WIN32)
+    if (m.reservation) (void) VirtualFree(m.reservation, 0, MEM_RELEASE);
+#endif
 }
 
 std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
@@ -358,6 +330,14 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
         throw std::runtime_error("resident EXL3: insufficient available RAM for resident weights + headroom + exchange");
     m.options = std::move(options);
     constexpr size_t kHugeAlign = 2u << 20;
+#if defined(_WIN32)
+    m.reservation = VirtualAlloc(nullptr, add(m.bytes, kHugeAlign), MEM_RESERVE, PAGE_NOACCESS);
+    if (!m.reservation) throw std::runtime_error("resident EXL3: anonymous reservation failed");
+    const uintptr_t reserved = reinterpret_cast<uintptr_t>(m.reservation);
+    m.base = reinterpret_cast<uint8_t*>((reserved + kHugeAlign - 1) & ~uintptr_t(kHugeAlign - 1));
+    if (gpu.empty() && mprotect(m.base, m.bytes, PROT_READ | PROT_WRITE) != 0)
+        throw std::runtime_error("resident EXL3: cannot commit full expert arena");
+#else
     size_t map_len = m.bytes;
     void* base = MAP_FAILED;
     if (m.bytes > 0 && m.bytes <= SIZE_MAX - (kHugeAlign + 4096)) {
@@ -381,6 +361,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
     if (base == MAP_FAILED) throw std::runtime_error("resident EXL3: anonymous reservation failed");
     m.base = (uint8_t*)base;
     m.mapped_bytes = map_len;
+#endif
     std::set<std::pair<int,int>> skip(gpu.begin(),gpu.end());
     // Read via bounded, aligned O_DIRECT requests: no second 60–80 GiB file-cache
     // population beside pinned RAM. Never evict another process's file pages.
@@ -661,6 +642,10 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
     size_t done = 0;
     for (auto& [key,e] : m.experts) {
         if (!skip.count(key)) {
+#if defined(_WIN32)
+            if (!gpu.empty() && mprotect(m.base + e.offset, e.span, PROT_READ | PROT_WRITE) != 0)
+                throw std::runtime_error("resident EXL3: cannot commit expert pages");
+#endif
             if (!repack) {
                 size_t lo = SIZE_MAX, hi = 0;
                 bool one_file = true;
@@ -696,8 +681,10 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
             }
             m.lock(e); // commit/pin bounded expert after its physical RAM pages are populated
             e.state = Expert::RAM;
+#if !defined(_WIN32)
         } else if (mprotect(m.base+e.offset,e.span,PROT_NONE) != 0) {
             throw std::runtime_error("resident EXL3: cannot protect initial GPU-only expert pages");
+#endif
         }
         if (m.options.progress && (++done % 256 == 0 || done == m.experts.size()))
             m.options.progress(done,m.experts.size());

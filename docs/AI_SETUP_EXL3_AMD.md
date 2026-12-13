@@ -4,6 +4,8 @@ Use this guide when setting up **[nasone32/Strata-EXL3-fork](https://github.com/
 for a user on Linux with AMD ROCm GPUs. Do **not** use the upstream GGUF `setup.py`
 wizard or prebuilt upstream binaries.
 
+For native Windows AMD HIP, use [AI_SETUP_EXL3_WINDOWS.md](AI_SETUP_EXL3_WINDOWS.md).
+
 Supported models in this fork:
 1. **Qwen4-35B-A3B EXL3** ([`3.05 bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-3.05bpw)
    and [`4.5 bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw)), with its

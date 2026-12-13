@@ -1,5 +1,7 @@
 <h1 align="center">Strata</h1>
 
+> Ce guide décrit le parcours GGUF de Strata. Pour ce fork EXL3, consultez le [README](README.md) et le [guide Windows](docs/AI_SETUP_EXL3_WINDOWS.md).
+
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · **Français** · [Español](README.es.md) · [Português](README.pt-BR.md)
 
 <p align="center"><b>Faites tourner un modèle d'IA de 125 milliards de paramètres sur votre propre PC de jeu</b><br>

@@ -21,7 +21,7 @@ class Launch(unittest.TestCase):
         (self.model / "tokenizer").mkdir()
         (self.model / "tokenizer/vocab.json").write_text('{}')
         (self.model / "ngram_embedding.safetensors").touch()
-        self.env = patch.dict(os.environ, {}, clear=True)
+        self.env = patch.dict(os.environ, {"USERPROFILE": self.tmp.name}, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
         # Keep existing launcher tests independent of the host's GPU / ROCm install.
@@ -34,6 +34,25 @@ class Launch(unittest.TestCase):
 
     def config(self, *args):
         return run.make_config(run.parser().parse_args(["--model-dir", str(self.model), *args]))
+
+    @unittest.skipUnless(os.name == "nt", "Windows executable and drive-letter paths")
+    def test_windows_engine_and_rocm_paths(self):
+        root = Path(self.tmp.name)
+        default = root / "build-hip-exl3" / "strata.exe"
+        qwen4 = root / "build-qwen4-exl3-hip" / "strata.exe"
+        for exe in (default, qwen4):
+            exe.parent.mkdir()
+            exe.touch()
+        with patch.object(run, "ROOT", root):
+            self.assertEqual(Path(run._default_engine_bin()), default)
+            self.assertEqual(Path(run._default_engine_bin(qwen4_moe=True)), qwen4)
+        sdk = root / "rocm"
+        (sdk / "bin").mkdir(parents=True)
+        with patch.dict(os.environ, {"HIP_PATH": str(sdk)}):
+            self.assertEqual(run._default_rocm_lib_dirs(), [str(sdk / "bin")])
+        library_dirs = [str(sdk / "bin"), str(default.parent)]
+        with patch.dict(os.environ, {"STRATA_ROCM_LIB": os.pathsep.join(library_dirs)}):
+            self.assertEqual(run._default_rocm_lib_dirs(), library_dirs)
 
     def test_native_single_gpu_defaults(self):
         c = self.config()
@@ -537,22 +556,55 @@ class HipBlasLtDetection(unittest.TestCase):
 
         # Fallback to rocminfo when KFD sysfs is missing.
         fake_rocminfo = Path(self.tmp.name) / "rocminfo"
-        fake_rocminfo.write_text(
-            "#!/bin/sh\n"
-            "cat <<'EOF'\n"
+        output = (
             "Agent 1\n  Name: CPU\n  Device Type: CPU\n"
             "Agent 2\n  Name: gfx1101\n  Device Type: GPU\n"
             "Agent 3\n  Name: gfx1200:xnack-\n  Device Type: GPU\n"
-            "EOF\n",
-            encoding="utf-8",
         )
+        fake_rocminfo.touch()
         fake_rocminfo.chmod(0o755)
         empty_sys = Path(self.tmp.name) / "empty_sys"
-        with patch.dict(os.environ, {"STRATA_EXPERTS_ROCMINFO": str(fake_rocminfo)}):
-            self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1101")
-            self.assertEqual(run.detect_hip_arch(1, sysfs=empty_sys), "gfx1200")
-        with patch.dict(os.environ, {"STRATA_EXPERTS_ROCMINFO": str(fake_rocminfo), "HIP_VISIBLE_DEVICES": "1"}):
-            self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1200")
+        with patch.object(run.subprocess, "run", return_value=run.subprocess.CompletedProcess([], 0, stdout=output)):
+            with patch.dict(os.environ, {"STRATA_EXPERTS_ROCMINFO": str(fake_rocminfo)}):
+                self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1101")
+                self.assertEqual(run.detect_hip_arch(1, sysfs=empty_sys), "gfx1200")
+            with patch.dict(os.environ, {"STRATA_EXPERTS_ROCMINFO": str(fake_rocminfo), "HIP_VISIBLE_DEVICES": "1"}):
+                self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1200")
+
+    def test_detect_hip_arch_engine_listing_fallback(self):
+        listing = ("device 0: AMD Radeon RX 7900 XTX\n"
+                   "  arch gfx1100, 24.0 GiB, wave32\n"
+                   "device 1: AMD Radeon RX 7900 XTX\n"
+                   "  arch gfx1100, 24.0 GiB, wave32\n"
+                   "  cannot run: example\n")
+        self.assertEqual(run._parse_engine_device_listing(listing), ["gfx1100", "gfx1100"])
+        self.assertEqual(run._parse_engine_device_listing("(no GPU device)\n"), [])
+        empty_sys = Path(self.tmp.name) / "empty_sys"
+        # Neither sysfs nor rocminfo answered: the built engine's listing is the last source.
+        with patch.object(run, "_kfd_gpu_arches", return_value=[]), \
+                patch.object(run, "_rocminfo_gpu_arches", return_value=[]), \
+                patch.object(run, "_engine_gpu_arches", return_value=["gfx1100", "gfx1201"]) as engine:
+            self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1100")
+            self.assertEqual(run.detect_hip_arch(1, sysfs=empty_sys, engine_bin="C:/x/strata.exe"), "gfx1201")
+            self.assertIsNone(run.detect_hip_arch(2, sysfs=empty_sys))
+        self.assertEqual(engine.call_args_list[1].args, ("C:/x/strata.exe",))
+
+    @unittest.skipUnless(os.name == "nt", "Windows engine listing")
+    def test_engine_gpu_arches_runs_strata_device(self):
+        build = Path(self.tmp.name) / "build-hip-exl3"
+        build.mkdir()
+        (build / "strata-device.exe").touch()
+        listing = "device 0: AMD Radeon RX 7900 XTX\n  arch gfx1100, 24.0 GiB, wave32\n"
+        with patch.object(run, "ROOT", Path(self.tmp.name)), \
+                patch.object(run.subprocess, "run",
+                             return_value=run.subprocess.CompletedProcess([], 0, stdout=listing)) as spawned:
+            self.assertEqual(run._engine_gpu_arches(), ["gfx1100"])
+            self.assertEqual(spawned.call_args.args[0], [str(build / "strata-device.exe"), "--list-devices"])
+        with patch.object(run, "ROOT", Path(self.tmp.name)), \
+                patch.object(run.subprocess, "run", side_effect=OSError("missing DLL")):
+            self.assertEqual(run._engine_gpu_arches(), [])
+        elsewhere = str(Path(self.tmp.name) / "elsewhere" / "strata.exe")
+        self.assertEqual(run._engine_gpu_arches(engine_bin=elsewhere), [])
 
     def test_detect_hipblaslt_version_header(self):
         fake_rocm = Path(self.tmp.name) / "rocm"

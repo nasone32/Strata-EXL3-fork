@@ -30,34 +30,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #else
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
-#include <fcntl.h>
-#include <io.h>
-// Windows: a positional read that leaves no shared file position for the workers to race on (ReadFile with an offset
-// on a synchronous handle), in pieces below 2 GiB.  The same contract as pread: the bytes read, or -1.
-static inline long long exl3_win_pread(int fd, void* buf, size_t n, unsigned long long off) {
-    const HANDLE h = (HANDLE) _get_osfhandle(fd);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    size_t done = 0;
-    while (done < n) {
-        const DWORD want = (DWORD) (n - done < ((size_t) 1 << 30) ? n - done : ((size_t) 1 << 30));
-        OVERLAPPED ov{};
-        const unsigned long long at = off + done;
-        ov.Offset = (DWORD) (at & 0xffffffffull);
-        ov.OffsetHigh = (DWORD) (at >> 32);
-        DWORD got = 0;
-        if (!ReadFile(h, (char*) buf + done, want, &got, &ov)) return done > 0 ? (long long) done : -1;
-        if (got == 0) break;
-        done += got;
-    }
-    return (long long) done;
-}
+#include "strata/platform/windows_file.hpp"
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1180,7 +1153,7 @@ struct Exl3ExpertStream::Impl {
             stg.turn ^= 1;
             if (stg.done[b] != nullptr && !staged(cudaEventSynchronize(stg.done[b]))) return;
 #if defined(_WIN32)
-            const long long got = exl3_win_pread(j.fd, stg.buf[b], j.bytes, (unsigned long long) j.off);
+            const long long got = strata::platform::read_at(j.fd, stg.buf[b], j.bytes, j.off);
 #else
             const long long got = (long long) ::pread(j.fd, stg.buf[b], j.bytes, (off_t) j.off);
 #endif
@@ -1432,7 +1405,7 @@ struct Exl3ExpertStream::Impl {
         auto it = fds.find(path);
         if (it != fds.end()) return it->second;
 #if defined(_WIN32)
-        const int fd = ::_open(path.c_str(), _O_RDONLY | _O_BINARY | _O_RANDOM);
+        const int fd = strata::platform::open_read_only(path.c_str());
         fds[path] = fd;
         return fd;
 #else
@@ -1731,8 +1704,14 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         impl_->small_m_trace = true;
     if (const char* v = std::getenv("STRATA_EXL3_PROF"); v && v[0] && v[0] != '0')
         impl_->prof = true;   // opt-in window-service profile (host counters only; see Impl)
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    impl_->pinned_mmap = true;
+    if (const char* v = std::getenv("STRATA_EXL3_PINNED_MMAP"); v && v[0])
+        impl_->pinned_mmap = v[0] != '0';
+#else
     if (const char* v = std::getenv("STRATA_EXL3_PINNED_MMAP"); v && v[0] && v[0] != '0')
         impl_->pinned_mmap = true;
+#endif
     impl_->pack_stage = strata::core::exl3_flag("STRATA_EXL3_PACK_STAGE", nullptr, true);
     if (impl_->pack_stage) impl_->packed_sources = std::make_unique<std::array<Impl::PackedExpert, 512>>();
     impl_->resident_direct_dma = strata::core::exl3_flag("STRATA_EXL3_RESIDENT_DIRECT_DMA", nullptr, false);
@@ -4154,8 +4133,13 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     const size_t cap = std::max<size_t>(rwant, 81920);
                     if (cudaHostAlloc((void**) &b.pinned_routes, 2 * cap * sizeof(int), cudaHostAllocDefault) == cudaSuccess)
                         b.pinned_routes_cap = cap;
-                    else
+                    else {
                         (void) cudaGetLastError();
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+                        // The pageable upload can block behind a spinning graph on Windows HIP.
+                        throw std::runtime_error("exl3: pinned route staging failed");
+#endif
+                    }
                 }
                 const size_t gwant = 24 * std::max<size_t>(plan.experts.size(), 512);
                 if (impl_->expert_batch && impl_->wmma_group && gwant > b.groups_cap) {
