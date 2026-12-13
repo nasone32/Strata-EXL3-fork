@@ -110,12 +110,26 @@ void exl3_peer_output_copy(const Exl3PeerOutputRecord* frame,const uint16_t* row
 }
 
 namespace {
-__device__ __forceinline__ void p2p_sleep() {
+__device__ __forceinline__ void p2p_sleep(uint32_t iter = 0, bool adaptive = false) {
 #if defined(__HIP_PLATFORM_AMD__)
-    __builtin_amdgcn_s_sleep(2);
+    if (adaptive) {
+        if (iter < 256u) __builtin_amdgcn_s_sleep(1);
+        else __builtin_amdgcn_s_sleep(4);
+    } else {
+        __builtin_amdgcn_s_sleep(2);
+    }
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    __nanosleep(128);
+    __nanosleep((adaptive && iter >= 256u) ? 256 : 128);
+#else
+    (void) iter; (void) adaptive;
 #endif
+}
+static bool p2p_spin_backoff_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_P2P_SPIN_BACKOFF");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    return on;
 }
 __device__ __forceinline__ uint32_t p2p_load32_acq(const uint32_t* p) {
 #if defined(__HIP_PLATFORM_AMD__)
@@ -191,7 +205,7 @@ __global__ __launch_bounds__(1024) void p2p_publish_x16_kernel(
 __global__ __launch_bounds__(1024) void p2p_wait_stage_x16_kernel(
         const uint16_t* __restrict__ peer_x16_uncached, uint16_t* __restrict__ peer_x16_cached,
         int n_elems, const uint32_t* __restrict__ peer_x_seq_uncached, uint32_t win_gen,
-        const uint32_t* __restrict__ mapped_abort) {
+        const uint32_t* __restrict__ mapped_abort, bool adaptive_backoff = false) {
     __shared__ int aborted;
     const int tid = (int)threadIdx.x;
     if (tid == 0) {
@@ -203,7 +217,7 @@ __global__ __launch_bounds__(1024) void p2p_wait_stage_x16_kernel(
                 ab = 1;
                 break;
             }
-            p2p_sleep();
+            p2p_sleep(iter, adaptive_backoff);
         }
         __threadfence_system();
         aborted = ab;
@@ -311,7 +325,8 @@ void exl3_p2p_wait_stage_x16(const uint16_t* peer_x16_uncached, uint16_t* peer_x
                              const uint32_t* peer_x_seq_uncached, uint32_t win_gen,
                              const uint32_t* mapped_abort, void* stream) {
     p2p_wait_stage_x16_kernel<<<1, 1024, 0, (cudaStream_t)stream>>>(
-        peer_x16_uncached, peer_x16_cached, n_elems, peer_x_seq_uncached, win_gen, mapped_abort);
+        peer_x16_uncached, peer_x16_cached, n_elems, peer_x_seq_uncached, win_gen, mapped_abort,
+        p2p_spin_backoff_enabled());
 }
 void exl3_p2p_push_f16_signal(const uint16_t* src_rows16, const int32_t* d_row_of, int count, int embd,
                               uint16_t* prim_parts16_uncached, uint32_t* peer_blk_cnt,
@@ -5804,19 +5819,22 @@ __global__ __launch_bounds__(128) void dense_had_in_wave32_kernel(
 // grouped twin): dense_mul1_pair emits the raw [0x6400 + bytesum] pair, which the frac arm then
 // takes through the codebook's fp16 hfma2 scale/bias (as gemv_grouped does), so its fdot2s hold
 // sum(w * h(v/scale)) for the FINAL weights: no x-sum correction, only the epilogue's slice scale.
-template <int KB, bool FRAC, int MAX_ROWS, bool PRE>
+// NTW = 1 (16 cols/wave) or NTW = 2 (32 cols/wave, sharing A LDS reads across 2 adjacent N-tiles
+// for wide dense projections like lm_head / gate / up / down, adapted from ExLlamaV3 exl3_gemv_tiles_rdna.cuh).
+template <int KB, bool FRAC, int MAX_ROWS, bool PRE, int NTW = 1>
 __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
         const float* __restrict__ xa, long xa_stride, RdnaDenseLin a,
         const float* __restrict__ xb, long xb_stride, RdnaDenseLin b,
         float* __restrict__ za, float* __restrict__ zb, int rows) {
     static_assert(KB >= 2 && KB <= 5, "single-funnel RDNA3 dense kernel supports K = 2..5");
     static_assert(!FRAC || KB <= 4, "the half-integer arm covers K2.5, K3.5, K4.5");
+    static_assert(NTW == 1 || NTW == 2, "NTW must be 1 or 2");
     constexpr int kWords = 8 * KB + (FRAC ? 4 : 0);
     __shared__ uint32_t slices[MAX_ROWS][kDenseMaxTilesPerPart * 8];
     __shared__ float sh_scale[MAX_ROWS], sh_inv[MAX_ROWS], sh_xsum[MAX_ROWS];
     const int tid = (int) threadIdx.x, lane = tid & 31, r = tid >> 5, sel = (int) blockIdx.z;
     const RdnaDenseLin L = sel ? b : a;
-    if ((int) blockIdx.x * 8 >= L.nj) return;
+    if ((int) blockIdx.x * 8 * NTW >= L.nj) return;
     // the frac codebook's fp16 scale/bias (the integer arm defers them to the fmaf epilogue)
     const __half2 f_inv = __half2half2(__ushort_as_half((uint16_t) 0x1eee));
     const __half2 f_bias = __half2half2(__ushort_as_half((uint16_t) 0xc931));
@@ -5895,11 +5913,12 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
     }
     __syncthreads();
 
-    const int wave = tid >> 5, nt = (int) blockIdx.x * 8 + wave;
-    const bool active = nt < L.nj;
+    const int wave = tid >> 5, nt0 = ((int) blockIdx.x * 8 + wave) * NTW;
+    const bool active0 = nt0 < L.nj;
+    const bool active1 = (NTW == 2) && (nt0 + 1 < L.nj);
     constexpr bool kTwoWord = !FRAC && (KB == 2 || KB == 3 || KB == 4);
     const uint32_t* tr_raw = reinterpret_cast<const uint32_t*>(L.trellis);
-    const uint32_t* tr_base = rdna_native::uni_ptr(tr_raw + (size_t) nt * kWords);
+    const uint32_t* tr_base = rdna_native::uni_ptr(tr_raw + (size_t) nt0 * kWords);
     const size_t kt_stride = static_cast<size_t>(__builtin_amdgcn_readfirstlane(L.nj * kWords));
     uint32_t off0 = 0, off1 = 0, off2 = 0, off3 = 0;
     uint32_t sh0 = 0, sh1 = 0;
@@ -5934,107 +5953,136 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
         sh0 = static_cast<uint32_t>((((fe0 - 1) >> 5) + 1) * 32 - fe0);
         sh1 = static_cast<uint32_t>((((fe1 - 1) >> 5) + 1) * 32 - fe1);
     }
-    uint32_t pf[4][kTwoWord ? 2 : 4]{};
+    constexpr int kPfDepth = (NTW == 2 && !kTwoWord) ? 2 : 4;
+    uint32_t pf[kPfDepth][NTW][kTwoWord ? 2 : 4]{};
     auto load = [&](int kt, int at) {
-        pf[at][0] = pf[at][1] = 0u;
-        if constexpr (!kTwoWord) pf[at][2] = pf[at][3] = 0u;
-        if (kt >= kt1 || !active) return;
-        const uint32_t* tw = tr_base + static_cast<size_t>(kt) * kt_stride;
-        pf[at][0] = tw[off0];
-        pf[at][1] = tw[off1];
-        if constexpr (!kTwoWord) {
-            pf[at][2] = tw[off2];
-            pf[at][3] = tw[off3];
+        #pragma unroll
+        for (int t = 0; t < NTW; ++t) {
+            pf[at][t][0] = pf[at][t][1] = 0u;
+            if constexpr (!kTwoWord) pf[at][t][2] = pf[at][t][3] = 0u;
+        }
+        if (kt >= kt1) return;
+        const uint32_t* tw0 = tr_base + static_cast<size_t>(kt) * kt_stride;
+        if (active0) {
+            pf[at][0][0] = tw0[off0];
+            pf[at][0][1] = tw0[off1];
+            if constexpr (!kTwoWord) { pf[at][0][2] = tw0[off2]; pf[at][0][3] = tw0[off3]; }
+        }
+        if constexpr (NTW == 2) {
+            if (active1) {
+                const uint32_t* tw1 = tw0 + kWords;
+                pf[at][1][0] = tw1[off0];
+                pf[at][1][1] = tw1[off1];
+                if constexpr (!kTwoWord) { pf[at][1][2] = tw1[off2]; pf[at][1][3] = tw1[off3]; }
+            }
         }
     };
 #pragma unroll
-    for (int p = 0; p < 4; ++p) load(kt0 + p, p);
+    for (int p = 0; p < kPfDepth; ++p) load(kt0 + p, p);
 
-    float acc0[MAX_ROWS], acc1[MAX_ROWS];
+    float acc0[NTW][MAX_ROWS], acc1[NTW][MAX_ROWS];
 #pragma unroll
-    for (int mm = 0; mm < MAX_ROWS; ++mm) acc0[mm] = acc1[mm] = 0.f;
+    for (int t = 0; t < NTW; ++t)
+#pragma unroll
+        for (int mm = 0; mm < MAX_ROWS; ++mm) acc0[t][mm] = acc1[t][mm] = 0.f;
 
     for (int kt = kt0; kt < kt1; ++kt) {
-        const int at = (kt - kt0) & 3;
-        const uint32_t a = pf[at][0], b = pf[at][1];
-        uint32_t c = 0u, d = 0u;
-        if constexpr (!kTwoWord) { c = pf[at][2]; d = pf[at][3]; }
-        load(kt + 4, at);
+        const int at = (kt - kt0) & (kPfDepth - 1);
+        uint32_t cur_a[NTW], cur_b[NTW], cur_c[NTW], cur_d[NTW];
+        #pragma unroll
+        for (int t = 0; t < NTW; ++t) {
+            cur_a[t] = pf[at][t][0]; cur_b[t] = pf[at][t][1];
+            cur_c[t] = 0u; cur_d[t] = 0u;
+            if constexpr (!kTwoWord) { cur_c[t] = pf[at][t][2]; cur_d[t] = pf[at][t][3]; }
+        }
+        load(kt + kPfDepth, at);
         __builtin_amdgcn_sched_barrier(0);
-        uint32_t w01, w89, w01b, w89b;
-        if constexpr (!FRAC && KB == 2) {
-            const uint32_t bits = __builtin_amdgcn_alignbit(a, b, sh0);
-            w01  = dense_mul1_pair(rdna_native::hash16(bits >> 14), rdna_native::hash16(bits >> 12));
-            w89  = dense_mul1_pair(rdna_native::hash16(bits >> 10), rdna_native::hash16(bits >> 8));
-            w01b = dense_mul1_pair(rdna_native::hash16(bits >> 6),  rdna_native::hash16(bits >> 4));
-            w89b = dense_mul1_pair(rdna_native::hash16(bits >> 2),  rdna_native::hash16(bits));
-        } else if constexpr (!FRAC && KB == 3) {
-            const uint32_t w7 = __builtin_amdgcn_alignbit(a, b, sh0);
-            const uint32_t w3 = (sh0 >= 20u) ? (a >> (sh0 - 20u)) : __builtin_amdgcn_alignbit(a, b, sh0 + 12u);
-            w01  = dense_mul1_pair(rdna_native::hash16(w3 >> 9), rdna_native::hash16(w3 >> 6));
-            w89  = dense_mul1_pair(rdna_native::hash16(w3 >> 3), rdna_native::hash16(w3));
-            w01b = dense_mul1_pair(rdna_native::hash16(w7 >> 9), rdna_native::hash16(w7 >> 6));
-            w89b = dense_mul1_pair(rdna_native::hash16(w7 >> 3), rdna_native::hash16(w7));
-        } else if constexpr (!FRAC && KB == 4) {
-            const uint32_t s = __builtin_amdgcn_alignbit(a, b, 20u);
-            w01  = dense_mul1_pair(rdna_native::hash16(s >> 8),  rdna_native::hash16(s >> 4));
-            w89  = dense_mul1_pair(rdna_native::hash16(s),       rdna_native::hash16_hi(b));
-            w01b = dense_mul1_pair(rdna_native::hash16(b >> 12), rdna_native::hash16(b >> 8));
-            w89b = dense_mul1_pair(rdna_native::hash16(b >> 4),  rdna_native::hash16(b));
-        } else if constexpr (FRAC) {
-            const uint32_t run0 = __builtin_amdgcn_alignbit(a, b, sh0);
-            const uint32_t run1 = __builtin_amdgcn_alignbit(c, d, sh1);
-            // window j of a run at shift KB*(3-j) + (3-j)/2: the odd positions' extra bit
-            w01  = mul1_f(rdna_native::hash16(run0 >> (3 * KB + 2)), rdna_native::hash16(run0 >> (2 * KB + 1)));
-            w89  = mul1_f(rdna_native::hash16(run0 >> (KB + 1)), rdna_native::hash16(run0));
-            w01b = mul1_f(rdna_native::hash16(run1 >> (3 * KB + 2)), rdna_native::hash16(run1 >> (2 * KB + 1)));
-            w89b = mul1_f(rdna_native::hash16(run1 >> (KB + 1)), rdna_native::hash16(run1));
-        } else {
-            const uint32_t run0 = __builtin_amdgcn_alignbit(a, b, sh0);
-            const uint32_t run1 = __builtin_amdgcn_alignbit(c, d, sh1);
-            w01  = dense_mul1_pair(rdna_native::hash16(run0 >> (3 * KB)), rdna_native::hash16(run0 >> (2 * KB)));
-            w89  = dense_mul1_pair(rdna_native::hash16(run0 >> KB), rdna_native::hash16(run0));
-            w01b = dense_mul1_pair(rdna_native::hash16(run1 >> (3 * KB)), rdna_native::hash16(run1 >> (2 * KB)));
-            w89b = dense_mul1_pair(rdna_native::hash16(run1 >> KB), rdna_native::hash16(run1));
+        uint32_t w01[NTW], w89[NTW], w01b[NTW], w89b[NTW];
+        #pragma unroll
+        for (int t = 0; t < NTW; ++t) {
+            const uint32_t a = cur_a[t], b = cur_b[t], c = cur_c[t], d = cur_d[t];
+            if constexpr (!FRAC && KB == 2) {
+                const uint32_t bits = __builtin_amdgcn_alignbit(a, b, sh0);
+                w01[t]  = dense_mul1_pair(rdna_native::hash16(bits >> 14), rdna_native::hash16(bits >> 12));
+                w89[t]  = dense_mul1_pair(rdna_native::hash16(bits >> 10), rdna_native::hash16(bits >> 8));
+                w01b[t] = dense_mul1_pair(rdna_native::hash16(bits >> 6),  rdna_native::hash16(bits >> 4));
+                w89b[t] = dense_mul1_pair(rdna_native::hash16(bits >> 2),  rdna_native::hash16(bits));
+            } else if constexpr (!FRAC && KB == 3) {
+                const uint32_t w7 = __builtin_amdgcn_alignbit(a, b, sh0);
+                const uint32_t w3 = (sh0 >= 20u) ? (a >> (sh0 - 20u)) : __builtin_amdgcn_alignbit(a, b, sh0 + 12u);
+                w01[t]  = dense_mul1_pair(rdna_native::hash16(w3 >> 9), rdna_native::hash16(w3 >> 6));
+                w89[t]  = dense_mul1_pair(rdna_native::hash16(w3 >> 3), rdna_native::hash16(w3));
+                w01b[t] = dense_mul1_pair(rdna_native::hash16(w7 >> 9), rdna_native::hash16(w7 >> 6));
+                w89b[t] = dense_mul1_pair(rdna_native::hash16(w7 >> 3), rdna_native::hash16(w7));
+            } else if constexpr (!FRAC && KB == 4) {
+                const uint32_t s = __builtin_amdgcn_alignbit(a, b, 20u);
+                w01[t]  = dense_mul1_pair(rdna_native::hash16(s >> 8),  rdna_native::hash16(s >> 4));
+                w89[t]  = dense_mul1_pair(rdna_native::hash16(s),       rdna_native::hash16_hi(b));
+                w01b[t] = dense_mul1_pair(rdna_native::hash16(b >> 12), rdna_native::hash16(b >> 8));
+                w89b[t] = dense_mul1_pair(rdna_native::hash16(b >> 4),  rdna_native::hash16(b));
+            } else if constexpr (FRAC) {
+                const uint32_t run0 = __builtin_amdgcn_alignbit(a, b, sh0);
+                const uint32_t run1 = __builtin_amdgcn_alignbit(c, d, sh1);
+                w01[t]  = mul1_f(rdna_native::hash16(run0 >> (3 * KB + 2)), rdna_native::hash16(run0 >> (2 * KB + 1)));
+                w89[t]  = mul1_f(rdna_native::hash16(run0 >> (KB + 1)), rdna_native::hash16(run0));
+                w01b[t] = mul1_f(rdna_native::hash16(run1 >> (3 * KB + 2)), rdna_native::hash16(run1 >> (2 * KB + 1)));
+                w89b[t] = mul1_f(rdna_native::hash16(run1 >> (KB + 1)), rdna_native::hash16(run1));
+            } else {
+                const uint32_t run0 = __builtin_amdgcn_alignbit(a, b, sh0);
+                const uint32_t run1 = __builtin_amdgcn_alignbit(c, d, sh1);
+                w01[t]  = dense_mul1_pair(rdna_native::hash16(run0 >> (3 * KB)), rdna_native::hash16(run0 >> (2 * KB)));
+                w89[t]  = dense_mul1_pair(rdna_native::hash16(run0 >> KB), rdna_native::hash16(run0));
+                w01b[t] = dense_mul1_pair(rdna_native::hash16(run1 >> (3 * KB)), rdna_native::hash16(run1 >> (2 * KB)));
+                w89b[t] = dense_mul1_pair(rdna_native::hash16(run1 >> KB), rdna_native::hash16(run1));
+            }
         }
         const int p0 = (kt - kt0) * 8 + (lane & 3), p1 = p0 + 4;
 #pragma unroll
         for (int mm = 0; mm < MAX_ROWS; ++mm) {
             if (mm >= rows) break;
             const uint32_t x01 = slices[mm][p0], x89 = slices[mm][p1];
-            acc0[mm] = rdna_native::dot2(w01, x01, acc0[mm]);
-            acc0[mm] = rdna_native::dot2(w89, x89, acc0[mm]);
-            acc1[mm] = rdna_native::dot2(w01b, x01, acc1[mm]);
-            acc1[mm] = rdna_native::dot2(w89b, x89, acc1[mm]);
-        }
-    }
 #pragma unroll
-    for (int delta = 1; delta <= 2; delta <<= 1) {
-#pragma unroll
-        for (int mm = 0; mm < MAX_ROWS; ++mm) {
-            if (mm >= rows) break;
-            acc0[mm] += __shfl_xor_sync(0xffffffffu, acc0[mm], delta);
-            acc1[mm] += __shfl_xor_sync(0xffffffffu, acc1[mm], delta);
-        }
-    }
-    if (active && (lane & 3) == 0) {
-        const int col = nt * 16 + (lane >> 2), n = L.nj * 16;
-#pragma unroll
-        for (int mm = 0; mm < MAX_ROWS; ++mm) {
-            if (mm >= rows) break;
-            float v0, v1;
-            if constexpr (FRAC) {
-                // the weights are final (the hfma2 ran before the dot), so the raw dot comes off
-                // with the row's slice scale alone - no 1024 offset, hence no x-sum term
-                const float sc = sh_scale[mm];
-                v0 = acc0[mm] * sc; v1 = acc1[mm] * sc;
-            } else {
-                const float common = sh_xsum[mm] * kDenseMul1Bias, sc = sh_scale[mm];
-                v0 = fmaf(acc0[mm], kDenseMul1Inv, common) * sc;
-                v1 = fmaf(acc1[mm], kDenseMul1Inv, common) * sc;
+            for (int t = 0; t < NTW; ++t) {
+                acc0[t][mm] = rdna_native::dot2(w01[t], x01, acc0[t][mm]);
+                acc0[t][mm] = rdna_native::dot2(w89[t], x89, acc0[t][mm]);
+                acc1[t][mm] = rdna_native::dot2(w01b[t], x01, acc1[t][mm]);
+                acc1[t][mm] = rdna_native::dot2(w89b[t], x89, acc1[t][mm]);
             }
-            zout[((size_t) mm * L.parts + part) * n + col] = v0;
-            zout[((size_t) mm * L.parts + part) * n + col + 8] = v1;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NTW; ++t) {
+#pragma unroll
+        for (int delta = 1; delta <= 2; delta <<= 1) {
+#pragma unroll
+            for (int mm = 0; mm < MAX_ROWS; ++mm) {
+                if (mm >= rows) break;
+                acc0[t][mm] += __shfl_xor_sync(0xffffffffu, acc0[t][mm], delta);
+                acc1[t][mm] += __shfl_xor_sync(0xffffffffu, acc1[t][mm], delta);
+            }
+        }
+    }
+    if ((lane & 3) == 0) {
+        const int n = L.nj * 16;
+#pragma unroll
+        for (int t = 0; t < NTW; ++t) {
+            if (t == 0 ? !active0 : !active1) continue;
+            const int col = (nt0 + t) * 16 + (lane >> 2);
+#pragma unroll
+            for (int mm = 0; mm < MAX_ROWS; ++mm) {
+                if (mm >= rows) break;
+                float v0, v1;
+                if constexpr (FRAC) {
+                    const float sc = sh_scale[mm];
+                    v0 = acc0[t][mm] * sc; v1 = acc1[t][mm] * sc;
+                } else {
+                    const float common = sh_xsum[mm] * kDenseMul1Bias, sc = sh_scale[mm];
+                    v0 = fmaf(acc0[t][mm], kDenseMul1Inv, common) * sc;
+                    v1 = fmaf(acc1[t][mm], kDenseMul1Inv, common) * sc;
+                }
+                zout[((size_t) mm * L.parts + part) * n + col] = v0;
+                zout[((size_t) mm * L.parts + part) * n + col + 8] = v1;
+            }
         }
     }
 }
@@ -6103,11 +6151,20 @@ template <bool PRE, bool FRAC = false>
 inline void launch_rdna_dense_step(const float* xa, long xa_stride, const RdnaDenseLin& A,
                                    const float* xb, long xb_stride, const RdnaDenseLin& B,
                                    float* za, float* zb, int bits, int rows, bool dual, cudaStream_t st) {
+    static const bool allow_t2 = [] {
+        const char* e = std::getenv("STRATA_EXL3_DENSE_T2");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
     const int max_nj = dual ? std::max(A.nj, B.nj) : A.nj;
-    const dim3 grid((unsigned) ((max_nj + 7) / 8), (unsigned) A.parts, dual ? 2u : 1u);
+    const bool use_t2 = allow_t2 && max_nj >= 128 && (max_nj & 1) == 0 && (!dual || A.nj == B.nj);
+    const dim3 grid((unsigned) ((max_nj + (use_t2 ? 15 : 7)) / (use_t2 ? 16 : 8)), (unsigned) A.parts, dual ? 2u : 1u);
     auto go = [&](auto kb_tag, auto mr_tag) {
-        rdna_dense_gemv_kernel<decltype(kb_tag)::value, FRAC, decltype(mr_tag)::value, PRE>
-            <<<grid, 256, 0, st>>>(xa, xa_stride, A, xb, xb_stride, B, za, zb, rows);
+        if (use_t2)
+            rdna_dense_gemv_kernel<decltype(kb_tag)::value, FRAC, decltype(mr_tag)::value, PRE, 2>
+                <<<grid, 256, 0, st>>>(xa, xa_stride, A, xb, xb_stride, B, za, zb, rows);
+        else
+            rdna_dense_gemv_kernel<decltype(kb_tag)::value, FRAC, decltype(mr_tag)::value, PRE, 1>
+                <<<grid, 256, 0, st>>>(xa, xa_stride, A, xb, xb_stride, B, za, zb, rows);
     };
     auto by_rows = [&](auto kb_tag) {
         if (rows <= 1) go(kb_tag, std::integral_constant<int, 1>{});

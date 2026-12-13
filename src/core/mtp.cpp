@@ -517,6 +517,18 @@ bool full_head_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_MTP_FULL_HEAD"); return v && v[0] == '1'; }();
     return on;
 }
+// STRATA_DRAFT_SPARSE_HEAD=<N> (opt-in, 0 = off): restrict the MTP drafter's lm_head GEMV to
+// the leading N BPE tokens [0..N-1] (ordered by merge frequency in Qwen BPE) with zero extra
+// VRAM and zero copy, for A/B benchmarking draft head speedup vs acceptance.
+int64_t sparse_draft_head_env() {
+    static const int64_t n = []() -> int64_t {
+        const char* v = std::getenv("STRATA_DRAFT_SPARSE_HEAD");
+        if (!v || !*v) return 0;
+        const long long k = std::atoll(v);
+        return k >= 256 ? static_cast<int64_t>(k) : 0;
+    }();
+    return n;
+}
 }  // namespace
 
 bool MtpDrafter::top2_env() {
@@ -1220,7 +1232,8 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
         g_mp.stamp(13, cs);
         native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
-        const int64_t nv = sub ? n_dvocab_ : n_vocab_;
+        const int64_t sparse_n = (!sub && !full_head_env()) ? sparse_draft_head_env() : 0;
+        const int64_t nv = sub ? n_dvocab_ : ((sparse_n > 0 && sparse_n < n_vocab_) ? sparse_n : n_vocab_);
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
         g_mp.stamp(14, cs);

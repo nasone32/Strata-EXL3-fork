@@ -461,11 +461,19 @@ __global__ void __launch_bounds__(256) f16_gemv_multirow_kernel(
 constexpr int TK_CHUNK_MAX = 4096;
 __device__ __forceinline__ bool better(float va, int ia, float vb, int ib) { return va > vb || (va == vb && ia < ib); }
 
-__global__ void __launch_bounds__(256) topk_part_kernel(
-        const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx) {
+// Self-resetting arrival counters per row for single-launch topk_part + merge (max 64 rows).
+__device__ unsigned int g_df2_topk_done[64];
+
+__global__ void __launch_bounds__(256) topk_fused_kernel(
+        const float* __restrict__ logits, int n, float* __restrict__ cval, int32_t* __restrict__ cidx,
+        const int32_t* __restrict__ idx_map, float* __restrict__ val, int32_t* __restrict__ tok) {
+    constexpr int NC = kDf2TopBlocks * kDf2TopK;
     __shared__ float wv[8];
-    __shared__ int wi[8];
+    __shared__ int wi[8], wp[8];
     __shared__ int win;
+    __shared__ int is_last;
+    __shared__ float sv[NC];
+    __shared__ int si[NC];
     const int row = blockIdx.x, blk = blockIdx.y, tid = threadIdx.x;
     const int cs = (n + kDf2TopBlocks - 1) / kDf2TopBlocks;
     const int c0 = blk * cs, c1 = min(c0 + cs, n);
@@ -515,16 +523,15 @@ __global__ void __launch_bounds__(256) topk_part_kernel(
                 if (u == slot) rv[u] = -INFINITY;
         }
     }
-}
-
-__global__ void topk_merge_kernel(const float* __restrict__ cval, const int32_t* __restrict__ cidx, const int32_t* __restrict__ idx_map,
-                                  float* __restrict__ val, int32_t* __restrict__ tok) {
-    constexpr int NC = kDf2TopBlocks * kDf2TopK;
-    __shared__ float sv[NC];
-    __shared__ int si[NC];
-    __shared__ float wv[8];
-    __shared__ int wi[8], wp[8];
-    const int row = blockIdx.x, tid = threadIdx.x;
+    // Wait-free arrival counter: last-arriving block for `row` performs the final top-K merge.
+    __threadfence();
+    if (tid == 0) {
+        const unsigned int prev = atomicAdd(&g_df2_topk_done[row & 63], 1u);
+        is_last = (prev == (unsigned int) (kDf2TopBlocks - 1)) ? 1 : 0;
+        if (is_last) atomicExch(&g_df2_topk_done[row & 63], 0u);
+    }
+    __syncthreads();
+    if (!is_last) return;
     for (int i = tid; i < NC; i += 256) { sv[i] = cval[(size_t) row * NC + i]; si[i] = cidx[(size_t) row * NC + i]; }
     __syncthreads();
     for (int k = 0; k < kDf2TopK; ++k) {
@@ -706,10 +713,9 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
     // partial indices (upstream dflash2.cu's df2_topk; the index plane starts after ONE value plane)
     float* cval = (float*) scratch;
     int32_t* cidx = (int32_t*) (scratch + (size_t) rows * kDf2TopBlocks * kDf2TopK);
-    topk_part_kernel<<<dim3(rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(logits, n, cval, cidx);
-    check("topk_part");
-    topk_merge_kernel<<<rows, 256, 0, (cudaStream_t) stream>>>(cval, cidx, idx_map, val, tok);
-    check("topk_merge");
+    topk_fused_kernel<<<dim3(rows, kDf2TopBlocks), 256, 0, (cudaStream_t) stream>>>(
+        logits, n, cval, cidx, idx_map, val, tok);
+    check("topk_fused");
 }
 
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,

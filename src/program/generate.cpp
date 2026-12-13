@@ -1204,7 +1204,7 @@ struct Exl3Drive {
     // peer-tier accounting (printed at shutdown): the smoke must see REAL peer rows, not just
     // a tier that started
     int64_t peer_rows = 0, win_mixed = 0, win_all = 0, win_zero = 0, peer_fallbacks = 0;
-    int64_t routes_seen = 0;
+    int64_t routes_seen = 0, main_vram_rows = 0;
     // STRATA_EXL3_PROF=1 (verification-profile milestone): callback service spans, printed at
     // shutdown.  HOST-ELAPSED, not CPU time and not additive GPU time: the peer's launch merely
     // enqueues its work (which then runs concurrently with the primary service), the primary
@@ -1215,12 +1215,12 @@ struct Exl3Drive {
     int64_t prof_cb = 0, prof_primary_calls = 0;
     double prof_cb_ms = 0, prof_peer_launch_ms = 0, prof_primary_ms = 0, prof_peer_finish_ms = 0;
     struct ProfileSnapshot {
-        int64_t calls, primary_calls, routes, peer_rows;
+        int64_t calls, primary_calls, routes, peer_rows, main_vram_rows, cpu_rows;
         double callback_ms, launch_ms, primary_ms, finish_ms;
     };
     ProfileSnapshot profile_snapshot() const {
-        return {prof_cb, prof_primary_calls, routes_seen, peer_rows, prof_cb_ms,
-                prof_peer_launch_ms, prof_primary_ms, prof_peer_finish_ms};
+        return {prof_cb, prof_primary_calls, routes_seen, peer_rows, main_vram_rows, cpu_rows,
+                prof_cb_ms, prof_peer_launch_ms, prof_primary_ms, prof_peer_finish_ms};
     }
     void profile_request(const ProfileSnapshot& b) const {
         const auto a = profile_snapshot();
@@ -1646,6 +1646,15 @@ void drive_exl3_pool_multi(void* user, const float* x_f, const int32_t* ids, int
     };
     const int64_t routes = tokens * k;
     drive->routes_seen += routes;   // the peer and CPU summaries share the denominator
+    strata::kernels::Exl3ExpertStream* strm =
+        (layer >= 0 && (size_t) layer < drive->layers.size() && drive->layers[(size_t) layer])
+            ? drive->layers[(size_t) layer]
+            : drive->stream;
+    if (strm != nullptr) {
+        int64_t n_main = 0;
+        for (int64_t i = 0; i < routes; ++i) n_main += strm->holds(layer, ids[i]) ? 1 : 0;
+        drive->main_vram_rows += n_main;
+    }
     if (drive->p2p_active && peer != nullptr && peer->p2p_ready() &&
         tokens >= 1 && tokens <= strata::kernels::kVerifyMaxT &&
         layer >= 0 && (size_t) layer < drive->p2p_slots[(size_t) tokens].size() &&
@@ -16708,6 +16717,28 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: decode expert cache hit rate: %.1f%% (%lld hits / %lld lookups)%s\n",
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
+            } else if (!o.exl3_dir.empty() && produced_n > 0) {
+                const auto exl3_after = exl3_drive.profile_snapshot();
+                const int64_t r_tot = exl3_after.routes - exl3_profile_before.routes;
+                const int64_t r_main = exl3_after.main_vram_rows - exl3_profile_before.main_vram_rows;
+                const int64_t r_peer = exl3_after.peer_rows - exl3_profile_before.peer_rows;
+                const int64_t r_cpu = exl3_after.cpu_rows - exl3_profile_before.cpu_rows;
+                if (r_tot > 0) {
+                    const int64_t r_vram = std::min(r_tot, r_main + r_peer);
+                    if (exl3_drive.peer != nullptr || r_peer > 0) {
+                        std::fprintf(stderr, "strata serve: decode VRAM hit rate: %.1f%% (main %.1f%% + peer %.1f%%; %lld+%lld / %lld routes, cpu %lld)\n",
+                                     100.0 * (double) r_vram / (double) r_tot,
+                                     100.0 * (double) r_main / (double) r_tot,
+                                     100.0 * (double) r_peer / (double) r_tot,
+                                     (long long) r_main, (long long) r_peer, (long long) r_tot, (long long) r_cpu);
+                    } else {
+                        std::fprintf(stderr, "strata serve: decode VRAM hit rate: %.1f%% (main %lld / %lld routes, cpu %lld)\n",
+                                     100.0 * (double) r_main / (double) r_tot,
+                                     (long long) r_main, (long long) r_tot, (long long) r_cpu);
+                    }
+                } else if (exl3_stream && exl3_stream->slots_per_layer() >= g.n_expert) {
+                    std::fprintf(stderr, "strata serve: decode VRAM hit rate: 100.0%% (all-resident main GPU)\n");
+                }
             }
             if (drive.d.tail_experts > 0)   // STRATA_ROUTE_TAIL_SKIP, cumulative
                 std::fprintf(stderr, "strata serve: route tail skip: %lld missed experts skipped (%lld entries) since the "

@@ -847,6 +847,7 @@ __device__ __forceinline__ void gdn_cp_wait_all() {
 // time).  A thread owns one token's row of the products (4 columns) and holds that token's T and P rows in registers,
 // loaded at the chunk's start so they land during the first product; the next chunk's k (a second buffer), q (after
 // this chunk's last read of q), v, gamma and beta load while this chunk computes.  Three barriers a chunk.
+template <bool FP16_STATE = false>
 __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                    const float* __restrict__ beta, const float* __restrict__ tm,
                                                                    const float* __restrict__ pm, const float* __restrict__ gm,
@@ -884,7 +885,11 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
 #pragma unroll
     for (int x = 0; x < 4; ++x) {
 #pragma unroll
-        for (int y = 0; y < 4; ++y) s[x][y] = state[(size_t) (4 * rq + x) * rs + (size_t) vh * S + c0 + vv + y];
+        for (int y = 0; y < 4; ++y) {
+            const size_t idx = (size_t) (4 * rq + x) * rs + (size_t) vh * S + c0 + vv + y;
+            if constexpr (FP16_STATE) s[x][y] = __half2float(reinterpret_cast<const __half*>(state)[idx]);
+            else s[x][y] = state[idx];
+        }
         *reinterpret_cast<float4*>(&ss[(4 * rq + x) * GDV + vv]) = make_float4(s[x][0], s[x][1], s[x][2], s[x][3]);
     }
     const float out_scale = rsqrtf((float) S);
@@ -1004,7 +1009,11 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
 #pragma unroll
     for (int xx = 0; xx < 4; ++xx)
 #pragma unroll
-        for (int y = 0; y < 4; ++y) state[(size_t) (4 * rq + xx) * rs + (size_t) vh * S + c0 + vv + y] = s[xx][y];
+        for (int y = 0; y < 4; ++y) {
+            const size_t idx = (size_t) (4 * rq + xx) * rs + (size_t) vh * S + c0 + vv + y;
+            if constexpr (FP16_STATE) reinterpret_cast<__half*>(state)[idx] = __float2half_rn(s[xx][y]);
+            else state[idx] = s[xx][y];
+        }
 }
 
 // The scratch, one a device: allocated on first use at its largest (GSB / GCH chunks of T, P and gamma: 25.6 MB) and
@@ -1055,20 +1064,25 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
     const int nb = (int) ((std::min<int64_t>(GSB, T) + GCH - 1) / GCH);
     const size_t tsz = (size_t) nb * HV * GCH * GCH;
     float *tm = scratch, *pm = tm + tsz, *gm = pm + tsz;
+    static const bool fp16_state = [] {
+        const char* e = std::getenv("STRATA_GDN_FP16_STATE");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
     {   // once a device
         static bool attrs[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev >= 0 && dev < 64 && !attrs[dev]) {
             cudaFuncSetAttribute(gdn_chunk_prep_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkPrepSmem);
-            cudaFuncSetAttribute(gdn_chunk_scan_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
+            cudaFuncSetAttribute(gdn_chunk_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
+            cudaFuncSetAttribute(gdn_chunk_scan_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkScanSmem);
             attrs[dev] = true;
         }
     }
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
         gdn_chunk_prep_kernel<<<dim3((unsigned) nch, HK), 256, kChunkPrepSmem, s>>>(h, gate, beta, tm, pm, gm, t0, T);
-        gdn_chunk_scan_kernel<<<dim3(HK, S / GDV), 128 * VPK, kChunkScanSmem, s>>>(state, h, beta, tm, pm, gm, y, t0, nch, T);
+        gdn_chunk_scan_kernel<false><<<dim3(HK, S / GDV), 128 * VPK, kChunkScanSmem, s>>>(state, h, beta, tm, pm, gm, y, t0, nch, T);
     }
     return cudaSuccess;   // launch errors surface at the caller's check; an error above means nothing ran
 }
@@ -2013,9 +2027,54 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
     gdn_l2_kernel<<<dim3(2 * HK, (unsigned) T), S, 0, (cudaStream_t) stream>>>(h, eps);
     check("gdn_conv");
 }
+__global__ void gdn_state_f16_to_f32_kernel(const float* __restrict__ src_f16, float* __restrict__ dst_f32, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst_f32[i] = __half2float(reinterpret_cast<const __half*>(src_f16)[i]);
+}
+__global__ void gdn_state_f32_to_f16_kernel(const float* __restrict__ src_f32, float* __restrict__ dst_f16, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) reinterpret_cast<__half*>(dst_f16)[i] = __float2half_rn(src_f32[i]);
+}
+static float* gdn_fp16_prefill_scratch(size_t n_floats) {
+    static float* bufs[64] = {};
+    static size_t caps[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return nullptr; }
+    if (caps[dev] < n_floats) {
+        if (bufs[dev]) cudaFree(bufs[dev]);
+        bufs[dev] = nullptr; caps[dev] = 0;
+        if (cudaMalloc((void**) &bufs[dev], n_floats * sizeof(float)) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        caps[dev] = n_floats;
+    }
+    return bufs[dev];
+}
+
 void gdn_recurrence_variant(int variant, float* state, const float* h, const float* gate, const float* beta,
                             const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
                             void* stream, int64_t ld16) {
+    static const bool fp16_state = [] {
+        const char* e = std::getenv("STRATA_GDN_FP16_STATE");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    float* orig_state = state;
+    const size_t state_n = (size_t) HV * S * S;
+    if (fp16_state) {
+        float* tmp = gdn_fp16_prefill_scratch(state_n);
+        if (tmp != nullptr) {
+            gdn_state_f16_to_f32_kernel<<<(unsigned) ((state_n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+                orig_state, tmp, state_n);
+            state = tmp;
+        }
+    }
+    struct Fp16StateWriteback {
+        bool on; float* src; float* dst; size_t n; cudaStream_t st;
+        ~Fp16StateWriteback() {
+            if (on) gdn_state_f32_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(src, dst, n);
+        }
+    } wb{fp16_state && state != orig_state, state, orig_state, state_n, (cudaStream_t) stream};
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
 #if defined(__HIPCC__)
     if (variant == 3) {   // diagnostics: the quad recurrence + the old norm kernel

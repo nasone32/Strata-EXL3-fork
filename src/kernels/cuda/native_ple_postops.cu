@@ -226,6 +226,89 @@ void launch_check() {
 }
 } // namespace
 
+// Single-launch fused PLE decode postops (adapted from ExLlamaV3 v1.7.4 ple_decode_fused_kernel):
+// Collapses norm_key, norm_query, gate_kernel, broadcast_kernel, norm_conv, and conv_residual_kernel
+// (6 launches -> 1 launch of H=4 blocks x 512 threads) via two exact algebraic identities:
+//   dot(rms(k)*wk, rms(q)*wq) = (rmf_k * rmf_q) * dot(k*wk, q*wq)
+//   rms(g * v) = rsqrtf(g^2 * mean(v^2) + eps)
+__global__ void __launch_bounds__(512) ple_decode_fused_kernel(
+        const float* __restrict__ projected_key, const float* __restrict__ hidden,
+        const float* __restrict__ value, const float* __restrict__ history,
+        const float* __restrict__ w_norm_key, const float* __restrict__ w_norm_query,
+        const float* __restrict__ w_norm_conv, const uint16_t* __restrict__ w_conv1d_f16,
+        float* __restrict__ out_gate, float* __restrict__ out_gated,
+        float* __restrict__ out_normalized, float* __restrict__ out_conv,
+        float* __restrict__ out_result) {
+    const int h = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31, warp = tid >> 5;
+    const size_t base = (size_t) h * N;
+
+    float sk2 = 0.0f, sq2 = 0.0f, skq = 0.0f, sv2 = 0.0f;
+    for (int d = tid; d < N; d += 512) {
+        const size_t c = base + d;
+        const float k = projected_key[c];
+        const float q = hidden[c];
+        const float v = value[d];
+        sk2 += k * k;
+        sq2 += q * q;
+        skq += (k * w_norm_key[c]) * (q * w_norm_query[c]);
+        sv2 += v * v;
+    }
+    sk2 = warp_sum(sk2);
+    sq2 = warp_sum(sq2);
+    skq = warp_sum(skq);
+    sv2 = warp_sum(sv2);
+
+    __shared__ float r_k2[16], r_q2[16], r_kq[16], r_v2[16];
+    __shared__ float sh_gate, sh_rmf_g;
+    if (lane == 0) {
+        r_k2[warp] = sk2;
+        r_q2[warp] = sq2;
+        r_kq[warp] = skq;
+        r_v2[warp] = sv2;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float a = lane < 16 ? r_k2[lane] : 0.0f;
+        float b = lane < 16 ? r_q2[lane] : 0.0f;
+        float c = lane < 16 ? r_kq[lane] : 0.0f;
+        float d = lane < 16 ? r_v2[lane] : 0.0f;
+        a = warp_sum(a); b = warp_sum(b); c = warp_sum(c); d = warp_sum(d);
+        if (lane == 0) {
+            const float rmf_k = rsqrtf(a / float(N) + NG_RMS_EPS);
+            const float rmf_q = rsqrtf(b / float(N) + NG_RMS_EPS);
+            const float s = (rmf_k * rmf_q * c) * rsqrtf(float(N));
+            const float mag = sqrtf(fmaxf(fabsf(s), 1e-6f));
+            const float sign = float((s > 0.0f) - (s < 0.0f));
+            const float g = 1.0f / (1.0f + expf(-sign * mag));
+            sh_gate = g;
+            sh_rmf_g = rsqrtf((g * g * d) / float(N) + NG_RMS_EPS);
+            out_gate[h] = g;
+        }
+    }
+    __syncthreads();
+    const float g = sh_gate;
+    const float rmf_g = sh_rmf_g;
+    for (int d = tid; d < N; d += 512) {
+        const size_t c = base + d;
+        const float gated = value[d] * g;
+        const float norm = gated * rmf_g * w_norm_conv[c];
+        out_gated[c] = gated;
+        out_normalized[c] = norm;
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float x = (k == 3) ? norm : history[c * HISTORY + 3 * k];
+            const float wk = __half2float(__ushort_as_half(w_conv1d_f16[c * 4 + k]));
+            sum += x * wk;
+        }
+        const float act = sum / (1.0f + expf(-sum));
+        out_conv[c] = act;
+        out_result[c] = hidden[c] + gated + act;
+    }
+}
+
 void native_ple_postops(const float* projected_key, const float* hidden,
                         const float* value, const float* history,
                         const PleWeights& w, const NativePlePostopsBuffers& b, void* stream) {
@@ -245,9 +328,21 @@ void native_ple_postops(const float* projected_key, const float* hidden,
             if (!(i == 1 && j == 4 && b.query == b.normalized) && overlaps(outputs[i], outputs[j]))
                 throw std::invalid_argument("native PLE postops writable spans overlap");
     }
+    auto st = static_cast<cudaStream_t>(stream);
+    static const bool ple_fused = [] {
+        const char* e = std::getenv("STRATA_PLE_FUSED");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    if (ple_fused) {
+        ple_decode_fused_kernel<<<H, 512, 0, st>>>(
+            projected_key, hidden, value, history,
+            w.norm_key, w.norm_query, w.norm_conv, w.conv1d_f16,
+            b.gate, b.gated, b.normalized, b.conv, b.result);
+        launch_check();
+        return;
+    }
     native_gr_rms_norm_weighted(projected_key,w.norm_key,b.key,N,H,NG_RMS_EPS,stream);
     native_gr_rms_norm_weighted(hidden,w.norm_query,b.query,N,H,NG_RMS_EPS,stream);
-    auto st = static_cast<cudaStream_t>(stream);
     gate_kernel<<<H,512,0,st>>>(b.key,b.query,b.gate,1.0f / std::sqrt(float(N)));
     broadcast_kernel<<<D/256,256,0,st>>>(value,b.gate,b.gated);
     launch_check();

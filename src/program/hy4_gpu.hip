@@ -145,14 +145,32 @@ __device__ __forceinline__ float fast_exp(float x) {
     return expf(x);
 #endif
 }
+template <int STEP>
+__device__ __forceinline__ float warp_xor_f32(float v) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    const int x = __float_as_int(v);
+    if constexpr (STEP == 16)
+        return __int_as_float(__builtin_amdgcn_permlanex16(x, x, 0x76543210u, 0xfedcba98u, false, false));
+    else
+        return __int_as_float(__builtin_amdgcn_update_dpp(0, x, 0x160 + STEP, 0xf, 0xf, false));
+#else
+    return __shfl_xor(v, STEP, 32);
+#endif
+}
 __device__ __forceinline__ float warp_sum(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v += __shfl_xor(v, o, 32);
+    v += warp_xor_f32<1>(v);
+    v += warp_xor_f32<2>(v);
+    v += warp_xor_f32<4>(v);
+    v += warp_xor_f32<8>(v);
+    v += warp_xor_f32<16>(v);
     return v;
 }
 __device__ __forceinline__ float warp_max(float v) {
-#pragma unroll
-    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor(v, o, 32));
+    v = fmaxf(v, warp_xor_f32<1>(v));
+    v = fmaxf(v, warp_xor_f32<2>(v));
+    v = fmaxf(v, warp_xor_f32<4>(v));
+    v = fmaxf(v, warp_xor_f32<8>(v));
+    v = fmaxf(v, warp_xor_f32<16>(v));
     return v;
 }
 // Sum `N` per-thread values over the 256 threads of a block; every thread gets every total.
@@ -687,6 +705,126 @@ __global__ void __launch_bounds__(256) router_post_kernel(
             } else {
                 last = false;
             }
+        }
+        if (last) {
+            __threadfence_system();
+            if (peer_xr_seq)
+                __hip_atomic_store(peer_xr_seq, xr_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+            if (seq_out)
+                __hip_atomic_store(seq_out, step_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+// Single-launch fused Router GEMV + Top-16 + xr export (opt-in STRATA_ROUTER_FUSED=1):
+// Eliminates the dispatch gap and global rt_logits round-trip between f16(L.router) and
+// router_post_kernel on all 47 Hy4 MoE layers (256 threads x 2 experts = exact E = 512).
+__global__ void __launch_bounds__(256) router_gemv_post_fused_kernel(
+        const uint16_t* __restrict__ router_f16, const float* __restrict__ cur_x,
+        const float* __restrict__ bias, float route_scale,
+        int32_t* __restrict__ ids, float* __restrict__ w,
+        const float* __restrict__ xr_src, int32_t* __restrict__ ids_mapped, float* __restrict__ xr_mapped,
+        uint32_t* __restrict__ blk_cnt, uint32_t* __restrict__ seq_out, uint32_t step_gen,
+        float* __restrict__ xr_peer = nullptr, uint32_t* __restrict__ peer_xr_seq = nullptr, uint32_t xr_gen = 0) {
+    __shared__ float sh_x[H];
+    __shared__ float sh_lg[E];
+    const int tid = int(threadIdx.x);
+    const size_t row = size_t(blockIdx.x);
+    const float* xrow = cur_x + row * H;
+    for (int i = tid; i < H; i += 256) sh_x[i] = xrow[i];
+    __syncthreads();
+    // Each thread computes 2 router logits (e0 = tid, e1 = tid + 256) via vectorized 4-half loads.
+    #pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+        const int e = tid + pass * 256;
+        const auto* w4 = reinterpret_cast<const uint2*>(router_f16 + size_t(e) * H);
+        float acc = 0.f;
+        for (int c = 0; c < H; c += 4) {
+            const uint2 raw = w4[c >> 2];
+            const __half2 h01 = __builtin_bit_cast(__half2, raw.x);
+            const __half2 h23 = __builtin_bit_cast(__half2, raw.y);
+            acc = fmaf(__low2float(h01), sh_x[c + 0], acc);
+            acc = fmaf(__high2float(h01), sh_x[c + 1], acc);
+            acc = fmaf(__low2float(h23), sh_x[c + 2], acc);
+            acc = fmaf(__high2float(h23), sh_x[c + 3], acc);
+        }
+        sh_lg[e] = acc;
+    }
+    __syncthreads();
+    if (xr_src && xr_peer && tid >= 32) {
+        const int wtid = tid - 32;
+        const auto* src4 = reinterpret_cast<const uint4*>(xr_src + row * F);
+        auto* peer4 = reinterpret_cast<uint4*>(xr_peer + row * F);
+        for (int j = wtid; j < F / 4; j += 224) peer4[j] = src4[j];
+        if (xr_mapped) {
+            auto* map4 = reinterpret_cast<uint4*>(xr_mapped + row * F);
+            for (int j = wtid; j < F / 4; j += 224) map4[j] = src4[j];
+        }
+    } else if (xr_src && xr_mapped && !xr_peer) {
+        const float* src = xr_src + row * F;
+        float* dst = xr_mapped + row * F;
+        #pragma unroll
+        for (int j = tid; j < F; j += 256) dst[j] = src[j];
+    }
+    if (tid < 32) {
+        const int lane = tid;
+        float rank[16];
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const int e = lane + 32 * i;
+            rank[i] = sigmoid(sh_lg[e]) + bias[e];
+        }
+        int32_t* idrow = ids + row * Top;
+        int32_t* idmap = ids_mapped ? (ids_mapped + row * Top) : nullptr;
+        float* wrow = w + row * Top;
+        float sum = 0.f;
+        for (int k = 0; k < Top; ++k) {
+            float best = -INFINITY;
+            int be = E;
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const int e = lane + 32 * i;
+                if (rank[i] > best || (rank[i] == best && e < be)) {
+                    best = rank[i];
+                    be = e;
+                }
+            }
+#pragma unroll
+            for (int o = 16; o; o >>= 1) {
+                const float rb = __shfl_xor(best, o, 32);
+                const int eb = __shfl_xor(be, o, 32);
+                if (rb > best || (rb == best && eb < be)) {
+                    best = rb;
+                    be = eb;
+                }
+            }
+            const float pw = sigmoid(sh_lg[be]);
+            sum += pw;
+            const int sel = be >> 5;
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if (i == sel && (be & 31) == lane) rank[i] = -INFINITY;
+            if (lane == 0) {
+                idrow[k] = be;
+                if (idmap) idmap[k] = be;
+                wrow[k] = pw;
+            }
+        }
+        if (lane == 0) {
+            const float norm = route_scale / fmaxf(sum, 6.103515625e-5f);
+            for (int k = 0; k < Top; ++k) wrow[k] *= norm;
+        }
+    }
+    if (!seq_out && !peer_xr_seq) return;
+    if (peer_xr_seq) __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence_system();
+        bool last = true;
+        if (gridDim.x > 1) {
+            const uint32_t prev = atomicAdd(blk_cnt, 1u);
+            if (prev + 1u == gridDim.x) *blk_cnt = 0u;
+            else last = false;
         }
         if (last) {
             __threadfence_system();
@@ -2255,17 +2393,29 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
         check(hipEventRecord(sh_ev[f], sh), "record the shared expert");
         // the latent rows and the router's verdict, then the host's placement
         launch_dense(L.latent_down, cur, H, xr, F, n, st, z);
-        f16(L.router, false, E, H, cur, H, 1.f, rt_logits, E, n, st);
+        static const bool router_fused = [] {
+            const char* e = std::getenv("STRATA_ROUTER_FUSED");
+            return e && e[0] && std::atoi(e) != 0;
+        }();
+        const bool use_fused_rt = router_fused && L.router != nullptr;
+        if (!use_fused_rt) f16(L.router, false, E, H, cur, H, 1.f, rt_logits, E, n, st);
         float* xr_peer = p2p_enabled ? (p2p_peer_xr_d + size_t(il) * MaxT * F) : nullptr;
         uint32_t* peer_xr_seq = p2p_enabled ? &p2p_peer_xr_seq_d[il] : nullptr;
         if (doorbell_gen != 0) {
             uint8_t* slot_dev = ring_dev + size_t(il) * ring_slot_bytes;
             int32_t* ids_map = reinterpret_cast<int32_t*>(slot_dev);
             float* xr_map = reinterpret_cast<float*>(slot_dev + MaxT * Top * sizeof(int32_t));
-            router_post_kernel<<<unsigned(n), 256, 0, st>>>(
-                rt_logits, L.bias, P.route_scale, ids, w_rt, xr, ids_map, xr_map,
-                &db_blk_cnt_d[il], &ctrl_dev->seq[il], doorbell_gen,
-                xr_peer, peer_xr_seq, cur_step_gen);
+            if (use_fused_rt) {
+                router_gemv_post_fused_kernel<<<unsigned(n), 256, 0, st>>>(
+                    reinterpret_cast<const uint16_t*>(L.router), cur, L.bias, P.route_scale, ids, w_rt, xr,
+                    ids_map, xr_map, &db_blk_cnt_d[il], &ctrl_dev->seq[il], doorbell_gen,
+                    xr_peer, peer_xr_seq, cur_step_gen);
+            } else {
+                router_post_kernel<<<unsigned(n), 256, 0, st>>>(
+                    rt_logits, L.bias, P.route_scale, ids, w_rt, xr, ids_map, xr_map,
+                    &db_blk_cnt_d[il], &ctrl_dev->seq[il], doorbell_gen,
+                    xr_peer, peer_xr_seq, cur_step_gen);
+            }
             check(hipGetLastError(), "launch doorbell router");
             const uint32_t* done_slot = p2p_enabled ? &p2p_main_done_d[il] : &ctrl_dev->done[il];
             moe_wait_kernel<<<1, 1, 0, st>>>(done_slot, &ctrl_dev->abort_flag, doorbell_gen);
@@ -2278,11 +2428,19 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
             float* xr_h = reinterpret_cast<float*>(slot + MaxT * Top * sizeof(int32_t));
             int32_t* ids_map = mapped_router ? reinterpret_cast<int32_t*>(slot_dev) : nullptr;
             float* xr_map = mapped_router ? reinterpret_cast<float*>(slot_dev + MaxT * Top * sizeof(int32_t)) : nullptr;
-            router_post_kernel<<<unsigned(n), 256, 0, st>>>(
-                rt_logits, L.bias, P.route_scale, ids, w_rt,
-                (mapped_router || xr_peer) ? xr : nullptr, ids_map, xr_map,
-                peer_xr_seq ? &db_blk_cnt_d[il] : nullptr, nullptr, 0,
-                xr_peer, peer_xr_seq, cur_step_gen);
+            if (use_fused_rt) {
+                router_gemv_post_fused_kernel<<<unsigned(n), 256, 0, st>>>(
+                    reinterpret_cast<const uint16_t*>(L.router), cur, L.bias, P.route_scale, ids, w_rt,
+                    (mapped_router || xr_peer) ? xr : nullptr, ids_map, xr_map,
+                    peer_xr_seq ? &db_blk_cnt_d[il] : nullptr, nullptr, 0,
+                    xr_peer, peer_xr_seq, cur_step_gen);
+            } else {
+                router_post_kernel<<<unsigned(n), 256, 0, st>>>(
+                    rt_logits, L.bias, P.route_scale, ids, w_rt,
+                    (mapped_router || xr_peer) ? xr : nullptr, ids_map, xr_map,
+                    peer_xr_seq ? &db_blk_cnt_d[il] : nullptr, nullptr, 0,
+                    xr_peer, peer_xr_seq, cur_step_gen);
+            }
             check(hipGetLastError(), "launch the router");
             if (!mapped_router) {
                 check(hipMemcpyAsync(ids_h, ids, size_t(n) * Top * sizeof(int32_t), hipMemcpyDeviceToHost, st),

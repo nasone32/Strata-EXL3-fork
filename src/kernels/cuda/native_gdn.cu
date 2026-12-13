@@ -26,6 +26,7 @@
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/core/geometry.hpp"
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -48,7 +49,7 @@ __device__ __forceinline__ float warp_sum(float value) {
 __global__ void __launch_bounds__(128, 2)
 step(float* __restrict__ state, const float* __restrict__ q, const float* __restrict__ k,
      const float* __restrict__ v, const float* __restrict__ gate, const float* __restrict__ beta,
-     float* __restrict__ output, int h_k, int h_v, float scale) {
+     float* __restrict__ output, int h_k, int h_v, float scale, bool fp16_state = false) {
     const int head = blockIdx.x;
     const int lane = threadIdx.x;
     const int col = blockIdx.z * blockDim.y + threadIdx.y;
@@ -57,7 +58,8 @@ step(float* __restrict__ state, const float* __restrict__ q, const float* __rest
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const int i = r * 32 + lane;
-        s_shard[r] = state[(size_t(i) * h_v + head) * S + col];
+        const size_t idx = (size_t(i) * h_v + head) * S + col;
+        s_shard[r] = fp16_state ? __half2float(reinterpret_cast<const __half*>(state)[idx]) : state[idx];
         k_reg[r] = k[q_head * S + i];
         q_reg[r] = q[q_head * S + i];
     }
@@ -78,7 +80,9 @@ step(float* __restrict__ state, const float* __restrict__ q, const float* __rest
 #pragma unroll
     for (int r = 0; r < 4; ++r) {
         const int i = r * 32 + lane;
-        state[(size_t(i) * h_v + head) * S + col] = s_shard[r];
+        const size_t idx = (size_t(i) * h_v + head) * S + col;
+        if (fp16_state) reinterpret_cast<__half*>(state)[idx] = __float2half_rn(s_shard[r]);
+        else state[idx] = s_shard[r];
     }
 }
 
@@ -115,9 +119,13 @@ void native_gdn_step(float* state, const float* q, const float* k, const float* 
             overlap(output, output_bytes, inputs[i], bytes[i]))
             throw std::invalid_argument("native GDN requires aligned input spans disjoint from state and output");
     }
+    static const bool fp16_st = [] {
+        const char* e = std::getenv("STRATA_GDN_FP16_STATE");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
     const float scale = 1.0f / sqrtf(float(S));
     step<<<dim3(unsigned(shape.h_v), 1, S / 4), dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(
-        state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale);
+        state, q, k, v, gate, beta, output, int(shape.h_k), int(shape.h_v), scale, fp16_st);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

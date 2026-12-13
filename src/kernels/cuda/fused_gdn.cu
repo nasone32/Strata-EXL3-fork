@@ -3,6 +3,7 @@
 #include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -24,7 +25,8 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
                                                                const float* __restrict__ beta,
                                                                const float* __restrict__ z,
                                                                const float* __restrict__ gamma, float eps,
-                                                               float* __restrict__ y, int h_k, int h_v) {
+                                                               float* __restrict__ y, int h_k, int h_v,
+                                                               bool fp16_state = false) {
     __shared__ float sk[S], sq[S];
     __shared__ float red_kv[RG][S];
     __shared__ float red_o[RG][S];
@@ -36,10 +38,12 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     const int qh = head % h_k;
     if (tid < S) { sk[tid] = k[qh * S + tid]; sq[tid] = q[qh * S + tid]; }
     float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    const size_t base_off = ((size_t) (rg * RPG) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int r = 0; r < RPG; ++r)
+        s[r] = fp16_state ? __half2float(reinterpret_cast<const __half*>(state)[base_off + r * row_stride])
+                          : state[base_off + r * row_stride];
     __syncthreads();
     const float g = __expf(gate[head]);
     float kv = 0.0f;
@@ -54,7 +58,8 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     for (int r = 0; r < RPG; ++r) {
         s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
         o = fmaf(s[r], sq[rg * RPG + r], o);
-        base[r * row_stride] = s[r];
+        if (fp16_state) reinterpret_cast<__half*>(state)[base_off + r * row_stride] = __float2half_rn(s[r]);
+        else state[base_off + r * row_stride] = s[r];
     }
     red_o[rg][col] = o;
     __syncthreads();
@@ -161,8 +166,12 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         std::fprintf(stderr, "fused_gdn_step_norm: invalid arguments\n");
         std::exit(1);
     }
+    static const bool fp16_st = [] {
+        const char* e = std::getenv("STRATA_GDN_FP16_STATE");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
     gdn_step_norm_kernel<SILU><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(state, q, k, v, gate, beta,
-                                                                                         z, gamma, eps, y, h_k, h_v);
+                                                                                         z, gamma, eps, y, h_k, h_v, fp16_st);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "fused_gdn_step_norm: %s\n", cudaGetErrorString(e));
