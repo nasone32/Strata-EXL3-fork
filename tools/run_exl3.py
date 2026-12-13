@@ -410,8 +410,6 @@ def parser():
                    help="at most N parked conversations (engine default 4)")
     p.add_argument("--conversation-cache-min-free-mib", type=int, default=None,
                    help="RAM floor (MiB of MemAvailable) kept when parking/saving/restoring (engine default 2560)")
-    p.add_argument("--prompt-cache", type=int, default=None,
-                   help="conversation checkpoints kept between requests (engine default 6; 0 = reread every prompt)")
     p.add_argument("--kv-dc", choices=("on", "off"), default=None,
                    help="ManifoldKV block-DC mean + sign-bit gate (engine default on; off is the A/B arm)")
     p.add_argument("--kv-cs", choices=("on", "off"), default=None,
@@ -744,7 +742,7 @@ def make_config(a):
             if v is not None:
                 args += [f"--{flag.replace('_', '-')}", v]
         for flag in ("memory_limit_mib", "conversation_cache_mib", "conversation_cache_slots",
-                     "conversation_cache_min_free_mib", "prompt_cache"):
+                     "conversation_cache_min_free_mib"):
             v = getattr(a, flag, None)
             if v is not None:
                 if v < 0:
