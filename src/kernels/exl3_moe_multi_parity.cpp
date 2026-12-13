@@ -12,6 +12,7 @@
 #include <memory>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -19,6 +20,14 @@
 namespace {
 using namespace strata::kernels;
 constexpr int N = 128;
+void set_test_env(const char* key, const char* value) {
+#if defined(_WIN32)
+    _putenv_s(key, value ? value : "");
+#else
+    if (value) setenv(key, value, 1);
+    else unsetenv(key);
+#endif
+}
 void check(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
 uint16_t half(float f) { const __half h = __float2half_rn(f); uint16_t v; std::memcpy(&v, &h, 2); return v; }
 float fp32(uint16_t v) { __half h; std::memcpy(&h, &v, 2); return __half2float(h); }
@@ -353,8 +362,8 @@ bool real_geometry(int device) {
             _putenv_s("STRATA_EXL3_NATIVE_GROUPED", native ? "1" : "0");
             _putenv_s("STRATA_EXL3_RDNA_NATIVE", native ? "1" : "0");
 #else
-            setenv("STRATA_EXL3_NATIVE_GROUPED", native ? "1" : "0", 1);
-            setenv("STRATA_EXL3_RDNA_NATIVE", native ? "1" : "0", 1);
+            set_test_env("STRATA_EXL3_NATIVE_GROUPED", native ? "1" : "0");
+            set_test_env("STRATA_EXL3_RDNA_NATIVE", native ? "1" : "0");
 #endif
         };
         struct ArmSave {
@@ -372,10 +381,8 @@ bool real_geometry(int device) {
                 if (nat.empty()) _putenv_s("STRATA_EXL3_RDNA_NATIVE", "0");
                 else _putenv_s("STRATA_EXL3_RDNA_NATIVE", nat.c_str());
 #else
-                if (grp.empty()) unsetenv("STRATA_EXL3_NATIVE_GROUPED");
-                else setenv("STRATA_EXL3_NATIVE_GROUPED", grp.c_str(), 1);
-                if (nat.empty()) unsetenv("STRATA_EXL3_RDNA_NATIVE");
-                else setenv("STRATA_EXL3_RDNA_NATIVE", nat.c_str(), 1);
+                set_test_env("STRATA_EXL3_NATIVE_GROUPED", grp.empty() ? nullptr : grp.c_str());
+                set_test_env("STRATA_EXL3_RDNA_NATIVE", nat.empty() ? nullptr : nat.c_str());
 #endif
             }
         } arm_save;
@@ -637,10 +644,10 @@ bool real_geometry(int device) {
                               admit(mat(256, 128, 4, 2, 0), mat(256, 128, 4, 2, 0),
                                     mat(128, 256, 4, 2, 0), 4, 2, true, false)});
             const bool k4_ok = cases.back().got && rates[0] == 8 && rates[1] == 8 && rates[2] == 8;
-            cases.push_back({"K3.5 (bits=3 frac=1) refuses", false,
-                              admit(mat(256, 128, 3, 2, 1), g2, d2, 4, 2, true, false)});
-            cases.push_back({"K4.5 (bits=4 frac=1) refuses", false,
-                              admit(g2, mat(256, 128, 4, 2, 1), d2, 4, 2, true, false)});
+            cases.push_back({"gate K3.5 admits and records bit5", true,
+                              admit(mat(256, 128, 3, 2, 1), g2, d2, 4, 2, true, false) && rates[0] == 32});
+            cases.push_back({"up K4.5 admits and records bit6", true,
+                              admit(g2, mat(256, 128, 4, 2, 1), d2, 4, 2, true, false) && rates[1] == 64});
             cases.push_back({"bits=5 refuses", false, admit(mat(256, 128, 5, 2, 0), g2, d2, 4, 2, true, false)});
             cases.push_back({"bits=1 refuses", false, admit(mat(256, 128, 1, 2, 0), g2, d2, 4, 2, true, false)});
             cases.push_back({"cb=1 refuses", false, admit(mat(256, 128, 2, 1, 0), g2, d2, 4, 2, true, false)});
@@ -669,8 +676,8 @@ bool real_geometry(int device) {
                 uu_[1] = f25; dd_[2].cb = 1;         // MIDDLE group's down: codebook invalid
                 cases.push_back({"mid group down cb=1 refuses clean", true,
                                  refuse_clean(gg_, uu_, dd_, ng, 2, true, false)});
-                dd_[2] = d25; uu_[1].bits = 4; uu_[1].frac = 1;   // K4.5: unsupported frac
-                cases.push_back({"mid group up K4.5 refuses clean", true,
+                dd_[2] = d25; uu_[1].bits = 5; uu_[1].frac = 1;   // K5.5 remains unsupported
+                cases.push_back({"mid group up K5.5 refuses clean", true,
                                  refuse_clean(gg_, uu_, dd_, ng, 2, true, false)});
                 uu_[1] = f25; gg_[0].frac = -1;      // FIRST group invalid again
                 cases.push_back({"first group frac=-1 refuses clean", true,
@@ -681,7 +688,7 @@ bool real_geometry(int device) {
             cases.push_back({"MiMo width 4 admits", true, admit(g2, f25, d25, 8, 4, true, false)});
             const bool w4_ok = cases.back().got && parts[0] >= 1 && parts[2] >= 1;
             // LDS feasibility at the split cap (setenv is safe: the plan reads it per call)
-            setenv("STRATA_EXL3_GEMV_SPLIT", "1", 1);
+            set_test_env("STRATA_EXL3_GEMV_SPLIT", "1");
             const Exl3Mat w5120 = mat(320, 128, 2, 2, 0), d5120 = mat(128, 320, 2, 2, 0);
             cases.push_back({"k=5120 width 4 split 1 unfused fits exactly", true,
                              admit(w5120, w5120, d5120, 4, 4, true, false)});
@@ -702,7 +709,7 @@ bool real_geometry(int device) {
             }
             cases.push_back({"k=8192 width 1 split 1 admits", true,
                              admit(w8192, w8192, d8192, 4, 1, true, false)});
-            unsetenv("STRATA_EXL3_GEMV_SPLIT");
+            set_test_env("STRATA_EXL3_GEMV_SPLIT", nullptr);
             for (const Case& c : cases)
                 if (c.want != c.got)
                     std::printf("device=%d native_grouped_plan unit: %s want=%d got=%d FAIL\n",
@@ -735,9 +742,7 @@ bool real_geometry(int device) {
                 std::printf("device=%d native_grouped_refusal frac=2 stays established=%d %s\n",
                             device, (int) refusex, refusex ? "PASS" : "FAIL");
             }
-            {   // K3.5 (bits=3, frac=1; words=56/tile): generic validation passes (frac
-                // tiles up to K4.5 are legal EXL3), the native core decodes no K>=3 frac
-                // tile - the whole call must refuse to the established arm
+            {   // K3.5 now uses the native grouped kernel; compare its output with the established arm.
                 Matrix hg(3,2,rng,H,FF,1), hu(3,2,rng,H,FF,1), hd(3,2,rng,FF,H,1);
                 std::vector<Exl3Mat> hgg{hg.gpu, hg.gpu}, huu{hu.gpu, hu.gpu}, hdd{hd.gpu, hd.gpu};
                 std::vector<int> hf{0, 2}, hn{2, 2};
@@ -749,10 +754,17 @@ bool real_geometry(int device) {
                 exl3_moe_rows_grouped(hgg.data(), huu.data(), hdd.data(), hf.data(), hn.data(),
                                       2, 4, dx.p, drows.p, dy.p, sa, ws_a);
                 const auto onh = fetch(dy.p);
-                const bool refuseh = onh == offh;
-                ok = ok && refuseh;
-                std::printf("device=%d native_grouped_refusal K3.5 stays established=%d %s\n",
-                            device, (int) refuseh, refuseh ? "PASS" : "FAIL");
+                double error = 0, reference = 0;
+                for (int i = 0; i < 4 * H; ++i) {
+                    const double base = fp32(offh[i]), delta = fp32(onh[i]) - base;
+                    error += delta * delta;
+                    reference += base * base;
+                }
+                const double relative = std::sqrt(error / (reference + 1e-30));
+                const bool pass = std::isfinite(relative) && relative < 0.02;
+                ok = ok && pass;
+                std::printf("device=%d native_grouped K3.5 relative error %.5g %s\n",
+                             device, relative, pass ? "PASS" : "FAIL");
             }
             {   // wide k (8192) with 4-row groups at GEMV_SPLIT=1: the native plan refuses
                 // (64 KiB slice > 40 KiB budget); both arms run the established unfused arm
@@ -773,7 +785,7 @@ bool real_geometry(int device) {
                 Exl3MoeWorkspace ws_w;
                 ws_w.reserve(wroutes, WK, WF, WK, true);
                 ws_w.reserve_small_m(wroutes, 2, WK, WF, WK);
-                setenv("STRATA_EXL3_GEMV_SPLIT", "1", 1);
+                set_test_env("STRATA_EXL3_GEMV_SPLIT", "1");
                 set_arm(false);
                 exl3_moe_rows_grouped(wgg.data(), wuu.data(), wdd.data(), wf_.data(), wn.data(),
                                       2, wroutes, wdx.p, wdrows.p, wdy.p, sa, ws_w);
@@ -786,7 +798,7 @@ bool real_geometry(int device) {
                 const auto onw = [&] { check(cudaStreamSynchronize(sa));
                     std::vector<uint16_t> y((size_t) wroutes * WK);
                     check(cudaMemcpy(y.data(), wdy.p, y.size() * 2, cudaMemcpyDeviceToHost)); return y; }();
-                unsetenv("STRATA_EXL3_GEMV_SPLIT");
+                set_test_env("STRATA_EXL3_GEMV_SPLIT", nullptr);
                 const bool refusalw = onw == offw;
                 ok = ok && refusalw;
                 std::printf("device=%d native_grouped_refusal k=8192 width=4 split=1 (64KiB slice) "
@@ -939,8 +951,8 @@ bool real_geometry(int device) {
             _putenv_s("STRATA_EXL3_NATIVE_GROUPED", native ? "1" : "0");
             _putenv_s("STRATA_EXL3_RDNA_NATIVE", native ? "1" : "0");
 #else
-            setenv("STRATA_EXL3_NATIVE_GROUPED", native ? "1" : "0", 1);
-            setenv("STRATA_EXL3_RDNA_NATIVE", native ? "1" : "0", 1);
+            set_test_env("STRATA_EXL3_NATIVE_GROUPED", native ? "1" : "0");
+            set_test_env("STRATA_EXL3_RDNA_NATIVE", native ? "1" : "0");
 #endif
         };
         struct ArmSave {
@@ -958,10 +970,8 @@ bool real_geometry(int device) {
                 if (nat.empty()) _putenv_s("STRATA_EXL3_RDNA_NATIVE", "0");
                 else _putenv_s("STRATA_EXL3_RDNA_NATIVE", nat.c_str());
 #else
-                if (grp.empty()) unsetenv("STRATA_EXL3_NATIVE_GROUPED");
-                else setenv("STRATA_EXL3_NATIVE_GROUPED", grp.c_str(), 1);
-                if (nat.empty()) unsetenv("STRATA_EXL3_RDNA_NATIVE");
-                else setenv("STRATA_EXL3_RDNA_NATIVE", nat.c_str(), 1);
+                set_test_env("STRATA_EXL3_NATIVE_GROUPED", grp.empty() ? nullptr : grp.c_str());
+                set_test_env("STRATA_EXL3_RDNA_NATIVE", nat.empty() ? nullptr : nat.c_str());
 #endif
             }
         } arm_save;

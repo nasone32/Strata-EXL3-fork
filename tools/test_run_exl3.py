@@ -21,7 +21,7 @@ class Launch(unittest.TestCase):
         (self.model / "tokenizer").mkdir()
         (self.model / "tokenizer/vocab.json").write_text('{}')
         (self.model / "ngram_embedding.safetensors").touch()
-        self.env = patch.dict(os.environ, {}, clear=True)
+        self.env = patch.dict(os.environ, {"USERPROFILE": self.tmp.name}, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
         # Keep existing launcher tests independent of the host's GPU / ROCm install.
@@ -34,6 +34,25 @@ class Launch(unittest.TestCase):
 
     def config(self, *args):
         return run.make_config(run.parser().parse_args(["--model-dir", str(self.model), *args]))
+
+    @unittest.skipUnless(os.name == "nt", "Windows executable and drive-letter paths")
+    def test_windows_engine_and_rocm_paths(self):
+        root = Path(self.tmp.name)
+        default = root / "build-hip-exl3" / "strata.exe"
+        qwen4 = root / "build-qwen4-exl3-hip" / "strata.exe"
+        for exe in (default, qwen4):
+            exe.parent.mkdir()
+            exe.touch()
+        with patch.object(run, "ROOT", root):
+            self.assertEqual(Path(run._default_engine_bin()), default)
+            self.assertEqual(Path(run._default_engine_bin(qwen4_moe=True)), qwen4)
+        sdk = root / "rocm"
+        (sdk / "bin").mkdir(parents=True)
+        with patch.dict(os.environ, {"HIP_PATH": str(sdk)}):
+            self.assertEqual(run._default_rocm_lib_dirs(), [str(sdk / "bin")])
+        library_dirs = [str(sdk / "bin"), str(default.parent)]
+        with patch.dict(os.environ, {"STRATA_ROCM_LIB": os.pathsep.join(library_dirs)}):
+            self.assertEqual(run._default_rocm_lib_dirs(), library_dirs)
 
     def test_native_single_gpu_defaults(self):
         c = self.config()
@@ -106,6 +125,85 @@ class Launch(unittest.TestCase):
         with self.assertRaisesRegex(run.experts.Refused, 'only supported on --family qwen'):
             run.make_config(run.parser().parse_args(
                 ["--model-dir", str(mimo), "--family", "mimo", "--experts", "8"]))
+
+    def test_token_alpha_flags_and_env(self):
+        # Default omission when unset
+        c_default = self.config()
+        self.assertNotIn('--token-alpha', c_default['args'])
+        self.assertNotIn('--no-token-alpha', c_default['args'])
+
+        # 1 GPU with --experts 16 (both primary flag and alias)
+        for flag in ('--token-alpha', '--moe-token-alpha'):
+            with self.subTest(flag=flag):
+                c = self.config('--experts', '16', flag)
+                self.assertEqual(c['gpu'], [0])
+                self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+                self.assertIn('--token-alpha', c['args'])
+                self.assertNotIn('--no-token-alpha', c['args'])
+
+        # 2 GPUs (main + peer) with --experts 16
+        for flag in ('--token-alpha', '--moe-token-alpha'):
+            for extra in ((), ('--peer-p2p', 'auto'), ('--resident', 'peer'), ('--spec', '4')):
+                with self.subTest(flag=flag, extra=extra):
+                    c = self.config('--gpu', '0,1', '--peer-device', '1', '--experts', '16', flag, *extra)
+                    self.assertEqual(c['gpu'], [0, 1])
+                    self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+                    self.assertEqual(c['args'][c['args'].index('--peer-device') + 1], '1')
+                    self.assertIn('--token-alpha', c['args'])
+                    self.assertNotIn('--no-token-alpha', c['args'])
+
+        # Env truthy values enable --token-alpha
+        for val in ('1', 'true', 'TRUE', 'on', 'yes'):
+            with self.subTest(env=val), patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': val}):
+                c = self.config('--experts', '16')
+                self.assertIn('--token-alpha', c['args'])
+                self.assertNotIn('--no-token-alpha', c['args'])
+
+        # Env falsy values do not enable --token-alpha
+        with patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': '0'}):
+            c = self.config('--experts', '16')
+            self.assertNotIn('--token-alpha', c['args'])
+            self.assertNotIn('--no-token-alpha', c['args'])
+        for val in ('false', 'off', 'no'):
+            with self.subTest(env=val), patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': val}):
+                c = self.config('--experts', '16')
+                self.assertNotIn('--token-alpha', c['args'])
+                self.assertIn('--no-token-alpha', c['args'])
+
+        # Invalid env value refused
+        with patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': 'maybe'}):
+            with self.assertRaisesRegex(run.experts.Refused, 'STRATA_MOE_TOKEN_ALPHA'):
+                self.config()
+
+        # --no-token-alpha / --no-moe-token-alpha override inherited STRATA_MOE_TOKEN_ALPHA=1
+        for flag in ('--no-token-alpha', '--no-moe-token-alpha'):
+            with self.subTest(disable_flag=flag), patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': '1'}):
+                c = self.config('--experts', '16', flag)
+                self.assertNotIn('--token-alpha', c['args'])
+                self.assertIn('--no-token-alpha', c['args'])
+
+        # Without env set, --no-token-alpha emits neither flag
+        c_no = self.config('--no-token-alpha')
+        self.assertNotIn('--token-alpha', c_no['args'])
+        self.assertNotIn('--no-token-alpha', c_no['args'])
+
+    def test_token_alpha_is_qwen_only(self):
+        mimo = Path(self.tmp.name) / "mimo"
+        make_mimo_model(mimo)
+        (mimo / "tokenizer").mkdir()
+        (mimo / "tokenizer/vocab.json").write_text('{}')
+        for flag in ('--token-alpha', '--moe-token-alpha'):
+            with self.subTest(flag=flag), self.assertRaisesRegex(run.experts.Refused, 'only supported on --family qwen'):
+                run.make_config(run.parser().parse_args(
+                    ["--model-dir", str(mimo), "--family", "mimo", flag]))
+        with patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': '1'}):
+            with self.assertRaisesRegex(run.experts.Refused, 'only supported on --family qwen'):
+                run.make_config(run.parser().parse_args(
+                    ["--model-dir", str(mimo), "--family", "mimo"]))
+            c = run.make_config(run.parser().parse_args(
+                ["--model-dir", str(mimo), "--family", "mimo", "--no-token-alpha"]))
+            self.assertNotIn('--token-alpha', c['args'])
+            self.assertNotIn('--no-token-alpha', c['args'])
 
     def test_peer_defaults(self):
         c = self.config('--peer-device', '1')
@@ -497,6 +595,23 @@ class Launch(unittest.TestCase):
                 self.assertNotIn("STRATA_HIPBLASLT_TUNING", self.config()["env"])
             self.assertTrue(repo_tbl.is_file())
 
+    def test_qwen_reasoning_effort_and_sampling_defaults(self):
+        c = self.config()
+        self.assertEqual(c["reasoning_effort"], "xhigh")
+        self.assertEqual(c["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+
+        greedy = self.config("--temperature", "0", "--reasoning-effort", "low")
+        self.assertEqual(greedy["reasoning_effort"], "low")
+        self.assertEqual(greedy["sampling"], {"temperature": 0.0})
+
+        custom = self.config("--temperature", "0.8", "--top-p", "0.9", "--top-k", "32", "--reasoning-effort", "xhigh")
+        self.assertEqual(custom["reasoning_effort"], "xhigh")
+        self.assertEqual(custom["sampling"], {"temperature": 0.8, "top_p": 0.9, "top_k": 32})
+
+        for bad in (("--temperature", "-0.1"), ("--top-p", "0"), ("--top-p", "1.1"), ("--top-k", "0"), ("--top-k", "65")):
+            with self.subTest(bad=bad), self.assertRaises(run.experts.Refused):
+                self.config(*bad)
+
 
 class HipBlasLtDetection(unittest.TestCase):
     def setUp(self):
@@ -537,22 +652,55 @@ class HipBlasLtDetection(unittest.TestCase):
 
         # Fallback to rocminfo when KFD sysfs is missing.
         fake_rocminfo = Path(self.tmp.name) / "rocminfo"
-        fake_rocminfo.write_text(
-            "#!/bin/sh\n"
-            "cat <<'EOF'\n"
+        output = (
             "Agent 1\n  Name: CPU\n  Device Type: CPU\n"
             "Agent 2\n  Name: gfx1101\n  Device Type: GPU\n"
             "Agent 3\n  Name: gfx1200:xnack-\n  Device Type: GPU\n"
-            "EOF\n",
-            encoding="utf-8",
         )
+        fake_rocminfo.touch()
         fake_rocminfo.chmod(0o755)
         empty_sys = Path(self.tmp.name) / "empty_sys"
-        with patch.dict(os.environ, {"STRATA_EXPERTS_ROCMINFO": str(fake_rocminfo)}):
-            self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1101")
-            self.assertEqual(run.detect_hip_arch(1, sysfs=empty_sys), "gfx1200")
-        with patch.dict(os.environ, {"STRATA_EXPERTS_ROCMINFO": str(fake_rocminfo), "HIP_VISIBLE_DEVICES": "1"}):
-            self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1200")
+        with patch.object(run.subprocess, "run", return_value=run.subprocess.CompletedProcess([], 0, stdout=output)):
+            with patch.dict(os.environ, {"STRATA_EXPERTS_ROCMINFO": str(fake_rocminfo)}):
+                self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1101")
+                self.assertEqual(run.detect_hip_arch(1, sysfs=empty_sys), "gfx1200")
+            with patch.dict(os.environ, {"STRATA_EXPERTS_ROCMINFO": str(fake_rocminfo), "HIP_VISIBLE_DEVICES": "1"}):
+                self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1200")
+
+    def test_detect_hip_arch_engine_listing_fallback(self):
+        listing = ("device 0: AMD Radeon RX 7900 XTX\n"
+                   "  arch gfx1100, 24.0 GiB, wave32\n"
+                   "device 1: AMD Radeon RX 7900 XTX\n"
+                   "  arch gfx1100, 24.0 GiB, wave32\n"
+                   "  cannot run: example\n")
+        self.assertEqual(run._parse_engine_device_listing(listing), ["gfx1100", "gfx1100"])
+        self.assertEqual(run._parse_engine_device_listing("(no GPU device)\n"), [])
+        empty_sys = Path(self.tmp.name) / "empty_sys"
+        # Neither sysfs nor rocminfo answered: the built engine's listing is the last source.
+        with patch.object(run, "_kfd_gpu_arches", return_value=[]), \
+                patch.object(run, "_rocminfo_gpu_arches", return_value=[]), \
+                patch.object(run, "_engine_gpu_arches", return_value=["gfx1100", "gfx1201"]) as engine:
+            self.assertEqual(run.detect_hip_arch(0, sysfs=empty_sys), "gfx1100")
+            self.assertEqual(run.detect_hip_arch(1, sysfs=empty_sys, engine_bin="C:/x/strata.exe"), "gfx1201")
+            self.assertIsNone(run.detect_hip_arch(2, sysfs=empty_sys))
+        self.assertEqual(engine.call_args_list[1].args, ("C:/x/strata.exe",))
+
+    @unittest.skipUnless(os.name == "nt", "Windows engine listing")
+    def test_engine_gpu_arches_runs_strata_device(self):
+        build = Path(self.tmp.name) / "build-hip-exl3"
+        build.mkdir()
+        (build / "strata-device.exe").touch()
+        listing = "device 0: AMD Radeon RX 7900 XTX\n  arch gfx1100, 24.0 GiB, wave32\n"
+        with patch.object(run, "ROOT", Path(self.tmp.name)), \
+                patch.object(run.subprocess, "run",
+                             return_value=run.subprocess.CompletedProcess([], 0, stdout=listing)) as spawned:
+            self.assertEqual(run._engine_gpu_arches(), ["gfx1100"])
+            self.assertEqual(spawned.call_args.args[0], [str(build / "strata-device.exe"), "--list-devices"])
+        with patch.object(run, "ROOT", Path(self.tmp.name)), \
+                patch.object(run.subprocess, "run", side_effect=OSError("missing DLL")):
+            self.assertEqual(run._engine_gpu_arches(), [])
+        elsewhere = str(Path(self.tmp.name) / "elsewhere" / "strata.exe")
+        self.assertEqual(run._engine_gpu_arches(engine_bin=elsewhere), [])
 
     def test_detect_hipblaslt_version_header(self):
         fake_rocm = Path(self.tmp.name) / "rocm"

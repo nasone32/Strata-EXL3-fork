@@ -1,5 +1,6 @@
 // src/program/hy4_exl3.cpp - the Hy4 Flash EXL3 checkpoint directory for the native runner (hy4_exl3.hpp).
 #include "hy4_exl3.hpp"
+#include "hy4_platform.hpp"
 
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/artifact/safetensors.hpp"
@@ -23,10 +24,9 @@
 #include <sstream>
 #include <stdexcept>
 #include <fcntl.h>
-#include <map>
+#if !defined(_WIN32)
 #include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#endif
 #include <utility>
 
 namespace strata::hy4x {
@@ -299,22 +299,26 @@ const uint8_t* stored(const SafetensorsFile& f, const std::string& name, const c
 
 // Engram hash rows are isolated: readahead around a bucket only displaces useful pages.
 void advise_random(const uint8_t* data, size_t bytes) {
+#if !defined(_WIN32)
     const long page = ::sysconf(_SC_PAGESIZE);
     if (page <= 0 || !bytes) return;
     const size_t begin = reinterpret_cast<size_t>(data);
     const size_t start = (begin / size_t(page) + 1) * size_t(page);
     const size_t end = (begin + bytes) / size_t(page) * size_t(page);
     if (end > start) (void)::madvise(reinterpret_cast<void*>(start), end - start, MADV_RANDOM);
+#else
+    (void)data;
+    (void)bytes;
+#endif
 }
 
 } // namespace
 
 bool is_checkpoint(const std::string& path) {
-    struct stat sb {};
-    if (::stat(path.c_str(), &sb) != 0 || !S_ISDIR(sb.st_mode)) return false;
+    if (!hy4_platform::is_directory(path.c_str())) return false;
     for (const char* name : {"/config.json", "/model.safetensors.index.json"}) {
         const std::string file = path + name;
-        if (::stat(file.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
+        if (hy4_platform::path_type(file.c_str()) != hy4_platform::PathType::File) return false;
     }
     return true;
 }
@@ -468,11 +472,21 @@ size_t part_trellis_bytes(const TrellisLinear& L) { return size_t(L.ki) * L.nj *
 size_t part_suh_bytes(const TrellisLinear& L) { return size_t(L.ki) * 16 * 2; }
 size_t part_svh_bytes(const TrellisLinear& L) { return size_t(L.nj) * 16 * 2; }
 
-// A whole byte range from a file descriptor at `at`, in a loop: pread may return short.
-void pread_exact(int fd, void* dst, size_t bytes, off_t at, const std::string& path) {
+#if defined(_WIN32)
+using FileOffset = int64_t;
+#else
+using FileOffset = off_t;
+#endif
+
+// A whole byte range from a file descriptor at `at`, in a loop: reads may return short.
+void pread_exact(int fd, void* dst, size_t bytes, FileOffset at, const std::string& path) {
     auto* out = static_cast<uint8_t*>(dst);
     while (bytes > 0) {
+#if defined(_WIN32)
+        const auto got = strata::platform::read_at(fd, out, bytes, at);
+#else
         const ssize_t got = ::pread(fd, out, bytes, at);
+#endif
         if (got <= 0) fail("cannot read " + std::to_string(bytes) + " bytes at " + std::to_string(at) + " of " + path +
                            (got < 0 ? std::string(": ") + std::strerror(errno) : std::string()));
         out += got;
@@ -720,8 +734,7 @@ void Checkpoint::Impl::open_engram() {
         const int il = cfg.engram_layers[e], layer_id = il + 1;
         need(il >= 0 && il < cfg.layers, "config.json: engram_layer_ids names layer " + std::to_string(il));
         const std::string path = dir + "/engram.layers." + std::to_string(il) + ".safetensors";
-        struct stat sb {};
-        need(::stat(path.c_str(), &sb) == 0 && S_ISREG(sb.st_mode), "missing Engram table " + path);
+        need(hy4_platform::path_type(path.c_str()) == hy4_platform::PathType::File, "missing Engram table " + path);
         std::ifstream in(path, std::ios::binary);
         uint64_t length = 0;
         in.read(reinterpret_cast<char*>(&length), 8);
@@ -1025,6 +1038,7 @@ const std::vector<Span>& Checkpoint::expert_spans() const {
 
 namespace {
 
+#if !defined(_WIN32)
 // One "key: N" line of /proc/meminfo or /proc/pressure, as a raw number.
 uint64_t proc_number(const char* path, const char* key) {
     std::ifstream in(path);
@@ -1047,6 +1061,18 @@ uint64_t memory_pressure_us(const char* which) {
     return 0;
 }
 
+#endif
+
+uint64_t available_memory() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX info{};
+    info.dwLength = sizeof(info);
+    return GlobalMemoryStatusEx(&info) ? std::min(info.ullAvailPhys, info.ullAvailPageFile) : 0;
+#else
+    return proc_number("/proc/meminfo", "MemAvailable:") << 10;
+#endif
+}
+
 } // namespace
 
 void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
@@ -1057,7 +1083,11 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
         enable_band8 = false;
     const auto started = std::chrono::steady_clock::now();
     const auto seconds = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count(); };
+#if !defined(_WIN32)
     const uint64_t pressure_some = memory_pressure_us("some"), pressure_full = memory_pressure_us("full");
+#else
+    (void)release_file_pages;
+#endif
     std::vector<int> moe;
     d.arena_layer.assign(size_t(c.layers), -1);
     for (int il = 0; il < c.layers; ++il)
@@ -1079,7 +1109,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
     const RecordParts layout = expert_record_layout(probe, probe, probe);
     const size_t suh_n = part_suh_bytes(probe), svh_n = part_svh_bytes(probe), trellis_n = part_trellis_bytes(probe);
     const size_t count = moe.size() * size_t(c.n_experts), total = count * layout.bytes;
-    const uint64_t available = proc_number("/proc/meminfo", "MemAvailable:") << 10;
+    const uint64_t available = available_memory();
     size_t headroom = kArenaHeadroom;
     if (const char* env_hr = std::getenv("HY4_ARENA_HEADROOM_MIB"); env_hr && *env_hr) {
         const long mib = std::strtol(env_hr, nullptr, 10);
@@ -1087,7 +1117,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
     }
     need(available >= total + headroom,
          "staging " + std::to_string(total >> 30) + " GiB of routed experts in system RAM needs that plus " +
-             std::to_string(headroom >> 20) + " MiB of headroom (MemAvailable is " +
+              std::to_string(headroom >> 20) + " MiB of headroom (available memory is " +
              std::to_string(available >> 20) + " MiB); pass --no-expert-arena to keep routed experts file-backed");
     d.arena.reset(new uint8_t[total]);   // not zeroed: every byte is written below, then verified
     d.arena_bytes = total;
@@ -1099,7 +1129,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
     // only (it opens a shard the first time a tensor of it is named, which is not thread safe).
     // Every part's file offset is tied to the mapped address the loader uses: base + offset, the
     // base being the shard mapping's, so a page of the mapping can be named by its file offset.
-    struct Part { int32_t file; off_t at[3]; };                // suh, svh, trellis
+    struct Part { int32_t file; FileOffset at[3]; };                // suh, svh, trellis
     static const char* const projection[3] = {"gate_proj", "up_proj", "down_proj"};
     static const char* const tensor_kind[3] = {"suh", "svh", "trellis"};
     const size_t tensor_bytes[3] = {suh_n, svh_n, trellis_n};
@@ -1108,18 +1138,34 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
     std::vector<std::string> paths;
     std::vector<const uint8_t*> bases;   // each shard's mapping base
     std::vector<int> fds;
-    struct Close { std::vector<int>& fds; ~Close() { for (int fd : fds) if (fd >= 0) ::close(fd); } } close{fds};
-    const auto tensor = [&](const std::string& name, const uint8_t* mapped, off_t& at, size_t bytes) {
+    struct Close {
+        std::vector<int>& fds;
+        ~Close() {
+            for (int fd : fds) {
+                if (fd < 0) continue;
+#if defined(_WIN32)
+                ::_close(fd);
+#else
+                ::close(fd);
+#endif
+            }
+        }
+    } close{fds};
+    const auto tensor = [&](const std::string& name, const uint8_t* mapped, FileOffset& at, size_t bytes) {
         std::string path;
         size_t off = 0, got = 0;
         need(d.model->locate(name, path, off, got), "no tensor " + name + " in the index");
         need(got == bytes, name + ": " + std::to_string(got) + " bytes, expected " + std::to_string(bytes));
-        at = off_t(off);
+        at = static_cast<FileOffset>(off);
         auto inserted = file_index.emplace(path, int32_t(paths.size()));
         if (inserted.second) {
             paths.push_back(path);
             bases.push_back(mapped - off);
+#if defined(_WIN32)
+            fds.push_back(strata::platform::open_read_only(path.c_str()));
+#else
             fds.push_back(::open(path.c_str(), O_RDONLY));
+#endif
             need(fds.back() >= 0, "cannot open " + path + ": " + std::strerror(errno));
         }
         const int32_t file = inserted.first->second;
@@ -1147,11 +1193,15 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
     // mapped bytes, and (when asked) released from the page cache, so the arena and the page cache
     // hold the same expert bytes for at most one layer at a time.
     std::vector<std::exception_ptr> errors(size_t(std::max(1, omp_get_max_threads())));
-    double stage_seconds = 0, verify_seconds = 0, release_seconds = 0;
-    size_t differing = 0, advised = 0, partial_pages = 0;
+    double stage_seconds = 0, verify_seconds = 0;
+    size_t differing = 0;
+#if !defined(_WIN32)
+    double release_seconds = 0;
+    size_t advised = 0, partial_pages = 0;
     const long page_size = ::sysconf(_SC_PAGESIZE);
     need(page_size > 0, "cannot determine page size");
     const off_t page = page_size;
+#endif
     for (size_t m = 0; m < moe.size(); ++m) {
         const size_t first_expert = m * size_t(c.n_experts);
         const auto& mats = d.expert_mats[size_t(moe[m])];
@@ -1238,6 +1288,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
             differing += layer_differing;
             verify_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - verify_at).count();
         }
+#if !defined(_WIN32)
         if (release_file_pages) {
             // The staged tensors' page-cache pages are a second copy of the arena: ask the kernel to
             // drop them.  A page still mapped here would survive POSIX_FADV_DONTNEED (the verification
@@ -1290,6 +1341,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
             }
             release_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - release_at).count();
         }
+#endif
         // From here the tier (registered per layer afterwards) and every device fill read the arena.
         for (int e = 0; e < c.n_experts; ++e) {
             const uint8_t* record = d.arena.get() + (first_expert + size_t(e)) * layout.bytes;
@@ -1313,6 +1365,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
         << (use_band8 ? " in L2 before Band8 permutation; "
                       : (use_avx2_swz2 ? " in L2 before Avx2Swz2 permutation; "
                                        : (" in " + std::to_string(verify_seconds) + " s; ")));
+#if !defined(_WIN32)
     if (release_file_pages)
         out << (advised >> 30) << " GiB of whole file pages advised away (MADV_DONTNEED, then POSIX_FADV_DONTNEED) in "
             << release_seconds << " s - an advisory count: what is resident afterwards is measured in the run's "
@@ -1323,6 +1376,11 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
         << (proc_number("/proc/meminfo", "MemAvailable:") >> 10) << " MiB; memory pressure while staging: some "
         << ((memory_pressure_us("some") - pressure_some) / 1000) << " ms, full "
         << ((memory_pressure_us("full") - pressure_full) / 1000) << " ms; the arena is anonymous and not locked";
+#else
+    out << "file pages left to the Windows cache manager; " << (total >> 30) << " GiB in " << total_s
+        << " s; available memory " << (available >> 20) << " -> " << (available_memory() >> 20)
+        << " MiB; the arena is anonymous and not locked";
+#endif
     d.arena_report = out.str();
 }
 

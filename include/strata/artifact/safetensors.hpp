@@ -22,7 +22,15 @@
 #include <string>
 #include <vector>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -215,7 +223,20 @@ class SafetensorsFile {
 public:
     explicit SafetensorsFile(const std::string& path) : path_(path) {
 #if defined(_WIN32)
-        throw std::runtime_error("safetensors: POSIX mmap only (Windows path not implemented yet)");
+        {   // a read-only view of the whole file, as gguf_reader.hpp maps a GGUF; the view outlives the two handles
+            const HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                         FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("safetensors: cannot open " + path);
+            LARGE_INTEGER li{};
+            if (!GetFileSizeEx(h, &li)) { CloseHandle(h); throw std::runtime_error("safetensors: file size failed"); }
+            size_ = (size_t) li.QuadPart;
+            const HANDLE m = size_ > 0 ? CreateFileMappingA(h, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+            CloseHandle(h);
+            if (m == nullptr) throw std::runtime_error("safetensors: CreateFileMapping failed on " + path);
+            base_ = (const uint8_t*) MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0);
+            CloseHandle(m);
+            if (base_ == nullptr) throw std::runtime_error("safetensors: MapViewOfFile failed on " + path);
+        }
 #else
         int fd = ::open(path.c_str(), O_RDONLY);
         if (fd < 0) throw std::runtime_error("safetensors: cannot open " + path);
@@ -255,10 +276,12 @@ public:
                     throw std::runtime_error("safetensors: tensor dtype/shape/byte count mismatch: " + t.name);
             }
         } catch (...) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+            UnmapViewOfFile((void*) base_);
+#else
             ::munmap((void*) base_, size_);
-            base_ = nullptr;
 #endif
+            base_ = nullptr;
             throw;
         }
     }
@@ -267,7 +290,9 @@ public:
     SafetensorsFile& operator=(const SafetensorsFile&) = delete;
 
     ~SafetensorsFile() {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+        if (base_) UnmapViewOfFile((void*) base_);
+#else
         if (base_) ::munmap((void*)base_, size_);
 #endif
     }

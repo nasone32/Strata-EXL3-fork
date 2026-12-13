@@ -560,8 +560,8 @@ class WrapperTest(unittest.TestCase):
                                        (["--no-expert-adapt"], [*defaults, "--no-expert-adapt"]),
                                        (["--adapt-log", "adapt.log"], [*defaults, "--adapt-log", "adapt.log"]),
                                        (["--adapt-log=adapt.log"], [*defaults, "--adapt-log", "adapt.log"]),
-                                       (["--adapt-log", "/log dir/adapt.log"],       # one entry, spaces and all
-                                        [*defaults, "--adapt-log", "/log dir/adapt.log"]),
+                                        (["--adapt-log", "/log dir/adapt.log"],       # one entry, spaces and all
+                                        [*defaults, "--adapt-log", str(Path("/log dir/adapt.log"))]),
                                        (["--gpu", "0", "--expert-cache", "8", "--expert-arena", "--expert-adapt",
                                          "--adapt-log", "a.log", "--exl3-cpu"],
                                         [*defaults, "--gpu", "0", "--expert-cache", "8", "--adapt-log", "a.log",

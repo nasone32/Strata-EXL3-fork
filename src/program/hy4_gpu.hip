@@ -15,7 +15,7 @@
 #include "strata/kernels/f16_bits.hpp"
 
 #include <immintrin.h>
-#include <unistd.h>
+#include "hy4_platform.hpp"
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
@@ -1812,7 +1812,13 @@ struct Engine::Impl {
     Params P;
     int dev = 0;
     bool mapped_router = true;
+#if defined(_WIN32)
+    // The mapped-doorbell wait stalled the first real Hy4 prompt on Windows HIP.
+    // Keep the host-synchronized path by default; HY4_DOORBELL=1 is an explicit test override.
+    bool doorbell_enabled = false;
+#else
     bool doorbell_enabled = true;
+#endif
     bool doorbell_active = false;
     hipStream_t main = nullptr, sh = nullptr, moe_st = nullptr;
     hipEvent_t step_ev = nullptr, dfly_ev = nullptr;
@@ -2706,7 +2712,11 @@ float* Engine::parts_dev() { return impl->parts; }
 
 bool Engine::enable_peer_p2p(int peer_device, size_t peer_reserve_bytes, bool force_on) {
     static constexpr const char* kBiosHint =
+#if defined(_WIN32)
+        "direct peer access is unavailable on this Windows GPU/runtime configuration";
+#else
         "optional: enable Above 4G Decoding / Resizable BAR in BIOS and boot Linux with amd_iommu=pt to unlock PCIe BAR1 P2P";
+#endif
     auto& d = *impl;
     if (d.p2p_enabled) return true;
     if (peer_device < 0 || peer_device == d.dev) {
@@ -3285,7 +3295,7 @@ void Engine::set_dfly(const DflyIn& dfly_in, const uint8_t* embed_bf16_host, siz
     d.tok_bf16_dev = nullptr;
     d.embed_mode = "host-fallback";
     if (embed_bf16_host && embed_bytes == size_t(Vocab) * H * sizeof(uint16_t)) {
-        const long pg = sysconf(_SC_PAGESIZE);
+        const long pg = hy4_platform::page_size();
         const size_t page = pg > 0 ? size_t(pg) : 4096u;
         const uintptr_t addr = reinterpret_cast<uintptr_t>(embed_bf16_host);
         const uintptr_t base = addr & ~(page - 1u);

@@ -21,7 +21,9 @@ The original upstream introduction is in [docs/UPSTREAM_README.md](docs/UPSTREAM
   9070 XT / AI PRO R9700) GPUs, including 8–16 GB cards. RDNA4 and smaller-VRAM cards use the
   same wave32 `fdot2` and `16x16x16` WMMA paths (`__builtin_amdgcn_wmma_f32_16x16x16_*_gfx12`
   on `gfx12`); community benchmark reports on RDNA4 hardware are welcome.
-- CUDA, Windows, Metal, and SYCL are not validated for this fork's EXL3 additions.
+- **Windows AMD HIP:** see the [experimental native EXL3 setup](docs/AI_SETUP_EXL3_WINDOWS.md)
+  for Qwen4-35B-A3B, Qwen3.8-Flash-Next and Hy4-Flash; MiMo is Linux-only.
+  CUDA, Metal, and SYCL are not validated for this fork's EXL3 additions.
 
 ---
 
@@ -39,14 +41,15 @@ or `config.json` files from different downloads.
 | **Qwen DFlash2 Drafter** *(optional, Qwen3.8)* | [`Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw`](https://huggingface.co/r0b0tlab/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw) | Direct compressed EXL3 block drafter (586 MiB VRAM); alternative to [Qwen MTP](docs/QWEN_MTP.md) |
 | **Tencent Hy4-Flash** | [`TandemLLM-Hy4-flash-EXL3-3.0`](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.0) | 3.08 bpw (~51.9 GiB routed experts + 40.9 GB Engram tables); **includes the EXL3 DFly2 drafter & tokenizer** |
 | **Tencent Hy4-Flash** | [`TandemLLM-Hy4-flash-EXL3-3.5`](https://huggingface.co/0xBakeer/TandemLLM-Hy4-flash-EXL3-3.5) | 3.56 bpw overall; K3.5 routed experts, bundled EXL3 DFly2 drafter and tokenizer |
-| **MiMo-V2.6-Flash-MOPD** *(experimental)* | [EXL3 2.20 bpw only](https://huggingface.co/vcruz305/MiMo-V2.6-Flash-MOPD-EXL3/tree/main/2.20bpw) | Separate experimental engine path |
+| **MiMo-V2.6-Flash-MOPD** *(experimental)* | [EXL3 2.20 bpw only](https://huggingface.co/vcruz305/MiMo-V2.6-Flash-MOPD-EXL3/tree/main/2.20bpw) | Separate experimental engine path; Linux only |
 
 ---
 
 ## Build Once
 
-Pointing an AI coding agent at this repo? Tell it to follow
-**[docs/AI_SETUP_EXL3_AMD.md](docs/AI_SETUP_EXL3_AMD.md)**.
+The commands below are for Linux. For setup by an AI coding agent, use the
+**[Linux AMD guide](docs/AI_SETUP_EXL3_AMD.md)** or the
+**[native Windows AMD guide](docs/AI_SETUP_EXL3_WINDOWS.md)**.
 For EXL3, **do not use the upstream GGUF setup wizard or prebuilt GGUF binaries**.
 
 ### 1. Python environment & GPU architecture check
@@ -174,9 +177,10 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
 ./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --peer-prefill-pipe
 
 # Highly experimental — more routed experts per token (--experts 16 instead of Qwen4-35B's default 8; 1..32):
-# Explores higher output quality at the expense of speed (~2× routed-expert work per token). Works on 1 GPU and 2 GPUs (main + peer):
-./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --experts 16
-./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --experts 16
+# Explores higher output quality at the expense of speed (~2× routed-expert work per token). Works on 1 GPU and 2 GPUs (main + peer).
+# Add --token-alpha (alias --moe-token-alpha) to normalize all N expert weights by the training top-k_train mass (k_train=8 on Qwen4-35B):
+./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --experts 16 --token-alpha
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --experts 16 --token-alpha
 
 # Several requests at once (an agent that runs sub-agents, several chats): --parallel N keeps up to N
 # conversations open and decodes them together. A request on its own keeps the fast single-request path. See below.
@@ -230,12 +234,17 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
     `65536`, or `32768` cells/layer) that preserves expert-cache headroom. GPUs with more VRAM
     (`32–48 GB`) or shorter contexts automatically keep larger or full KV in VRAM; pass
     `--kv-resident N` to set a fixed VRAM window manually.
-- **Highly Experimental Active-Expert Override (`--experts 16`):** Off by default (Qwen4-35B routes `8`
-  of `256` experts per token/layer, Qwen3.8 routes `10` of `512`). Passing **`--experts 16`** (`1..32`,
-  supported on **1 GPU** and **2 GPUs main + peer**, solo or `--parallel`) is a **highly experimental**
-  knob intended to explore higher output quality at the expense of speed (~2× routed-expert work per
-  token). Measured on RX 7900 XTX (`2026-12-11`, Qwen4-35B `--experts 16`, 160-token greedy decode):
-  `82.4 tok/s` on 1 GPU (`3.05 bpw`), `86.2 tok/s` on 1 GPU (`4.5 bpw`), and `67.7 tok/s` solo /
+- **Highly Experimental Active-Expert Override (`--experts 16`) & Token Alpha (`--token-alpha`):** Off by
+  default (Qwen4-35B routes `8` of `256` experts per token/layer, Qwen3.8 routes `10` of `512`). Passing
+  **`--experts 16`** (`1..32`, supported on **1 GPU** and **2 GPUs main + peer**, solo or `--parallel`) is
+  a **highly experimental** knob intended to explore higher output quality at the expense of speed (~2×
+  routed-expert work per token). Pairing it with **`--token-alpha`** (alias **`--moe-token-alpha`**, or
+  `STRATA_MOE_TOKEN_ALPHA=1`) normalizes all `N` routed expert weights by the model's original
+  training-time top-`k_train` probability mass (`k_train = 8` on Qwen4-35B, Eq. 4 *"Token Alpha"* from
+  Ebing & Glavaš, *Watch Your Norms*, arXiv:2612.13386) instead of diluting the top-8 weights by
+  renormalizing all 16 to sum to 1 — fused into the 1-warp router kernel in both prefill and decode with
+  zero latency overhead. Measured on RX 7900 XTX (`2026-12-11`, Qwen4-35B `--experts 16`, 160-token greedy
+  decode): `82.4 tok/s` on 1 GPU (`3.05 bpw`), `86.2 tok/s` on 1 GPU (`4.5 bpw`), and `67.7 tok/s` solo /
   `131.5 tok/s` aggregate across 4 concurrent slots on 2 GPUs (`4.5 bpw`, `--parallel 4`).
 - **Experimental 2-GPU Chunk Pipeline Prefill (`--peer-prefill-pipe`):** Off by default. When enabled on
   a 2-GPU setup with sufficient free peer VRAM (e.g. `2× 24 GB`), Strata clones the upper half of the

@@ -37,6 +37,7 @@
 // and the block ends with final_norm(A + B).  The MLP output is A alone: the next layer's add
 // recombines it with B (upstream passes (mlp_out, B) out and adds them on the way in).
 #include "hy4_dfly.hpp"
+#include "hy4_platform.hpp"
 
 #include "strata/artifact/safetensors.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -836,12 +837,12 @@ bool Drafter::load_exl3(const std::string& dir, std::string& err) {
 }
 
 bool Drafter::load_auto(const std::string& path, std::string& err) {
-    struct stat sb {};
-    if (::stat(path.c_str(), &sb) != 0) {
+    const auto type = hy4_platform::path_type(path.c_str());
+    if (type == hy4_platform::PathType::Missing) {
         err = "Hy4 DFly2: cannot open " + path + ": " + std::strerror(errno);
         return false;
     }
-    if (S_ISDIR(sb.st_mode)) return load_exl3(path, err);
+    if (type == hy4_platform::PathType::Directory) return load_exl3(path, err);
     return load(path, err);
 }
 

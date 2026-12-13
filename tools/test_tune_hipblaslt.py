@@ -21,9 +21,12 @@ class TuneHipblasLtTests(unittest.TestCase):
         self.root = Path(self.tmp.name) / "repo"
         (self.root / "tools" / "hip").mkdir(parents=True)
         self.cache = Path(self.tmp.name) / "cache"
+        self.system_env = {k: v for k, v in os.environ.items()
+                           if k in ("SystemRoot", "SystemDrive", "PATH", "COMSPEC", "TEMP", "TMP")}
         self.env = patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.cache)}, clear=True)
         self.env.start()
         self.addCleanup(self.env.stop)
+        self.tuner_name = tuner.TUNER_NAME
 
     def _make_exec(self, path: Path, content: str = "#!/bin/sh\nexit 0\n") -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -31,8 +34,40 @@ class TuneHipblasLtTests(unittest.TestCase):
         path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         return path
 
+    def _fake_tuner(self) -> tuple[Path, list[str]]:
+        """A fake tuner that prints meta + lt_best lines and writes a raw table.
+
+        Linux: a shebang script named like the real binary, so the tuner's own search finds it.
+        Windows: a .cmd wrapper around the same script, passed with --tuner-bin (Windows cannot
+        execute a shebang script).
+        """
+        script = (
+            f"#!{sys.executable}\n"
+            "import sys\n"
+            "args = sys.argv[1:]\n"
+            "preset = args[args.index('--preset') + 1]\n"
+            "out_path = args[args.index('--tuning-out') + 1]\n"
+            "print('meta device_arch=gfx1100 hipblaslt_version=100401 device=0 total_shapes=2', flush=True)\n"
+            "if preset == 'qwen38':\n"
+            "    print('lt_best dtype=bf16 T=4096 N=2560 K=2560 ldy=2560 solution_id=604 mean_ms=1.0 speedup_vs_blas=5.0x', flush=True)\n"
+            "    print('lt_best dtype=f16 T=512 N=1280 K=2560 ldy=1280 solution_id=1277 mean_ms=0.2 speedup_vs_blas=3.0x', flush=True)\n"
+            "else:\n"
+            "    print('lt_best dtype=bf16 T=4096 N=2048 K=2048 ldy=2048 solution_id=604 mean_ms=0.8 speedup_vs_blas=4.0x', flush=True)\n"
+            "    print('lt_best dtype=f16 T=512 N=1280 K=2560 ldy=1280 solution_id=1278 mean_ms=0.19 speedup_vs_blas=6.0x', flush=True)\n"
+            "open(out_path, 'w').write('STRATA_HIPBLASLT_TUNING_V1 gfx1100 100401\\n')\n"
+        )
+        build_dir = self.root / "build-qwen4-exl3-hip"
+        if os.name == "nt":
+            body = build_dir / "fake_tuner.py"
+            body.parent.mkdir(parents=True, exist_ok=True)
+            body.write_text(script, encoding="utf-8")
+            wrapper = build_dir / "tune_hipblaslt.cmd"
+            wrapper.write_text(f'@"{sys.executable}" "{body}" %*\n', encoding="utf-8")
+            return wrapper, ["--tuner-bin", str(wrapper)]
+        return self._make_exec(build_dir / self.tuner_name, script), []
+
     def test_dry_run_and_output_path_selection(self):
-        bin_path = self._make_exec(self.root / "build-qwen4-exl3-hip" / "tune_hipblaslt")
+        bin_path = self._make_exec(self.root / "build-qwen4-exl3-hip" / self.tuner_name)
 
         with contextlib.redirect_stdout(io.StringIO()) as out:
             rc = tuner.main(["--dry-run"], root=self.root)
@@ -88,17 +123,17 @@ class TuneHipblasLtTests(unittest.TestCase):
         bdir.mkdir(parents=True)
         (bdir / "CMakeCache.txt").write_text("# cache\n", encoding="utf-8")
         bin_p, build_cmd = tuner.find_tuner_bin(root=self.root, allow_build=False)
-        self.assertEqual(bin_p, bdir / "tune_hipblaslt")
+        self.assertEqual(bin_p, bdir / self.tuner_name)
         self.assertEqual(build_cmd, ["cmake", "--build", str(bdir), "--target", "tune_hipblaslt", "-j4"])
 
         # Existing binary in later dir beats unbuilt CMakeCache.txt.
-        eng_bin = self._make_exec(self.root / "engine" / "tune_hipblaslt")
+        eng_bin = self._make_exec(self.root / "engine" / self.tuner_name)
         bin_p2, build_cmd2 = tuner.find_tuner_bin(root=self.root, allow_build=False)
         self.assertEqual(bin_p2, eng_bin)
         self.assertIsNone(build_cmd2)
 
         # Higher-priority build-qwen4-exl3-hip wins over engine.
-        q4_bin = self._make_exec(self.root / "build-qwen4-exl3-hip" / "tune_hipblaslt")
+        q4_bin = self._make_exec(self.root / "build-qwen4-exl3-hip" / self.tuner_name)
         bin_p3, _ = tuner.find_tuner_bin(root=self.root, allow_build=False)
         self.assertEqual(bin_p3, q4_bin)
 
@@ -146,28 +181,18 @@ class TuneHipblasLtTests(unittest.TestCase):
         self.assertEqual(u["status"], "no_valid_heuristics")
 
     def test_merge_canonical_sort_and_end_to_end_fake_tuner(self):
-        # Create a fake executable tuner script that writes a raw table and prints meta + lt_best lines.
-        fake_tuner = self._make_exec(
-            self.root / "build-qwen4-exl3-hip" / "tune_hipblaslt",
-            f"#!{sys.executable}\n"
-            "import sys\n"
-            "args = sys.argv[1:]\n"
-            "preset = args[args.index('--preset') + 1]\n"
-            "out_path = args[args.index('--tuning-out') + 1]\n"
-            "print('meta device_arch=gfx1100 hipblaslt_version=100401 device=0 total_shapes=2', flush=True)\n"
-            "if preset == 'qwen38':\n"
-            "    print('lt_best dtype=bf16 T=4096 N=2560 K=2560 ldy=2560 solution_id=604 mean_ms=1.0 speedup_vs_blas=5.0x', flush=True)\n"
-            "    print('lt_best dtype=f16 T=512 N=1280 K=2560 ldy=1280 solution_id=1277 mean_ms=0.2 speedup_vs_blas=3.0x', flush=True)\n"
-            "else:\n"
-            "    print('lt_best dtype=bf16 T=4096 N=2048 K=2048 ldy=2048 solution_id=604 mean_ms=0.8 speedup_vs_blas=4.0x', flush=True)\n"
-            "    print('lt_best dtype=f16 T=512 N=1280 K=2560 ldy=1280 solution_id=1278 mean_ms=0.19 speedup_vs_blas=6.0x', flush=True)\n"
-            "open(out_path, 'w').write('STRATA_HIPBLASLT_TUNING_V1 gfx1100 100401\\n')\n",
-        )
+        # A fake tuner that writes a raw table and prints meta + lt_best lines.
+        fake_tuner, explicit = self._fake_tuner()
         self.assertTrue(fake_tuner.is_file())
+        if os.name == "nt":
+            # The .cmd wrapper starts cmd.exe, which needs the system environment this test clears.
+            system_env = patch.dict(os.environ, self.system_env)
+            system_env.start()
+            self.addCleanup(system_env.stop)
 
         # First run: qwen38 -> creates cache table.
         with contextlib.redirect_stdout(io.StringIO()) as out1:
-            rc1 = tuner.main(["--preset", "qwen38"], root=self.root)
+            rc1 = tuner.main([*explicit, "--preset", "qwen38"], root=self.root)
         self.assertEqual(rc1, 0)
         self.assertIn("median 4.00x, max 5.00x", out1.getvalue())
 
@@ -183,7 +208,7 @@ class TuneHipblasLtTests(unittest.TestCase):
 
         # Second run: qwen4 with default --merge preserves untouched qwen38 row, replaces overlap, sorts canonically.
         with contextlib.redirect_stdout(io.StringIO()) as out2:
-            rc2 = tuner.main(["--preset", "qwen4"], root=self.root)
+            rc2 = tuner.main([*explicit, "--preset", "qwen4"], root=self.root)
         self.assertEqual(rc2, 0)
         self.assertIn("preserved 1 existing", out2.getvalue())
         self.assertIn("median 5.00x, max 6.00x", out2.getvalue())
@@ -198,7 +223,7 @@ class TuneHipblasLtTests(unittest.TestCase):
 
         # Third run: --no-merge drops the old qwen38 row.
         with contextlib.redirect_stdout(io.StringIO()):
-            rc3 = tuner.main(["--preset", "qwen4", "--no-merge"], root=self.root)
+            rc3 = tuner.main([*explicit, "--preset", "qwen4", "--no-merge"], root=self.root)
         self.assertEqual(rc3, 0)
         lines3 = dest.read_text(encoding="utf-8").splitlines()
         self.assertEqual(lines3[2:], [

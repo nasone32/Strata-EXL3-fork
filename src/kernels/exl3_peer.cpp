@@ -1462,7 +1462,11 @@ bool alloc_p2p_coherent(void** ptr, size_t bytes) {
 bool Exl3Peer::open_p2p(int primary_device, int n_layers, int win_routes_cap,
                         P2pMode mode, std::string& err) {
     static constexpr const char* kBiosHint =
+#if defined(_WIN32)
+        "direct peer access is unavailable on this Windows GPU/runtime configuration";
+#else
         "optional: enable Above 4G Decoding / Resizable BAR in BIOS and boot Linux with amd_iommu=pt to unlock PCIe BAR1 P2P";
+#endif
     if (mode == P2pMode::Off) {
         err = "disabled by configuration (--peer-p2p off)";
         return false;

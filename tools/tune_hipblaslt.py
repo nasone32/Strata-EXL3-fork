@@ -25,6 +25,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 PRESETS = ("all", "qwen", "qwen4", "qwen38", "mimo")
+TUNER_NAME = "tune_hipblaslt.exe" if os.name == "nt" else "tune_hipblaslt"
 TUNER_SEARCH_DIRS = (
     "build-qwen4-exl3-hip",
     "build-hip-exl3",
@@ -244,7 +245,7 @@ def find_tuner_bin(explicit: str | Path | None = None, *, root: Path = ROOT,
         return cand, None
 
     for rel in TUNER_SEARCH_DIRS:
-        cand = root / rel / "tune_hipblaslt"
+        cand = root / rel / TUNER_NAME
         if cand.is_file() and os.access(cand, os.X_OK):
             return cand, None
 
@@ -252,7 +253,7 @@ def find_tuner_bin(explicit: str | Path | None = None, *, root: Path = ROOT,
         bdir = root / rel
         if (bdir / "CMakeCache.txt").is_file():
             build_cmd = ["cmake", "--build", str(bdir), "--target", "tune_hipblaslt", "-j4"]
-            cand = bdir / "tune_hipblaslt"
+            cand = bdir / TUNER_NAME
             if not allow_build:
                 return cand, build_cmd
             print(f"[tune-hipblaslt] building tune_hipblaslt in {bdir} ...", flush=True)
@@ -262,9 +263,9 @@ def find_tuner_bin(explicit: str | Path | None = None, *, root: Path = ROOT,
             return cand, None
 
     if not allow_build:
-        return root / TUNER_SEARCH_DIRS[0] / "tune_hipblaslt", None
+        return root / TUNER_SEARCH_DIRS[0] / TUNER_NAME, None
 
-    searched = ", ".join(str(root / rel / "tune_hipblaslt") for rel in TUNER_SEARCH_DIRS)
+    searched = ", ".join(str(root / rel / TUNER_NAME) for rel in TUNER_SEARCH_DIRS)
     raise FileNotFoundError(
         f"tune_hipblaslt binary not found (checked: {searched}) and no configured CMake build dir found.\n"
         "Configure a HIP build first (e.g. docs/AI_SETUP_EXL3_AMD.md) or pass --tuner-bin PATH."
