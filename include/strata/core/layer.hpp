@@ -350,7 +350,7 @@ void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* i
                     int64_t cap, void* stream);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
-void qsa_state_zero(QsaState& st, const ModelGeometry& g, void* stream);
+void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);
 /// Marks every exact-window row empty, so no reader is served a value the sequence it now holds never wrote.  A
 /// restored (parked) or copied state's K/V may be another sequence's; its window must not answer for it.
 void qsa_window_invalidate(const QsaState& st, void* stream);
