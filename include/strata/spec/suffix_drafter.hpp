@@ -46,12 +46,31 @@ private:
         uint32_t pos[WAYS] = {};      // end positions, most recent first
         uint8_t n = 0;
     };
+    struct SamState {
+        int len = 0;
+        int link = -1;
+        uint32_t end_pos = 0;         // earliest/representative end position in history
+        std::vector<std::pair<int32_t, int>> next;
+        int find_next(int32_t tok) const {
+            for (const auto& kv : next) if (kv.first == tok) return kv.second;
+            return -1;
+        }
+        void set_next(int32_t tok, int st) {
+            for (auto& kv : next) if (kv.first == tok) { kv.second = st; return; }
+            next.emplace_back(tok, st);
+        }
+    };
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
+    void sam_extend(int32_t tok, uint32_t pos);
+    bool sam_best_match(size_t cur, int& out_len, size_t& out_end) const;
 
     int min_match_, max_match_;
+    size_t sam_cap_ = 0;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
+    std::vector<SamState> sam_;
+    int sam_last_ = 0;
     size_t mask_ = 0;
     int last_match_ = 0;
 };

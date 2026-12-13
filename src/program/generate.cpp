@@ -79,6 +79,7 @@
 #include "strata/program/split_ring.hpp"
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/message_boundary.hpp"
+#include "strata/spec/draft_confidence.hpp"
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
@@ -16210,6 +16211,29 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
+                // Opt-in online draft confidence calibration (ExLlamaV3 DraftConfidenceCalibrator):
+                // STRATA_DRAFT_CONFIDENCE=<0..1> (0 = off, default) truncates low-reach MTP/DFlash2
+                // draft windows based on empirical per-score acceptance and learns from verifier labels
+                // (including the bonus token after a truncated window).
+                static strata::spec::DraftConfidenceCalibrator draft_conf([]() -> float {
+                    const char* e = std::getenv("STRATA_DRAFT_CONFIDENCE");
+                    if (!e || !*e) return 0.0f;
+                    const float v = std::strtof(e, nullptr);
+                    return (v > 0.0f && v < 1.0f) ? v : 0.0f;
+                }());
+                bool conf_truncated = false;
+                float conf_bonus_score = 0.0f;
+                int32_t conf_bonus_tok = -1;
+                if (draft_conf.enabled() && !first_window && (use_mtp || use_df2) && T > 1) {
+                    const int raw_drafts = T - 1;
+                    const int cut = draft_conf.reach_cut(dprob.data(), raw_drafts, 0);
+                    if (cut < raw_drafts) {
+                        conf_truncated = true;
+                        conf_bonus_score = dprob[(size_t) cut];
+                        conf_bonus_tok = drafts[(size_t) cut];
+                        T = 1 + cut;
+                    }
+                }
                 if (first_window) T = 1;
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
                 // when its expected tokens per ms, from the measured acceptance and window costs, beat the MTP window's
@@ -16401,6 +16425,13 @@ int main(int argc, char** argv) {
                 if (!drafted) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
+                }
+                if (draft_conf.enabled() && timed_round && !from_sfx && (use_mtp || use_df2)) {
+                    const int tested_drafts = T_mtp - 1;
+                    const int acc_drafts = std::min(a, tested_drafts);
+                    const bool bonus_ok = conf_truncated && a == tested_drafts && outv[(size_t) a] == conf_bonus_tok;
+                    draft_conf.observe_round(dprob.data(), tested_drafts, acc_drafts,
+                                             conf_truncated && a == tested_drafts, conf_bonus_score, bonus_ok);
                 }
                 if (timed_round && !eos && chain_n == 0)
                     policy.observe(from_sfx, T, a, sfx_match,

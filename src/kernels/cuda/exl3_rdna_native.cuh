@@ -62,14 +62,32 @@ __device__ __forceinline__ uint32_t hash16(uint32_t x) {
     asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(product) : "v"(x), "s"(0xD12Du), "v"(hi));
     return product;
 }
+__device__ __forceinline__ uint32_t hash16_hi(uint32_t x) {
+    uint32_t hi, product;
+    asm("v_pk_mul_lo_u16 %0, %1, %2" : "=v"(hi) : "v"(x), "s"(0x83DC0000u));
+    asm("v_mad_u32_u16 %0, %1, %2, %3 op_sel:[1,0,0,0]" : "=v"(product) : "v"(x), "s"(0xD12Du), "v"(hi));
+    return product;
+}
+__device__ __forceinline__ uint32_t raw_pair_h(uint32_t ha, uint32_t hb) {
+    const uint32_t s = __builtin_amdgcn_sad_u8(ha, 0u, 0x64006400u);
+    return __builtin_amdgcn_sad_hi_u8(hb, 0u, s);
+}
+template <typename T>
+__device__ __forceinline__ const T* uni_ptr(const T* p) {
+    const uint64_t a = reinterpret_cast<uint64_t>(p);
+    const uint32_t lo = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(a)));
+    const uint32_t hi = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(static_cast<int>(a >> 32)));
+    return reinterpret_cast<const T*>((static_cast<uint64_t>(hi) << 32) | lo);
+}
+__device__ __forceinline__ uint32_t opaque_u32(uint32_t v) {
+    asm volatile("" : "+v"(v));
+    return v;
+}
 template <bool FastHash>
 __device__ __forceinline__ uint32_t raw_pair(uint32_t a, uint32_t b) {
     // Full-rate RDNA3 16-bit hash (`v_pk_mul_lo_u16` + `v_mad_u32_u16`) is bit-identical to
     // `(uint16_t(x) * 0x83DCD12Du) mod 2^32` for every 16-bit window, at 4x VALU throughput.
-    const uint32_t ha = hash16(a);
-    const uint32_t hb = hash16(b);
-    const uint32_t s = __builtin_amdgcn_sad_u8(ha, 0u, 0x64006400u);
-    return __builtin_amdgcn_sad_hi_u8(hb, 0u, s);
+    return raw_pair_h(hash16(a), hash16(b));
 }
 
 template <bool Frac, bool Band8 = false>
@@ -305,32 +323,62 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         __syncthreads();
     }
     constexpr int words = Frac ? (8 * KBits + 4) : (8 * KBits);
-    const auto* tr = reinterpret_cast<const uint32_t*>(m.trellis);
+    constexpr bool kTwoWord = !Frac && (KBits == 2 || KBits == 3 || KBits == 4);
+    const auto* tr_raw = reinterpret_cast<const uint32_t*>(m.trellis);
+    // Wave-uniform tile base + constant per-lane dword offsets -> global_load saddr with zero
+    // 64-bit VGPR address math per K-tile.
+    const uint32_t* tr_base = uni_ptr(
+        Band8 ? (tr_raw + (size_t) blockIdx.x * m.ki * 8 * words + (size_t) wave * words)
+              : (tr_raw + (size_t) nt * words));
+    const size_t kt_stride = static_cast<size_t>(__builtin_amdgcn_readfirstlane(Band8 ? (8 * words) : (m.nj * words)));
+    uint32_t off0 = 0, off1 = 0, off2 = 0, off3 = 0;
+    uint32_t sh0 = 0, sh1 = 0;
+    if constexpr (!Frac && KBits == 2) {
+        const uint32_t i = static_cast<uint32_t>(lane >> 1);
+        off0 = opaque_u32((i + 15u) & 15u);
+        off1 = opaque_u32(i);
+        sh0 = static_cast<uint32_t>(((~(lane << 3)) & 8) << 1);
+    } else if constexpr (!Frac && KBits == 3) {
+        const int b1 = (8 * lane + 257) * 3;
+        const int b0 = b1 - 16, b2 = b1 + 21;
+        off0 = opaque_u32(static_cast<uint32_t>((b0 / 32) % 24));
+        off1 = opaque_u32(static_cast<uint32_t>(((b2 - 1) / 32) % 24));
+        sh0 = static_cast<uint32_t>((((b2 - 1) / 32) + 1) * 32 - b2);
+    } else if constexpr (!Frac && KBits == 4) {
+        off0 = opaque_u32(static_cast<uint32_t>((lane + 31) & 31));
+        off1 = opaque_u32(static_cast<uint32_t>(lane));
+    } else if constexpr (!Frac) {
+        const int bf0 = KBits * (8 * lane + 1) - 16 + words * 32;
+        const int bf1 = bf0 + 4 * KBits;
+        off0 = opaque_u32(static_cast<uint32_t>((bf0 >> 5) % words));
+        off1 = opaque_u32(static_cast<uint32_t>(((bf0 + 3 * KBits + 15) >> 5) % words));
+        off2 = opaque_u32(static_cast<uint32_t>((bf1 >> 5) % words));
+        off3 = opaque_u32(static_cast<uint32_t>(((bf1 + 3 * KBits + 15) >> 5) % words));
+        sh0 = static_cast<uint32_t>(32 * (((bf0 + 3 * KBits) + 15) >> 5) + 16 - (bf0 + 3 * KBits));
+        sh1 = static_cast<uint32_t>(32 * (((bf1 + 3 * KBits) + 15) >> 5) + 16 - (bf1 + 3 * KBits));
+    } else {
+        constexpr int ring = 32 * words;
+        const int fst0 = lane * words + KBits + ring;
+        const int end0 = lane * words + (4 * KBits + 2) + ring;
+        const int fst1 = end0 + KBits;
+        const int end1 = end0 + (4 * KBits + 2);
+        off0 = opaque_u32(static_cast<uint32_t>(((fst0 - 16) >> 5) % words));
+        off1 = opaque_u32(static_cast<uint32_t>(((end0 - 1) >> 5) % words));
+        off2 = opaque_u32(static_cast<uint32_t>(((fst1 - 16) >> 5) % words));
+        off3 = opaque_u32(static_cast<uint32_t>(((end1 - 1) >> 5) % words));
+        sh0 = static_cast<uint32_t>((((end0 - 1) >> 5) + 1) * 32 - end0);
+        sh1 = static_cast<uint32_t>((((end1 - 1) >> 5) + 1) * 32 - end1);
+    }
     uint32_t pf0[4], pf1[4], pf2[4], pf3[4];
     auto load = [&](int kt, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
         a = b = c = d = 0;
         if (kt >= kt1 || nt >= m.nj) return;
-        const uint32_t* tw;
-        if constexpr (Band8)
-            tw = tr + (size_t) blockIdx.x * m.ki * 8 * words + wave * words + (size_t) kt * 8 * words;
-        else tw = tr + ((size_t) kt * m.nj + nt) * words;
-        if constexpr (Frac) {
-            constexpr int ring = 32 * words;
-            const int fst0 = lane * words + KBits + ring;
-            const int end0 = lane * words + (4 * KBits + 2) + ring;
-            const int fst1 = end0 + KBits;
-            const int end1 = end0 + (4 * KBits + 2);
-            a = tw[((fst0 - 16) >> 5) % words]; b = tw[((end0 - 1) >> 5) % words];
-            c = tw[((fst1 - 16) >> 5) % words]; d = tw[((end1 - 1) >> 5) % words];
-        } else if constexpr (KBits >= 3) {
-            // the two runs' span dwords (earlier dword first; the ring wraps mod words)
-            const int bf0 = KBits * (8 * lane + 1) - 16 + words * 32;
-            const int bf1 = bf0 + 4 * KBits;
-            a = tw[(bf0 >> 5) % words]; b = tw[((bf0 + 3 * KBits + 15) >> 5) % words];
-            c = tw[(bf1 >> 5) % words]; d = tw[((bf1 + 3 * KBits + 15) >> 5) % words];
-        } else {
-            const int i = lane >> 1;
-            a = tw[(i + 15) & 15]; b = tw[i];
+        const uint32_t* tw = tr_base + static_cast<size_t>(kt) * kt_stride;
+        a = tw[off0];
+        b = tw[off1];
+        if constexpr (!kTwoWord) {
+            c = tw[off2];
+            d = tw[off3];
         }
     };
 #pragma unroll
@@ -345,46 +393,43 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         const uint32_t c = pf2[at], d = pf3[at];
         load(kt + 4, pf0[at], pf1[at], pf2[at], pf3[at]);
         __builtin_amdgcn_sched_barrier(0);
-        uint32_t windows[8];
-        if constexpr (!Frac && KBits == 2) {
-            const uint32_t bits = __builtin_amdgcn_alignbit(a, b, ((~(lane << 3)) & 8) << 1);
-#pragma unroll
-            for (int j = 0; j < 8; ++j) windows[7-j] = (bits >> (2*j)) & 0xffffu;
-        } else if constexpr (!Frac) {
-            // integer K3/K4: two runs of four windows, window j of run g at shift K*(3-j)
-            // inside the 32-bit funnel ending with the run's last window
-            const int bf0 = KBits * (8 * lane + 1) - 16 + words * 32, bf1 = bf0 + 4 * KBits;
-            const int shift0 = 32 * (((bf0 + 3 * KBits) + 15) >> 5) + 16 - (bf0 + 3 * KBits);
-            const int shift1 = 32 * (((bf1 + 3 * KBits) + 15) >> 5) + 16 - (bf1 + 3 * KBits);
-            const uint32_t runs[2] = {__builtin_amdgcn_alignbit(a, b, shift0),
-                                      __builtin_amdgcn_alignbit(c, d, shift1)};
-#pragma unroll
-            for (int q = 0; q < 2; ++q) {
-                windows[q*4] = (runs[q] >> (3 * KBits)) & 0xffffu;
-                windows[q*4+1] = (runs[q] >> (2 * KBits)) & 0xffffu;
-                windows[q*4+2] = (runs[q] >> KBits) & 0xffffu;
-                windows[q*4+3] = runs[q] & 0xffffu;
-            }
-        } else {
-            const int end0 = lane * words + (4 * KBits + 2) + 32 * words;
-            const int end1 = end0 + (4 * KBits + 2);
-            const int shift0 = (((end0 - 1) >> 5) + 1) * 32 - end0;
-            const int shift1 = (((end1 - 1) >> 5) + 1) * 32 - end1;
-            const uint32_t runs[2] = {__builtin_amdgcn_alignbit(a, b, shift0),
-                                      __builtin_amdgcn_alignbit(c, d, shift1)};
-#pragma unroll
-            for (int q = 0; q < 2; ++q) {
-                windows[q*4] = (runs[q] >> (3 * KBits + 2)) & 0xffffu;
-                windows[q*4+1] = (runs[q] >> (2 * KBits + 1)) & 0xffffu;
-                windows[q*4+2] = (runs[q] >> (KBits + 1)) & 0xffffu;
-                windows[q*4+3] = runs[q] & 0xffffu;
-            }
-        }
         uint32_t w[4];
+        if constexpr (!Frac && KBits == 2) {
+            const uint32_t bits = __builtin_amdgcn_alignbit(a, b, sh0);
+            w[0] = raw_pair<false>(bits >> 14, bits >> 12);
+            w[1] = raw_pair<false>(bits >> 10, bits >> 8);
+            w[2] = raw_pair<false>(bits >> 6,  bits >> 4);
+            w[3] = raw_pair<false>(bits >> 2,  bits);
+        } else if constexpr (!Frac && KBits == 3) {
+            const uint32_t w7 = __builtin_amdgcn_alignbit(a, b, sh0);
+            const uint32_t w3 = (sh0 >= 20u) ? (a >> (sh0 - 20u)) : __builtin_amdgcn_alignbit(a, b, sh0 + 12u);
+            w[0] = raw_pair<false>(w3 >> 9, w3 >> 6);
+            w[1] = raw_pair<false>(w3 >> 3, w3);
+            w[2] = raw_pair<false>(w7 >> 9, w7 >> 6);
+            w[3] = raw_pair<false>(w7 >> 3, w7);
+        } else if constexpr (!Frac && KBits == 4) {
+            const uint32_t s = __builtin_amdgcn_alignbit(a, b, 20u);
+            w[0] = raw_pair_h(hash16(s >> 8),  hash16(s >> 4));
+            w[1] = raw_pair_h(hash16(s),       hash16_hi(b));
+            w[2] = raw_pair_h(hash16(b >> 12), hash16(b >> 8));
+            w[3] = raw_pair_h(hash16(b >> 4),  hash16(b));
+        } else if constexpr (!Frac) {
+            const uint32_t run0 = __builtin_amdgcn_alignbit(a, b, sh0);
+            const uint32_t run1 = __builtin_amdgcn_alignbit(c, d, sh1);
+            w[0] = raw_pair<false>(run0 >> (3 * KBits), run0 >> (2 * KBits));
+            w[1] = raw_pair<false>(run0 >> KBits,       run0);
+            w[2] = raw_pair<false>(run1 >> (3 * KBits), run1 >> (2 * KBits));
+            w[3] = raw_pair<false>(run1 >> KBits,       run1);
+        } else {
+            const uint32_t runs[2] = {__builtin_amdgcn_alignbit(a, b, sh0),
+                                      __builtin_amdgcn_alignbit(c, d, sh1)};
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            w[j] = raw_pair<Frac>(windows[2*j], windows[2*j+1]);
-            if constexpr (Frac) {
+            for (int q = 0; q < 2; ++q) {
+                w[2*q]     = raw_pair<true>(runs[q] >> (3 * KBits + 2), runs[q] >> (2 * KBits + 1));
+                w[2*q + 1] = raw_pair<true>(runs[q] >> (KBits + 1),     runs[q]);
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
                 union { uint32_t u; __half2 h; } value;
                 value.u = w[j];
                 value.h = __hfma2(value.h, __half2half2(__ushort_as_half((uint16_t) 0x1eee)),

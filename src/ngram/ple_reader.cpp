@@ -32,13 +32,19 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
-/// Set-associative row cache: 8 ways per set, round-robin replacement inside a set. Bounded by construction.
+/// Set-associative row cache: 8 ways per set with TinyLFU 4-bit Count-Min Sketch admission
+/// (adapted from ExLlamaV3's NgramRowCache), preventing long prefill scans from thrashing hot
+/// decode n-gram rows. Bounded by construction.
 struct RowCache {
     uint64_t sets = 0;
     uint32_t rb = ROW_BYTES;        // bytes per row
     std::vector<uint32_t> keys;     // sets * WAYS
     std::vector<uint8_t> data;      // sets * WAYS * rb
-    std::vector<uint8_t> next;      // per-set replacement pointer
+    std::vector<uint8_t> next;      // per-set round-robin tie-breaker
+    std::vector<uint8_t> sketch;    // packed 4-bit Count-Min Sketch (2 nibbles/byte)
+    uint64_t sketch_mask = 0;       // power-of-two nibble count - 1
+    uint64_t sketch_ops = 0;
+    uint64_t sketch_reset = 0;
     uint64_t used = 0;
 
     void init(uint64_t rows, uint32_t row_bytes = ROW_BYTES) {
@@ -47,27 +53,97 @@ struct RowCache {
         keys.assign(sets * WAYS, EMPTY);
         data.assign(sets * WAYS * rb, 0);
         next.assign(sets, 0);
+        uint64_t nibbles = 2048;
+        while (nibbles < rows && nibbles < (1ull << 23)) nibbles <<= 1;
+        sketch.assign(nibbles / 2, 0);
+        sketch_mask = nibbles - 1;
+        sketch_ops = 0;
+        sketch_reset = std::max<uint64_t>(4096, rows * 8);
         used = 0;
     }
     static uint64_t mix(uint32_t r) {
         uint64_t x = r * 0x9E3779B97F4A7C15ull;
         return x ^ (x >> 29);
     }
-    const uint8_t* find(uint32_t row) const {
+    uint8_t sketch_get_nibble(uint64_t idx) const {
+        const uint8_t b = sketch[idx >> 1];
+        return (idx & 1) ? (b >> 4) : (b & 0x0Fu);
+    }
+    void sketch_inc_nibble(uint64_t idx) {
+        uint8_t& b = sketch[idx >> 1];
+        if (idx & 1) {
+            if ((b & 0xF0u) != 0xF0u) b += 0x10u;
+        } else {
+            if ((b & 0x0Fu) != 0x0Fu) b += 0x01u;
+        }
+    }
+    uint8_t sketch_est(uint32_t r) const {
+        if (sketch.empty()) return 1;
+        const uint64_t h1 = mix(r);
+        const uint64_t h2 = mix(r ^ 0xA5A5A5A5u) | 1ull;
+        uint8_t m = 15;
+        for (uint64_t i = 0; i < 4; ++i) {
+            const uint8_t v = sketch_get_nibble((h1 + i * h2) & sketch_mask);
+            if (v < m) m = v;
+        }
+        return m;
+    }
+    void sketch_inc(uint32_t r) {
+        if (sketch.empty()) return;
+        const uint64_t h1 = mix(r);
+        const uint64_t h2 = mix(r ^ 0xA5A5A5A5u) | 1ull;
+        for (uint64_t i = 0; i < 4; ++i) sketch_inc_nibble((h1 + i * h2) & sketch_mask);
+        if (++sketch_ops >= sketch_reset) {
+            for (uint8_t& b : sketch) b = (uint8_t) ((b >> 1) & 0x77u);
+            sketch_ops = 0;
+        }
+    }
+    const uint8_t* find(uint32_t row) {
         if (sets == 0) return nullptr;
         const uint64_t s = mix(row) % sets;
-        for (uint32_t w = 0; w < WAYS; ++w)
-            if (keys[s * WAYS + w] == row) return &data[(s * WAYS + w) * rb];
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (keys[s * WAYS + w] == row) {
+                sketch_inc(row);
+                return &data[(s * WAYS + w) * rb];
+            }
+        }
         return nullptr;
     }
     void insert(uint32_t row, const uint8_t* bytes) {
-        if (sets == 0 || find(row) != nullptr) return;
+        if (sets == 0) return;
         const uint64_t s = mix(row) % sets;
-        uint32_t w = next[s];
-        next[s] = (uint8_t) ((w + 1) % WAYS);
-        if (keys[s * WAYS + w] == EMPTY) ++used;
-        keys[s * WAYS + w] = row;
-        std::memcpy(&data[(s * WAYS + w) * rb], bytes, rb);
+        for (uint32_t w = 0; w < WAYS; ++w) {
+            if (keys[s * WAYS + w] == row) {
+                sketch_inc(row);
+                return;
+            }
+        }
+        sketch_inc(row);
+        // Prefer an empty way first; otherwise pick the lowest-frequency victim in the set
+        // (tie-broken by round-robin `next[s]`) and admit if incoming freq >= victim freq.
+        uint32_t start = next[s];
+        uint32_t victim = start;
+        uint8_t victim_freq = 255;
+        bool has_empty = false;
+        for (uint32_t i = 0; i < WAYS; ++i) {
+            const uint32_t w = (start + i) % WAYS;
+            const uint32_t k = keys[s * WAYS + w];
+            if (k == EMPTY) {
+                victim = w;
+                has_empty = true;
+                break;
+            }
+            const uint8_t f = sketch_est(k);
+            if (f < victim_freq) {
+                victim_freq = f;
+                victim = w;
+            }
+        }
+        if (!has_empty && sketch_est(row) < victim_freq) return;
+        next[s] = (uint8_t) ((victim + 1) % WAYS);
+        if (has_empty) ++used;
+        keys[s * WAYS + victim] = row;
+        std::memcpy(&data[(s * WAYS + victim) * rb], bytes, rb);
     }
 };
 

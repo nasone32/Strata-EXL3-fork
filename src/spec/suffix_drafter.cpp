@@ -16,18 +16,106 @@ uint64_t mix(uint64_t x) {
 }  // namespace
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
-    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
+    : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)),
+      sam_cap_(std::max<size_t>(capacity_tokens * 2 + 16, 2048)) {
     size_t cap = 1;
     while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
     table_.assign(cap, Slot{});
     mask_ = cap - 1;
     hist_.reserve(capacity_tokens);
+    sam_.reserve(std::min<size_t>(sam_cap_, 65536));
+    sam_.push_back(SamState{0, -1, 0, {}});
+    sam_last_ = 0;
 }
 
 void SuffixDrafter::reset() {
     hist_.clear();
     std::fill(table_.begin(), table_.end(), Slot{});
+    sam_.clear();
+    sam_.push_back(SamState{0, -1, 0, {}});
+    sam_last_ = 0;
     last_match_ = 0;
+}
+
+void SuffixDrafter::sam_extend(int32_t tok, uint32_t pos) {
+    if (sam_.size() + 2 > sam_cap_) return;
+    const int cur = static_cast<int>(sam_.size());
+    sam_.push_back(SamState{sam_[sam_last_].len + 1, 0, pos, {}});
+    int p = sam_last_;
+    while (p != -1 && sam_[p].find_next(tok) == -1) {
+        sam_[p].set_next(tok, cur);
+        p = sam_[p].link;
+    }
+    if (p == -1) {
+        sam_[cur].link = 0;
+    } else {
+        const int q = sam_[p].find_next(tok);
+        if (sam_[p].len + 1 == sam_[q].len) {
+            sam_[cur].link = q;
+        } else {
+            const int clone = static_cast<int>(sam_.size());
+            SamState cl = sam_[q];
+            cl.len = sam_[p].len + 1;
+            sam_.push_back(std::move(cl));
+            while (p != -1 && sam_[p].find_next(tok) == q) {
+                sam_[p].set_next(tok, clone);
+                p = sam_[p].link;
+            }
+            sam_[q].link = sam_[cur].link = clone;
+        }
+    }
+    sam_last_ = cur;
+}
+
+bool SuffixDrafter::sam_best_match(size_t cur, int& out_len, size_t& out_end) const {
+    // Walk backward from `cur` up to `max_match_` tokens using the SAM built over hist_[0..cur-1]
+    // (or the full SAM when cur == hist_.size()-1 and sam_last_ is at cur, where the link of
+    // sam_last_ is guaranteed to have end_pos < cur!).
+    if (sam_.size() <= 1 || cur < (size_t) min_match_) return false;
+    // Direct O(1) check when matching the live history suffix (sam_last_ was just extended at cur):
+    if (cur + 1 == hist_.size() && sam_[sam_last_].end_pos == (uint32_t) cur) {
+        int st = sam_[sam_last_].link;
+        if (st > 0 && sam_[st].end_pos < (uint32_t) cur) {
+            const int len = std::min(max_match_, sam_[st].len);
+            if (len >= min_match_) {
+                out_len = len;
+                out_end = sam_[st].end_pos;
+                return true;
+            }
+        }
+        return false;
+    }
+    // General fallback (e.g. propose_after with extra tokens, or after sam_cap_ reached):
+    // walk forward from the earliest window start [cur - max_match_ + 1 .. cur] through the SAM.
+    const size_t start = (cur + 1 > (size_t) max_match_) ? (cur + 1 - (size_t) max_match_) : 0;
+    int st = 0, len = 0;
+    for (size_t i = start; i <= cur; ++i) {
+        const int32_t tok = hist_[i];
+        while (st != -1 && sam_[st].find_next(tok) == -1) {
+            st = sam_[st].link;
+            if (st != -1) len = sam_[st].len;
+        }
+        if (st == -1) {
+            st = 0;
+            len = 0;
+        } else {
+            st = sam_[st].find_next(tok);
+            ++len;
+        }
+    }
+    while (st > 0 && sam_[st].end_pos >= (uint32_t) cur) {
+        st = sam_[st].link;
+        if (st > 0) len = std::min(len, sam_[st].len);
+    }
+    if (st > 0 && sam_[st].end_pos < (uint32_t) cur) {
+        const int mlen = std::min(max_match_, len);
+        if (mlen >= min_match_) {
+            out_len = mlen;
+            out_end = sam_[st].end_pos;
+            return true;
+        }
+    }
+    return false;
 }
 
 uint64_t SuffixDrafter::key_at(size_t end) const {
@@ -52,6 +140,7 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
     for (size_t i = 0; i < n; ++i) {
         hist_.push_back(tokens[i]);
         const size_t end = hist_.size() - 1;
+        sam_extend(tokens[i], (uint32_t) end);
         if (end < 2) continue;
         Slot* s = find_slot(key_at(end), true);
         if (s == nullptr) continue;
@@ -66,16 +155,25 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     const size_t n = hist_.size();
     if (n < 4 || max_k <= 0) return 0;
     const size_t cur = n - 1;
-    const Slot* s = find_slot(key_at(cur), false);
-    if (s == nullptr) return 0;
     size_t best_end = 0;
     int best_len = 0;
-    for (int w = 0; w < s->n; ++w) {
-        const size_t p = s->pos[w];
-        if (p >= cur) continue;                             // the current suffix itself
-        int len = 0;
-        while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-        if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+    const Slot* s = find_slot(key_at(cur), false);
+    if (s != nullptr) {
+        for (int w = 0; w < s->n; ++w) {
+            const size_t p = s->pos[w];
+            if (p >= cur) continue;                             // the current suffix itself
+            int len = 0;
+            while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
+            if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+        }
+    }
+    // Exact Suffix Automaton check: recovers longer matches when common trigrams overflow the
+    // 4-way bucket in long (up to 1M-token) contexts; trigram table keeps recency on ties.
+    int sam_len = 0;
+    size_t sam_end = 0;
+    if (sam_best_match(cur, sam_len, sam_end) && sam_len > best_len) {
+        best_len = sam_len;
+        best_end = sam_end;
     }
     if (best_len < min_match_) return 0;
     last_match_ = best_len;

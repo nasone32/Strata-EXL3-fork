@@ -2518,13 +2518,27 @@ struct Pool
     // Workers at or above this index exit (see ensure); checked only while idle
     std::atomic<int> limit{0};
     std::atomic<int> live{0};
+    std::atomic<int> sleeping{0};   // Dekker count of parked Windows helpers (avoids WakeByAddressAll when hot-spinning)
+
+    static int64_t spin_budget_us()
+    {
+        static const int64_t us = []() -> int64_t {
+            const char* e = std::getenv("STRATA_EXL3_POOL_SPIN_US");
+            if (!e || !*e) return 4000;   // 4 ms default: bridges 2-4 ms GPU-only spans without premature park
+            const long long v = std::atoll(e);
+            return v >= 0 ? static_cast<int64_t>(v) : 4000;
+        }();
+        return us;
+    }
 
     // seen: the dispatch word at spawn time, which belongs to a run that already completed
     void worker_loop(int idx, uint64_t seen)
     {
         strata::aux_cpus::note_owned_thread();
         pin_self(idx);
+        const int64_t spin_us = spin_budget_us();
         int idle = 0;
+        std::chrono::steady_clock::time_point idle_t0{};
         while (true) {
             const uint64_t g = dispatch.load(std::memory_order_acquire);
             if (g == seen)
@@ -2534,15 +2548,29 @@ struct Pool
                     live.fetch_sub(1, std::memory_order_release);
                     return;
                 }
-                if (++idle < 65536) { cpu_pause(); continue; }
+                if (idle == 0) idle_t0 = std::chrono::steady_clock::now();
+                if (++idle < 4096) { cpu_pause(); continue; }
+                const int64_t elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - idle_t0).count();
+                if (elapsed_us < spin_us) {
+                    idle = 1;
+                    cpu_pause();
+                    continue;
+                }
 #ifdef __linux__
-                std::this_thread::sleep_for(std::chrono::microseconds(50));
+                // Progressive 3-tier Linux nap: 100 us (<100 ms) -> 1 ms (<2 s) -> 10 ms (>2 s)
+                const int nap_us = (elapsed_us < 100000) ? 100 : ((elapsed_us < 2000000) ? 1000 : 10000);
+                std::this_thread::sleep_for(std::chrono::microseconds(nap_us));
 #else
-                // Never a timed nap here: Windows rounds short sleeps up to the timer quantum
-                // (default 15.6 ms), and the run() barrier turns one late waker into everyone
-                // oversleeping the next phase dispatch
-                uint64_t cmp = seen;
-                WaitOnAddress(&dispatch, &cmp, sizeof(uint64_t), INFINITE);
+                // Dekker seq_cst handshake with dispatch.store(seq_cst) so hot-spinning workers
+                // never pay WakeByAddressAll kernel syscalls on every layer.
+                sleeping.fetch_add(1, std::memory_order_seq_cst);
+                if (dispatch.load(std::memory_order_seq_cst) == seen &&
+                    idx < limit.load(std::memory_order_relaxed)) {
+                    uint64_t cmp = seen;
+                    WaitOnAddress(&dispatch, &cmp, sizeof(uint64_t), INFINITE);
+                }
+                sleeping.fetch_sub(1, std::memory_order_relaxed);
 #endif
                 continue;
             }
@@ -2610,9 +2638,9 @@ struct Pool
     // touching fn/ctx. Helpers may safely skip it if real work is published first.
     void prime()
     {
-        dispatch.store((++generation << DISPATCH_NW_BITS), std::memory_order_release);
+        dispatch.store((++generation << DISPATCH_NW_BITS), std::memory_order_seq_cst);
 #ifndef __linux__
-        WakeByAddressAll(&dispatch);
+        if (sleeping.load(std::memory_order_seq_cst) > 0) WakeByAddressAll(&dispatch);
 #endif
     }
 
@@ -2629,9 +2657,9 @@ struct Pool
         fn.store(f, std::memory_order_relaxed);
         const uint64_t d0 = done.load(std::memory_order_acquire);
         ++generation;
-        dispatch.store((generation << DISPATCH_NW_BITS) | (uint64_t) n, std::memory_order_release);
+        dispatch.store((generation << DISPATCH_NW_BITS) | (uint64_t) n, std::memory_order_seq_cst);
 #ifndef __linux__
-        WakeByAddressAll(&dispatch);
+        if (sleeping.load(std::memory_order_seq_cst) > 0) WakeByAddressAll(&dispatch);
 #endif
         f(c, 0, n);
         while (static_cast<int64_t>(done.load(std::memory_order_acquire) - d0) < n - 1)
@@ -2663,9 +2691,9 @@ struct Pool
         bg_d0 = done.load(std::memory_order_acquire);
         bg_acks = num_workers - 1;
         ++generation;
-        dispatch.store((generation << DISPATCH_NW_BITS) | (uint64_t) num_workers, std::memory_order_release);
+        dispatch.store((generation << DISPATCH_NW_BITS) | (uint64_t) num_workers, std::memory_order_seq_cst);
 #ifndef __linux__
-        WakeByAddressAll(&dispatch);
+        if (sleeping.load(std::memory_order_seq_cst) > 0) WakeByAddressAll(&dispatch);
 #endif
     }
 
@@ -2905,14 +2933,19 @@ struct DecodeScratch
     std::vector<int32_t> splat_g, splat_u, splat_d, dup_g, dup_u, dup_d;
     PreparedIn pg{}, pu{}, pd{};
 
-    // One token row, which may take two GEMV rows (wide)
+    // Up to MAX_M token rows, each of which may take two GEMV rows (wide -> MAX_SLOTS total)
     static DecodeScratch& get(int H, int I)
     {
         static thread_local DecodeScratch s;
         auto grow = [](auto& v, size_t n) { if (v.size() < n) v.resize(n); };
-        grow(s.tin_g, H); grow(s.tin_u, H);
-        grow(s.splat_g, 2 * H); grow(s.splat_u, 2 * H); grow(s.splat_d, 2 * I);
-        grow(s.dup_g, 2 * H); grow(s.dup_u, 2 * H); grow(s.dup_d, 2 * I);
+        grow(s.tin_g, static_cast<size_t>(MAX_SLOTS) * H);
+        grow(s.tin_u, static_cast<size_t>(MAX_SLOTS) * H);
+        grow(s.splat_g, static_cast<size_t>(MAX_SLOTS) * H);
+        grow(s.splat_u, static_cast<size_t>(MAX_SLOTS) * H);
+        grow(s.splat_d, static_cast<size_t>(MAX_SLOTS) * I);
+        grow(s.dup_g, static_cast<size_t>(MAX_SLOTS) * H);
+        grow(s.dup_u, static_cast<size_t>(MAX_SLOTS) * H);
+        grow(s.dup_d, static_cast<size_t>(MAX_SLOTS) * I);
         s.pg.tin = s.tin_g.data(); s.pg.splat32 = s.splat_g.data(); s.pg.splat_dup = s.dup_g.data();
         s.pu.tin = s.tin_u.data(); s.pu.splat32 = s.splat_u.data(); s.pu.splat_dup = s.dup_u.data();
         s.pd.splat32 = s.splat_d.data(); s.pd.splat_dup = s.dup_d.data();
@@ -2935,12 +2968,18 @@ void decode_gu_block(ForwardCtx& c, int j, int block)
 {
     const int I = c.interm;
     const Chunk& ch = c.chunks[j];
-    float* g = c.tout_g + static_cast<size_t>(j) * MAX_SLOTS * I;
-    float* u = c.tout_u + static_cast<size_t>(j) * MAX_SLOTS * I;
-    transform_out_block(ch.g, g, block);
-    transform_out_block(ch.u, u, block);
-    apply_activation(g + block, u + block, 128, c.act_limit);
-    prepare_block_avx2(g + block, false, ch.d.suh + block, c.prep_d[j].tin + block, 128);
+    float* g_base = c.tout_g + static_cast<size_t>(j) * MAX_SLOTS * I;
+    float* u_base = c.tout_u + static_cast<size_t>(j) * MAX_SLOTS * I;
+    for (int r = 0; r < ch.m; ++r)
+    {
+        float* g = g_base + static_cast<size_t>(r) * I;
+        float* u = u_base + static_cast<size_t>(r) * I;
+        transform_out_block(ch.g, g, block);
+        transform_out_block(ch.u, u, block);
+        apply_activation(g + block, u + block, 128, c.act_limit);
+        prepare_block_avx2(g + block, false, ch.d.suh + block,
+                           c.prep_d[j].tin + static_cast<size_t>(r) * I + block, 128);
+    }
 }
 
 // Down block complete for every chunk: output transform and the UNWEIGHTED row write. Shared
@@ -3155,7 +3194,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
             PreparedIn& p = up ? s.pu : s.pg;
             if (prep_j[up] != j)
             {
-                prepare_rows(mat, nullptr, c.x, c.x_stride, ch.token, 1, p);
+                prepare_rows(mat, nullptr, c.x, c.x_stride, ch.token, ch.m, p);
                 prep_j[up] = j;
             }
             float* tout = (up ? c.tout_u : c.tout_g) + static_cast<size_t>(j) * MAX_SLOTS * I;
@@ -3170,7 +3209,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 if (c.grp_done_gu[gid].fetch_add(1, std::memory_order_acq_rel) != P - 1) return;
                 finish_partials(c.partials + static_cast<size_t>(gid) * P * 256, P, p, tout, I, b * 8);
             }
-            fold_rows(tout, p, 1, I, b * 128, b * 128 + 128);
+            fold_rows(tout, p, ch.m, I, b * 128, b * 128 + 128);
             if (c.blk_done[j * nb + b].fetch_add(1, std::memory_order_acq_rel) == 1)
                 decode_gu_block(c, j, b * 128);
         });
@@ -3190,7 +3229,10 @@ void decode_phase(void* vctx, int worker, int num_workers)
             if (prep_j != j)
             {
                 s.pd.tin = c.prep_d[j].tin;
-                s.pd.rows = quantize_row(s.pd.tin, I, s.pd, 0, 0);
+                int slot = 0;
+                for (int r = 0; r < ch.m; ++r)
+                    slot = quantize_row(s.pd.tin + static_cast<size_t>(r) * I, I, s.pd, r, slot);
+                s.pd.rows = slot;
                 prep_j = j;
             }
             float* tout = c.tout_d + static_cast<size_t>(j) * MAX_SLOTS * H;
@@ -3205,7 +3247,7 @@ void decode_phase(void* vctx, int worker, int num_workers)
                 if (c.grp_done_d[gid].fetch_add(1, std::memory_order_acq_rel) != P - 1) return;
                 finish_partials(c.partials + static_cast<size_t>(gid) * P * 256, P, s.pd, tout, H, b * 8);
             }
-            fold_rows(tout, s.pd, 1, H, b * 128, b * 128 + 128);
+            fold_rows(tout, s.pd, ch.m, H, b * 128, b * 128 + 128);
             if (c.out_done[b].fetch_add(1, std::memory_order_acq_rel) == nc - 1)
                 decode_out_block(c, b * 128, false);
         });
@@ -3827,10 +3869,13 @@ bool Exl3CpuMoe::Impl::prepare(int layer, const float* x, int64_t x_stride, cons
     const int nw = bg ? std::max(1, pool.num_workers - 1)
                       : std::max(1, (n_run > 0 && n_run < pool.num_workers) ? n_run : pool.num_workers);
 
-    // Single-token decode runs as two dispatches (decode_phase). The five-phase schedule
-    // remains for the scalar tier and for repeated selections of one expert (multi-row chunks)
-    bool decode = one_token && g_isa != Isa::Scalar;
-    for (const Chunk& ch : ctx.chunks) decode = decode && ch.m == 1;
+    // All SIMD jobs (single-token decode, speculative verify windows, and multi-row chunks
+    // up to MAX_M) run as two dispatches with work-stealing (decode_phase). Split-K remains
+    // gated to all-m==1 chunks (finish_partials assumes one token row). The multi-phase
+    // schedule remains only for the scalar fallback.
+    const bool decode = (g_isa != Isa::Scalar);
+    bool all_m1 = one_token;
+    for (const Chunk& ch : ctx.chunks) all_m1 = all_m1 && ch.m == 1;
     if (decode)
     {
         const size_t num_blk = static_cast<size_t>(nc) * (I / 128);
@@ -3851,7 +3896,7 @@ bool Exl3CpuMoe::Impl::prepare(int layer, const float* x, int64_t x_stride, cons
         grow(ar.partials, std::max(num_grp_gu, num_grp_d) * 4 * 256);
         ctx.partials = ar.partials.data();
 
-        bool ok_gu = true, ok_d = true;
+        bool ok_gu = all_m1, ok_d = all_m1;
         for (const Chunk& ch : ctx.chunks)
         {
             ok_gu = ok_gu && split_k_ok(ch.u) && split_k_ok(ch.g);

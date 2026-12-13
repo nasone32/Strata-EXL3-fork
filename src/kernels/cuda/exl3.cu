@@ -4157,111 +4157,137 @@ void exl3_pf_small_wmma_silu_set(bool on) {
 #if defined(STRATA_WMMA_GFX11)
 namespace {
 
-__device__ __forceinline__ uint32_t exl3_funnel(uint32_t lo, uint32_t hi, int shift) {
-    return (uint32_t) (((uint64_t(hi) << 32) | lo) >> shift);
+__device__ __forceinline__ void wmma_wave_lds_sync() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+    __builtin_amdgcn_wave_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
 }
 
-// sum of the four UNSIGNED bytes of x plus `add`, one v_dot4_i32_iu8 on gfx11: the mul1 codebook's
-// byte sum without extracting the bytes.
-__device__ __forceinline__ uint32_t exl3_bytesum(uint32_t x, uint32_t add) {
-    return (uint32_t) __builtin_amdgcn_sudot4(false, x, false, 0x01010101u, add, false);
+__device__ __forceinline__ void wmma_block_lds_sync() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
 
-// Two 16-bit windows -> two f16 weights, the hfma2 form of the mul1 codebook (decode_window's cb==2
-// branch; the exponent-25 intermediate makes the bytesum fold exact).
-__device__ __forceinline__ __half2 exl3_mul1_h2(uint32_t x0, uint32_t x1) {
-    x0 *= 0x83DCD12Du;
-    x1 *= 0x83DCD12Du;
-    const uint16_t s0 = (uint16_t) exl3_bytesum(x0, 0x6400);
-    const uint16_t s1 = (uint16_t) exl3_bytesum(x1, 0x6400);
-    return __hfma2(__halves2half2(__ushort_as_half(s0), __ushort_as_half(s1)),
-                   __half2half2(__ushort_as_half((uint16_t) 0x1eee)),
-                   __half2half2(__ushort_as_half((uint16_t) 0xc931)));
+// Full-rate RDNA3/4 mul1 pair decode from already-hashed 32-bit products (v_sad_u8 + v_sad_hi_u8 + hfma2).
+__device__ __forceinline__ uint32_t exl3_wmma_mul1_h2_hashed(uint32_t ha, uint32_t hb) {
+    const uint32_t s = rdna_native::raw_pair_h(ha, hb);
+    const __half2 h = __hfma2(__builtin_bit_cast(__half2, s),
+                              __half2half2(__ushort_as_half((uint16_t) 0x1eee)),
+                              __half2half2(__ushort_as_half((uint16_t) 0xc931)));
+    return __builtin_bit_cast(uint32_t, h);
 }
 
-struct Exl3Frag { __half2 v[2]; };
-
-// The fragment decode of the fork's exl3.cu (MIT): 8 consecutive stored positions per lane from two
-// 32-bit words of the packed tile, K3 special-cased like the reference (llama.cpp exl3_decode_mul1).
-__device__ __forceinline__ void exl3_decode_k3_mul1(const uint32_t* ptr, int offset, Exl3Frag& f0, Exl3Frag& f1) {
-    const int b1 = (offset + 257) * 3;
-    const int b0 = b1 - 16;
-    const int b2 = b1 + 3 * 7;
-    const int i0 = b0 / 32, i2 = (b2 - 1) / 32;
-    const int shift = (i2 + 1) * 32 - b2;
-    const uint32_t lo = ptr[i2 % 24], hi = ptr[i0 % 24];
-    const uint32_t w7 = exl3_funnel(lo, hi, shift);
-    const uint32_t w6 = w7 >> 3, w5 = w6 >> 3, w4 = w5 >> 3;
-    const uint32_t w3 = exl3_funnel(lo, hi, shift + 12);
-    const uint32_t w2 = w3 >> 3, w1 = w2 >> 3, w0 = w1 >> 3;
-    f0.v[0] = exl3_mul1_h2(w0 & 0xffffu, w1 & 0xffffu);
-    f0.v[1] = exl3_mul1_h2(w2 & 0xffffu, w3 & 0xffffu);
-    f1.v[0] = exl3_mul1_h2(w4 & 0xffffu, w5 & 0xffffu);
-    f1.v[1] = exl3_mul1_h2(w6 & 0xffffu, w7 & 0xffffu);
+__device__ __forceinline__ uint32_t exl3_wmma_mul1_h2(uint32_t x0, uint32_t x1) {
+    return exl3_wmma_mul1_h2_hashed(rdna_native::hash16(x0), rdna_native::hash16(x1));
 }
 
 template <int bits>
-__device__ __forceinline__ void exl3_decode_mul1_4(const uint32_t* ptr, int offset, Exl3Frag& frag) {
-    constexpr int words = 8 * bits;
-    const int b0 = (offset + 257) * bits - 16;
-    const int b2 = b0 + 3 * bits + 16;
-    const int i0 = b0 / 32, i2 = (b2 - 1) / 32;
-    const int shift = (i2 + 1) * 32 - b2;
-    const uint32_t lo = ptr[i2 % words], hi = ptr[i0 % words];
-    const uint32_t w3 = exl3_funnel(lo, hi, shift) & 0xffffu;
-    const uint32_t w2 = exl3_funnel(lo, hi, shift + bits) & 0xffffu;
-    const uint32_t w1 = exl3_funnel(lo, hi, shift + 2 * bits) & 0xffffu;
-    const uint32_t w0 = exl3_funnel(lo, hi, shift + 3 * bits) & 0xffffu;
-    frag.v[0] = exl3_mul1_h2(w0, w1);
-    frag.v[1] = exl3_mul1_h2(w2, w3);
-}
-
-// The half-integer twin (K = KA + 0.5, MASK 0xAAAA, mul1): the same two 4-window calls, but the
-// step widths alternate KA / KA+1 per stored position, so every window end comes from window_end()
-// and the extraction shift of window j is the prefix sum S(p+3) - S(p+j) of the actual widths -
-// not a compile-time multiple of bits.  The funnel geometry is exl3_decode_mul1_4's own with the
-// uniform sums replaced by those S() values: b2 = end of window(p+3) lifted by one ring, b0 =
-// start of window(p), and the reversed lo/hi dword packing still reads ring-contiguous because
-// the +ring bias lands the four-window span across the ring seam exactly as the integer form does
-// (verified position-for-position against read_window for KA 2..5 on the host before landing).
-template <int bits>
-__device__ __forceinline__ void exl3_decode_frac4(const uint32_t* ptr, int p, uint16_t* w4) {
-    const int nw = (16 * bits + 8) / 2;   // 32-bit words in the K=KA+0.5 ring
-    const int b2 = window_end(p + 3, bits, 1) + nw * 32;
-    const int b0 = window_end(p, bits, 1) - 16 + nw * 32;
-    const int i0 = b0 / 32, i2 = (b2 - 1) / 32;
-    const int shift = (i2 + 1) * 32 - b2;
-    const uint32_t lo = ptr[i2 % nw], hi = ptr[i0 % nw];
-    const int e3 = b2 - nw * 32;   // window_end(p + 3)
-    #pragma unroll
-    for (int j = 0; j < 4; ++j)
-        w4[j] = (uint16_t) (exl3_funnel(lo, hi, shift + (e3 - window_end(p + j, bits, 1))) & 0xffffu);
-}
+struct WmmaLanePlan {
+    static constexpr bool kTwoInt = (bits == 2 || bits == 3 || bits == 4);
+    uint32_t off[4];   // dword offsets inside tile
+    uint32_t sh[2];    // funnel shifts
+    int frac_flag;
+};
 
 template <int bits>
-__device__ __forceinline__ void exl3_decode_mul1(const uint32_t* ptr, int offset, Exl3Frag& f0,
-                                                 Exl3Frag& f1, int frac) {
+__device__ __forceinline__ WmmaLanePlan<bits> make_wmma_lane_plan(int lane, int frac) {
+    WmmaLanePlan<bits> p{};
+    p.frac_flag = frac;
+    const int offset = lane * 8;
     if (frac != 0) {
-        uint16_t w[8];
-        exl3_decode_frac4<bits>(ptr, offset, w);
-        exl3_decode_frac4<bits>(ptr, offset + 4, w + 4);
-        // the integer form's slot order: call 1's four windows descending in shift are packed
-        // (w0, w1) / (w2, w3) with the LOW half the LOWER position - preserved verbatim
-        f0.v[0] = exl3_mul1_h2(w[0], w[1]);
-        f0.v[1] = exl3_mul1_h2(w[2], w[3]);
-        f1.v[0] = exl3_mul1_h2(w[4], w[5]);
-        f1.v[1] = exl3_mul1_h2(w[6], w[7]);
+        constexpr int nw = (16 * bits + 8) / 2;
+        const int b2_0 = window_end(offset + 3, bits, 1) + nw * 32;
+        const int b0_0 = window_end(offset, bits, 1) - 16 + nw * 32;
+        const int b2_1 = window_end(offset + 7, bits, 1) + nw * 32;
+        const int b0_1 = window_end(offset + 4, bits, 1) - 16 + nw * 32;
+        const int i0_0 = b0_0 / 32, i2_0 = (b2_0 - 1) / 32;
+        const int i0_1 = b0_1 / 32, i2_1 = (b2_1 - 1) / 32;
+        p.off[0] = rdna_native::opaque_u32(static_cast<uint32_t>(i0_0 % nw));
+        p.off[1] = rdna_native::opaque_u32(static_cast<uint32_t>(i2_0 % nw));
+        p.off[2] = rdna_native::opaque_u32(static_cast<uint32_t>(i0_1 % nw));
+        p.off[3] = rdna_native::opaque_u32(static_cast<uint32_t>(i2_1 % nw));
+        p.sh[0] = static_cast<uint32_t>((i2_0 + 1) * 32 - b2_0);
+        p.sh[1] = static_cast<uint32_t>((i2_1 + 1) * 32 - b2_1);
+    } else if constexpr (bits == 2) {
+        const uint32_t i = static_cast<uint32_t>(lane >> 1);
+        p.off[0] = rdna_native::opaque_u32((i + 15u) & 15u);
+        p.off[1] = rdna_native::opaque_u32(i);
+        p.sh[0] = static_cast<uint32_t>(((~(lane << 3)) & 8) << 1);
+    } else if constexpr (bits == 3) {
+        const int b1 = (offset + 257) * 3;
+        const int b0 = b1 - 16, b2 = b1 + 21;
+        p.off[0] = rdna_native::opaque_u32(static_cast<uint32_t>((b0 / 32) % 24));
+        p.off[1] = rdna_native::opaque_u32(static_cast<uint32_t>(((b2 - 1) / 32) % 24));
+        p.sh[0] = static_cast<uint32_t>((((b2 - 1) / 32) + 1) * 32 - b2);
+    } else if constexpr (bits == 4) {
+        p.off[0] = rdna_native::opaque_u32(static_cast<uint32_t>((lane + 31) & 31));
+        p.off[1] = rdna_native::opaque_u32(static_cast<uint32_t>(lane));
+    } else {
+        constexpr int words = 8 * bits;
+        const int b0_0 = (offset + 257) * bits - 16;
+        const int b2_0 = b0_0 + 3 * bits + 16;
+        const int b0_1 = (offset + 4 + 257) * bits - 16;
+        const int b2_1 = b0_1 + 3 * bits + 16;
+        const int i0_0 = b0_0 / 32, i2_0 = (b2_0 - 1) / 32;
+        const int i0_1 = b0_1 / 32, i2_1 = (b2_1 - 1) / 32;
+        p.off[0] = rdna_native::opaque_u32(static_cast<uint32_t>(i0_0 % words));
+        p.off[1] = rdna_native::opaque_u32(static_cast<uint32_t>(i2_0 % words));
+        p.off[2] = rdna_native::opaque_u32(static_cast<uint32_t>(i0_1 % words));
+        p.off[3] = rdna_native::opaque_u32(static_cast<uint32_t>(i2_1 % words));
+        p.sh[0] = static_cast<uint32_t>((i2_0 + 1) * 32 - b2_0);
+        p.sh[1] = static_cast<uint32_t>((i2_1 + 1) * 32 - b2_1);
+    }
+    return p;
+}
+
+template <int bits>
+__device__ __forceinline__ void exl3_wmma_decode_raw(
+        const uint32_t* raw, const WmmaLanePlan<bits>& lp,
+        uint32_t& d00, uint32_t& d01, uint32_t& d10, uint32_t& d11) {
+    if (lp.frac_flag != 0) {
+        // Half-integer K + 0.5: two 4-window runs, alternating step widths (bits, bits+1)
+        const uint32_t r0 = __builtin_amdgcn_alignbit(raw[0], raw[1], lp.sh[0]);
+        const uint32_t r1 = __builtin_amdgcn_alignbit(raw[2], raw[3], lp.sh[1]);
+        d00 = exl3_wmma_mul1_h2(r0 >> (3 * bits + 2), r0 >> (2 * bits + 1));
+        d01 = exl3_wmma_mul1_h2(r0 >> (bits + 1),     r0);
+        d10 = exl3_wmma_mul1_h2(r1 >> (3 * bits + 2), r1 >> (2 * bits + 1));
+        d11 = exl3_wmma_mul1_h2(r1 >> (bits + 1),     r1);
         return;
     }
-    if constexpr (bits == 3) {
-        exl3_decode_k3_mul1(ptr, offset, f0, f1);
+    if constexpr (bits == 2) {
+        const uint32_t w = __builtin_amdgcn_alignbit(raw[0], raw[1], lp.sh[0]);
+        d00 = exl3_wmma_mul1_h2(w >> 14, w >> 12);
+        d01 = exl3_wmma_mul1_h2(w >> 10, w >> 8);
+        d10 = exl3_wmma_mul1_h2(w >> 6,  w >> 4);
+        d11 = exl3_wmma_mul1_h2(w >> 2,  w);
+    } else if constexpr (bits == 3) {
+        const uint32_t w7 = __builtin_amdgcn_alignbit(raw[0], raw[1], lp.sh[0]);
+        const uint32_t w3 = (lp.sh[0] >= 20u) ? (raw[0] >> (lp.sh[0] - 20u))
+                                              : __builtin_amdgcn_alignbit(raw[0], raw[1], lp.sh[0] + 12u);
+        d00 = exl3_wmma_mul1_h2(w3 >> 9, w3 >> 6);
+        d01 = exl3_wmma_mul1_h2(w3 >> 3, w3);
+        d10 = exl3_wmma_mul1_h2(w7 >> 9, w7 >> 6);
+        d11 = exl3_wmma_mul1_h2(w7 >> 3, w7);
+    } else if constexpr (bits == 4) {
+        const uint32_t s = __builtin_amdgcn_alignbit(raw[0], raw[1], 20u);
+        d00 = exl3_wmma_mul1_h2_hashed(rdna_native::hash16(s >> 8),       rdna_native::hash16(s >> 4));
+        d01 = exl3_wmma_mul1_h2_hashed(rdna_native::hash16(s),            rdna_native::hash16_hi(raw[1]));
+        d10 = exl3_wmma_mul1_h2_hashed(rdna_native::hash16(raw[1] >> 12), rdna_native::hash16(raw[1] >> 8));
+        d11 = exl3_wmma_mul1_h2_hashed(rdna_native::hash16(raw[1] >> 4),  rdna_native::hash16(raw[1]));
     } else {
-        // K2 rides the same uniform-step 4-window form (MiMo's integer-K experts; the trellis ring
-        // is 16 dwords, every span/funnel index scales with `bits` and nothing else changes)
-        static_assert(bits == 2 || bits == 4 || bits == 5 || bits == 6,
-                      "the fragment decode covers K2..K6 (K3 via its own form)");
-        exl3_decode_mul1_4<bits>(ptr, offset, f0);
-        exl3_decode_mul1_4<bits>(ptr, offset + 4, f1);
+        // K5, K6: 4-window runs (span 3*bits + 16 <= 34 bits; handle shift >= 32 safely via 64-bit)
+        auto run4 = [&](uint32_t a, uint32_t b, uint32_t sh, uint32_t& p0, uint32_t& p1) {
+            const uint64_t ab = (uint64_t(a) << 32) | b;
+            const uint32_t w3 = static_cast<uint32_t>(ab >> sh);
+            const uint32_t w2 = static_cast<uint32_t>(ab >> (sh + bits));
+            const uint32_t w1 = static_cast<uint32_t>(ab >> (sh + 2 * bits));
+            const uint32_t w0 = static_cast<uint32_t>(ab >> (sh + 3 * bits));
+            p0 = exl3_wmma_mul1_h2(w0, w1);
+            p1 = exl3_wmma_mul1_h2(w2, w3);
+        };
+        run4(raw[0], raw[1], lp.sh[0], d00, d01);
+        run4(raw[2], raw[3], lp.sh[1], d10, d11);
     }
 }
 
@@ -4380,25 +4406,55 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
     }
     constexpr int warps = 16;
     constexpr int n_group_cols = warps * 16;   // 256 columns per pass
-    constexpr int k_chunk = 16;                // A rows staged in LDS per pass (32 measured -8% in the fork)
+    // k_chunk=8 keeps sh_a + sh_bt <= 32 KiB even at row_tiles=4, stg_slots=12 so two 512-thread
+    // blocks co-reside per WGP, while LDS-only barriers keep B register-ring loads in flight.
+    constexpr int k_chunk = 8;
+    constexpr int kDB = (row_tiles >= 4) ? 2 : 4;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int lo = lane & 15, hi = lane >> 4;
+    const int n0 = lane >> 2, g4 = lane & 3, wswz = n0 & 4, rswz = lo & 4;
     const int rows_total = in_features / 16;
     const int n_groups = (out_features + n_group_cols - 1) / n_group_cols;
     // stg_slots is 8 (shipped) or 12 (STRATA_EXL3_WMMA_STG_PAD: 16-byte aligned + 8-half pad so 8-lane
     // ds_read_b128 operand loads hit all 32 LDS banks conflict-free).
     alignas(16) __shared__ __half2 sh_a[k_chunk][16 * row_tiles][stg_slots];
+    // Wave-private transposed swizzled B staging (8 KiB total): eliminates 16 __shfl_sync/K-tile
+    // and delivers conflict-free ds_load_b128 WMMA B fragments (2 loads on gfx11, 1 on gfx12).
+    alignas(16) __shared__ uint32_t sh_bt[warps][16][8];
     using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
     using v8f32 = float __attribute__((ext_vector_type(8)));
+    const WmmaLanePlan<bits> lp = make_wmma_lane_plan<bits>(lane, frac);
+    const int tile_words = 8 * bits + 4 * frac;
     {   // blockIdx.y is the 256-column band (grid dim `bands`); each band grid-strides the row tiles.
         const int subtile = (int) blockIdx.y * warps + wave;
         const bool active = subtile * 16 < out_features;
         (void) n_groups;
+        const uint32_t* tr_u32 = reinterpret_cast<const uint32_t*>(trellis);
+        const uint32_t* tr_base = rdna_native::uni_ptr(
+            Band8 ? (tr_u32 + ((size_t)(subtile / 8) * (size_t) rows_total * 8 + (size_t)(subtile % 8)) * (size_t) tile_words)
+                  : (tr_u32 + (size_t) subtile * (size_t) tile_words));
+        const size_t kt_stride = static_cast<size_t>(__builtin_amdgcn_readfirstlane(
+            Band8 ? (8 * tile_words) : ((out_features / 16) * tile_words)));
+        const bool two_word = (frac == 0) && WmmaLanePlan<bits>::kTwoInt;
+        auto load_b = [&](int kt, uint32_t (&dst)[4]) {
+            dst[0] = dst[1] = dst[2] = dst[3] = 0u;
+            if (!active || kt >= rows_total) return;
+            const uint32_t* tw = tr_base + static_cast<size_t>(kt) * kt_stride;
+            dst[0] = tw[lp.off[0]];
+            dst[1] = tw[lp.off[1]];
+            if (!two_word) {
+                dst[2] = tw[lp.off[2]];
+                dst[3] = tw[lp.off[3]];
+            }
+        };
         for (int base_m = blockIdx.x * 16 * row_tiles; base_m < rows; base_m += gridDim.x * 16 * row_tiles) {
             const int match_count = min(16 * row_tiles, rows - base_m);
             v8f32 acc[row_tiles];
             #pragma unroll
             for (int rt = 0; rt < row_tiles; ++rt) acc[rt] = {};
+            uint32_t rb[kDB][4];
+            #pragma unroll
+            for (int p = 0; p < kDB; ++p) load_b(p, rb[p]);
             for (int kc = 0; kc < rows_total; kc += k_chunk) {
                 const int kct = min(k_chunk, rows_total - kc);
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
@@ -4424,134 +4480,39 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
                             *reinterpret_cast<const __half2*>(input16 + (size_t) m_idx * in_features + (kc + k) * 16 + p * 2);
                     }
                 }
-                __syncthreads();
-                int k = 0;
-                for (; k + 1 < kct; k += 2) {   // K=32 pairing: two k-tiles per step
-                    uint32_t d00[2] = {0, 0}, d01[2] = {0, 0}, d10[2] = {0, 0}, d11[2] = {0, 0};
-                    if (active) {
-                        #pragma unroll
-                        for (int step = 0; step < 2; ++step) {
-                            const uint32_t* packed;
-                            if constexpr (Band8)   // band8 tile address: ((nt/8)*ki + kt)*8 + nt%8,
-                                packed = reinterpret_cast<const uint32_t*>(   // in uint16 words per tile
-                                    trellis + (((size_t) (subtile / 8) * (in_features / 16) * 8 +
-                                                (size_t) (kc + k + step) * 8 + (size_t) (subtile % 8)) *
-                                               (16 * bits + 8 * frac)));
-                            else
-                                packed = reinterpret_cast<const uint32_t*>(
-                                    trellis + ((size_t)(kc + k + step) * (out_features / 16) + (size_t) subtile) * (16 * bits + 8 * frac));
-                            Exl3Frag f0, f1;
-                            exl3_decode_mul1<bits>(packed, lane * 8, f0, f1, frac);
-                            d00[step] = __builtin_bit_cast(uint32_t, f0.v[0]);
-                            d01[step] = __builtin_bit_cast(uint32_t, f0.v[1]);
-                            d10[step] = __builtin_bit_cast(uint32_t, f1.v[0]);
-                            d11[step] = __builtin_bit_cast(uint32_t, f1.v[1]);
-                        }
-                    }
-                    // The packed tile's tensor-core interleave, redistributed to the wmma B layout.
-                    // The mapping is the fork's empirically verified one (llama.cpp exl3_wmma_routed_rows),
-                    // and this card agrees: a probe that solves for the matrix the mma actually applies
-                    // (128 basis rows against a CPU-decoded What) recovers What's rows through exactly
-                    // this shuffle - slot 2g/2g+1 of lane lo carries What[2g+9/2g+8][lo] and slots
-                    // 8+2g/9+2g carry What[2g+1/2g][lo] (lo<8; +8 columns take s=4..7), which is the
-                    // fragment order v_wmma_f32_16x16x16_f16 pairs A's sequential k slots against.
-                    #pragma unroll
-                    for (int step = 0; step < 2; ++step) {
-                        v16f16 b;
-                        uint32_t* bp = reinterpret_cast<uint32_t*>(&b);
-                        #pragma unroll
-                        for (int group = 0; group < 4; ++group) {
-                            const int source_lane = 4 * (lo & 7) + group;
-                            const uint32_t v00 = __shfl_sync(0xffffffffu, d00[step], source_lane);
-                            const uint32_t v01 = __shfl_sync(0xffffffffu, d01[step], source_lane);
-                            const uint32_t v10 = __shfl_sync(0xffffffffu, d10[step], source_lane);
-                            const uint32_t v11 = __shfl_sync(0xffffffffu, d11[step], source_lane);
-                            bp[group] = lo < 8 ? v00 : v10;
-                            bp[4 + group] = lo < 8 ? v01 : v11;
-                        }
-                        #pragma unroll
-                        for (int rt = 0; rt < row_tiles; ++rt) {
-                            const int m = rt * 16 + lo;
-#if defined(__gfx1200__) || defined(__gfx1201__)
-                            using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
-                            uint32_t ap4[4], bp4[4];
-                            #pragma unroll
-                            for (int pair = 0; pair < 4; ++pair) {
-                                ap4[pair] = __builtin_bit_cast(uint32_t, sh_a[k + step][m][4 * hi + pair]);
-                                bp4[pair] = bp[4 * hi + pair];
-                            }
-                            acc[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
-                                __builtin_bit_cast(v8f16, ap4), __builtin_bit_cast(v8f16, bp4), acc[rt]);
-#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-                            v16f16 a;
-                            if constexpr (stg_slots % 4 == 0) {
-                                const uint4 a0 = *reinterpret_cast<const uint4*>(&sh_a[k + step][m][0]);
-                                const uint4 a1 = *reinterpret_cast<const uint4*>(&sh_a[k + step][m][4]);
-                                const uint32_t aw[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w};
-                                a = __builtin_bit_cast(v16f16, aw);
-                            } else {
-                                uint32_t* ap = reinterpret_cast<uint32_t*>(&a);
-                                #pragma unroll
-                                for (int pair = 0; pair < 8; ++pair)
-                                    ap[pair] = __builtin_bit_cast(uint32_t, sh_a[k + step][m][pair]);
-                            }
-                            __builtin_amdgcn_sched_barrier(0);
-                            __builtin_amdgcn_s_setprio(1);
-                            acc[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[rt]);
-                            __builtin_amdgcn_s_setprio(0);
-                            __builtin_amdgcn_sched_barrier(0);
-#else
-                            (void) m;
-                            __builtin_trap();   // the runtime gate never launches this on another arch
-#endif
-                        }
-                    }
-                }
-                for (; k < kct; ++k) {   // odd-tail guard; unreachable for ki % 8 == 0 shapes
+                wmma_block_lds_sync();
+                for (int k = 0; k < kct; ++k) {
+                    const int kt = kc + k;
+                    const int slot = kt & (kDB - 1);
+                    uint32_t raw_cur[4] = {rb[slot][0], rb[slot][1], rb[slot][2], rb[slot][3]};
+                    load_b(kt + kDB, rb[slot]);
+                    __builtin_amdgcn_sched_barrier(0);
                     uint32_t d00 = 0, d01 = 0, d10 = 0, d11 = 0;
-                    if (active) {
-                        const uint32_t* packed;
-                        if constexpr (Band8)   // band8 tile address: ((nt/8)*ki + kt)*8 + nt%8
-                            packed = reinterpret_cast<const uint32_t*>(
-                                trellis + (((size_t) (subtile / 8) * (in_features / 16) * 8 +
-                                            (size_t) (kc + k) * 8 + (size_t) (subtile % 8)) *
-                                           (16 * bits + 8 * frac)));
-                        else
-                            packed = reinterpret_cast<const uint32_t*>(
-                                trellis + ((size_t)(kc + k) * (out_features / 16) + (size_t) subtile) * (16 * bits + 8 * frac));
-                        Exl3Frag f0, f1;
-                        exl3_decode_mul1<bits>(packed, lane * 8, f0, f1, frac);
-                        d00 = __builtin_bit_cast(uint32_t, f0.v[0]);
-                        d01 = __builtin_bit_cast(uint32_t, f0.v[1]);
-                        d10 = __builtin_bit_cast(uint32_t, f1.v[0]);
-                        d11 = __builtin_bit_cast(uint32_t, f1.v[1]);
-                    }
-                    v16f16 b;
-                    uint32_t* bp = reinterpret_cast<uint32_t*>(&b);
-                    #pragma unroll
-                    for (int group = 0; group < 4; ++group) {
-                        const int source_lane = 4 * (lo & 7) + group;
-                        const uint32_t v00 = __shfl_sync(0xffffffffu, d00, source_lane);
-                        const uint32_t v01 = __shfl_sync(0xffffffffu, d01, source_lane);
-                        const uint32_t v10 = __shfl_sync(0xffffffffu, d10, source_lane);
-                        const uint32_t v11 = __shfl_sync(0xffffffffu, d11, source_lane);
-                        bp[group] = lo < 8 ? v00 : v10;
-                        bp[4 + group] = lo < 8 ? v01 : v11;
-                    }
+                    if (active) exl3_wmma_decode_raw<bits>(raw_cur, lp, d00, d01, d10, d11);
+                    sh_bt[wave][n0][g4 ^ wswz] = d00;
+                    sh_bt[wave][n0][(g4 + 4) ^ wswz] = d01;
+                    sh_bt[wave][n0 + 8][g4 ^ wswz] = d10;
+                    sh_bt[wave][n0 + 8][(g4 + 4) ^ wswz] = d11;
+                    wmma_wave_lds_sync();
+#if defined(__gfx1200__) || defined(__gfx1201__)
+                    using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
+                    const uint4 b4 = *reinterpret_cast<const uint4*>(&sh_bt[wave][lo][(4 * hi) ^ rswz]);
+                    const v8f16 b8 = __builtin_bit_cast(v8f16, b4);
                     #pragma unroll
                     for (int rt = 0; rt < row_tiles; ++rt) {
                         const int m = rt * 16 + lo;
-#if defined(__gfx1200__) || defined(__gfx1201__)
-                        using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
-                        uint32_t ap4[4], bp4[4];
-                        #pragma unroll
-                        for (int pair = 0; pair < 4; ++pair) {
-                            ap4[pair] = __builtin_bit_cast(uint32_t, sh_a[k][m][4 * hi + pair]);
-                            bp4[pair] = bp[4 * hi + pair];
-                        }
+                        const uint4 a4 = *reinterpret_cast<const uint4*>(&sh_a[k][m][4 * hi]);
                         acc[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(
-                            __builtin_bit_cast(v8f16, ap4), __builtin_bit_cast(v8f16, bp4), acc[rt]);
+                            __builtin_bit_cast(v8f16, a4), b8, acc[rt]);
+                    }
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+                    const uint4 b0 = *reinterpret_cast<const uint4*>(&sh_bt[wave][lo][0 ^ rswz]);
+                    const uint4 b1 = *reinterpret_cast<const uint4*>(&sh_bt[wave][lo][4 ^ rswz]);
+                    const uint32_t bw[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+                    const v16f16 b = __builtin_bit_cast(v16f16, bw);
+                    #pragma unroll
+                    for (int rt = 0; rt < row_tiles; ++rt) {
+                        const int m = rt * 16 + lo;
                         v16f16 a;
                         if constexpr (stg_slots % 4 == 0) {
                             const uint4 a0 = *reinterpret_cast<const uint4*>(&sh_a[k][m][0]);
@@ -4561,20 +4522,21 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
                         } else {
                             uint32_t* ap = reinterpret_cast<uint32_t*>(&a);
                             #pragma unroll
-                            for (int pair = 0; pair < 8; ++pair) ap[pair] = __builtin_bit_cast(uint32_t, sh_a[k][m][pair]);
+                            for (int pair = 0; pair < 8; ++pair)
+                                ap[pair] = __builtin_bit_cast(uint32_t, sh_a[k][m][pair]);
                         }
                         __builtin_amdgcn_sched_barrier(0);
                         __builtin_amdgcn_s_setprio(1);
                         acc[rt] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, acc[rt]);
                         __builtin_amdgcn_s_setprio(0);
                         __builtin_amdgcn_sched_barrier(0);
-#else
-                        (void) m;
-                        __builtin_trap();   // the runtime gate never launches this on another arch
-#endif
                     }
+#else
+                    (void) lo; (void) hi; (void) rswz;
+                    __builtin_trap();   // the runtime gate never launches this on another arch
+#endif
                 }
-                __syncthreads();
+                wmma_block_lds_sync();
             }
             #pragma unroll
             for (int rt = 0; rt < row_tiles; ++rt) {
@@ -4587,6 +4549,264 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
             }
         }
     }
+}
+
+// Native INT8 WMMA EXL3 mul1 kernel (adapted from ExLlamaV3 v1.7.4 moe_pipe_i8):
+// Decodes mul1 weights directly to signed int8 via (sad_u8 - 509) >> 2, quantizes each 128-K
+// activation chunk per-row on the fly in LDS (zero extra VRAM, const input16 untouched), and
+// runs v_wmma_i32_16x16x16_iu8 (2x WMMA peak on RDNA4 gfx12, 1/2 LDS & operand VGPRs on gfx11).
+static constexpr float kExl3Mul1I8Scale = 4.0f * (1774.0f / 262144.0f);
+
+__device__ __forceinline__ uint16_t exl3_wmma_mul1_i8_hashed(uint32_t ha, uint32_t hb) {
+    const int s0 = static_cast<int>(__builtin_amdgcn_sad_u8(ha, 0u, 0xFFFFFE03u)) >> 2;
+    const int s1 = static_cast<int>(__builtin_amdgcn_sad_u8(hb, 0u, 0xFFFFFE03u)) >> 2;
+    return static_cast<uint16_t>(__builtin_amdgcn_perm(static_cast<uint32_t>(s1), static_cast<uint32_t>(s0), 0x0c0c0400u));
+}
+
+__device__ __forceinline__ uint16_t exl3_wmma_mul1_i8(uint32_t x0, uint32_t x1) {
+    return exl3_wmma_mul1_i8_hashed(rdna_native::hash16(x0), rdna_native::hash16(x1));
+}
+
+template <int bits>
+__device__ __forceinline__ void exl3_wmma_decode_raw_i8(
+        const uint32_t* raw, const WmmaLanePlan<bits>& lp,
+        uint16_t& p00, uint16_t& p01, uint16_t& p10, uint16_t& p11) {
+    if (lp.frac_flag != 0) {
+        const uint32_t r0 = __builtin_amdgcn_alignbit(raw[0], raw[1], lp.sh[0]);
+        const uint32_t r1 = __builtin_amdgcn_alignbit(raw[2], raw[3], lp.sh[1]);
+        p00 = exl3_wmma_mul1_i8(r0 >> (3 * bits + 2), r0 >> (2 * bits + 1));
+        p01 = exl3_wmma_mul1_i8(r0 >> (bits + 1),     r0);
+        p10 = exl3_wmma_mul1_i8(r1 >> (3 * bits + 2), r1 >> (2 * bits + 1));
+        p11 = exl3_wmma_mul1_i8(r1 >> (bits + 1),     r1);
+        return;
+    }
+    if constexpr (bits == 2) {
+        const uint32_t w = __builtin_amdgcn_alignbit(raw[0], raw[1], lp.sh[0]);
+        p00 = exl3_wmma_mul1_i8(w >> 14, w >> 12);
+        p01 = exl3_wmma_mul1_i8(w >> 10, w >> 8);
+        p10 = exl3_wmma_mul1_i8(w >> 6,  w >> 4);
+        p11 = exl3_wmma_mul1_i8(w >> 2,  w);
+    } else if constexpr (bits == 3) {
+        const uint32_t w7 = __builtin_amdgcn_alignbit(raw[0], raw[1], lp.sh[0]);
+        const uint32_t w3 = (lp.sh[0] >= 20u) ? (raw[0] >> (lp.sh[0] - 20u))
+                                              : __builtin_amdgcn_alignbit(raw[0], raw[1], lp.sh[0] + 12u);
+        p00 = exl3_wmma_mul1_i8(w3 >> 9, w3 >> 6);
+        p01 = exl3_wmma_mul1_i8(w3 >> 3, w3);
+        p10 = exl3_wmma_mul1_i8(w7 >> 9, w7 >> 6);
+        p11 = exl3_wmma_mul1_i8(w7 >> 3, w7);
+    } else if constexpr (bits == 4) {
+        const uint32_t s = __builtin_amdgcn_alignbit(raw[0], raw[1], 20u);
+        p00 = exl3_wmma_mul1_i8_hashed(rdna_native::hash16(s >> 8),       rdna_native::hash16(s >> 4));
+        p01 = exl3_wmma_mul1_i8_hashed(rdna_native::hash16(s),            rdna_native::hash16_hi(raw[1]));
+        p10 = exl3_wmma_mul1_i8_hashed(rdna_native::hash16(raw[1] >> 12), rdna_native::hash16(raw[1] >> 8));
+        p11 = exl3_wmma_mul1_i8_hashed(rdna_native::hash16(raw[1] >> 4),  rdna_native::hash16(raw[1]));
+    } else {
+        auto run4 = [&](uint32_t a, uint32_t b, uint32_t sh, uint16_t& q0, uint16_t& q1) {
+            const uint64_t ab = (uint64_t(a) << 32) | b;
+            q0 = exl3_wmma_mul1_i8(static_cast<uint32_t>(ab >> (sh + 3 * bits)),
+                                   static_cast<uint32_t>(ab >> (sh + 2 * bits)));
+            q1 = exl3_wmma_mul1_i8(static_cast<uint32_t>(ab >> (sh + bits)),
+                                   static_cast<uint32_t>(ab >> sh));
+        };
+        run4(raw[0], raw[1], lp.sh[0], p00, p01);
+        run4(raw[2], raw[3], lp.sh[1], p10, p11);
+    }
+}
+
+template <int bits, int row_tiles, bool batched = false, bool Band8 = false, bool gate_up_pair = false>
+__global__ void __launch_bounds__(512) routed_wmma_i8_kernel(const uint16_t* __restrict__ input16,
+                                                             const uint16_t* __restrict__ trellis,
+                                                             float* __restrict__ output,
+                                                             int rows, int in_features, int out_features,
+                                                             const Exl3Group* __restrict__ groups = nullptr, int projection = 0,
+                                                             int frac = 0,
+                                                             const uint16_t* __restrict__ input16_up = nullptr,
+                                                             float* __restrict__ output_up = nullptr,
+                                                             const uint16_t* __restrict__ trellis_up = nullptr) {
+    if constexpr (gate_up_pair) {
+        const int proj = (int) (blockIdx.z & 1u);
+        if constexpr (batched) {
+            const Exl3Group* __restrict__ gp = groups + (blockIdx.z >> 1);
+            const int g_first = gp->first;
+            rows = gp->rows;
+            input16 = (proj == 0 ? input16 : input16_up) + (size_t) g_first * in_features;
+            output = (proj == 0 ? output : output_up) + (size_t) g_first * out_features;
+            trellis = proj == 0 ? gp->gate.trellis : gp->up.trellis;
+        } else if (proj != 0) {
+            input16 = input16_up;
+            output = output_up;
+            trellis = trellis_up;
+        }
+    } else if constexpr (batched) {
+        const Exl3Group* __restrict__ gp = groups + blockIdx.z;
+        const int g_first = gp->first;
+        rows = gp->rows;
+        input16 += (size_t) g_first * in_features;
+        output += (size_t) g_first * out_features;
+        trellis = projection == 0 ? gp->gate.trellis : (projection == 1 ? gp->up.trellis : gp->down.trellis);
+    }
+    constexpr int warps = 16;
+    constexpr int k_chunk = 8;
+    constexpr int kDB = (row_tiles >= 4) ? 2 : 4;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int lo = lane & 15, hi = lane >> 4;
+    const int n0 = lane >> 2, g4 = lane & 3;
+    const int rows_total = in_features / 16;
+    // 16 bytes/row = 4 banks/row -> zero bank conflicts, <= 12 KiB total LDS across all row_tiles.
+    alignas(16) __shared__ uint32_t sh_a_i8[k_chunk][16 * row_tiles][4];
+    alignas(16) __shared__ float sh_ascale[16 * row_tiles];
+    alignas(16) __shared__ uint16_t sh_bt_i8[warps][16][8];
+    using v8f32 = float __attribute__((ext_vector_type(8)));
+    using v8i32 = int32_t __attribute__((ext_vector_type(8)));
+    const WmmaLanePlan<bits> lp = make_wmma_lane_plan<bits>(lane, frac);
+    const int tile_words = 8 * bits + 4 * frac;
+    const int subtile = (int) blockIdx.y * warps + wave;
+    const bool active = subtile * 16 < out_features;
+    const uint32_t* tr_u32 = reinterpret_cast<const uint32_t*>(trellis);
+    const uint32_t* tr_base = rdna_native::uni_ptr(
+        Band8 ? (tr_u32 + ((size_t)(subtile / 8) * (size_t) rows_total * 8 + (size_t)(subtile % 8)) * (size_t) tile_words)
+              : (tr_u32 + (size_t) subtile * (size_t) tile_words));
+    const size_t kt_stride = static_cast<size_t>(__builtin_amdgcn_readfirstlane(
+        Band8 ? (8 * tile_words) : ((out_features / 16) * tile_words)));
+    const bool two_word = (frac == 0) && WmmaLanePlan<bits>::kTwoInt;
+    auto load_b = [&](int kt, uint32_t (&dst)[4]) {
+        dst[0] = dst[1] = dst[2] = dst[3] = 0u;
+        if (!active || kt >= rows_total) return;
+        const uint32_t* tw = tr_base + static_cast<size_t>(kt) * kt_stride;
+        dst[0] = tw[lp.off[0]];
+        dst[1] = tw[lp.off[1]];
+        if (!two_word) {
+            dst[2] = tw[lp.off[2]];
+            dst[3] = tw[lp.off[3]];
+        }
+    };
+    auto quant_pack4 = [](float v0, float v1, float v2, float v3, float inv) -> uint32_t {
+        auto q = [&](float v) -> uint32_t {
+            int iv = __float2int_rn(v * inv);
+            iv = iv < -127 ? -127 : (iv > 127 ? 127 : iv);
+            return static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(iv)));
+        };
+        return q(v0) | (q(v1) << 8) | (q(v2) << 16) | (q(v3) << 24);
+    };
+    for (int base_m = blockIdx.x * 16 * row_tiles; base_m < rows; base_m += gridDim.x * 16 * row_tiles) {
+        const int match_count = min(16 * row_tiles, rows - base_m);
+        v8f32 acc[row_tiles];
+        #pragma unroll
+        for (int rt = 0; rt < row_tiles; ++rt) acc[rt] = {};
+        uint32_t rb[kDB][4];
+        #pragma unroll
+        for (int p = 0; p < kDB; ++p) load_b(p, rb[p]);
+        for (int kc = 0; kc < rows_total; kc += k_chunk) {
+            const int kct = min(k_chunk, rows_total - kc);
+            const int k_elems = kct * 16;
+            // Quantize this 128-K chunk per row directly into sh_a_i8 + sh_ascale (1 warp per row).
+            #pragma unroll
+            for (int rt = 0; rt < row_tiles; ++rt) {
+                const int m = rt * 16 + wave;
+                float v0 = 0.f, v1 = 0.f, v2 = 0.f, v3 = 0.f;
+                const int elem = lane * 4;
+                if (m < match_count && elem < k_elems) {
+                    const uint2 raw4 = *reinterpret_cast<const uint2*>(
+                        input16 + (size_t)(base_m + m) * in_features + kc * 16 + elem);
+                    const __half2 h01 = __builtin_bit_cast(__half2, raw4.x);
+                    const __half2 h23 = __builtin_bit_cast(__half2, raw4.y);
+                    v0 = __low2float(h01);  v1 = __high2float(h01);
+                    v2 = __low2float(h23);  v3 = __high2float(h23);
+                }
+                float am = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+                am = fmaxf(am, rdna_native::xor_f32<1>(am));
+                am = fmaxf(am, rdna_native::xor_f32<2>(am));
+                am = fmaxf(am, rdna_native::xor_f32<4>(am));
+                am = fmaxf(am, rdna_native::xor_f32<8>(am));
+                am = fmaxf(am, rdna_native::xor_f32<16>(am));
+                const float inv = am > 0.f ? (127.0f / am) : 0.f;
+                if (lane == 0) sh_ascale[m] = (am * (1.0f / 127.0f)) * kExl3Mul1I8Scale;
+                sh_a_i8[lane >> 2][m][lane & 3] = quant_pack4(v0, v1, v2, v3, inv);
+            }
+            wmma_block_lds_sync();
+            v8i32 ci[row_tiles];
+            #pragma unroll
+            for (int rt = 0; rt < row_tiles; ++rt) ci[rt] = {};
+            for (int k = 0; k < kct; ++k) {
+                const int kt = kc + k;
+                const int slot = kt & (kDB - 1);
+                uint32_t raw_cur[4] = {rb[slot][0], rb[slot][1], rb[slot][2], rb[slot][3]};
+                load_b(kt + kDB, rb[slot]);
+                __builtin_amdgcn_sched_barrier(0);
+                uint16_t p00 = 0, p01 = 0, p10 = 0, p11 = 0;
+                if (active) exl3_wmma_decode_raw_i8<bits>(raw_cur, lp, p00, p01, p10, p11);
+                sh_bt_i8[wave][n0][g4] = p00;
+                sh_bt_i8[wave][n0][g4 + 4] = p01;
+                sh_bt_i8[wave][n0 + 8][g4] = p10;
+                sh_bt_i8[wave][n0 + 8][g4 + 4] = p11;
+                wmma_wave_lds_sync();
+#if defined(__gfx1200__) || defined(__gfx1201__)
+                using v2i32 = int32_t __attribute__((ext_vector_type(2)));
+                const uint2 b2 = *reinterpret_cast<const uint2*>(&sh_bt_i8[wave][lo][4 * hi]);
+                const v2i32 b8 = __builtin_bit_cast(v2i32, b2);
+                #pragma unroll
+                for (int rt = 0; rt < row_tiles; ++rt) {
+                    const int m = rt * 16 + lo;
+                    const uint2 a2 = *reinterpret_cast<const uint2*>(&sh_a_i8[k][m][2 * hi]);
+                    ci[rt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(
+                        true, __builtin_bit_cast(v2i32, a2), true, b8, ci[rt], false);
+                }
+#elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+                using v4i32 = int32_t __attribute__((ext_vector_type(4)));
+                const uint4 b4 = *reinterpret_cast<const uint4*>(&sh_bt_i8[wave][lo][0]);
+                const v4i32 b16 = __builtin_bit_cast(v4i32, b4);
+                #pragma unroll
+                for (int rt = 0; rt < row_tiles; ++rt) {
+                    const int m = rt * 16 + lo;
+                    const uint4 a4 = *reinterpret_cast<const uint4*>(&sh_a_i8[k][m][0]);
+                    __builtin_amdgcn_sched_barrier(0);
+                    __builtin_amdgcn_s_setprio(1);
+                    ci[rt] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                        true, __builtin_bit_cast(v4i32, a4), true, b16, ci[rt], false);
+                    __builtin_amdgcn_s_setprio(0);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+#else
+                (void) lo; (void) hi;
+                __builtin_trap();
+#endif
+            }
+            #pragma unroll
+            for (int rt = 0; rt < row_tiles; ++rt) {
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const int rel = rt * 16 + strata::kernels::rdna_wmma_row(e, hi);
+                    acc[rt][e] += static_cast<float>(ci[rt][e]) * sh_ascale[rel];
+                }
+            }
+            wmma_block_lds_sync();
+        }
+        #pragma unroll
+        for (int rt = 0; rt < row_tiles; ++rt) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) {
+                const int rel = rt * 16 + strata::kernels::rdna_wmma_row(e, hi);
+                if (active && rel < match_count)
+                    output[(size_t)(base_m + rel) * out_features + subtile * 16 + lo] = acc[rt][e];
+            }
+        }
+    }
+}
+
+static bool exl3_wmma_i8_enabled() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_EXL3_WMMA_I8");
+        if (e && *e) return std::atoi(e) != 0;
+        // Default ON on RDNA4 (gfx12: 2x INT8 WMMA peak), opt-in on RDNA3 (gfx11: 1x FP16 rate).
+        int dev = 0;
+        cudaDeviceProp p{};
+        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
+            return std::strncmp(p.gcnArchName, "gfx12", 5) == 0;
+        }
+        (void) cudaGetLastError();
+        return false;
+    }();
+    return on;
 }
 
 // Gather the group's input rows, fold this projection's suh and the input-side Hadamard, emit f16
@@ -4886,11 +5106,24 @@ bool moe_group_wmma_impl(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
                          (!Strict && k == 2560 && ff == 640 && n == 2560 &&
                           pf_small_wmma_silu().load(std::memory_order_relaxed));
     const bool stg_pad = exl3_wmma_stg_pad_enabled();
+    const bool use_i8 = exl3_wmma_i8_enabled();
     auto launch_wmma_single = [&](const Exl3Mat& m, int in, int outputs) {
         const int bands = (outputs + 255) / 256;
         const int bits = m.bits, frac = m.frac;
         auto launch = [&](auto bits_tag) {
             constexpr int B = decltype(bits_tag)::value;
+            if (use_i8) {
+                if (row_tiles == 1)
+                    routed_wmma_i8_kernel<B, 1, false, Band8><<<dim3(m_blocks, bands), 512, 0, st>>>(
+                        slab, m.trellis, y, rows, in, outputs, nullptr, 0, frac);
+                else if (row_tiles == 2)
+                    routed_wmma_i8_kernel<B, 2, false, Band8><<<dim3(m_blocks, bands), 512, 0, st>>>(
+                        slab, m.trellis, y, rows, in, outputs, nullptr, 0, frac);
+                else
+                    routed_wmma_i8_kernel<B, 4, false, Band8><<<dim3(m_blocks, bands), 512, 0, st>>>(
+                        slab, m.trellis, y, rows, in, outputs, nullptr, 0, frac);
+                return;
+            }
             auto slots = [&](auto slots_tag) {
                 constexpr int S = decltype(slots_tag)::value;
                 if (row_tiles == 1)
@@ -4920,6 +5153,21 @@ bool moe_group_wmma_impl(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
         const int bands_gu = (ff + 255) / 256;
         auto launch_pair = [&](auto bits_tag) {
             constexpr int B = decltype(bits_tag)::value;
+            if (use_i8) {
+                if (row_tiles == 1)
+                    routed_wmma_i8_kernel<B, 1, false, Band8, true><<<dim3(m_blocks, bands_gu, 2), 512, 0, st>>>(
+                        slab, gate.trellis, y, rows, k, ff, nullptr, 0, gate.frac,
+                        w.group_x.p, w.z.p, up.trellis);
+                else if (row_tiles == 2)
+                    routed_wmma_i8_kernel<B, 2, false, Band8, true><<<dim3(m_blocks, bands_gu, 2), 512, 0, st>>>(
+                        slab, gate.trellis, y, rows, k, ff, nullptr, 0, gate.frac,
+                        w.group_x.p, w.z.p, up.trellis);
+                else
+                    routed_wmma_i8_kernel<B, 4, false, Band8, true><<<dim3(m_blocks, bands_gu, 2), 512, 0, st>>>(
+                        slab, gate.trellis, y, rows, k, ff, nullptr, 0, gate.frac,
+                        w.group_x.p, w.z.p, up.trellis);
+                return;
+            }
             auto slots = [&](auto slots_tag) {
                 constexpr int S = decltype(slots_tag)::value;
                 if (row_tiles == 1)
@@ -5089,12 +5337,25 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
     const int mb = std::min((max_rows + 16 * rt - 1) / (16 * rt), 32);
     const bool fuse_up = !small_peer || pf_small_wmma_silu().load(std::memory_order_relaxed);
     const bool stg_pad = exl3_wmma_stg_pad_enabled();
+    const bool use_i8 = exl3_wmma_i8_enabled();
     auto launch_wmma_single = [&](int p, int in, int outputs) {
         const Exl3Mat& m = p == 0 ? groups[0].gate : p == 1 ? groups[0].up : groups[0].down;
         const dim3 grid(mb, (outputs + 255) / 256, count);
         auto launch = [&]<int bits>() {
             band8_dispatch(band8, [&](auto b8) {
                 constexpr bool B8 = decltype(b8)::value;
+                if (use_i8) {
+                    if (rt == 1)
+                        routed_wmma_i8_kernel<bits, 1, true, B8><<<grid, 512, 0, st>>>(
+                            w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, d_groups, p, m.frac);
+                    else if (rt == 2)
+                        routed_wmma_i8_kernel<bits, 2, true, B8><<<grid, 512, 0, st>>>(
+                            w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, d_groups, p, m.frac);
+                    else
+                        routed_wmma_i8_kernel<bits, 4, true, B8><<<grid, 512, 0, st>>>(
+                            w.wmma_x.p, nullptr, w.group_y.p, 0, in, outputs, d_groups, p, m.frac);
+                    return;
+                }
                 if (rt == 1) {
                     if (stg_pad)
                         routed_wmma_kernel<bits, 1, true, 12, B8><<<grid, 512, 0, st>>>(
@@ -5135,6 +5396,21 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
         auto launch_pair = [&]<int bits>() {
             band8_dispatch(band8, [&](auto b8) {
                 constexpr bool B8 = decltype(b8)::value;
+                if (use_i8) {
+                    if (rt == 1)
+                        routed_wmma_i8_kernel<bits, 1, true, B8, true><<<grid_gu, 512, 0, st>>>(
+                            w.wmma_x.p, nullptr, w.group_y.p, 0, k, ff, d_groups, 0, frac_gu,
+                            w.group_x.p, w.z.p, nullptr);
+                    else if (rt == 2)
+                        routed_wmma_i8_kernel<bits, 2, true, B8, true><<<grid_gu, 512, 0, st>>>(
+                            w.wmma_x.p, nullptr, w.group_y.p, 0, k, ff, d_groups, 0, frac_gu,
+                            w.group_x.p, w.z.p, nullptr);
+                    else
+                        routed_wmma_i8_kernel<bits, 4, true, B8, true><<<grid_gu, 512, 0, st>>>(
+                            w.wmma_x.p, nullptr, w.group_y.p, 0, k, ff, d_groups, 0, frac_gu,
+                            w.group_x.p, w.z.p, nullptr);
+                    return;
+                }
                 if (rt == 1) {
                     if (stg_pad)
                         routed_wmma_kernel<bits, 1, true, 12, B8, true><<<grid_gu, 512, 0, st>>>(
@@ -5621,29 +5897,54 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
 
     const int wave = tid >> 5, nt = (int) blockIdx.x * 8 + wave;
     const bool active = nt < L.nj;
-    const uint32_t* tr = reinterpret_cast<const uint32_t*>(L.trellis);
-    // the two runs' first/last ring bits: integer K is uniform (4*KB apart, 3*KB + 16 wide)
-    const int bf0 = KB * (8 * lane + 1) - 16 + kWords * 32, bf1 = bf0 + 4 * KB;
-    // half-integer K: run g's four windows end at lane*kWords + (g + 1)*(4*KB + 2)
-    const int fe0 = lane * kWords + (4 * KB + 2) + 32 * kWords, fe1 = fe0 + 4 * KB + 2;
-    const int w0a = (bf0 >> 5) % kWords, w0b = ((bf0 + 3 * KB + 15) >> 5) % kWords;
-    const int w1a = (bf1 >> 5) % kWords, w1b = ((bf1 + 3 * KB + 15) >> 5) % kWords;
-    const uint32_t sh0 = (uint32_t) (32 * ((bf0 + 3 * KB + 15) >> 5) + 16 - (bf0 + 3 * KB));
-    const uint32_t sh1 = (uint32_t) (32 * ((bf1 + 3 * KB + 15) >> 5) + 16 - (bf1 + 3 * KB));
-    // a run's first window STARTS at its end - (3*KB + 2) - 16
-    const int f0a = ((fe0 - 3 * KB - 18) >> 5) % kWords, f0b = ((fe0 - 1) >> 5) % kWords;
-    const int f1a = ((fe1 - 3 * KB - 18) >> 5) % kWords, f1b = ((fe1 - 1) >> 5) % kWords;
-    const uint32_t fs0 = (uint32_t) ((((fe0 - 1) >> 5) + 1) * 32 - fe0);
-    const uint32_t fs1 = (uint32_t) ((((fe1 - 1) >> 5) + 1) * 32 - fe1);
-    uint32_t pf[4][4]{};
+    constexpr bool kTwoWord = !FRAC && (KB == 2 || KB == 3 || KB == 4);
+    const uint32_t* tr_raw = reinterpret_cast<const uint32_t*>(L.trellis);
+    const uint32_t* tr_base = rdna_native::uni_ptr(tr_raw + (size_t) nt * kWords);
+    const size_t kt_stride = static_cast<size_t>(__builtin_amdgcn_readfirstlane(L.nj * kWords));
+    uint32_t off0 = 0, off1 = 0, off2 = 0, off3 = 0;
+    uint32_t sh0 = 0, sh1 = 0;
+    if constexpr (!FRAC && KB == 2) {
+        const uint32_t i = static_cast<uint32_t>(lane >> 1);
+        off0 = rdna_native::opaque_u32((i + 15u) & 15u);
+        off1 = rdna_native::opaque_u32(i);
+        sh0 = static_cast<uint32_t>(((~(lane << 3)) & 8) << 1);
+    } else if constexpr (!FRAC && KB == 3) {
+        const int b1 = (8 * lane + 257) * 3;
+        const int b0 = b1 - 16, b2 = b1 + 21;
+        off0 = rdna_native::opaque_u32(static_cast<uint32_t>((b0 / 32) % 24));
+        off1 = rdna_native::opaque_u32(static_cast<uint32_t>(((b2 - 1) / 32) % 24));
+        sh0 = static_cast<uint32_t>((((b2 - 1) / 32) + 1) * 32 - b2);
+    } else if constexpr (!FRAC && KB == 4) {
+        off0 = rdna_native::opaque_u32(static_cast<uint32_t>((lane + 31) & 31));
+        off1 = rdna_native::opaque_u32(static_cast<uint32_t>(lane));
+    } else if constexpr (!FRAC) {
+        const int bf0 = KB * (8 * lane + 1) - 16 + kWords * 32, bf1 = bf0 + 4 * KB;
+        off0 = rdna_native::opaque_u32(static_cast<uint32_t>((bf0 >> 5) % kWords));
+        off1 = rdna_native::opaque_u32(static_cast<uint32_t>(((bf0 + 3 * KB + 15) >> 5) % kWords));
+        off2 = rdna_native::opaque_u32(static_cast<uint32_t>((bf1 >> 5) % kWords));
+        off3 = rdna_native::opaque_u32(static_cast<uint32_t>(((bf1 + 3 * KB + 15) >> 5) % kWords));
+        sh0 = static_cast<uint32_t>(32 * ((bf0 + 3 * KB + 15) >> 5) + 16 - (bf0 + 3 * KB));
+        sh1 = static_cast<uint32_t>(32 * ((bf1 + 3 * KB + 15) >> 5) + 16 - (bf1 + 3 * KB));
+    } else {
+        const int fe0 = lane * kWords + (4 * KB + 2) + 32 * kWords, fe1 = fe0 + 4 * KB + 2;
+        off0 = rdna_native::opaque_u32(static_cast<uint32_t>(((fe0 - 3 * KB - 18) >> 5) % kWords));
+        off1 = rdna_native::opaque_u32(static_cast<uint32_t>(((fe0 - 1) >> 5) % kWords));
+        off2 = rdna_native::opaque_u32(static_cast<uint32_t>(((fe1 - 3 * KB - 18) >> 5) % kWords));
+        off3 = rdna_native::opaque_u32(static_cast<uint32_t>(((fe1 - 1) >> 5) % kWords));
+        sh0 = static_cast<uint32_t>((((fe0 - 1) >> 5) + 1) * 32 - fe0);
+        sh1 = static_cast<uint32_t>((((fe1 - 1) >> 5) + 1) * 32 - fe1);
+    }
+    uint32_t pf[4][kTwoWord ? 2 : 4]{};
     auto load = [&](int kt, int at) {
-        pf[at][0] = pf[at][1] = pf[at][2] = pf[at][3] = 0u;
+        pf[at][0] = pf[at][1] = 0u;
+        if constexpr (!kTwoWord) pf[at][2] = pf[at][3] = 0u;
         if (kt >= kt1 || !active) return;
-        const uint32_t* tw = tr + ((size_t) kt * L.nj + nt) * kWords;
-        if constexpr (FRAC) {
-            pf[at][0] = tw[f0a]; pf[at][1] = tw[f0b]; pf[at][2] = tw[f1a]; pf[at][3] = tw[f1b];
-        } else {
-            pf[at][0] = tw[w0a]; pf[at][1] = tw[w0b]; pf[at][2] = tw[w1a]; pf[at][3] = tw[w1b];
+        const uint32_t* tw = tr_base + static_cast<size_t>(kt) * kt_stride;
+        pf[at][0] = tw[off0];
+        pf[at][1] = tw[off1];
+        if constexpr (!kTwoWord) {
+            pf[at][2] = tw[off2];
+            pf[at][3] = tw[off3];
         }
     };
 #pragma unroll
@@ -5655,24 +5956,44 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
 
     for (int kt = kt0; kt < kt1; ++kt) {
         const int at = (kt - kt0) & 3;
+        const uint32_t a = pf[at][0], b = pf[at][1];
+        uint32_t c = 0u, d = 0u;
+        if constexpr (!kTwoWord) { c = pf[at][2]; d = pf[at][3]; }
+        load(kt + 4, at);
+        __builtin_amdgcn_sched_barrier(0);
         uint32_t w01, w89, w01b, w89b;
-        if constexpr (FRAC) {
-            const uint32_t run0 = __builtin_amdgcn_alignbit(pf[at][0], pf[at][1], fs0);
-            const uint32_t run1 = __builtin_amdgcn_alignbit(pf[at][2], pf[at][3], fs1);
-            load(kt + 4, at);
-            __builtin_amdgcn_sched_barrier(0);
+        if constexpr (!FRAC && KB == 2) {
+            const uint32_t bits = __builtin_amdgcn_alignbit(a, b, sh0);
+            w01  = dense_mul1_pair(rdna_native::hash16(bits >> 14), rdna_native::hash16(bits >> 12));
+            w89  = dense_mul1_pair(rdna_native::hash16(bits >> 10), rdna_native::hash16(bits >> 8));
+            w01b = dense_mul1_pair(rdna_native::hash16(bits >> 6),  rdna_native::hash16(bits >> 4));
+            w89b = dense_mul1_pair(rdna_native::hash16(bits >> 2),  rdna_native::hash16(bits));
+        } else if constexpr (!FRAC && KB == 3) {
+            const uint32_t w7 = __builtin_amdgcn_alignbit(a, b, sh0);
+            const uint32_t w3 = (sh0 >= 20u) ? (a >> (sh0 - 20u)) : __builtin_amdgcn_alignbit(a, b, sh0 + 12u);
+            w01  = dense_mul1_pair(rdna_native::hash16(w3 >> 9), rdna_native::hash16(w3 >> 6));
+            w89  = dense_mul1_pair(rdna_native::hash16(w3 >> 3), rdna_native::hash16(w3));
+            w01b = dense_mul1_pair(rdna_native::hash16(w7 >> 9), rdna_native::hash16(w7 >> 6));
+            w89b = dense_mul1_pair(rdna_native::hash16(w7 >> 3), rdna_native::hash16(w7));
+        } else if constexpr (!FRAC && KB == 4) {
+            const uint32_t s = __builtin_amdgcn_alignbit(a, b, 20u);
+            w01  = dense_mul1_pair(rdna_native::hash16(s >> 8),  rdna_native::hash16(s >> 4));
+            w89  = dense_mul1_pair(rdna_native::hash16(s),       rdna_native::hash16_hi(b));
+            w01b = dense_mul1_pair(rdna_native::hash16(b >> 12), rdna_native::hash16(b >> 8));
+            w89b = dense_mul1_pair(rdna_native::hash16(b >> 4),  rdna_native::hash16(b));
+        } else if constexpr (FRAC) {
+            const uint32_t run0 = __builtin_amdgcn_alignbit(a, b, sh0);
+            const uint32_t run1 = __builtin_amdgcn_alignbit(c, d, sh1);
             // window j of a run at shift KB*(3-j) + (3-j)/2: the odd positions' extra bit
-            w01 = mul1_f(rdna_native::hash16(run0 >> (3 * KB + 2)), rdna_native::hash16(run0 >> (2 * KB + 1)));
-            w89 = mul1_f(rdna_native::hash16(run0 >> (KB + 1)), rdna_native::hash16(run0));
+            w01  = mul1_f(rdna_native::hash16(run0 >> (3 * KB + 2)), rdna_native::hash16(run0 >> (2 * KB + 1)));
+            w89  = mul1_f(rdna_native::hash16(run0 >> (KB + 1)), rdna_native::hash16(run0));
             w01b = mul1_f(rdna_native::hash16(run1 >> (3 * KB + 2)), rdna_native::hash16(run1 >> (2 * KB + 1)));
             w89b = mul1_f(rdna_native::hash16(run1 >> (KB + 1)), rdna_native::hash16(run1));
         } else {
-            const uint32_t run0 = __builtin_amdgcn_alignbit(pf[at][0], pf[at][1], sh0);
-            const uint32_t run1 = __builtin_amdgcn_alignbit(pf[at][2], pf[at][3], sh1);
-            load(kt + 4, at);
-            __builtin_amdgcn_sched_barrier(0);
-            w01 = dense_mul1_pair(rdna_native::hash16(run0 >> (3 * KB)), rdna_native::hash16(run0 >> (2 * KB)));
-            w89 = dense_mul1_pair(rdna_native::hash16(run0 >> KB), rdna_native::hash16(run0));
+            const uint32_t run0 = __builtin_amdgcn_alignbit(a, b, sh0);
+            const uint32_t run1 = __builtin_amdgcn_alignbit(c, d, sh1);
+            w01  = dense_mul1_pair(rdna_native::hash16(run0 >> (3 * KB)), rdna_native::hash16(run0 >> (2 * KB)));
+            w89  = dense_mul1_pair(rdna_native::hash16(run0 >> KB), rdna_native::hash16(run0));
             w01b = dense_mul1_pair(rdna_native::hash16(run1 >> (3 * KB)), rdna_native::hash16(run1 >> (2 * KB)));
             w89b = dense_mul1_pair(rdna_native::hash16(run1 >> KB), rdna_native::hash16(run1));
         }
