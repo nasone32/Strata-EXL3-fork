@@ -176,6 +176,215 @@ int main(int argc, char**) {
         }
     std::printf("  %-52s %s\n", "native_router_topk, 256 and 512 experts, k = 1..32", "checked against the host reference");
 
+    // ---- Token Alpha (Eq. 4, arXiv:2612.13386): native_router_topk(..., k_norm) and router_top10(..., k_norm)
+    {
+        int ta_bad = 0;
+        // Support predicate boundary checks
+        if (!native_router_topk_norm_supported(256, 16, 8) || !native_router_topk_norm_supported(512, 16, 10) ||
+            !native_router_topk_norm_supported(256, 4, 8) || !native_router_topk_norm_supported(256, 16, 0) ||
+            !native_router_topk_norm_supported(512, 32, 32) || native_router_topk_norm_supported(256, 16, 33) ||
+            native_router_topk_norm_supported(256, 16, -1) || native_router_topk_norm_supported(128, 16, 8) ||
+            native_router_topk_norm_supported(256, 0, 8) || native_router_topk_norm_supported(256, 33, 8)) {
+            std::printf("    *** native_router_topk_norm_supported boundary check failed ***\n");
+            ++ta_bad;
+        }
+
+        // Helper: build n_tok rows with random, coarse tied, all-equal, and dominant-expert distributions
+        auto make_logits = [&](int n_tok, int NE) {
+            std::vector<float> lg((size_t) n_tok * NE);
+            for (int t = 0; t < n_tok; ++t) {
+                float* row = lg.data() + (size_t) t * NE;
+                if (t == 0) {
+                    // all equal: maximal ties -> alpha == k_active / k_train
+                    for (int e = 0; e < NE; ++e) row[e] = 0.75f;
+                } else if (t == 1) {
+                    // dominant expert: alpha -> 1.0
+                    for (int e = 0; e < NE; ++e) row[e] = 0.0f;
+                    row[NE / 3] = 20.0f;
+                } else if (t % 2 == 0) {
+                    // coarse logits with many exact ties across top ranks
+                    for (int e = 0; e < NE; ++e) row[e] = (float) (int) (gauss(rng) * 3.0f) * 0.5f;
+                } else {
+                    // continuous normal logits
+                    for (int e = 0; e < NE; ++e) row[e] = gauss(rng) * 2.0f;
+                }
+            }
+            return lg;
+        };
+
+        // Helper: double-precision CPU reference matching full-router softmax + stable descending argsort (ties by id)
+        auto cpu_ref = [](const float* row, int NE, int k_active, int k_train, std::vector<int32_t>& ids_out,
+                          std::vector<double>& w_std_out, std::vector<double>& w_alpha_out, double& alpha_out) {
+            double mx = row[0];
+            for (int e = 1; e < NE; ++e) mx = std::max(mx, (double) row[e]);
+            std::vector<double> p((size_t) NE);
+            double sum = 0.0;
+            for (int e = 0; e < NE; ++e) { p[(size_t) e] = std::exp((double) row[e] - mx); sum += p[(size_t) e]; }
+            for (int e = 0; e < NE; ++e) p[(size_t) e] /= sum;
+            std::vector<int> ord((size_t) NE);
+            for (int e = 0; e < NE; ++e) ord[(size_t) e] = e;
+            std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return p[(size_t) a] > p[(size_t) b]; });
+            const int k_denom = k_train > 0 ? k_train : k_active;
+            double sum_active = 0.0, sum_train = 0.0;
+            for (int j = 0; j < k_active; ++j) sum_active += p[(size_t) ord[(size_t) j]];
+            for (int j = 0; j < k_denom; ++j) sum_train += p[(size_t) ord[(size_t) j]];
+            const double denom_active = std::max(sum_active, 6.103515625e-5);
+            const double denom_train = std::max(sum_train, 6.103515625e-5);
+            alpha_out = denom_active / denom_train;
+            ids_out.resize((size_t) k_active);
+            w_std_out.resize((size_t) k_active);
+            w_alpha_out.resize((size_t) k_active);
+            for (int j = 0; j < k_active; ++j) {
+                ids_out[(size_t) j] = ord[(size_t) j];
+                w_std_out[(size_t) j] = p[(size_t) ord[(size_t) j]] / denom_active;
+                w_alpha_out[(size_t) j] = w_std_out[(size_t) j] * alpha_out;
+            }
+        };
+
+        // (1) k_active == k_train: exact bitwise match against k_norm = 0 for both native_router_topk and router_top10
+        struct EqCase { int NE, K; };
+        for (const EqCase& c : {EqCase{256, 8}, EqCase{512, 10}, EqCase{256, 16}, EqCase{512, 16}}) {
+            const int n = 11;
+            const auto lg = make_logits(n, c.NE);
+            float* d_l = up(lg);
+            int32_t *d_i0 = nullptr, *d_i1 = nullptr;
+            float *d_w0 = nullptr, *d_w1 = nullptr;
+            check(cudaMalloc(&d_i0, (size_t) n * c.K * 4), "eq i0");
+            check(cudaMalloc(&d_i1, (size_t) n * c.K * 4), "eq i1");
+            check(cudaMalloc(&d_w0, (size_t) n * c.K * 4), "eq w0");
+            check(cudaMalloc(&d_w1, (size_t) n * c.K * 4), "eq w1");
+
+            // native_router_topk
+            native_router_topk(d_l, d_i0, d_w0, c.NE, c.K, n, st, 0);
+            native_router_topk(d_l, d_i1, d_w1, c.NE, c.K, n, st, c.K);
+            check(cudaDeviceSynchronize(), "eq native sync");
+            const auto ni0 = down(d_i0, (size_t) n * c.K), ni1 = down(d_i1, (size_t) n * c.K);
+            const auto nw0 = down(d_w0, (size_t) n * c.K), nw1 = down(d_w1, (size_t) n * c.K);
+            if (std::memcmp(ni0.data(), ni1.data(), ni0.size() * 4) != 0 ||
+                std::memcmp(nw0.data(), nw1.data(), nw0.size() * 4) != 0) {
+                std::printf("    *** native_router_topk (%d, k=%d, k_norm=%d) != k_norm=0 ***\n", c.NE, c.K, c.K);
+                ++ta_bad;
+            }
+
+            // router_top10
+            router_top10(d_l, n, c.NE, c.K, d_i0, d_w0, st, 0);
+            router_top10(d_l, n, c.NE, c.K, d_i1, d_w1, st, c.K);
+            check(cudaDeviceSynchronize(), "eq rt sync");
+            const auto ri0 = down(d_i0, (size_t) n * c.K), ri1 = down(d_i1, (size_t) n * c.K);
+            const auto rw0 = down(d_w0, (size_t) n * c.K), rw1 = down(d_w1, (size_t) n * c.K);
+            if (std::memcmp(ri0.data(), ri1.data(), ri0.size() * 4) != 0 ||
+                std::memcmp(rw0.data(), rw1.data(), rw0.size() * 4) != 0) {
+                std::printf("    *** router_top10 (%d, k=%d, k_norm=%d) != k_norm=0 ***\n", c.NE, c.K, c.K);
+                ++ta_bad;
+            }
+            cudaFree(d_l); cudaFree(d_i0); cudaFree(d_i1); cudaFree(d_w0); cudaFree(d_w1);
+        }
+
+        // (2) k_active != k_train (both k_active > k_train and k_active < k_train, hot templates + dynamic + router_top10)
+        struct AlphaCase { int NE, K, KN; bool test_native; };
+        const AlphaCase alpha_cases[] = {
+            // Hot compile-time templates: <256, 16, 8> and <512, 16, 10>
+            {256, 16, 8, true},
+            {512, 16, 10, true},
+            // Dynamic k_active > k_train
+            {256, 12, 8, true},
+            {512, 20, 10, true},
+            {256, 32, 8, true},
+            // Dynamic k_active < k_train
+            {256, 4, 8, true},
+            {256, 1, 8, true},
+            {512, 4, 10, true},
+            {512, 1, 10, true},
+            // Portable block kernel path in router_top10 (n_expert <= 64 or k/k_norm > 32)
+            {64, 16, 8, false},
+            {64, 4, 8, false},
+            {256, 40, 8, false},
+            {256, 8, 40, false},
+        };
+        for (const AlphaCase& c : alpha_cases) {
+            const int n = 13;
+            const auto lg = make_logits(n, c.NE);
+            float* d_l = up(lg);
+            int32_t *d_i_a = nullptr, *d_i_stdk = nullptr, *d_i_stdkn = nullptr;
+            float *d_w_a = nullptr, *d_w_stdk = nullptr, *d_w_stdkn = nullptr;
+            check(cudaMalloc(&d_i_a, (size_t) n * c.K * 4), "ta ia");
+            check(cudaMalloc(&d_w_a, (size_t) n * c.K * 4), "ta wa");
+            check(cudaMalloc(&d_i_stdk, (size_t) n * c.K * 4), "ta isk");
+            check(cudaMalloc(&d_w_stdk, (size_t) n * c.K * 4), "ta wsk");
+            check(cudaMalloc(&d_i_stdkn, (size_t) n * c.KN * 4), "ta iskn");
+            check(cudaMalloc(&d_w_stdkn, (size_t) n * c.KN * 4), "ta wskn");
+
+            auto verify_kernel = [&](const char* kname, bool is_native) {
+                int cbad = 0;
+                if (is_native) {
+                    native_router_topk(d_l, d_i_a, d_w_a, c.NE, c.K, n, st, c.KN);
+                    native_router_topk(d_l, d_i_stdk, d_w_stdk, c.NE, c.K, n, st, 0);
+                    native_router_topk(d_l, d_i_stdkn, d_w_stdkn, c.NE, c.KN, n, st, 0);
+                } else {
+                    router_top10(d_l, n, c.NE, c.K, d_i_a, d_w_a, st, c.KN);
+                    router_top10(d_l, n, c.NE, c.K, d_i_stdk, d_w_stdk, st, 0);
+                    router_top10(d_l, n, c.NE, c.KN, d_i_stdkn, d_w_stdkn, st, 0);
+                }
+                check(cudaDeviceSynchronize(), "ta sync");
+                const auto ia = down(d_i_a, (size_t) n * c.K);
+                const auto wa = down(d_w_a, (size_t) n * c.K);
+                const auto isk = down(d_i_stdk, (size_t) n * c.K);
+                const auto wskn = down(d_w_stdkn, (size_t) n * c.KN);
+
+                // (a) Selected IDs 0..K-1 must match standard k=K (k_norm=0) 100% identically
+                if (std::memcmp(ia.data(), isk.data(), ia.size() * 4) != 0) {
+                    std::printf("    *** %s (%d, k=%d, k_norm=%d): IDs differ from k_norm=0 ***\n", kname, c.NE, c.K, c.KN);
+                    ++cbad;
+                }
+                // (b) Top min(K, KN) weights must match standard k=KN (k_norm=0) routing on identical logits
+                const int k_min = std::min(c.K, c.KN);
+                for (int t = 0; t < n; ++t) {
+                    if (std::memcmp(&wa[(size_t) t * c.K], &wskn[(size_t) t * c.KN], (size_t) k_min * 4) != 0) {
+                        std::printf("    *** %s (%d, k=%d, k_norm=%d) tok=%d: top-%d weights differ from k=%d std ***\n",
+                                    kname, c.NE, c.K, c.KN, t, k_min, c.KN);
+                        ++cbad;
+                    }
+                }
+                // (c) Verify alpha bounds, sum(w) == alpha_ref, and w[j] == w_std[j] * alpha_ref against CPU ref
+                for (int t = 0; t < n; ++t) {
+                    std::vector<int32_t> r_ids;
+                    std::vector<double> r_wstd, r_wa;
+                    double r_alpha = 0.0;
+                    cpu_ref(lg.data() + (size_t) t * c.NE, c.NE, c.K, c.KN, r_ids, r_wstd, r_wa, r_alpha);
+                    double sum_w = 0.0;
+                    for (int j = 0; j < c.K; ++j) {
+                        sum_w += (double) wa[(size_t) t * c.K + j];
+                        if (ia[(size_t) t * c.K + j] != r_ids[(size_t) j]) ++cbad;
+                        if (std::fabs((double) wa[(size_t) t * c.K + j] - r_wa[(size_t) j]) > 1e-5) ++cbad;
+                    }
+                    if (std::fabs(sum_w - r_alpha) > 1e-5) ++cbad;
+                    if (c.K >= c.KN) {
+                        const double max_alpha = (double) c.K / (double) c.KN;
+                        if (r_alpha < 1.0 - 1e-12 || r_alpha > max_alpha + 1e-12 ||
+                            sum_w < 1.0 - 1e-5 || sum_w > max_alpha + 1e-5) ++cbad;
+                        if (c.K == 16 && (c.KN == 8 || c.KN == 10)) {
+                            if (sum_w < 1.0 - 1e-5 || sum_w > 2.0 + 1e-5) ++cbad;
+                        }
+                    } else {
+                        if (r_alpha <= 0.0 || r_alpha > 1.0 + 1e-12 ||
+                            sum_w <= 0.0 || sum_w > 1.0 + 1e-5) ++cbad;
+                    }
+                }
+                if (cbad) std::printf("    *** %s (%d, k=%d, k_norm=%d): %d failures ***\n", kname, c.NE, c.K, c.KN, cbad);
+                ta_bad += cbad;
+            };
+
+            if (c.test_native) verify_kernel("native_router_topk", true);
+            verify_kernel("router_top10", false);
+
+            cudaFree(d_l); cudaFree(d_i_a); cudaFree(d_w_a);
+            cudaFree(d_i_stdk); cudaFree(d_w_stdk); cudaFree(d_i_stdkn); cudaFree(d_w_stdkn);
+        }
+        std::printf("  %-52s %s\n", "Token Alpha (Eq. 4) native_router_topk + router_top10",
+                    ta_bad ? "*** NO ***" : "verified (eq, k>kn, k<kn, ties, bounds)");
+        bad += ta_bad;
+    }
+
     // ---- the combine
     struct Cfg { const char* name; int k; bool shared; int out_off; };
     const Cfg cfgs[] = {{"k=10 + shared (float4 kernel)", 10, true, 0}, {"k=10 + shared, output misaligned", 10, true, 1},

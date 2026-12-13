@@ -1,5 +1,7 @@
 <h1 align="center">Strata</h1>
 
+> Diese Anleitung beschreibt Stratas ursprünglichen GGUF-Pfad. Für diesen EXL3-Fork siehe [README](README.md) und [Windows-Setup](docs/AI_SETUP_EXL3_WINDOWS.md).
+
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · **Deutsch** · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md)
 
 <p align="center"><b>Ein KI-Modell mit 125 Milliarden Parametern auf deinem eigenen Gaming-PC</b><br>

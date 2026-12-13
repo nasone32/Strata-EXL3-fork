@@ -1,5 +1,7 @@
 <h1 align="center">Strata</h1>
 
+> Esta guía describe el flujo GGUF de Strata. Para este fork EXL3, consulta el [README](README.md) y la [guía de Windows](docs/AI_SETUP_EXL3_WINDOWS.md).
+
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · **Español** · [Português](README.pt-BR.md)
 
 <p align="center"><b>Ejecuta un modelo de IA de 125 mil millones de parámetros en tu propio PC gaming</b><br>

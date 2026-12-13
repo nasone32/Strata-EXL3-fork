@@ -1499,10 +1499,11 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
 
 // ---------------------------------------------------------------- MoE
 // KT: the top-k as a compile-time bound (the artifact's), or 0 = the runtime `k_top` (1..32: a session's --experts).
+// KN: Token Alpha (Eq. 4) denominator top-k as a compile-time bound, or 0 = same as KT (when KT > 0) or runtime `k_norm`.
 // One warp per token either way, so the same arithmetic for each k.
-template <int REG, int KT = 0>
+template <int REG, int KT = 0, int KN = 0>
 __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ wout,
-                             int64_t T, int k_top = KT) {
+                             int64_t T, int k_top = KT, int k_norm = KN) {
     const int64_t t = (int64_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     if (t >= T) return;
     const int lane = threadIdx.x & 31;
@@ -1522,7 +1523,9 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
     for (int i = 0; i < REG; ++i) { v[i] *= rcp; if (isnan(v[i])) v[i] = -FLT_MAX; }
     float selected = 0.0f, selected_sum = 0.0f;
     const int K = KT ? KT : k_top;
-    for (int rank = 0; rank < K; ++rank) {
+    const int KD = KN ? KN : (KT ? KT : (k_norm > 0 ? k_norm : K));
+    const int KL = (KT && !KN) ? KT : (K > KD ? K : KD);
+    for (int rank = 0; rank < KL; ++rank) {
         float best = v[0];
         int ex = lane;
 #pragma unroll
@@ -1533,9 +1536,12 @@ __global__ void route_kernel(const float* __restrict__ logits, int32_t* __restri
             const int oi = __shfl_xor_sync(0xffffffffu, ex, m);
             if (ob > best || (ob == best && oi < ex)) { best = ob; ex = oi; }
         }
-        if ((ex & 31) == lane) { v[ex / 32] = -INFINITY; selected_sum += best; }
-        if (lane == 0) ids[t * K + rank] = ex;
-        if (rank == lane) selected = best;
+        if ((ex & 31) == lane) {
+            v[ex / 32] = -INFINITY;
+            if (rank < KD) selected_sum += best;
+        }
+        if (rank < K && lane == 0) ids[t * K + rank] = ex;
+        if (rank < K && rank == lane) selected = best;
     }
     selected_sum = fmaxf(warp_sum(selected_sum), 6.103515625e-5f);
     if (lane < K) wout[t * K + lane] = selected / selected_sum;
@@ -2102,24 +2108,38 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 #endif
     gdn_recurrence_variant(use_head ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16);
 }
-void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream, int64_t k_top) {
+void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream,
+           int64_t k_top, int64_t k_norm) {
     // the compiled k keeps its kernel; 16 has its own; any other runtime k of 1..32 (a session's --experts) takes the
     // runtime one, and anything else the generic host-callable router
     const unsigned blocks = (unsigned) ((T + 7) / 8);
-    if (n_expert == 512 && k_top == K_TOP)
-        route_kernel<16, K_TOP><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (n_expert == 256 && k_top == K_TOP)
-        route_kernel<8, K_TOP><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (k_top == 16 && n_expert == 512)
-        route_kernel<16, 16><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (k_top == 16 && n_expert == 256)
-        route_kernel<8, 16><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T);
-    else if (n_expert == 512 && k_top >= 1 && k_top <= 32)
-        route_kernel<16><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k_top);
-    else if (n_expert == 256 && k_top >= 1 && k_top <= 32)
-        route_kernel<8><<<blocks, 256, 0, (cudaStream_t) stream>>>(logits, ids, weights, T, (int) k_top);
-    else
-        strata::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k_top, ids, weights, stream);
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (k_norm <= 0 || k_norm == k_top) {
+        if (n_expert == 512 && k_top == K_TOP)
+            route_kernel<16, K_TOP><<<blocks, 256, 0, st>>>(logits, ids, weights, T);
+        else if (n_expert == 256 && k_top == K_TOP)
+            route_kernel<8, K_TOP><<<blocks, 256, 0, st>>>(logits, ids, weights, T);
+        else if (k_top == 16 && n_expert == 512)
+            route_kernel<16, 16><<<blocks, 256, 0, st>>>(logits, ids, weights, T);
+        else if (k_top == 16 && n_expert == 256)
+            route_kernel<8, 16><<<blocks, 256, 0, st>>>(logits, ids, weights, T);
+        else if (n_expert == 512 && k_top >= 1 && k_top <= 32)
+            route_kernel<16><<<blocks, 256, 0, st>>>(logits, ids, weights, T, (int) k_top);
+        else if (n_expert == 256 && k_top >= 1 && k_top <= 32)
+            route_kernel<8><<<blocks, 256, 0, st>>>(logits, ids, weights, T, (int) k_top);
+        else
+            strata::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k_top, ids, weights, stream);
+    } else if (n_expert == 256 && k_top == 16 && k_norm == 8) {
+        route_kernel<8, 16, 8><<<blocks, 256, 0, st>>>(logits, ids, weights, T);
+    } else if (n_expert == 512 && k_top == 16 && k_norm == 10) {
+        route_kernel<16, 16, 10><<<blocks, 256, 0, st>>>(logits, ids, weights, T);
+    } else if (n_expert == 256 && k_top >= 1 && k_top <= 32 && k_norm >= 1 && k_norm <= 32) {
+        route_kernel<8, 0, 0><<<blocks, 256, 0, st>>>(logits, ids, weights, T, (int) k_top, (int) k_norm);
+    } else if (n_expert == 512 && k_top >= 1 && k_top <= 32 && k_norm >= 1 && k_norm <= 32) {
+        route_kernel<16, 0, 0><<<blocks, 256, 0, st>>>(logits, ids, weights, T, (int) k_top, (int) k_norm);
+    } else {
+        strata::kernels::router_top10(logits, (int) T, (int) n_expert, (int) k_top, ids, weights, stream, (int) k_norm);
+    }
     check("route");
 }
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream) {

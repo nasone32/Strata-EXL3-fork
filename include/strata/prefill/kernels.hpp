@@ -76,8 +76,9 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
 // passes its own (1..32 on 256 or 512 experts), and every buffer the kernels index is [T, k_top].
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
 /// logits [T, n_expert], ids / weights [T, k_top].
+/// `k_norm`: 0 = standard renormalization over `k_top`; > 0 = Token Alpha (Eq. 4) denominator top-k (`k_train`).
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream,
-           int64_t k_top = strata::core::kCompiledGeometry.n_expert_used);
+           int64_t k_top = strata::core::kCompiledGeometry.n_expert_used, int64_t k_norm = 0);
 /// Expert blob (Strata pack layout, Q2_0) -> BF16 matrices: gate/up interleaved [1280, 2560], down [2560, 640].
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)

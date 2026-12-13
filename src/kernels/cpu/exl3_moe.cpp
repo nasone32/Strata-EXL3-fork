@@ -45,6 +45,9 @@
 #else
 // min/max macro suppression is handled globally (-DNOMINMAX): this TU uses std::min/max throughout
 #include <intrin.h>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #pragma comment(lib, "Synchronization.lib")   // WaitOnAddress / WakeByAddressAll (Pool)
 #endif
@@ -93,7 +96,7 @@ constexpr int WIDE_LEVELS = 127 * 128;
 // A row goes wide when more than 1 / WIDE_ZERO_DIV of its activations would round to zero
 constexpr int WIDE_ZERO_DIV = 16;
 
-#if defined(__GNUC__) && !defined(_MSC_VER)
+#if (defined(__GNUC__) && !defined(_MSC_VER)) || defined(__clang__)
 #define M1_TARGET_AVX2 __attribute__((target("avx2,fma,f16c")))
 #define M1_TARGET_BW __attribute__((target("avx512f,avx512bw,avx512vl,fma,f16c")))
 #define M1_TARGET_VNNI __attribute__((target("avx512f,avx512bw,avx512vl,avx512vnni,fma,f16c")))

@@ -44,10 +44,12 @@
 #include <queue>
 #include <random>
 #include <sstream>
+#include "hy4_platform.hpp"
+#if !defined(_WIN32)
 #include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <unordered_set>
 
 namespace strata::hy4 {
@@ -232,6 +234,7 @@ uint64_t memory_pressure_us(const char* which) {
     }
     return 0;
 }
+#if !defined(_WIN32)
 // How much of a byte range of a file mapping is in RAM (mincore): what a later read would NOT fetch.
 size_t resident_bytes(const void* data, size_t bytes) {
     const long page_size = sysconf(_SC_PAGESIZE);
@@ -245,6 +248,7 @@ size_t resident_bytes(const void* data, size_t bytes) {
     for (unsigned char flag : state) present += (flag & 1u) != 0;
     return present * page;
 }
+#endif
 #endif
 
 template<class B, int N> struct Quant;
@@ -1095,6 +1099,7 @@ public:
         engram_table = tensor("per_layer_token_embd.weight", {EH, erows}, {20});
         // Engram hashes hit isolated rows; filesystem readahead around each
         // bucket doesn't help and displaces useful expert pages.
+#if !defined(_WIN32)
         const size_t page = size_t(sysconf(_SC_PAGESIZE));
         if (page && page != size_t(-1)) {
             const size_t addr = reinterpret_cast<size_t>(engram_table.data);
@@ -1102,6 +1107,7 @@ public:
             const size_t end = (addr + engram_table.stride * size_t(engram_table.rows)) / page * page;
             if (end > begin) (void)madvise(reinterpret_cast<void*>(begin), end-begin, MADV_RANDOM);
         }
+#endif
         tok = tensor("token_embd.weight", {H, Vocab}, {8});
         output = tensor("output.weight", {H, Vocab}, {30});
         output_norm = tensor("output_norm.weight", {H}, {0});
@@ -2720,6 +2726,7 @@ private:
     // expert file pages moved too.  The page-cache figures are measured (mincore over the tensors'
     // pages) at report time; the arena's staging line only reports what it advised away.
     void storage_report() const {
+#if !defined(_WIN32)
         size_t expert_present = 0, expert_total = 0, engram_present = 0, engram_total = 0;
         for (const auto& span : exl3->expert_file_spans()) {
             expert_total += span.bytes;
@@ -2744,6 +2751,7 @@ private:
                       (unsigned long long)(memory_pressure_us("some") / 1000),
                       (unsigned long long)(memory_pressure_us("full") / 1000));
         std::cerr << line;
+#endif
     }
 
     // --verify-experts while generating: every selection of the call through the CPU tier again, as
@@ -4005,7 +4013,10 @@ private:
             return;
         }
 #endif
-        const auto page_size = sysconf(_SC_PAGESIZE);
+#if defined(_WIN32)
+        require(!placement.require_warm, "verified file-backed expert residency is unavailable on Windows");
+#endif
+        const auto page_size = hy4_platform::page_size();
         require(page_size > 0, "cannot determine page size");
         const size_t page = size_t(page_size);
         struct Range { const uint8_t* data; size_t pages; };
@@ -4064,6 +4075,7 @@ private:
         for (const auto& s : spans) {
             populate(const_cast<uint8_t*>(s.data), s.pages*page);
         }
+#if !defined(_WIN32)
         size_t resident = 0;
         const size_t pages = std::accumulate(spans.begin(), spans.end(), size_t(0),
             [](size_t n, const Range& s) { return n+s.pages; });
@@ -4096,6 +4108,11 @@ private:
         if (resident != pages)
             std::cerr << "Hy4 expert arena: warning: not all weights remained resident; colder experts may fault from disk\n";
         require(!placement.require_warm || resident == pages, "full expert arena residency was not reached");
+#else
+        std::cerr << "Hy4 expert arena: warmed file-backed weights in "
+                  << std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count()
+                  << " s (reclaimable)\n";
+#endif
     }
 
 #ifdef STRATA_HY4_HIP
@@ -4813,8 +4830,7 @@ bool Model::load_drafter(const std::string& path, int block, int threads, std::s
     verify_dfly_gpu_ = env_on("HY4_VERIFY_DFLY_GPU");
 
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
-    struct stat sb {};
-    const bool is_dir = (::stat(path.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode));
+    const bool is_dir = hy4_platform::is_directory(path.c_str());
     if (resident() && is_dir && !force_cpu) {
         try {
             const auto t0 = std::chrono::steady_clock::now();
@@ -6204,8 +6220,7 @@ int main(int argc, char** argv) {
         // A build without the EXL3 loader says so for a directory instead of failing as a GGUF read.
         const bool checkpoint = false;
         {
-            struct stat sb {};
-            if (::stat(model_arg.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode))
+            if (hy4_platform::is_directory(model_arg.c_str()))
                 require(false, "this build was configured without EXL3 checkpoint support "
                                "(STRATA_HY4_EXL3); a model directory cannot be opened");
         }

@@ -43,6 +43,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/stream_pool.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -104,8 +105,8 @@
 #if defined(STRATA_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
-#if defined(STRATA_HAVE_MIMO)
 #include "strata/core/mimo_geometry.hpp"
+#if defined(STRATA_HAVE_MIMO)
 #include "strata/mimo/engine.hpp"
 #endif
 #if defined(_WIN32)
@@ -165,6 +166,35 @@ bool under_wddm() {
     static const bool dxg = std::filesystem::exists("/dev/dxg");
     return dxg;
 #endif
+}
+
+// Reads the model's training-time routed expert count (`num_experts_per_tok`) from
+// `<exl3_dir>/config.json` before any runtime `--experts` override is applied.
+// Checks `text_config.num_experts_per_tok` first (multimodal Qwen4 / Qwen3.8 checkpoints),
+// then root `num_experts_per_tok`; falls back to `fallback_k` if missing or unreadable.
+int64_t read_exl3_k_train(const std::string& exl3_dir, int64_t fallback_k) {
+    if (exl3_dir.empty()) return fallback_k;
+    std::ifstream in(exl3_dir + "/config.json", std::ios::binary);
+    if (!in) return fallback_k;
+    std::string text;
+    char buf[16384];
+    while (in.read(buf, sizeof buf) || in.gcount() > 0) {
+        text.append(buf, (size_t) in.gcount());
+        if (text.size() > 8u * 1024 * 1024) return fallback_k;
+    }
+    if (text.empty()) return fallback_k;
+    try {
+        auto doc = strata::core::mimo_json::Parser(text).document();
+        if (!doc || doc->type != strata::core::mimo_json::Value::Type::Object) return fallback_k;
+        int64_t k = 0;
+        if (const auto* tc = doc->find("text_config")) {
+            if (strata::core::mimo_json::get_int(tc, "num_experts_per_tok", k) && k >= 1) return k;
+        }
+        if (strata::core::mimo_json::get_int(doc.get(), "num_experts_per_tok", k) && k >= 1) return k;
+    } catch (...) {
+        return fallback_k;
+    }
+    return fallback_k;
 }
 
 // #620 #486: " (N MiB of M MiB VRAM free on this GPU)" for an allocation's failure message (clears the error first)
@@ -558,6 +588,7 @@ struct Options {
     int peer_p2p = -1;   ///< -1 = default auto (or STRATA_EXL3_PEER_P2P), 0 = off, 1 = auto, 2 = on
     int64_t qsa_indexer = 0; ///< --qsa-indexer N: QSA sparse-attention selection budget in cells/query (0 = model's 2048)
     int64_t experts_used = 0; ///< --experts N: routed experts per token/layer (0 = the model's n_expert_used)
+    bool moe_token_alpha = strata::core::exl3_flag("STRATA_MOE_TOKEN_ALPHA", nullptr, false); ///< --token-alpha: Eq. 4 Watch Your Norms normalization by k_train mass
     int peer_reserve_mib = 600;
     bool peer_reserve_given = false;
     int64_t peer_slots = 0;
@@ -1004,6 +1035,9 @@ void usage() {
                  "                       e.g. 4096 doubles long-context recall above 2048 tokens; multiple of 4 in 256..16384)\n"
                  "  --experts N          routed experts per token and layer, 1..32 (default: the model's count, 8 on\n"
                  "                       Qwen4-35B-A3B, 10 on Qwen3.8-Flash-Next; e.g. --experts 16. Qwen EXL3 only)\n"
+                 "  --token-alpha        MoE Token Alpha normalization (Eq. 4, Watch Your Norms; alias --moe-token-alpha):\n"
+                 "                       with --experts N, normalize routed expert weights by the model's training-time\n"
+                 "                       top-k probability mass (k_train, e.g. 8 on Qwen4-35B) instead of top-N\n"
                  "  --peer-reserve-mib N  VRAM the peer tier leaves free on its card (default 600)\n"
                  "  --peer-slots N       expert slots on the peer (default: what fits)\n"
                  "  --peer-adapt-swaps N  peer cache swaps per adaptation step (default: --adapt-swaps)\n"
@@ -3162,6 +3196,8 @@ int main(int argc, char** argv) {
             }
             o.experts_used = number;
         }
+        else if (a == "--token-alpha" || a == "--moe-token-alpha") o.moe_token_alpha = true;
+        else if (a == "--no-token-alpha" || a == "--no-moe-token-alpha") o.moe_token_alpha = false;
         else if (a == "--peer-reserve-mib") {
             o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
             o.peer_reserve_given = true;
@@ -3268,17 +3304,22 @@ int main(int argc, char** argv) {
     }
     if (!o.exl3_dir.empty()) {
         strata::core::apply_exl3_defaults();
-#if defined(STRATA_USE_HIP) && !defined(_WIN32)
+#if defined(STRATA_USE_HIP)
         // --gpu has already selected visible devices. Do not assume a second
         // card has the primary's architecture, or enable RDNA defaults on CUDA.
         int devices = 0;
-        bool measured = cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
+#if defined(_WIN32)
+        const bool fast_defaults = strata::core::exl3_flag("STRATA_EXL3_WINDOWS_FAST_DEFAULTS", nullptr, false);
+#else
+        constexpr bool fast_defaults = true;
+#endif
+        bool measured = fast_defaults && cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
         for (int d = 0; measured && d < devices; ++d) {
             cudaDeviceProp p{};
             measured = cudaGetDeviceProperties(&p, d) == cudaSuccess &&
                        strata::kernels::gfx_arch_is_rdna34_wmma(p.gcnArchName);
         }
-        if (!measured) (void) cudaGetLastError();
+        if (fast_defaults && !measured) (void) cudaGetLastError();
         const char* band8 = strata::core::exl3_env("STRATA_QWEN_BAND8");
         const bool is_band8 = band8 && std::strcmp(band8, "0") != 0;
         const bool native_serial = o.layer_split.empty() && !is_band8;
@@ -3292,7 +3333,13 @@ int main(int argc, char** argv) {
                      {"STRATA_PF_QSA_SPLIT_NORM", "1"},
                      {"STRATA_HC_UPMIX", "1"}, {"STRATA_PF_HCDOWN", "1"}, {"STRATA_PF_PAD", "1"},
                      {"STRATA_EXL3_STAGE_INLINE", "2"}}) {
-                if (!strata::core::exl3_env(k)) setenv(k, v, 1);
+                if (!strata::core::exl3_env(k)) {
+#if defined(_WIN32)
+                    _putenv_s(k, v);
+#else
+                    setenv(k, v, 1);
+#endif
+                }
             }
         }
         if (!defaults.empty())
@@ -4103,6 +4150,7 @@ int main(int argc, char** argv) {
         // --experts N: the router keeps its N highest-scoring experts per token and layer instead of the model's
         // count.  A run-time size only (like --qsa-indexer): every buffer below is sized from K after this point.
         // Checked after compiled_geometry_mismatch, which must see the artifact's own count.
+        const int64_t k_train = !o.exl3_dir.empty() ? read_exl3_k_train(o.exl3_dir, g.n_expert_used) : g.n_expert_used;
         if (o.experts_used > 0) {
             if (g.n_expert <= 0 || g.family != strata::ModelFamily::Qwen4Exp) {
                 std::fprintf(stderr, "strata generate: --experts needs a Qwen EXL3 MoE model (this one has %lld routed experts)\n",
@@ -4129,6 +4177,20 @@ int main(int argc, char** argv) {
             K = g.n_expert_used;
             std::fprintf(stderr, "strata generate: --experts %lld: routing %lld of %lld experts per token/layer (model default %lld)\n",
                          (long long) o.experts_used, (long long) K, (long long) g.n_expert, (long long) default_k);
+        }
+        if (o.moe_token_alpha) {
+            if (g.n_expert <= 0 || g.family != strata::ModelFamily::Qwen4Exp) {
+                std::fprintf(stderr, "strata generate: --token-alpha needs a Qwen MoE model\n");
+                return 2;
+            }
+            if (k_train < 1 || k_train > 32 || k_train > g.n_expert) {
+                std::fprintf(stderr, "strata generate: --token-alpha: invalid model training top-k %lld (must be in 1..%lld)\n",
+                             (long long) k_train, (long long) std::min<int64_t>(32, g.n_expert));
+                return 2;
+            }
+            g.n_expert_used_norm = k_train;
+            std::fprintf(stderr, "strata generate: --token-alpha: normalizing %lld active routed experts by training top-%lld probability mass (Watch Your Norms Eq. 4)\n",
+                         (long long) K, (long long) k_train);
         }
         using RST = strata::kernels::RopeScalingType;
         if (!o.rope_scaling.empty()) {
@@ -4491,7 +4553,8 @@ int main(int argc, char** argv) {
     // `bench/micro/graph_node_cost.cu` measures the same kernels on a real stream at 3.63 us ungrapped and
     // 0.805 us inside a graph.  **That is an ~8x penalty on every launch in the engine.**
     cudaStream_t main_stream = nullptr;
-    if (cudaStreamCreateWithFlags(&main_stream, cudaStreamNonBlocking) != cudaSuccess) {
+    // Windows HIP: a pooled stream, on a hardware queue of its own (platform/stream_pool.hpp).
+    if (!strata::platform::create_pooled_stream(strata::platform::kMainStream, &main_stream)) {
         std::fprintf(stderr, "strata generate: cannot create the main stream\n");
         return 1;
     }
@@ -4577,6 +4640,13 @@ int main(int argc, char** argv) {
                 // (STRATA_PLE_AUTO_MMAP=1, the 0.1.42 behaviour); otherwise the slow probe warns and direct is kept.
                 bool auto_mmap = !o.ple_io_explicit;
                 if (const char* am = std::getenv("STRATA_PLE_AUTO_MMAP"); am == nullptr || std::atoi(am) == 0) auto_mmap = false;
+#if defined(_WIN32)
+                if (!o.ple_exl3.empty()) {
+                    std::fprintf(stderr, "strata generate: WARNING: EXL3 PLE direct reads measure %.0f rows/s. "
+                                         "A slow drive can stall the prompt; use a local SSD for the PLE table "
+                                         "(only --ple-io direct is available for EXL3 on Windows).\n", rps);
+                } else
+#endif
                 if (auto_mmap) {
                     std::fprintf(stderr, "strata generate: --ple-io direct measures slow here (%.0f rows/s, about %.0f MB/s of "
                                          "random 4 KiB reads): using --ple-io mmap instead (the OS file cache holds the pages; "
@@ -6060,6 +6130,7 @@ int main(int argc, char** argv) {
     // slots' draft-KV copies use this one too
     static strata::core::ModelGeometry draft_geometry{};
     draft_geometry.idx_top_k = g.idx_top_k;
+    draft_geometry.n_expert_used_norm = g.n_expert_used_norm;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
@@ -10827,7 +10898,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (pok && use_mtp) {
-                        static const strata::core::ModelGeometry pf_draft_geom;
+                        static strata::core::ModelGeometry pf_draft_geom{};
+                        pf_draft_geom.n_expert_used_norm = g.n_expert_used_norm;
                         pf_pipe.mtp.set_hnorm_per_stream(o.mtp_hnorm_stream);
                         pf_pipe.mtp.set_q4(o.mtp_q4 == "all" || o.mtp_q4 == "proj", o.mtp_q4 == "all" || o.mtp_q4 == "head");
                         if (!pf_pipe.mtp.load(o.mtp, pf_draft_geom, pf_pipe.ss, 1, perr, o.mtp_window)) {
@@ -11425,6 +11497,8 @@ int main(int argc, char** argv) {
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
                 // a cache saved with another expert count holds other states: never reuse it
                 if (K != strata::core::kCompiledGeometry.n_expert_used) c.switches.emplace_back("experts_used", K);
+                if (g.n_expert_used_norm > 0 && g.n_expert_used_norm != K)
+                    c.switches.emplace_back("moe_token_alpha", g.n_expert_used_norm);
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;

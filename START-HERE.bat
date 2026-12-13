@@ -1,5 +1,6 @@
 @echo off
 rem Strata for Windows: the first run installs everything and starts the model; later runs just start it.
+rem Upstream GGUF setup for Windows. For EXL3 see docs\AI_SETUP_EXL3_WINDOWS.md.
 rem Needs only an NVIDIA or AMD graphics driver. Python is installed for your user account if it is missing (no admin needed).
 setlocal
 title Strata

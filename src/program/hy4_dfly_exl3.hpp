@@ -727,7 +727,11 @@ inline bool read(const std::string& dir, const Options& options, Weights& out, s
     Weights w;  // built whole, moved out only on success
     try {
         struct stat sb {};
+#if defined(_WIN32)
+        d::need(::stat(dir.c_str(), &sb) == 0 && (sb.st_mode & _S_IFMT) == _S_IFDIR,
+#else
         d::need(::stat(dir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode),
+#endif
                 dir + " is not a directory (the EXL3 checkpoint's directory, not a shard)");
         const Config config = read_config(dir);
         d::need(options.mask_token == kMaskToken || options.mask_token == config.mask_token,
@@ -937,7 +941,11 @@ inline bool read_native(const std::string& dir, int threads, NativeWeights& out,
     NativeWeights w;
     try {
         struct stat sb {};
+#if defined(_WIN32)
+        d::need(::stat(dir.c_str(), &sb) == 0 && (sb.st_mode & _S_IFMT) == _S_IFDIR,
+#else
         d::need(::stat(dir.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode),
+#endif
                 dir + " is not a directory (the EXL3 checkpoint's directory, not a shard)");
         const Config config = read_config(dir);
         const std::map<std::string, std::string> index =

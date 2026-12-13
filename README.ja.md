@@ -1,5 +1,7 @@
 <h1 align="center">Strata</h1>
 
+> このガイドは元の Strata の GGUF 向けです。この EXL3 フォークについては [README](README.md) と [Windows セットアップ](docs/AI_SETUP_EXL3_WINDOWS.md) を参照してください。
+
 [English](README.md) · [简体中文](README.zh-CN.md) · **日本語** · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md)
 
 <p align="center"><b>1,250 億パラメータの AI モデルを、手元のゲーミング PC で動かす</b><br>

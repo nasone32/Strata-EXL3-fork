@@ -8,6 +8,7 @@
 #include "strata/kernels/exl3_arena_layout.hpp"
 #include "strata/kernels/cpu/f16_convert.hpp"
 #include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/stream_pool.hpp"
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -28,6 +29,8 @@
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <unistd.h>
+#else
+#include "strata/platform/windows_file.hpp"
 #endif
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -1145,13 +1148,16 @@ struct Exl3ExpertStream::Impl {
             if (stg.done[b] != nullptr) staged(cudaEventRecord(stg.done[b], work_stream));
             return;
         }
-#if !defined(_WIN32)
         if (j.fd >= 0 && stg.buf[0] != nullptr) {
             const int b = stg.turn;
             stg.turn ^= 1;
             if (stg.done[b] != nullptr && !staged(cudaEventSynchronize(stg.done[b]))) return;
-            const ssize_t got = ::pread(j.fd, stg.buf[b], j.bytes, (off_t) j.off);
-            if (got == (ssize_t) j.bytes) {
+#if defined(_WIN32)
+            const long long got = strata::platform::read_at(j.fd, stg.buf[b], j.bytes, j.off);
+#else
+            const long long got = (long long) ::pread(j.fd, stg.buf[b], j.bytes, (off_t) j.off);
+#endif
+            if (got == (long long) j.bytes) {
                 src = (const uint16_t*) stg.buf[b];
                 // the host cache is filled as a side effect of the read that had to happen anyway; the copy is
                 // synchronous, so it is complete before this buffer is read into again (the double buffer's
@@ -1174,9 +1180,8 @@ struct Exl3ExpertStream::Impl {
                 }
                 return;
             }
-            std::fprintf(stderr, "strata generate: EXL3 expert read: pread %zu B at %zu: %zd\n", j.bytes, j.off, got);
+            std::fprintf(stderr, "strata generate: EXL3 expert read: pread %zu B at %zu: %lld\n", j.bytes, j.off, got);
         }
-#endif
         {
             if (j.swz_bits != 0)
                 // never reachable: the ctor requires every staging buffer to exist.  Refuse
@@ -1397,12 +1402,13 @@ struct Exl3ExpertStream::Impl {
     }
 
     int fd_of(const std::string& path) {
-#if defined(_WIN32)
-        (void) path;
-        return -1;
-#else
         auto it = fds.find(path);
         if (it != fds.end()) return it->second;
+#if defined(_WIN32)
+        const int fd = strata::platform::open_read_only(path.c_str());
+        fds[path] = fd;
+        return fd;
+#else
         const int fd = ::open(path.c_str(), O_RDONLY);
         fds[path] = fd;
         return fd;
@@ -1550,7 +1556,9 @@ struct Exl3ExpertStream::Impl {
             for (uint8_t* p : st.buf) if (p != nullptr) (void) cudaFreeHost(p);
             for (cudaEvent_t e : st.done) if (e != nullptr) (void) cudaEventDestroy(e);
         }
-#if !defined(_WIN32)
+#if defined(_WIN32)
+        for (auto& kv : fds) if (kv.second >= 0) (void) ::_close(kv.second);
+#else
         for (auto& kv : fds) if (kv.second >= 0) (void) ::close(kv.second);
 #endif
         for (void* p : { (void*) d_x, (void*) d_input, (void*) d_rows, (void*) d_out, (void*) d_hit, (void*) d_miss,
@@ -1639,7 +1647,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
                      impl_->frequency_every, impl_->frequency_decay, impl_->frequency_prefill ? "LFU" : "LRU");
     }
     if (cudaGetDevice(&impl_->device) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&impl_->compute_stream, cudaStreamNonBlocking) != cudaSuccess)
+        !strata::platform::create_pooled_stream(strata::platform::kExpertComputeStream, &impl_->compute_stream))
         throw std::runtime_error("exl3: cannot create expert execution context");
     impl_->workspace = std::make_unique<Exl3MoeWorkspace>();
     impl_->multi = std::make_unique<MultiBuffers>();
@@ -1696,8 +1704,14 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         impl_->small_m_trace = true;
     if (const char* v = std::getenv("STRATA_EXL3_PROF"); v && v[0] && v[0] != '0')
         impl_->prof = true;   // opt-in window-service profile (host counters only; see Impl)
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+    impl_->pinned_mmap = true;
+    if (const char* v = std::getenv("STRATA_EXL3_PINNED_MMAP"); v && v[0])
+        impl_->pinned_mmap = v[0] != '0';
+#else
     if (const char* v = std::getenv("STRATA_EXL3_PINNED_MMAP"); v && v[0] && v[0] != '0')
         impl_->pinned_mmap = true;
+#endif
     impl_->pack_stage = strata::core::exl3_flag("STRATA_EXL3_PACK_STAGE", nullptr, true);
     if (impl_->pack_stage) impl_->packed_sources = std::make_unique<std::array<Impl::PackedExpert, 512>>();
     impl_->resident_direct_dma = strata::core::exl3_flag("STRATA_EXL3_RESIDENT_DIRECT_DMA", nullptr, false);
@@ -1795,7 +1809,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
     // the resident experts' FFN: the double-buffered workers then blocked on their own DMA events for the
     // length of that FFN (measured: the staging went from 24 to 37 ms/token).  With a stream of their own
     // the copies start at once, and the miss FFN waits on one event instead.
-    if (cudaStreamCreateWithFlags(&impl_->work_stream, cudaStreamNonBlocking) != cudaSuccess ||
+    if (!strata::platform::create_pooled_stream(strata::platform::kExpertWorkStream, &impl_->work_stream) ||
         cudaEventCreateWithFlags(&impl_->stage_done, cudaEventDisableTiming) != cudaSuccess) {
         std::fprintf(stderr, "strata generate: EXL3 expert stream: no staging stream\n");
         std::abort();
@@ -4119,8 +4133,13 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     const size_t cap = std::max<size_t>(rwant, 81920);
                     if (cudaHostAlloc((void**) &b.pinned_routes, 2 * cap * sizeof(int), cudaHostAllocDefault) == cudaSuccess)
                         b.pinned_routes_cap = cap;
-                    else
+                    else {
                         (void) cudaGetLastError();
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+                        // The pageable upload can block behind a spinning graph on Windows HIP.
+                        throw std::runtime_error("exl3: pinned route staging failed");
+#endif
+                    }
                 }
                 const size_t gwant = 24 * std::max<size_t>(plan.experts.size(), 512);
                 if (impl_->expert_batch && impl_->wmma_group && gwant > b.groups_cap) {

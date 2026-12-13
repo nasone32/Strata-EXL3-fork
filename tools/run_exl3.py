@@ -31,17 +31,21 @@ def _default_engine_bin(qwen4_moe: bool = False) -> str:
     rels = (("build-qwen4-exl3-hip/strata", "build-hip-exl3/strata", "build-qwen-exl3-hip/strata", "build/strata")
             if qwen4_moe else
             ("build-hip-exl3/strata", "build-qwen-exl3-hip/strata", "build/strata"))
+    suffix = ".exe" if os.name == "nt" else ""
     for rel in rels:
-        cand = ROOT / rel
+        cand = ROOT / (rel + suffix)
         if cand.is_file() and os.access(cand, os.X_OK):
             return str(cand)
-    return str(ROOT / ("build-qwen4-exl3-hip/strata" if qwen4_moe else "build-hip-exl3/strata"))
+    return str(ROOT / (rels[0] + suffix))
 
 
 def _default_rocm_lib_dirs() -> list[str]:
     explicit = os.environ.get("STRATA_ROCM_LIB")
     if explicit:
-        return [d for d in explicit.split(":") if d and os.path.isdir(d)]
+        return [d for d in explicit.split(os.pathsep) if d and os.path.isdir(d)]
+    if os.name == "nt":
+        root = os.environ.get("ROCM_PATH") or os.environ.get("HIP_PATH")
+        return [str(Path(root) / "bin")] if root and (Path(root) / "bin").is_dir() else []
     out = []
     for d in ("/opt/rocm/lib", "/opt/rocm/lib/llvm/lib"):
         if os.path.isdir(d):
@@ -132,8 +136,40 @@ def _rocminfo_gpu_arches() -> list[str]:
     return [a for a in agents if a.startswith("gfx")]
 
 
-def detect_hip_arch(gpu_ordinal: int = 0, *, sysfs: str | Path = "/sys") -> str | None:
-    """Detect the gfx arch name (e.g. gfx1100) of HIP ordinal `gpu_ordinal` without creating a GPU context."""
+def _parse_engine_device_listing(text: str) -> list[str]:
+    """The gfx names in `strata-device --list-devices` output, in the runtime's device order."""
+    return re.findall(r"^\s*arch\s+(gfx[0-9a-f]+)\b", text, flags=re.MULTILINE)
+
+
+def _engine_gpu_arches(engine_bin: str | None = None) -> list[str]:
+    """Windows: ask the built engine (`strata-device --list-devices`), which reports one `arch gfx...` line per GPU.
+
+    KFD sysfs and rocminfo do not exist there.  The runtime has already applied HIP_VISIBLE_DEVICES, so the
+    list is in the engine's own order.  Unlike the other two sources this creates a GPU context for a moment.
+    """
+    if os.name != "nt":
+        return []
+    if engine_bin:
+        probes = [Path(engine_bin).expanduser().with_name("strata-device.exe")]
+    else:
+        probes = [ROOT / rel / "strata-device.exe" for rel in
+                  ("build-qwen4-exl3-hip", "build-hip-exl3", "build-qwen-exl3-hip", "build")]
+    for probe in probes:
+        if not probe.is_file():
+            continue
+        try:
+            out = subprocess.run([str(probe), "--list-devices"], capture_output=True, text=True, timeout=30).stdout
+        except (OSError, subprocess.SubprocessError):
+            continue
+        arches = _parse_engine_device_listing(out)
+        if arches:
+            return arches
+    return []
+
+
+def detect_hip_arch(gpu_ordinal: int = 0, *, sysfs: str | Path = "/sys", engine_bin: str | None = None) -> str | None:
+    """Detect the gfx arch name (e.g. gfx1100) of HIP ordinal `gpu_ordinal` without creating a GPU context
+    (Windows, with neither sysfs nor rocminfo: from the built engine's device listing)."""
     if gpu_ordinal < 0:
         return None
     arches = _kfd_gpu_arches(sysfs)
@@ -144,6 +180,8 @@ def detect_hip_arch(gpu_ordinal: int = 0, *, sysfs: str | Path = "/sys") -> str 
         arches = _rocminfo_gpu_arches()
         # rocminfo already applies ROCR_VISIBLE_DEVICES internally, not HIP_VISIBLE_DEVICES.
         arches = _remap_visible_devices(arches, os.environ.get("HIP_VISIBLE_DEVICES"))
+        if not arches:
+            arches = _engine_gpu_arches(engine_bin)
     if 0 <= gpu_ordinal < len(arches):
         return arches[gpu_ordinal]
     return None
@@ -163,6 +201,8 @@ def _parse_hipblaslt_version_header(path: Path) -> int | None:
 
 
 def _hipblaslt_search_lib_dirs() -> list[Path]:
+    if os.name == "nt":
+        return [Path(d) for d in _default_rocm_lib_dirs()]
     raw_dirs: list[str] = []
     for var in ("STRATA_ROCM_LIB", "LD_LIBRARY_PATH"):
         val = os.environ.get(var, "")
@@ -241,7 +281,7 @@ def detect_hipblaslt_version(*, allow_ctypes: bool = True) -> int | None:
                 ver = _parse_hipblaslt_version_header(root / rel)
                 if ver is not None:
                     return ver
-    if allow_ctypes:
+    if allow_ctypes and os.name != "nt":
         return _detect_hipblaslt_version_ctypes(lib_dirs)
     return None
 
@@ -293,7 +333,7 @@ def resolve_hipblaslt_tuning(a, gpu_ids: list[int]) -> str | None:
         return inherited
     if not gpu_ids:
         return None
-    arch = detect_hip_arch(gpu_ids[0])
+    arch = detect_hip_arch(gpu_ids[0], engine_bin=getattr(a, "engine_bin", None))
     ver = detect_hipblaslt_version()
     if not arch or not ver:
         return None
@@ -419,6 +459,20 @@ def parser():
                         "explore higher quality at the expense of speed, e.g. --experts 16 on Qwen4-35B (default: "
                         "the model's 8); 1 GPU or main + peer. STRATA_EXPERTS=N likewise. A non-integer is the "
                         "(deprecated) legacy .strata-experts.json disk pack path")
+    p.add_argument("--token-alpha", "--moe-token-alpha", dest="token_alpha", action="store_true", default=None,
+                   help="(experimental) Watch Your Norms Eq. 4 Token Alpha: with --experts N, normalize routed "
+                        "expert weights by the model's training-time top-k mass (k_train=8 on Qwen4-35B) instead of top-N")
+    p.add_argument("--no-token-alpha", "--no-moe-token-alpha", dest="token_alpha", action="store_false",
+                   help="disable MoE Token Alpha normalization")
+    p.add_argument("--reasoning-effort", choices=("none", "low", "medium", "high", "xhigh"),
+                   default=os.environ.get("STRATA_REASONING_EFFORT") or None,
+                   help="default thinking effort for requests omitting reasoning_effort (Qwen default: xhigh)")
+    p.add_argument("--temperature", type=float, default=None,
+                   help="default sampling temperature for requests omitting temperature (Qwen default: 1.0; 0 = greedy)")
+    p.add_argument("--top-p", type=float, default=None,
+                   help="default nucleus sampling top_p (Qwen default: 0.95)")
+    p.add_argument("--top-k", type=int, default=None,
+                   help="default sampling top_k in 1..64 (Qwen default: 20)")
     p.add_argument("--repack-in-memory", dest="repack_in_memory", action="store_true", default=None,
                    help="permute routed experts into Band-8 in RAM at startup (auto on 1-GPU Qwen with AVX-512BW)")
     p.add_argument("--no-repack-in-memory", dest="repack_in_memory", action="store_false",
@@ -479,6 +533,22 @@ def experts_count(a):
 
 def make_config(a):
     experts_used = experts_count(a)
+    token_alpha_opt = getattr(a, "token_alpha", None)
+    token_alpha_env = os.environ.get("STRATA_MOE_TOKEN_ALPHA")
+    if token_alpha_opt is None:
+        raw_ta = (token_alpha_env or "").strip().lower()
+        if raw_ta in ("1", "true", "on", "yes"):
+            token_alpha = True
+        elif raw_ta in ("", "0", "false", "off", "no"):
+            token_alpha = False
+        else:
+            raise experts.Refused(
+                f"STRATA_MOE_TOKEN_ALPHA must be 1/0 (true/false/on/off/yes/no), got {token_alpha_env!r}"
+            )
+    else:
+        token_alpha = token_alpha_opt
+    if token_alpha and a.family != "qwen":
+        raise experts.Refused("--token-alpha is only supported on --family qwen")
     qwen_16k_peer = getattr(a, "qwen_16k_peer", False)
     if qwen_16k_peer:
         if (a.family != "qwen" or a.peer_device is None or a.experts or a.repack_in_memory
@@ -657,6 +727,10 @@ def make_config(a):
                  "--vram-reserve-mib", str(a.reserve)]
         if experts_used is not None:
             args += ["--experts", str(experts_used)]
+        if token_alpha:
+            args += ["--token-alpha"]
+        elif token_alpha_env and (token_alpha_opt is False or not token_alpha_env.strip().startswith("0")):
+            args += ["--no-token-alpha"]
         if getattr(a, "kv_resident", None) is not None:
             if a.kv_resident < 0:
                 raise experts.Refused("--kv-resident must be >= 0")
@@ -803,9 +877,38 @@ def make_config(a):
             args += [flag, str(value)]
     engine_log = getattr(a, "engine_log", None)
     model_name = getattr(a, "model_name", None)
+    reasoning_effort = getattr(a, "reasoning_effort", None)
+    if reasoning_effort is None and a.family == "qwen":
+        reasoning_effort = "xhigh"
+    temp = getattr(a, "temperature", None)
+    top_p = getattr(a, "top_p", None)
+    top_k = getattr(a, "top_k", None)
+    if temp is not None and temp < 0:
+        raise experts.Refused("--temperature must be >= 0 (0 = greedy)")
+    if top_p is not None and not (0 < top_p <= 1):
+        raise experts.Refused("--top-p must satisfy 0 < top_p <= 1")
+    if top_k is not None and not (1 <= top_k <= 64):
+        raise experts.Refused("--top-k must be an integer in 1..64")
+    sampling = {}
+    if a.family == "qwen":
+        eff_temp = 1.0 if temp is None else float(temp)
+        sampling["temperature"] = eff_temp
+        if eff_temp > 0 or top_p is not None:
+            sampling["top_p"] = 0.95 if top_p is None else float(top_p)
+        if eff_temp > 0 or top_k is not None:
+            sampling["top_k"] = 20 if top_k is None else int(top_k)
+    else:
+        if temp is not None:
+            sampling["temperature"] = float(temp)
+        if top_p is not None:
+            sampling["top_p"] = float(top_p)
+        if top_k is not None:
+            sampling["top_k"] = int(top_k)
     return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),
             "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer),
             "lib_dirs": _default_rocm_lib_dirs(),
+            **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
+            **({"sampling": sampling} if sampling else {}),
             **({"reasoning_close_retry": True, "tool_call_recovery": True} if qwen4_moe else {}),
             **({"parallel": parallel} if (parallel is not None and parallel >= 2) else {}),
             **({"model_name": model_name} if model_name else {}),

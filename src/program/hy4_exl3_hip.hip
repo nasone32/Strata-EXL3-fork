@@ -49,6 +49,11 @@ __global__ void fractional_output(const uint16_t* x, float* y, int count) {
 void detect_pcie_bottleneck(int domain, int bus, int dev_id, int& out_lanes, double& out_gbps) {
     out_lanes = 16;
     out_gbps = 16.0;
+#if defined(_WIN32)
+    (void)domain;
+    (void)bus;
+    (void)dev_id;
+#else
     char sys_link[128];
     std::snprintf(sys_link, sizeof sys_link, "/sys/bus/pci/devices/%04x:%02x:%02x.0",
                   domain & 0xffff, bus & 0xff, dev_id & 0x1f);
@@ -79,6 +84,7 @@ void detect_pcie_bottleneck(int domain, int bus, int dev_id, int& out_lanes, dou
         out_lanes = min_lanes;
         out_gbps = min_gbps;
     }
+#endif
 }
 } // namespace
 
