@@ -177,9 +177,10 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
 ./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --peer-prefill-pipe
 
 # Highly experimental — more routed experts per token (--experts 16 instead of Qwen4-35B's default 8; 1..32):
-# Explores higher output quality at the expense of speed (~2× routed-expert work per token). Works on 1 GPU and 2 GPUs (main + peer):
-./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --experts 16
-./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --experts 16
+# Explores higher output quality at the expense of speed (~2× routed-expert work per token). Works on 1 GPU and 2 GPUs (main + peer).
+# Add --token-alpha (alias --moe-token-alpha) to normalize all N expert weights by the training top-k_train mass (k_train=8 on Qwen4-35B):
+./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --experts 16 --token-alpha
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --experts 16 --token-alpha
 
 # Several requests at once (an agent that runs sub-agents, several chats): --parallel N keeps up to N
 # conversations open and decodes them together. A request on its own keeps the fast single-request path. See below.
@@ -233,12 +234,17 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
     `65536`, or `32768` cells/layer) that preserves expert-cache headroom. GPUs with more VRAM
     (`32–48 GB`) or shorter contexts automatically keep larger or full KV in VRAM; pass
     `--kv-resident N` to set a fixed VRAM window manually.
-- **Highly Experimental Active-Expert Override (`--experts 16`):** Off by default (Qwen4-35B routes `8`
-  of `256` experts per token/layer, Qwen3.8 routes `10` of `512`). Passing **`--experts 16`** (`1..32`,
-  supported on **1 GPU** and **2 GPUs main + peer**, solo or `--parallel`) is a **highly experimental**
-  knob intended to explore higher output quality at the expense of speed (~2× routed-expert work per
-  token). Measured on RX 7900 XTX (`2026-12-11`, Qwen4-35B `--experts 16`, 160-token greedy decode):
-  `82.4 tok/s` on 1 GPU (`3.05 bpw`), `86.2 tok/s` on 1 GPU (`4.5 bpw`), and `67.7 tok/s` solo /
+- **Highly Experimental Active-Expert Override (`--experts 16`) & Token Alpha (`--token-alpha`):** Off by
+  default (Qwen4-35B routes `8` of `256` experts per token/layer, Qwen3.8 routes `10` of `512`). Passing
+  **`--experts 16`** (`1..32`, supported on **1 GPU** and **2 GPUs main + peer**, solo or `--parallel`) is
+  a **highly experimental** knob intended to explore higher output quality at the expense of speed (~2×
+  routed-expert work per token). Pairing it with **`--token-alpha`** (alias **`--moe-token-alpha`**, or
+  `STRATA_MOE_TOKEN_ALPHA=1`) normalizes all `N` routed expert weights by the model's original
+  training-time top-`k_train` probability mass (`k_train = 8` on Qwen4-35B, Eq. 4 *"Token Alpha"* from
+  Ebing & Glavaš, *Watch Your Norms*, arXiv:2612.13386) instead of diluting the top-8 weights by
+  renormalizing all 16 to sum to 1 — fused into the 1-warp router kernel in both prefill and decode with
+  zero latency overhead. Measured on RX 7900 XTX (`2026-12-11`, Qwen4-35B `--experts 16`, 160-token greedy
+  decode): `82.4 tok/s` on 1 GPU (`3.05 bpw`), `86.2 tok/s` on 1 GPU (`4.5 bpw`), and `67.7 tok/s` solo /
   `131.5 tok/s` aggregate across 4 concurrent slots on 2 GPUs (`4.5 bpw`, `--parallel 4`).
 - **Experimental 2-GPU Chunk Pipeline Prefill (`--peer-prefill-pipe`):** Off by default. When enabled on
   a 2-GPU setup with sufficient free peer VRAM (e.g. `2× 24 GB`), Strata clones the upper half of the

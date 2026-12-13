@@ -14,7 +14,7 @@ Supported models in this fork:
    automatic 100%-VRAM residency when VRAM fits, automatic `1M`-context RAM KV streaming
    (`--kv-resident` auto-sized across `131072` / `65536` / `32768`), multi-slot `--parallel 2..8`,
    optional experimental 2-GPU chunk pipeline prefill (`--peer-prefill-pipe`), and highly
-   experimental `--experts 16` (`1..32`).
+   experimental `--experts 16` (`1..32`, optionally paired with `--token-alpha`).
 2. **Qwen3.8-Flash-Next EXL3** (`3.05 bpw` and `4.05 bpw`), with Hadamard-rotated **`--kv q8_0`**
    by default, automatic long-context `--kv-resident`, multi-slot `--parallel 2..8` (with MTP),
    and either **MTP** or the direct-compressed **EXL3 DFlash2** drafter.
@@ -475,10 +475,14 @@ Always test with `--dry-run` first, then start the server cleanly:
 
 # Highly experimental (--experts 16, range 1..32, default 8): routes 16 experts per token/layer to explore
 # higher quality at the expense of speed (~2× routed-expert work per token). Do NOT enable unless the user asks.
+# Pair with --token-alpha (alias --moe-token-alpha, or STRATA_MOE_TOKEN_ALPHA=1) to normalize all N routed
+# expert weights by the model's training-time top-k_train probability mass (k_train=8 on Qwen4-35B, Eq. 4
+# "Token Alpha" from Ebing & Glavaš, Watch Your Norms, arXiv:2612.13386) instead of diluting the top-8 weights
+# by renormalizing all 16 to sum to 1 (fused into the 1-warp router kernel in prefill and decode, zero latency overhead).
 # Measured on RX 7900 XTX (2026-12-11): 82.4 tok/s on 1 GPU (3.05 bpw), 86.2 tok/s on 1 GPU (4.5 bpw),
 # and 67.7 tok/s solo / 131.5 tok/s aggregate across 4 slots on 2 GPUs (4.5 bpw, --parallel 4).
-./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3 --experts 16
-./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3 --experts 16
+./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3 --experts 16 --token-alpha
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3 --experts 16 --token-alpha
 
 # Optional experimental 2-GPU chunk pipeline prefill:
 ./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3 --peer-prefill-pipe

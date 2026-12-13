@@ -17,6 +17,12 @@ namespace strata::kernels {
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream);
 
+// Token Alpha (Eq. 4) overload: when `k_norm > 0 && k_norm != k`, normalizes the top-`k` probabilities by the sum
+// of the top-`k_norm` probabilities (`1 <= k_norm <= 64`, `k_norm <= n_expert`) instead of the top-`k` sum.
+// When `k_norm <= 0` or `k_norm == k`, delegates directly to the 7-parameter path.
+void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
+                  void* stream, int k_norm);
+
 /// Tests (S6, HIP only): one router kernel by name - 0 the portable kernel, 1 the AMD fast kernel (the default there
 /// for 64 < n_expert <= 512, k <= 32; bitwise the same results), 2 the fast kernel forced onto its serial-sum path.
 /// False (nothing launched) on CUDA builds or outside that geometry.

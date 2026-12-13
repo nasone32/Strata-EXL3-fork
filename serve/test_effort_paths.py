@@ -114,7 +114,7 @@ class EffortPaths(unittest.TestCase):
 
     # ---------------------------------------------------------------- the level of a request that names none
     def test_config_level_reaches_every_api(self):
-        for cfg, want in (("low", "low"), ("medium", "medium"), ("high", "xhigh"), ("none", "none")):
+        for cfg, want in (("low", "low"), ("medium", "medium"), ("high", "xhigh"), ("xhigh", "xhigh"), ("none", "none")):
             self.svc.config_effort = cfg
             with self.subTest(config=cfg):
                 self.assertEqual(self.level("/v1/chat/completions", {"messages": MSG}), want)
@@ -145,11 +145,11 @@ class EffortPaths(unittest.TestCase):
                 self.assertEqual(self.level(path, body), "none")
 
     def test_the_web_apps_request_shape(self):
-        # serve/web/app.js: {model, messages, stream, reasoning_effort: settings.thinking} with none / low / medium / high
-        for given, want in (("none", "none"), ("low", "low"), ("medium", "medium"), ("high", "xhigh")):
+        # serve/web/app.js: {model, messages, stream, reasoning_effort: settings.thinking} with none / low / medium / high / xhigh
+        for given, want in (("none", "none"), ("low", "low"), ("medium", "medium"), ("high", "xhigh"), ("xhigh", "xhigh")):
             with self.subTest(given=given):
                 self.assertEqual(self.level("/v1/chat/completions", {"model": "m", "messages": MSG, "stream": True,
-                                                                     "temperature": 0.6, "top_p": 0.95, "top_k": 20,
+                                                                     "temperature": 1.0, "top_p": 0.95, "top_k": 20,
                                                                      "reasoning_effort": given}), want)
 
     def test_tools_and_a_system_message_keep_the_level(self):

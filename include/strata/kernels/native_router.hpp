@@ -22,6 +22,12 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
 /// ids / weights [n_tok, k].  CUDA / HIP.
 bool native_router_topk_supported(int n_expert, int k);
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream);
+/// Token Alpha (Eq. 4) overload: when `k_norm > 0 && k_norm != k`, normalizes the top-`k` probabilities by the sum
+/// of the top-`k_norm` probabilities (`1 <= k_norm <= 32`) instead of the top-`k` sum.  When `k_norm <= 0` or
+/// `k_norm == k`, delegates directly to the 7-parameter `native_router_topk`.
+bool native_router_topk_norm_supported(int n_expert, int k, int k_norm);
+void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream,
+                        int k_norm);
 /// STRATA_ROUTE_RESIDENT: swap non-resident tail-rank experts for resident ones within `margin` logits (see the .cu).
 /// `stats` is nullptr or 4 device uint64 counters: tail entries seen, swaps, non-resident before, non-resident after.
 void native_route_resident(const float* logits, int32_t* ids, float* weights, const int32_t* res_layer, int n_tok, float margin,

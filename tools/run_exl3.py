@@ -440,6 +440,20 @@ def parser():
                         "explore higher quality at the expense of speed, e.g. --experts 16 on Qwen4-35B (default: "
                         "the model's 8); 1 GPU or main + peer. STRATA_EXPERTS=N likewise. A non-integer is the "
                         "(deprecated) legacy .strata-experts.json disk pack path")
+    p.add_argument("--token-alpha", "--moe-token-alpha", dest="token_alpha", action="store_true", default=None,
+                   help="(experimental) Watch Your Norms Eq. 4 Token Alpha: with --experts N, normalize routed "
+                        "expert weights by the model's training-time top-k mass (k_train=8 on Qwen4-35B) instead of top-N")
+    p.add_argument("--no-token-alpha", "--no-moe-token-alpha", dest="token_alpha", action="store_false",
+                   help="disable MoE Token Alpha normalization")
+    p.add_argument("--reasoning-effort", choices=("none", "low", "medium", "high", "xhigh"),
+                   default=os.environ.get("STRATA_REASONING_EFFORT") or None,
+                   help="default thinking effort for requests omitting reasoning_effort (Qwen default: xhigh)")
+    p.add_argument("--temperature", type=float, default=None,
+                   help="default sampling temperature for requests omitting temperature (Qwen default: 1.0; 0 = greedy)")
+    p.add_argument("--top-p", type=float, default=None,
+                   help="default nucleus sampling top_p (Qwen default: 0.95)")
+    p.add_argument("--top-k", type=int, default=None,
+                   help="default sampling top_k in 1..64 (Qwen default: 20)")
     p.add_argument("--repack-in-memory", dest="repack_in_memory", action="store_true", default=None,
                    help="permute routed experts into Band-8 in RAM at startup (auto on 1-GPU Qwen with AVX-512BW)")
     p.add_argument("--no-repack-in-memory", dest="repack_in_memory", action="store_false",
@@ -500,6 +514,22 @@ def experts_count(a):
 
 def make_config(a):
     experts_used = experts_count(a)
+    token_alpha_opt = getattr(a, "token_alpha", None)
+    token_alpha_env = os.environ.get("STRATA_MOE_TOKEN_ALPHA")
+    if token_alpha_opt is None:
+        raw_ta = (token_alpha_env or "").strip().lower()
+        if raw_ta in ("1", "true", "on", "yes"):
+            token_alpha = True
+        elif raw_ta in ("", "0", "false", "off", "no"):
+            token_alpha = False
+        else:
+            raise experts.Refused(
+                f"STRATA_MOE_TOKEN_ALPHA must be 1/0 (true/false/on/off/yes/no), got {token_alpha_env!r}"
+            )
+    else:
+        token_alpha = token_alpha_opt
+    if token_alpha and a.family != "qwen":
+        raise experts.Refused("--token-alpha is only supported on --family qwen")
     qwen_16k_peer = getattr(a, "qwen_16k_peer", False)
     if qwen_16k_peer:
         if (a.family != "qwen" or a.peer_device is None or a.experts or a.repack_in_memory
@@ -678,6 +708,10 @@ def make_config(a):
                  "--vram-reserve-mib", str(a.reserve)]
         if experts_used is not None:
             args += ["--experts", str(experts_used)]
+        if token_alpha:
+            args += ["--token-alpha"]
+        elif token_alpha_env and (token_alpha_opt is False or not token_alpha_env.strip().startswith("0")):
+            args += ["--no-token-alpha"]
         if getattr(a, "kv_resident", None) is not None:
             if a.kv_resident < 0:
                 raise experts.Refused("--kv-resident must be >= 0")
@@ -809,9 +843,38 @@ def make_config(a):
             args += [flag, str(value)]
     engine_log = getattr(a, "engine_log", None)
     model_name = getattr(a, "model_name", None)
+    reasoning_effort = getattr(a, "reasoning_effort", None)
+    if reasoning_effort is None and a.family == "qwen":
+        reasoning_effort = "xhigh"
+    temp = getattr(a, "temperature", None)
+    top_p = getattr(a, "top_p", None)
+    top_k = getattr(a, "top_k", None)
+    if temp is not None and temp < 0:
+        raise experts.Refused("--temperature must be >= 0 (0 = greedy)")
+    if top_p is not None and not (0 < top_p <= 1):
+        raise experts.Refused("--top-p must satisfy 0 < top_p <= 1")
+    if top_k is not None and not (1 <= top_k <= 64):
+        raise experts.Refused("--top-k must be an integer in 1..64")
+    sampling = {}
+    if a.family == "qwen":
+        eff_temp = 1.0 if temp is None else float(temp)
+        sampling["temperature"] = eff_temp
+        if eff_temp > 0 or top_p is not None:
+            sampling["top_p"] = 0.95 if top_p is None else float(top_p)
+        if eff_temp > 0 or top_k is not None:
+            sampling["top_k"] = 20 if top_k is None else int(top_k)
+    else:
+        if temp is not None:
+            sampling["temperature"] = float(temp)
+        if top_p is not None:
+            sampling["top_p"] = float(top_p)
+        if top_k is not None:
+            sampling["top_k"] = int(top_k)
     return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),
             "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer),
             "lib_dirs": _default_rocm_lib_dirs(),
+            **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
+            **({"sampling": sampling} if sampling else {}),
             **({"reasoning_close_retry": True, "tool_call_recovery": True} if qwen4_moe else {}),
             **({"parallel": parallel} if (parallel is not None and parallel >= 2) else {}),
             **({"model_name": model_name} if model_name else {}),

@@ -261,6 +261,119 @@ __global__ void route_topk_dyn(const float* __restrict__ logits, int32_t* __rest
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < k) weights[lane] = selected * inverse_selected_sum;
 }
+// Token Alpha (Eq. 4, arXiv:2612.13386): select top-K experts (writing ids/weights [n_tok, K]), while normalizing by
+// the sum of the top-KN training-time probabilities (K_LOOP = max(K, KN), works for both K >= KN and K < KN).
+template <int NE, int K, int KN>
+__launch_bounds__(256, 1)
+__global__ void route_topk_norm(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                float* __restrict__ weights, int n_tok) {
+    static_assert(NE % 32 == 0 && K >= 1 && K <= 32 && KN >= 1 && KN <= 32,
+                  "experts in whole warps, at most 32 picks and norm ranks");
+    constexpr int V = NE / 32;
+    constexpr int K_LOOP = K > KN ? K : KN;
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
+    const int lane = threadIdx.x;
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float selected = 0.0f, selected_sum = 0.0f;
+    for (int rank = 0; rank < K_LOOP; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            if (rank < K) ids[rank] = expert;
+            if (rank < KN) selected_sum += best;
+        }
+        if (rank < K && rank == lane) selected = best;
+    }
+    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    if (lane < K) weights[lane] = selected * inverse_selected_sum;
+}
+template <int NE>
+__launch_bounds__(256, 1)
+__global__ void route_topk_dyn_norm(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                                    float* __restrict__ weights, int n_tok, int k, int k_norm) {
+    static_assert(NE % 32 == 0, "experts in whole warps");
+    constexpr int V = NE / 32;
+    const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
+    if (tk >= n_tok) return;
+    logits += (size_t) tk * NE; ids += (size_t) tk * k; weights += (size_t) tk * k;
+    const int lane = threadIdx.x;
+    float values[V];
+#pragma unroll
+    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float selected = 0.0f, selected_sum = 0.0f;
+    const int k_loop = k > k_norm ? k : k_norm;
+    for (int rank = 0; rank < k_loop; ++rank) {
+        float best = values[0];
+        int expert = lane;
+#pragma unroll
+        for (int i = 1; i < V; ++i) {
+            if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
+        }
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        if ((expert & 31) == lane) {
+            values[expert / 32] = -INFINITY;
+            if (rank < k) ids[rank] = expert;
+            if (rank < k_norm) selected_sum += best;
+        }
+        if (rank < k && rank == lane) selected = best;
+    }
+    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    if (lane < k) weights[lane] = selected * inverse_selected_sum;
+}
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -317,6 +430,32 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         route_topk_dyn<256><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok, k);
     else
         route_topk_dyn<512><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok, k);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+bool native_router_topk_norm_supported(int n_expert, int k, int k_norm) {
+    return (n_expert == 256 || n_expert == 512) && k >= 1 && k <= 32 && k_norm >= 0 && k_norm <= 32;
+}
+void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream,
+                        int k_norm) {
+    if (k_norm <= 0 || k_norm == k) {
+        native_router_topk(logits, ids, weights, n_expert, k, n_tok, stream);
+        return;
+    }
+    if (!stream || n_tok < 1 || !native_router_topk_norm_supported(n_expert, k, k_norm) || k_norm > n_expert ||
+        !valid(logits, (size_t) n_tok * n_expert * 4) || !valid(ids, (size_t) n_tok * k * 4) ||
+        !valid(weights, (size_t) n_tok * k * 4))
+        throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k, k_norm) and aligned buffers");
+    const unsigned blocks = (unsigned) ((n_tok + 7) / 8);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    if (n_expert == 256 && k == 16 && k_norm == 8)
+        route_topk_norm<256, 16, 8><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok);
+    else if (n_expert == 512 && k == 16 && k_norm == 10)
+        route_topk_norm<512, 16, 10><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok);
+    else if (n_expert == 256)
+        route_topk_dyn_norm<256><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok, k, k_norm);
+    else
+        route_topk_dyn_norm<512><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok, k, k_norm);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

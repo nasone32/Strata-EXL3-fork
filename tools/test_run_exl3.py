@@ -126,6 +126,85 @@ class Launch(unittest.TestCase):
             run.make_config(run.parser().parse_args(
                 ["--model-dir", str(mimo), "--family", "mimo", "--experts", "8"]))
 
+    def test_token_alpha_flags_and_env(self):
+        # Default omission when unset
+        c_default = self.config()
+        self.assertNotIn('--token-alpha', c_default['args'])
+        self.assertNotIn('--no-token-alpha', c_default['args'])
+
+        # 1 GPU with --experts 16 (both primary flag and alias)
+        for flag in ('--token-alpha', '--moe-token-alpha'):
+            with self.subTest(flag=flag):
+                c = self.config('--experts', '16', flag)
+                self.assertEqual(c['gpu'], [0])
+                self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+                self.assertIn('--token-alpha', c['args'])
+                self.assertNotIn('--no-token-alpha', c['args'])
+
+        # 2 GPUs (main + peer) with --experts 16
+        for flag in ('--token-alpha', '--moe-token-alpha'):
+            for extra in ((), ('--peer-p2p', 'auto'), ('--resident', 'peer'), ('--spec', '4')):
+                with self.subTest(flag=flag, extra=extra):
+                    c = self.config('--gpu', '0,1', '--peer-device', '1', '--experts', '16', flag, *extra)
+                    self.assertEqual(c['gpu'], [0, 1])
+                    self.assertEqual(c['args'][c['args'].index('--experts') + 1], '16')
+                    self.assertEqual(c['args'][c['args'].index('--peer-device') + 1], '1')
+                    self.assertIn('--token-alpha', c['args'])
+                    self.assertNotIn('--no-token-alpha', c['args'])
+
+        # Env truthy values enable --token-alpha
+        for val in ('1', 'true', 'TRUE', 'on', 'yes'):
+            with self.subTest(env=val), patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': val}):
+                c = self.config('--experts', '16')
+                self.assertIn('--token-alpha', c['args'])
+                self.assertNotIn('--no-token-alpha', c['args'])
+
+        # Env falsy values do not enable --token-alpha
+        with patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': '0'}):
+            c = self.config('--experts', '16')
+            self.assertNotIn('--token-alpha', c['args'])
+            self.assertNotIn('--no-token-alpha', c['args'])
+        for val in ('false', 'off', 'no'):
+            with self.subTest(env=val), patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': val}):
+                c = self.config('--experts', '16')
+                self.assertNotIn('--token-alpha', c['args'])
+                self.assertIn('--no-token-alpha', c['args'])
+
+        # Invalid env value refused
+        with patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': 'maybe'}):
+            with self.assertRaisesRegex(run.experts.Refused, 'STRATA_MOE_TOKEN_ALPHA'):
+                self.config()
+
+        # --no-token-alpha / --no-moe-token-alpha override inherited STRATA_MOE_TOKEN_ALPHA=1
+        for flag in ('--no-token-alpha', '--no-moe-token-alpha'):
+            with self.subTest(disable_flag=flag), patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': '1'}):
+                c = self.config('--experts', '16', flag)
+                self.assertNotIn('--token-alpha', c['args'])
+                self.assertIn('--no-token-alpha', c['args'])
+
+        # Without env set, --no-token-alpha emits neither flag
+        c_no = self.config('--no-token-alpha')
+        self.assertNotIn('--token-alpha', c_no['args'])
+        self.assertNotIn('--no-token-alpha', c_no['args'])
+
+    def test_token_alpha_is_qwen_only(self):
+        mimo = Path(self.tmp.name) / "mimo"
+        make_mimo_model(mimo)
+        (mimo / "tokenizer").mkdir()
+        (mimo / "tokenizer/vocab.json").write_text('{}')
+        for flag in ('--token-alpha', '--moe-token-alpha'):
+            with self.subTest(flag=flag), self.assertRaisesRegex(run.experts.Refused, 'only supported on --family qwen'):
+                run.make_config(run.parser().parse_args(
+                    ["--model-dir", str(mimo), "--family", "mimo", flag]))
+        with patch.dict(os.environ, {'STRATA_MOE_TOKEN_ALPHA': '1'}):
+            with self.assertRaisesRegex(run.experts.Refused, 'only supported on --family qwen'):
+                run.make_config(run.parser().parse_args(
+                    ["--model-dir", str(mimo), "--family", "mimo"]))
+            c = run.make_config(run.parser().parse_args(
+                ["--model-dir", str(mimo), "--family", "mimo", "--no-token-alpha"]))
+            self.assertNotIn('--token-alpha', c['args'])
+            self.assertNotIn('--no-token-alpha', c['args'])
+
     def test_peer_defaults(self):
         c = self.config('--peer-device', '1')
         self.assertEqual(c['gpu'], [0, 1])
@@ -515,6 +594,23 @@ class Launch(unittest.TestCase):
             with patch.object(run, "detect_hipblaslt_version", return_value=109999):
                 self.assertNotIn("STRATA_HIPBLASLT_TUNING", self.config()["env"])
             self.assertTrue(repo_tbl.is_file())
+
+    def test_qwen_reasoning_effort_and_sampling_defaults(self):
+        c = self.config()
+        self.assertEqual(c["reasoning_effort"], "xhigh")
+        self.assertEqual(c["sampling"], {"temperature": 1.0, "top_p": 0.95, "top_k": 20})
+
+        greedy = self.config("--temperature", "0", "--reasoning-effort", "low")
+        self.assertEqual(greedy["reasoning_effort"], "low")
+        self.assertEqual(greedy["sampling"], {"temperature": 0.0})
+
+        custom = self.config("--temperature", "0.8", "--top-p", "0.9", "--top-k", "32", "--reasoning-effort", "xhigh")
+        self.assertEqual(custom["reasoning_effort"], "xhigh")
+        self.assertEqual(custom["sampling"], {"temperature": 0.8, "top_p": 0.9, "top_k": 32})
+
+        for bad in (("--temperature", "-0.1"), ("--top-p", "0"), ("--top-p", "1.1"), ("--top-k", "0"), ("--top-k", "65")):
+            with self.subTest(bad=bad), self.assertRaises(run.experts.Refused):
+                self.config(*bad)
 
 
 class HipBlasLtDetection(unittest.TestCase):
