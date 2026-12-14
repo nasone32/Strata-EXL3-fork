@@ -7,6 +7,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_octave.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1285,9 +1286,57 @@ __device__ __forceinline__ wh8 u4_to_h(const uint32_t* x) {
 #endif
 }
 
+// KV_MODE 5 (oct3, --kv oct3, opt-in STRATA_PA_OCT=1): 16 values from three 16-bit bit-planes of one block_oct3
+// (low halves = values 0..15, high halves = 16..31), four codes at a time spread out of one nibble of each plane by
+// the 0x00204081 multiply (bits 0,7,14,21; & 0x01010101 puts value j's bit in byte j), combined into a code word
+// (byte j = code j: plane0 bit0, plane1 bit1, plane2 bit2 - load8_oct's ordering in qsa_decode_attn.cu) and mapped
+// through the 8-entry int8 codebook kOctLevel {8,24,43,69,-8,-24,-43,-69} with one v_perm_b32. The levels enter the
+// MMA exactly as the int8 path's codes do; the codebook's 1/32 is folded into the block scale applied in FP32.
+// Two scales per 64-dim wave (one per 32-value block): q.k keeps two accumulators scaled after the MMA, p.v builds
+// one A fragment per 32-dim half. The exact window (pools.win, when present): a hit cell's K row enters as the B
+// fragment at scale 1, its V codes are masked (vs = 0) and its exact values are added in FP32 as the chunk's
+// weights settle, the window row travelling in registers (__shfl over lane = cell; no shared wrow[] - the next
+// chunk's staging would rewrite it under slower waves).
+__device__ __forceinline__ uint32_t oct_spread4(uint32_t plane16, int g) {
+    return (((plane16 >> (4 * g)) & 0xFu) * 0x00204081u) & 0x01010101u;
+}
+__device__ __forceinline__ uint32_t oct_table4(uint32_t codeword) {
+#if STRATA_PA_WMMA && __has_builtin(__builtin_amdgcn_perm)
+    constexpr uint32_t t0 = (uint32_t) (uint8_t) kOctLevel[0] | ((uint32_t) (uint8_t) kOctLevel[1] << 8) |
+                            ((uint32_t) (uint8_t) kOctLevel[2] << 16) | ((uint32_t) (uint8_t) kOctLevel[3] << 24);
+    constexpr uint32_t t1 = (uint32_t) (uint8_t) kOctLevel[4] | ((uint32_t) (uint8_t) kOctLevel[5] << 8) |
+                            ((uint32_t) (uint8_t) kOctLevel[6] << 16) | ((uint32_t) (uint8_t) kOctLevel[7] << 24);
+    return __builtin_amdgcn_perm(t1, t0, codeword);
+#else
+    uint32_t out = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) out |= (uint32_t) (uint8_t) kOctLevel[(codeword >> (8 * i)) & 7u] << (8 * i);
+    return out;
+#endif
+}
+// 16 values (plane bits 0..15) -> 4 words of 4 codebook levels each, in value order
+__device__ __forceinline__ void oct_levels16(uint32_t p0, uint32_t p1, uint32_t p2, uint32_t out[4]) {
+#pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        const uint32_t cw = oct_spread4(p0, g) | (oct_spread4(p1, g) << 1) | (oct_spread4(p2, g) << 2);
+        out[g] = oct_table4(cw);
+    }
+}
+// The three 32-bit bit-planes of one block_oct3's 12 code bytes (2-byte aligned loads, as the q4_0 arm's)
+__device__ __forceinline__ void oct_planes32(const uint8_t* qs, uint32_t p[3]) {
+    const uint16_t* q16 = reinterpret_cast<const uint16_t*>(qs);
+#pragma unroll
+    for (int t = 0; t < 3; ++t) p[t] = (uint32_t) __ldg(q16 + 2 * t) | ((uint32_t) __ldg(q16 + 2 * t + 1) << 16);
+}
+__device__ __forceinline__ int oct_win_row(const QsaAttnPools& p, int cell) {
+    if (cell < 0 || !p.win.present()) return -1;
+    const int r = kv_window_row(p.win, cell);
+    return (r >= 0 && __ldg(p.win.tag + r) == cell) ? r : -1;
+}
+
 // SPLIT = true (default): q and p carried as FP16 hi + lo pairs (two WMMAs each: FP32-level). S23 (opt-in
 // STRATA_PA_FAST=1): SPLIT = false, one FP16 image each - half the matrix work, rounding-level (FP16 attention as the
-// usual flash-attention kernels), quality-gated. KV_MODE: 0 fp16, 1 int8, 3 hybrid k8v4, 4 q4_0.
+// usual flash-attention kernels), quality-gated. KV_MODE: 0 fp16, 1 int8, 3 hybrid k8v4, 4 q4_0, 5 oct3 (opt-in STRATA_PA_OCT=1, HIP only).
 template <bool SPLIT, int KV_MODE = 1>
 __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
@@ -1353,14 +1402,20 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
         // this lane's cell of the chunk (lane = cell index): its pool row, or -1 (past the selection, or a block the
         // KV streaming left non-resident: masked as in the decode kernel)
         long long myrow = -1;
+        int mycell = -1;
         if (c0 + lane < n) {
-            const int cell = __ldg(ids + c0 + lane);
-            const long long page = (long long) __ldg(p.page_table + cell / page_size);
-            if (page >= 0) myrow = (page * n_kv_heads + kvh) * page_size + (cell % page_size);
+            mycell = __ldg(ids + c0 + lane);
+            const long long page = (long long) __ldg(p.page_table + mycell / page_size);
+            if (page >= 0) myrow = (page * n_kv_heads + kvh) * page_size + (mycell % page_size);
         }
+        // oct3 window row of this lane's cell, in a register: q.k broadcasts it by __shfl(lane = cell) and p.v's
+        // exact add-back does the same (never shared memory - see the helpers above)
+        int mywrow = -1;
+        if constexpr (KV_MODE == 5) mywrow = oct_win_row(p, mycell);
         // stage this wave's V slice of the chunk and the V scale(s); the K fragments come straight from global memory
         constexpr int Q4_BLKS = HD / QK4_0;
         constexpr int Q4_ROW_BYTES = Q4_BLKS * (int) sizeof(block_q4_0);
+        constexpr int OCT_ROW_BYTES = (HD / QK_OCT) * (int) sizeof(block_oct3);
         if constexpr (KV_MODE == 0) {
             uint4* dst = reinterpret_cast<uint4*>(&S.v16[warp][lane][0]);
             if (myrow >= 0) {
@@ -1396,6 +1451,33 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
                                                    w[2] & 0x0F0F0F0Fu, w[3] & 0x0F0F0F0Fu);
                     dst_v[2 * gi + 1] = make_uint4((w[0] >> 4) & 0x0F0F0F0Fu, (w[1] >> 4) & 0x0F0F0F0Fu,
                                                    (w[2] >> 4) & 0x0F0F0F0Fu, (w[3] >> 4) & 0x0F0F0F0Fu);
+                }
+            }
+            uint4* dst = reinterpret_cast<uint4*>(&S.v[warp][lane][0]);
+            dst[0] = dst_v[0]; dst[1] = dst_v[1]; dst[2] = dst_v[2]; dst[3] = dst_v[3];
+            S.vs[warp][0][lane] = vsc0;
+            S.vs[warp][1][lane] = vsc1;
+            if (warp == 0) S.valid[lane] = myrow >= 0;
+        } else if constexpr (KV_MODE == 5) {   // oct3 V: both 32-value blocks of this wave unpacked to int8 levels
+            // (64 B rows, as the int8 arm's), scales folded with 1/32; a window hit masks the codes (scales 0)
+            uint4 dst_v[4] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0),
+                              make_uint4(0, 0, 0, 0)};
+            float vsc0 = 0.0f, vsc1 = 0.0f;
+            if (myrow >= 0 && mywrow < 0) {
+                const block_oct3* row_blks =
+                    reinterpret_cast<const block_oct3*>(p.v_q4 + myrow * OCT_ROW_BYTES) + 2 * warp;
+#pragma unroll
+                for (int gi = 0; gi < 2; ++gi) {
+                    const block_oct3* blk = row_blks + gi;
+                    const float sc = __half2float(__ushort_as_half(__ldg(&blk->d))) * (1.0f / 32.0f);
+                    if (gi == 0) vsc0 = sc; else vsc1 = sc;
+                    uint32_t pl[3];
+                    oct_planes32(blk->qs, pl);
+                    uint32_t lv[4];
+                    oct_levels16(pl[0] & 0xffffu, pl[1] & 0xffffu, pl[2] & 0xffffu, lv);
+                    dst_v[2 * gi + 0] = make_uint4(lv[0], lv[1], lv[2], lv[3]);
+                    oct_levels16(pl[0] >> 16, pl[1] >> 16, pl[2] >> 16, lv);
+                    dst_v[2 * gi + 1] = make_uint4(lv[0], lv[1], lv[2], lv[3]);
                 }
             }
             uint4* dst = reinterpret_cast<uint4*>(&S.v[warp][lane][0]);
@@ -1480,6 +1562,58 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
                 for (int i = 0; i < 8; ++i) {
                     const int pr = PA_ROW(i, half);
                     if (pr < G) S.part[warp][pr][nt * 16 + col] = s[i];
+                }
+            } else if constexpr (KV_MODE == 5) {   // oct3 K: two blocks (two scales) per wave, window row exact
+                wf8 s0 = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                wf8 s1 = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                float ksc0 = 0.0f, ksc1 = 0.0f;
+                const int wrow = __shfl(mywrow, nt * 16 + col);
+                uint32_t pl0[3] = {0, 0, 0}, pl1[3] = {0, 0, 0};
+                if (rr >= 0 && wrow >= 0) {
+                    ksc0 = ksc1 = 1.0f;   // the window row's fp16 values enter at scale 1
+                } else if (rr >= 0) {
+                    const block_oct3* kblks =
+                        reinterpret_cast<const block_oct3*>(p.k_q4 + rr * OCT_ROW_BYTES) + 2 * warp;
+                    ksc0 = __half2float(__ushort_as_half(__ldg(&kblks[0].d))) * (1.0f / 32.0f);
+                    ksc1 = __half2float(__ushort_as_half(__ldg(&kblks[1].d))) * (1.0f / 32.0f);
+                    oct_planes32(kblks[0].qs, pl0);
+                    oct_planes32(kblks[1].qs, pl1);
+                }
+#pragma unroll
+                for (int kk = 0; kk < 4; ++kk) {
+                    wh8 b;
+                    if (rr >= 0 && wrow >= 0) {
+                        uint32_t kh_u[PA_KL / 2] = {};
+                        const uint32_t* src = reinterpret_cast<const uint32_t*>(
+                            p.win.k + (size_t) wrow * (size_t) (p.win.n_head_kv * p.win.head_dim) +
+                            (size_t) kvh * p.win.head_dim + dim0 + kk * 16 + PA_KOFF(half));
+#if STRATA_PA_GFX11
+                        const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(src));
+                        const uint4 v1 = __ldg(reinterpret_cast<const uint4*>(src) + 1);
+                        kh_u[0] = v0.x; kh_u[1] = v0.y; kh_u[2] = v0.z; kh_u[3] = v0.w;
+                        kh_u[4] = v1.x; kh_u[5] = v1.y; kh_u[6] = v1.z; kh_u[7] = v1.w;
+#else
+                        const uint4 v0 = __ldg(reinterpret_cast<const uint4*>(src));
+                        kh_u[0] = v0.x; kh_u[1] = v0.y; kh_u[2] = v0.z; kh_u[3] = v0.w;
+#endif
+                        b = __builtin_bit_cast(wh8, kh_u);
+                    } else {
+                        uint32_t lv[4];
+                        const uint32_t* pl = (kk < 2) ? pl0 : pl1;
+                        if (kk & 1)
+                            oct_levels16(pl[0] >> 16, pl[1] >> 16, pl[2] >> 16, lv);
+                        else
+                            oct_levels16(pl[0] & 0xffffu, pl[1] & 0xffffu, pl[2] & 0xffffu, lv);
+                        b = i8_to_h(lv + (PA_KL == 8 ? half * 2 : 0));
+                    }
+                    wf8& sg = (kk < 2) ? s0 : s1;
+                    sg = wmma_f16(qh[kk], b, sg);
+                    if constexpr (SPLIT) sg = wmma_f16(ql[kk], b, sg);
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int pr = PA_ROW(i, half);
+                    if (pr < G) S.part[warp][pr][nt * 16 + col] = s0[i] * ksc0 + s1[i] * ksc1;
                 }
             } else {
                 wf8 s = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
@@ -1599,6 +1733,72 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
                 for (int jj = 0; jj < 2; ++jj)
 #pragma unroll
                     for (int i = 0; i < 8; ++i) acc[2 * gi + jj][i] = fmaf(acc[2 * gi + jj][i], a[i], tmp[jj][i] * vdown);
+            }
+        } else if constexpr (KV_MODE == 5) {   // oct3 V: one A fragment per 32-dim half (two scales), levels staged
+            float a[8];
+#pragma unroll
+            for (int i = 0; i < 8; ++i) a[i] = S.alpha[PA_ROW(i, half)];
+#pragma unroll
+            for (int gi = 0; gi < 2; ++gi) {
+                const float vmax = pa_warp_max32(fabsf(S.vs[warp][gi][lane]));
+                const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
+                wf8 tmp[2];
+                tmp[0] = tmp[1] = wf8{0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                for (int ks = 0; ks < 2; ++ks) {
+                    const int cb = ks * 16 + PA_KOFF(half);
+                    wh8 ah, al;
+#pragma unroll
+                    for (int i = 0; i < PA_KL; ++i) {
+                        const float pv = S.p[col][cb + i] * (S.vs[warp][gi][cb + i] * vup);
+                        const _Float16 hi = (_Float16) pv;
+                        ah[i] = hi;
+                        al[i] = (_Float16) (pv - (float) hi);
+                    }
+#pragma unroll
+                    for (int jj = 0; jj < 2; ++jj) {
+                        const int d = (2 * gi + jj) * 16 + col;
+                        uint32_t vx[PA_KL / 4];
+#pragma unroll
+                        for (int w = 0; w < PA_KL / 4; ++w) {
+                            const uint32_t b0 = S.v[warp][cb + 4 * w + 0][d];
+                            const uint32_t b1 = S.v[warp][cb + 4 * w + 1][d];
+                            const uint32_t b2 = S.v[warp][cb + 4 * w + 2][d];
+                            const uint32_t b3 = S.v[warp][cb + 4 * w + 3][d];
+                            vx[w] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                        }
+                        const wh8 b = i8_to_h(vx);
+                        tmp[jj] = wmma_f16(ah, b, tmp[jj]);
+                        if constexpr (SPLIT) tmp[jj] = wmma_f16(al, b, tmp[jj]);
+                    }
+                }
+#pragma unroll
+                for (int jj = 0; jj < 2; ++jj)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[2 * gi + jj][i] = fmaf(acc[2 * gi + jj][i], a[i], tmp[jj][i] * vdown);
+            }
+            // Exact window V: the hit cells' codes were masked above (vs = 0); add their exact values in FP32 as
+            // this chunk's weights settle (4 V reads + 8 weight reads + 32 FMAs per window cell per lane). The
+            // window row reaches every lane by __shfl over lane = cell (mywrow lives in a register, never shared
+            // memory, so the next chunk's staging cannot rewrite it under this wave); a wave-wide vote skips
+            // chunks holding no window cell.
+            if (p.win.present() && __ballot_sync(0xffffffffu, mywrow >= 0) != 0u) {
+#pragma unroll
+                for (int wc = 0; wc < WCH; ++wc) {
+                    const int wr = __shfl(mywrow, wc);
+                    if (wr < 0) continue;
+                    float wgt[8];
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) wgt[i] = S.p[PA_ROW(i, half)][wc];
+                    const uint16_t* vbase = p.win.v + (size_t) wr * (size_t) (p.win.n_head_kv * p.win.head_dim) +
+                                            (size_t) kvh * p.win.head_dim + dim0 + col;
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const float vv = __half2float(__ushort_as_half(__ldg(vbase + j * 16)));
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc[j][i] = fmaf(wgt[i], vv, acc[j][i]);
+                    }
+                }
             }
         } else if constexpr (KV_MODE == 0) {
             constexpr float vup = 16384.0f, vdown = 1.0f / 16384.0f;
@@ -1753,6 +1953,18 @@ bool launch_wmma(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
+    if (pools.oct3) {
+        // STRATA_PA_OCT=1 (opt-in, default off): oct3 on the HIP matrix-core kernel (mode 5, below). Without the
+        // knob the chunk path runs, as before. CUDA has no oct3 tensor arm (its kernels are the m16n8k16/cp.async
+        // ones above, a separate structure), so CUDA keeps the chunk path even with the knob set.
+        static const bool pa_oct = [] { const char* e = std::getenv("STRATA_PA_OCT"); return e != nullptr && e[0] == '1'; }();
+#if defined(__HIPCC__)
+        if (!pa_oct) return false;   // else fall through to the HIP dispatch's oct3 arm
+#else
+        (void) pa_oct;
+        return false;
+#endif
+    }
     bool volta = false, turing = false;   // per call, from the CURRENT device (a layer split can mix Turing with newer cards)
     {   // sm_75 or newer: the MMA above compiles for both.  sm_80+ runs the cp.async kernel (launch_i8); Turing has
         // no cp.async, so it runs the v1 kernel (launch<1>, same accuracy, another summation order).  An older card
@@ -1788,6 +2000,10 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         !hip_wmma_usable())
         return false;
     cudaStream_t hst = (cudaStream_t) stream;
+    if (pools.oct3) {   // oct3 codes live in the q4 pointers (14-byte blocks); reached only with STRATA_PA_OCT=1
+        if (pools.k_q4 == nullptr || pools.v_q4 == nullptr) return false;
+        return launch_wmma<5>(q, pools, ids, steps, cap, s, attn, n_q, hst);
+    }
     if (pools.k_q4 != nullptr) {
         static const bool q4_off = [] {
             const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");
