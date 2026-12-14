@@ -356,6 +356,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(logit_bias_test src/core/logit_bias_test.cpp)
   target_include_directories(logit_bias_test PRIVATE include)
   add_test(NAME logit_bias_test COMMAND logit_bias_test)
+  # ManifoldKV host codec (kv_manifold.hpp): struct sizes, Lloyd-Max codebooks, asymmetric scaling (CPU, no GPU).
+  add_executable(kv_manifold_test tests/clean_p2/kv_manifold_test.cpp)
+  target_include_directories(kv_manifold_test PRIVATE include)
+  add_test(NAME kv_manifold_test COMMAND kv_manifold_test)
   # the reader refuses a duplicate tensor name at open, naming it (a synthetic GGUF: no model, no GPU)
   add_executable(gguf_reader_test src/artifact/gguf_reader_test.cpp)
   target_link_libraries(gguf_reader_test PRIVATE strata_artifact)
@@ -495,6 +499,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/kv_q8.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
+                          src/kernels/cuda/kv_manifold.cu
                           src/kernels/cuda/fused_gr.cu
                           src/kernels/cuda/cvec.cu
                           src/kernels/cuda/qsa_decode_attn.cu
@@ -1223,6 +1228,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(kv_q4_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_q4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
+  # ManifoldKV (2-bit & 4-bit Lloyd-Max + asymmetric scaling) + fused qsa_decode_attn parity (GPU, synthetic, no model).
+  add_executable(kv_manifold_parity src/kernels/kv_manifold_parity.cpp)
+  target_include_directories(kv_manifold_parity PRIVATE ${_strata_gpu_include_directories})
+  target_link_libraries(kv_manifold_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_test(NAME kv_manifold_parity COMMAND kv_manifold_parity)
   # the verify window's one-launch forms (hyper-connection write, PLE post-ops with the commit's
   # history snapshots) vs the per-token launches they replace, bitwise (GPU, synthetic, no model)
   add_executable(verify_batch_parity src/kernels/verify_batch_parity.cpp)
