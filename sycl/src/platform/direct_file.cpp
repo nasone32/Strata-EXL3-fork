@@ -1,5 +1,3 @@
-// SYCL port: upstream's src/platform/direct_file.cpp with a deeper default read queue on Linux (see io_threads below).
-// src/platform/direct_file.cpp - see include/strata/platform/direct_file.hpp.
 #include "strata/platform/direct_file.hpp"
 
 #include <algorithm>
@@ -48,9 +46,6 @@ void DirectFile::free_aligned(void* p) {
 }
 
 namespace {
-/// A queued read: `submit` only queues it; the pool's threads issue it (perf-review C-4 / F-2).  One thread
-/// issuing every read was the limit of the n-gram table's prompt reads: ~12 us of kernel time per read, ~80K
-/// reads/s, while an NVMe drive serves several times that at depth.
 struct Pending {
     uint64_t offset;
     void* buffer;
@@ -58,35 +53,30 @@ struct Pending {
     uint64_t tag;
 };
 
-/// The number of issuing threads: STRATA_IO_THREADS, else 4 (Windows: overlapped submits) / 16 (Linux: each
-/// thread does one blocking pread, so the thread count is the queue depth).
 int io_threads(int dflt) {
     const char* v = std::getenv("STRATA_IO_THREADS");
     const int n = v ? std::atoi(v) : dflt;
     return std::clamp(n, 1, 64);
 }
-}  // namespace
+}
 
 #if defined(_WIN32)
-// ------------------------------------------------------------------------------------------------ Windows
 namespace {
-/// One in-flight request. The OVERLAPPED must be the first member so a completion packet's OVERLAPPED*
-/// converts back to the request.
 struct Req {
     OVERLAPPED ov;
     uint64_t tag;
 };
-}  // namespace
+}
 
 struct DirectFile::Impl {
     HANDLE file = INVALID_HANDLE_VALUE;
     HANDLE port = nullptr;
     uint64_t size = 0;
-    std::mutex mu;                      // everything below
+    std::mutex mu;
     std::deque<Req*> free_reqs;
     std::vector<Req*> all_reqs;
-    std::deque<Completion> immediate;   // requests that completed without a port packet (EOF) or failed
-    std::deque<Pending> queue;          // submitted, not yet issued
+    std::deque<Completion> immediate;
+    std::deque<Pending> queue;
     std::condition_variable cv;
     bool stop = false;
     std::vector<std::thread> pool;
@@ -117,9 +107,8 @@ struct DirectFile::Impl {
             if (e != ERROR_IO_PENDING) {
                 std::lock_guard<std::mutex> lk(mu);
                 free_reqs.push_back(r);
-                // at or past end of file: a zero-byte completion; anything else: a failed one
                 immediate.push_back(Completion{p.tag, 0, e == ERROR_HANDLE_EOF});
-                PostQueuedCompletionStatus(port, 0, 0, nullptr);   // wake a waiter to collect it
+                PostQueuedCompletionStatus(port, 0, 0, nullptr);
             }
         }
     }
@@ -161,8 +150,6 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
     std::wstring wpath((size_t) (wlen > 0 ? wlen : 1), L'\0');
     MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen);
-    // NO_BUFFERING: the cache manager never holds these pages, so the table cannot grow into RAM.
-    // RANDOM_ACCESS: no read-ahead. OVERLAPPED: many reads in flight, completed through the port below.
     impl_->file = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
     if (impl_->file == INVALID_HANDLE_VALUE) {
@@ -182,8 +169,6 @@ bool DirectFile::open(const std::string& path, std::string& err) {
         close();
         return false;
     }
-    // Completions of reads that finish synchronously are still queued to the port, so every issued read
-    // produces exactly one packet; `wait` is the only completion path.
     const int n = io_threads(4);
     for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { impl_->worker(); });
     return true;
@@ -234,7 +219,7 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
     if (!GetQueuedCompletionStatusEx(impl_->port, entries, want, &got, n > 0 ? 0 : t, FALSE)) return n;
     std::lock_guard<std::mutex> lk(impl_->mu);
     for (ULONG i = 0; i < got; ++i) {
-        if (entries[i].lpOverlapped == nullptr) {          // a wake() packet (or an immediate completion's nudge)
+        if (entries[i].lpOverlapped == nullptr) {
             while (n < max && !impl_->immediate.empty()) {
                 out[n++] = impl_->immediate.front();
                 impl_->immediate.pop_front();
@@ -243,11 +228,10 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
             continue;
         }
         Req* r = (Req*) entries[i].lpOverlapped;
-        const uint32_t status = (uint32_t) r->ov.Internal;   // an NTSTATUS
+        const uint32_t status = (uint32_t) r->ov.Internal;
         Completion c;
         c.tag = r->tag;
         c.bytes = entries[i].dwNumberOfBytesTransferred;
-        // STATUS_END_OF_FILE (0xC0000011) is a legal short read at the table's last page.
         c.ok = status == 0 || status == 0xC0000011u;
         out[n++] = c;
         impl_->free_reqs.push_back(r);
@@ -260,10 +244,6 @@ void DirectFile::wake() {
 }
 
 #else
-// ------------------------------------------------------------------------------------------------ POSIX
-// perf-review F-2: a pool of threads, each doing blocking O_DIRECT preads, so reads run in parallel (the thread
-// count is the queue depth).  It replaced one synchronous pread inside `submit`, which read the n-gram table's
-// rows one at a time.
 struct DirectFile::Impl {
     int fd = -1;
     uint64_t size = 0;
@@ -311,9 +291,6 @@ bool DirectFile::open(const std::string& path, std::string& err) {
     struct stat st;
     if (fstat(impl_->fd, &st) != 0) { err = "DirectFile: cannot size " + path; close(); return false; }
     impl_->size = (uint64_t) st.st_size;
-    // SYCL port (the B70 box, 2026-09-30): the PLE rows of a 2,184-token prompt are ~27k random 4 KB O_DIRECT reads; with
-    // 16 threads they took 466 ms (p50 1.0 ms per read), with 64 332 ms (0.7 ms) - the drive wants a deeper queue than
-    // 16 blocking threads give it. STRATA_IO_THREADS still overrides.
     const int n = io_threads(64);
     for (int i = 0; i < n; ++i) impl_->pool.emplace_back([this] { impl_->worker(); });
     return true;
@@ -366,4 +343,4 @@ int DirectFile::wait(Completion* out, int max, int timeout_ms) {
 }
 #endif
 
-}  // namespace strata::platform
+}

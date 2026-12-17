@@ -1,8 +1,3 @@
-// Opt-in HIP smoke test for the calibrated hipBLASLt prefill route; it needs STRATA_HIPBLASLT_TUNING (SKIP otherwise).
-// It checks that the table loads for this device and hipBLASLt version, that the two rows it uses exist (bf16
-// N=48 K=2560 ldy=96 and f16 N=512 K=2560 ldy=512, T bucket 4096), that Gemm's output matches hipBLASEx on those
-// rows (including padded X with ldx > K on bf16), and that even with STRATA_WMMA_GEMM=1 enabled, hipBLASLt
-// actually executes (launches > 0, fallbacks == 0) for both bf16 and f16.
 #include <cuda_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -284,8 +279,6 @@ int main() {
         return 1;
     }
 
-    // Default STRATA_WMMA_GEMM=1 when unset so plain invocations verify that calibrated hipBLASLt takes priority
-    // over strata_wmma_gemm_{bf16,f16}; explicit caller values are preserved.
     if (std::getenv("STRATA_WMMA_GEMM") == nullptr) {
         set_env_var("STRATA_WMMA_GEMM", "1");
     }
@@ -320,10 +313,6 @@ int main() {
             HIPBLAS_CHECK(hipblasCreate(&blas));
             HIPBLAS_CHECK(hipblasSetStream(blas, stream));
 
-            // T=4096 is an exact calibrated bucket; T=37 resolves to the same T=4096 row (the closest bucket),
-            // validates the actual shape before launch, and tests a non-tile-multiple tail (and on f16, T < 64
-            // declines strata_pf_gemm_f16 so hipBLASLt runs even if STRATA_PF_GEMM=1). The ldx=2624 (K+64) bf16
-            // cases verify padded-X stride handling in both matmulIsAlgoSupported and hipblasLtMatmul.
             ok &= run_case(gemm, blas, stream, true, 4096, 48, 2560, 96, 0, 0.0f, 101);
             ok &= run_case(gemm, blas, stream, true, 37, 48, 2560, 96, 48, 1.0f, 102);
             ok &= run_case(gemm, blas, stream, true, 37, 48, 2560, 96, 48, 0.0f, 105, 2624);

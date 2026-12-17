@@ -44,7 +44,7 @@ class Config(unittest.TestCase):
         self.assertNotIn("replicas", a)
         self.assertNotIn("hip_ordinal", a)
         self.assertEqual(a["expert_profile_save"], "/p/prof.r0.bin")
-        self.assertEqual(cfg["args"], ["--x"])                       # the original is untouched
+        self.assertEqual(cfg["args"], ["--x"])
         self.assertEqual(replica_cfg({"gpu": [0, 1], "args": []}, 0, [3])["gpu"], 3)
 
     def test_cpu_sets_off(self):
@@ -84,21 +84,21 @@ class FakeEngine:
 class RouteChoice(unittest.TestCase):
     def test_least_loaded_then_affinity(self):
         e = ReplicaEngine([FakeEngine(), FakeEngine()], load_tokens=3000)
-        picks = [e.route([i] * 100) for i in range(4)]             # nothing cached: spread
+        picks = [e.route([i] * 100) for i in range(4)]
         self.assertEqual(sorted(picks), [0, 0, 1, 1])
         ids = list(range(BLOCK * 8))
         e.inflight = [0, 0]
         k = e.route(ids)
         e.router.note(k, ids)
         e.inflight = [0, 0]
-        self.assertEqual(e.route(ids + [5] * 10), k)                # the conversation goes back
+        self.assertEqual(e.route(ids + [5] * 10), k)
         e.inflight = [0, 0]
-        e.inflight[k] = 1                                           # 512 tokens held < 3000 per running request
+        e.inflight[k] = 1
         self.assertNotEqual(e.route(ids + [5] * 10), k)
 
     def test_a_long_prefix_outweighs_load(self):
         e = ReplicaEngine([FakeEngine(), FakeEngine()], load_tokens=3000)
-        ids = list(range(BLOCK * 200))                              # 12,800 tokens held on replica 0
+        ids = list(range(BLOCK * 200))
         e.router.note(0, ids)
         e.inflight = [2, 0]
         self.assertEqual(e.route(ids + [1]), 0)
@@ -130,12 +130,12 @@ class RouteChoice(unittest.TestCase):
         e.router.note(0, other)
         e.router.note(1, other)
         k = 0
-        e.inflight[k] += 1                                          # as route() counts it
+        e.inflight[k] += 1
         with mock.patch.object(e, "route", return_value=k):
             with self.assertRaises(EngineNonFinite):
                 list(e.generate(ids, 10, {}, threading.Event()))
         self.assertEqual(e.router.matched(ids)[k], 0)
-        self.assertEqual(e.router.matched(other)[k], 0)             # its older conversations too
+        self.assertEqual(e.router.matched(other)[k], 0)
         self.assertEqual(e.router.matched(other)[1 - k], len(other))
         self.assertEqual(e.inflight[k], 0)
 

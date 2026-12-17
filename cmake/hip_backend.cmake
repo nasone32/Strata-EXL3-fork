@@ -1,27 +1,16 @@
-# Opt-in HIP configuration. Strata's CUDA-shaped kernels target wave32 RDNA2 / RDNA3 / RDNA4 (64 KiB LDS per
-# workgroup, a signed dot4 instruction). CMake/compiler discovery stays machine-independent; pass CMAKE_HIP_COMPILER when it
-# is not on PATH.
 if(NOT DEFINED CMAKE_HIP_ARCHITECTURES OR CMAKE_HIP_ARCHITECTURES STREQUAL "")
   set(CMAKE_HIP_ARCHITECTURES gfx1100 CACHE STRING "Strata HIP target architecture(s), e.g. gfx1100 or gfx1100;gfx1201")
 endif()
-# Validated on real cards: gfx1100 (RX 7900 XT / XTX) and gfx1201 (RX 9070 / 9070 XT, Radeon AI PRO R9700) by the
-# maintainers; gfx1101 (RX 7800 XT, #254) and gfx1200 (RX 9060 XT, #256) by their owners. gfx1102 (RX 7600) has the
-# same LDS limit and dot4 instruction and passed ctest (#192), but no model run has been reported yet. RDNA2 gfx1030 (RX 6800 / 6900) has the
-# same LDS limit and wave32 but an older dot4 instruction (v_dot4_i32_i8, hip_compat/intrinsics.hpp); a community
-# report ran it (#311), the maintainers have not. gfx1151 (Ryzen AI Max / Strix Halo, Radeon 8060S, RDNA3.5) is the
-# same wave32 / 64 KiB LDS / sudot4 family as gfx1100, on a unified-memory APU; experimental.
 set(_strata_hip_validated gfx1100 gfx1201)
 set(_strata_hip_community gfx1101 gfx1200)
-set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1103 gfx1030 gfx1031 gfx1034 gfx1150 gfx1151 gfx1152)   # gfx1103: Radeon 780M iGPU, opt-in, WMMA kernels like gfx1100; gfx1152: Krackan, Radeon 860M / 840M (#1625), builds with the portable kernels, no card report yet
-# CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
-# spaces, which foreach(IN LISTS) would otherwise treat as one element.
+set(_strata_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1103 gfx1030 gfx1031 gfx1034 gfx1150 gfx1151 gfx1152)
 string(REPLACE " " ";" _strata_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
 set(STRATA_HIP_ARCH_LIST "")
 foreach(_arch IN LISTS _strata_hip_norm)
   if(_arch STREQUAL "")
     continue()
   endif()
-  string(REGEX REPLACE ":.*$" "" _base "${_arch}")      # gfx1100:xnack- -> gfx1100
+  string(REGEX REPLACE ":.*$" "" _base "${_arch}")
   if(_base IN_LIST _strata_hip_validated)
   elseif(_base IN_LIST _strata_hip_community)
     message(STATUS "Strata HIP: ${_base} was validated by community reports (docs/AMD_HIP.md)")
@@ -38,16 +27,9 @@ list(REMOVE_DUPLICATES STRATA_HIP_ARCH_LIST)
 if(NOT STRATA_HIP_ARCH_LIST)
   message(FATAL_ERROR "Strata HIP: CMAKE_HIP_ARCHITECTURES is empty")
 endif()
-# The compiled architectures reach the runtime device check (src/core/device.cu) as "gfx1100,gfx1201": a binary
-# carried to a card it has no code for stops at startup with a clear message instead of "invalid device function".
 string(REPLACE ";" "," STRATA_HIP_ARCHS "${STRATA_HIP_ARCH_LIST}")
 
 enable_language(HIP)
-# CMake caches CMAKE_HIP_FLAGS_<CONFIG> while it enables HIP, before it tests the compiler.  A configure that stopped
-# there because HIP could not compile at all (Visual Studio 2026's <cmath> with the HIP SDK 7.2, a wrong ROCm path)
-# cached them empty, and every later configure of that build folder keeps them: setup's Release build then compiled
-# all kernels at -O0 (an RX 6800 decoded at 0.24-0.27 tok/s instead of 28).  Empty ones get what CMake gives a fresh
-# build folder.
 foreach(_cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
   string(STRIP "${CMAKE_HIP_FLAGS_${_cfg}_INIT}" _strata_init)
   if("${CMAKE_HIP_FLAGS_${_cfg}}" STREQUAL "" AND NOT "${_strata_init}" STREQUAL "")
@@ -57,8 +39,6 @@ foreach(_cfg IN ITEMS DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
 endforeach()
 find_package(hip CONFIG REQUIRED)
 find_package(hipblas CONFIG REQUIRED)
-# Older distro hipBLAS has no workspace API. The compatibility shim uses
-# rocBLAS directly for that version; newer hipBLAS keeps its existing path.
 set(STRATA_HIP_BLAS_TARGETS roc::hipblas)
 if(hipblas_VERSION VERSION_LESS "1.0")
   find_package(rocblas CONFIG REQUIRED)
@@ -79,7 +59,6 @@ else()
   message(STATUS "Strata: hipBLASLt not found; solution-table dispatch is unavailable")
 endif()
 
-# HIP's link step produces a PIE; make Strata and ggml objects PIC for the ROCm linker.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 set(STRATA_HIP_COMPAT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_compat")
@@ -91,16 +70,10 @@ option(STRATA_GFX1012_PORTABLE_DOT "Use the portable signed-byte dot control on 
 if(STRATA_GFX1012_PORTABLE_DOT)
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_GFX1012_PORTABLE_DOT=1)
 endif()
-# #313: the RDNA3/RDNA4 WMMA and fdot2 kernels compile for wave32 gfx11 and gfx12 targets; the host pass does not
-# define __gfx11xx__/__gfx12xx__, so the build supplies STRATA_WMMA_GFX11 for both families (runtime also checks arch).
 if(CMAKE_HIP_ARCHITECTURES MATCHES "gfx11|gfx12")
   target_compile_definitions(strata_hip_runtime INTERFACE STRATA_WMMA_GFX11=1)
 endif()
 target_link_libraries(strata_hip_runtime INTERFACE hip::host)
-# The shim renames the CUDA runtime to HIP, force-included into every host and device source. On Windows the host
-# compiler is ROCm's clang++ too (tools/hip/build_windows.bat: CMake refuses to mix cl.exe with Clang HIP), which takes
-# -include like it does on Linux; an MSVC-style front end (cl / clang-cl) takes /FI instead. Forward slashes, so /FI
-# does not read the path's backslashes as escapes.
 file(TO_CMAKE_PATH "${STRATA_HIP_COMPAT_INCLUDE_DIR}/cuda_runtime.h" _strata_hip_force)
 if(MSVC)
   target_compile_options(strata_hip_runtime INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/FI${_strata_hip_force}>")
@@ -111,7 +84,6 @@ endif()
 target_compile_options(strata_hip_runtime INTERFACE
   "$<$<COMPILE_LANGUAGE:HIP>:-include>" "$<$<COMPILE_LANGUAGE:HIP>:${_strata_hip_force}>")
 
-# CMake does not infer HIP from Strata's existing CUDA-shaped .cu suffixes.
 file(GLOB_RECURSE _strata_hip_sources CONFIGURE_DEPENDS
   "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu"
   "${CMAKE_CURRENT_SOURCE_DIR}/bench/*.cu"

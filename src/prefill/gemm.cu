@@ -1,4 +1,3 @@
-// src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
@@ -17,9 +16,6 @@
 #include <atomic>
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-// The HIP compatibility shim maps CUDA shuffle spellings to Strata helpers.
-// hipBLASLt's public headers declare native HIP shuffle functions, so keep
-// those declarations from being macro-expanded in this translation unit.
 #undef __shfl_xor_sync
 #undef __shfl_down_sync
 #undef __shfl_up_sync
@@ -51,10 +47,6 @@
 namespace strata::prefill {
 namespace {
 #if defined(__HIPCC__)
-// Y's rows, written by an FP16-out GEMM as FP16 at the start of each FP32 row (ldc = 2 ldy halves), widened in place.
-// Float c overwrites halves 2c and 2c+1, so a row is walked from its end in blocks: a block's halves are read into
-// registers, the block syncs, then writes its floats - which only cover halves of blocks already read.
-// STRATA_DBG_NAN: the FP16 outputs that are not finite (an FP32-accumulated sum past 65504 becomes inf in FP16).
 __device__ unsigned long long g_f16_nonfinite = 0;
 __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
     float* y = Y + (int64_t) blockIdx.x * ldy;
@@ -69,11 +61,10 @@ __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, in
         __syncthreads();
     }
 }
-// BF16 weight rows -> FP16, saturated (bench/results/2026-10-04-rdna2-fp16-prompt: none leaves FP16's range)
 __global__ void bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restrict__ d, int64_t n) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float f = __uint_as_float((uint32_t) s[i] << 16);
-        d[i] = __float2half(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));   // as hf_sat: a NaN stays NaN
+        d[i] = __float2half(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));
     }
 }
 #endif
@@ -85,11 +76,6 @@ void ck(cublasStatus_t s, const char* what) {
     }
 }
 
-// #247/#325: on Windows (seen on gfx1201), hipBLAS can return success with the correct BF16/FP16 product for some
-// shapes (hc up once T >= 96, the router) and still leave hipErrorInvalidValue set, which the next kernel's error
-// check turns into an exit. The multiply has finished, so that one stale error is cleared after a GEMM that succeeded;
-// any other error still stops the engine. Windows only: on Linux a stale hipErrorInvalidValue is a real error from
-// an earlier call and keeps being reported. A no-op everywhere else (CUDA compiles none of it).
 #if defined(__HIPCC__) && defined(_WIN32)
 void absorb_hipblas_sticky(const char* what) {
     const hipError_t sticky = hipGetLastError();
@@ -102,7 +88,6 @@ void absorb_hipblas_sticky(const char* what) {
 #define STRATA_ABSORB_HIPBLAS_STICKY(what) ((void) 0)
 #endif
 
-// A setup call whose failure the engine survives (the handle keeps its defaults), as before #240 - but said.
 void note(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d (continuing)\n", what, (int) s);
 }
@@ -300,7 +285,6 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
     return state.cache.emplace(key, resolved).first->second;
 }
 
-// the hipBLASLt solution index the tuning table gives this call (-1: none / unsupported)
 int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::InputType type, int64_t t, int64_t n, int64_t k,
                            int64_t ldy, float beta, int64_t ldx = 0) {
     auto* state = static_cast<HipLtState*>(opaque_state);
@@ -367,17 +351,15 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
 }
 #endif
 
-}  // namespace
+}
 
 bool prompt_f16() {
 #if defined(__HIPCC__)
     constexpr int kMaxDev = 64;
-    static std::atomic<int8_t> cached[kMaxDev] = {};   // 0 unknown, 1 off, 2 on
+    static std::atomic<int8_t> cached[kMaxDev] = {};
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxDev) { (void) hipGetLastError(); return false; }
     if (const int8_t c = cached[dev].load(std::memory_order_relaxed)) return c == 2;
-    // Opt-in (#835): only STRATA_HIP_PROMPT_F16=1 turns it on.  It changes the prompt path's numbers (an FP16 rounding of
-    // each 16-bit GEMM's output), so no card gets it unasked.  On gfx103x it is ~2x faster, so we say so once.
     const char* e = std::getenv("STRATA_HIP_PROMPT_F16");
     const bool on = e != nullptr && e[0] == '1';
     hipDeviceProp_t p{};
@@ -450,7 +432,6 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 }
 
 bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
-    // #240: every failure names the call and the real status, so "no VRAM" can be told from a broken install
     cublasHandle_t h = nullptr;
     if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
         err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
@@ -459,7 +440,6 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
     handle_ = h;
     stream_ = stream;
     note(cublasSetStream(h, (cudaStream_t) stream), "cublasSetStream");
-    // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
     const size_t ws = 32u << 20;
     if (const cudaError_t e = cudaMalloc(&workspace_, ws); e != cudaSuccess) {
         err = std::string("prefill gemm: workspace of 32 MiB: ") + cudaGetErrorString(e);
@@ -482,19 +462,6 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
 }
 
 #if !defined(__HIPCC__)
-// ---- below sm_80: BF16 GEMMs without BF16 tensor cores (PR #655, #540, #395) ----------------------------------------
-// Turing and Volta have no BF16 tensor cores: cublasGemmEx on CUDA_R_16BF inputs falls back to a SIMT fp32 kernel
-// (magma_sgemmEx), a fifth of a 4K prompt on an RTX 2080 Ti (#655) and ~10% of a V100's prompt (#540).  BF16 -> FP16
-// is exact for every value inside FP16's normal range (the 7-bit mantissa fits in 10 bits); weights and normalized
-// activations sit there.  With the FP16 path, the weight is converted once per call and the activations in row
-// slices, into the instance's own buffers, and the product runs as the FP16 GEMM (fp32 accumulate) on the tensor
-// cores.  Finite values beyond FP16's range are clamped to +-65504 (#540) instead of becoming Inf.  A beta = 1
-// product (STRATA_PREFILL_BF16X2's remainder, ~2^-9 of the original, deep in FP16's subnormal band) keeps cuBLAS.
-//   Default: on for compute capability 7.0 - 7.4 (Volta: only the experimental STRATA_EXPERIMENTAL_SM60 build runs
-//   there), OFF for 7.5 (RTX 20 in the ready-made engine: the sums round differently, so it is opt-in until it has
-//   been gated).  STRATA_BF16_TC=1 / =0 turns it on / off on any 7.x card (=2, a test mode: on any card).
-// Pascal (6.x) has no tensor cores and cuBLAS has no BF16 GEMM for it (#395, measured NOT_SUPPORTED on a P40): both
-// operands are widened to fp32 by an exact shift and the product is cublasSgemm with the same fp32 accumulator.
 namespace {
 __global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ in, __half* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -509,7 +476,7 @@ void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st) 
     if (n <= 0) return;
     bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n);
 }
-#if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
+#if defined(STRATA_EXPERIMENTAL_SM60)
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
@@ -519,8 +486,6 @@ void bf16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
     bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
 }
 #endif
-// The current device's compute capability as 10 * major + minor, per device (a layer split can mix cards); 0: not
-// known, read as "not an old card" so a failed query keeps the cuBLAS BF16 call.
 int current_cc() {
     static std::atomic<int> cc[64] = {};
     int dev = 0;
@@ -538,20 +503,19 @@ int current_cc() {
     }
     return v;
 }
-// 0: cuBLAS's BF16 GEMM, 1: through FP16 (tensor cores), 2: through FP32 (Pascal)
 int bf16_path() {
     static const int forced = [] {
         const char* v = std::getenv("STRATA_BF16_TC");
         return v != nullptr && v[0] != '\0' ? std::atoi(v) : -1;
     }();
     const int cc = current_cc();
-    if (forced == 2 && cc > 0) return 1;   // a test mode: the FP16 path on any card (gemm_bf16_parity on sm_80+)
+    if (forced == 2 && cc > 0) return 1;
     if (cc <= 0 || cc >= 80) return 0;
     if (cc < 70) return 2;
     if (forced >= 0) return forced != 0 ? 1 : 0;
     return cc < 75 ? 1 : 0;
 }
-bool grow(uint16_t*& p, int64_t& have, int64_t want) {   // `have`, `want`: 2-byte elements
+bool grow(uint16_t*& p, int64_t& have, int64_t want) {
     if (have >= want) return true;
     if (p) cudaFree(p);
     p = nullptr;
@@ -560,24 +524,9 @@ bool grow(uint16_t*& p, int64_t& have, int64_t want) {   // `have`, `want`: 2-by
     have = want;
     return true;
 }
-constexpr int64_t kXSliceElems = 16ll << 20;   // 32 MiB of FP16 activations per slice (64 MiB as fp32)
+constexpr int64_t kXSliceElems = 16ll << 20;
 
 #if defined(STRATA_EXPERIMENTAL_SM60)
-// ---- Pascal, opt-in (STRATA_DENSE_F32=1): the dense projections' FP16-operand GEMMs as cublasSgemm ----------------
-// Measured on a Tesla P40 (sm_61) with cuBLAS 12.4.5.8 (bench/results/2026-10-12-p40-sm61-kernels).  For FP16
-// operands with FP32 sums cuBLAS has two Maxwell kernels there, maxwell_sgemm_fp16_64x64 and _32x128, and picks the
-// slow one for most chunk sizes: the 10240 x 2560 qkv projection runs at 7.6 TFLOPS for T 7030-7040 and at 4.3 from
-// T 7041 (49 -> 85 ms), and at 4.3-4.6 for two thirds of the T between 256 and 8192; the 12288-row query projection
-// likewise.  A 7K-token prompt reads in 16.3 or 19.5 s by its token count.  cublasSgemm on FP32 copies
-// (maxwell_sgemm_128x64) runs at 8.4-9.8 TFLOPS for every T from 512 (6.7+ from 256).  The copies are exact
-// (FP16 -> FP32), and for the shapes and sizes taken here the two kernels add every output's products in the same
-// order: the result is bitwise the cuBLAS FP16 call's (gemm_f32_parity: 5,201 chunk sizes on a P40 with cuBLAS 12.4, a
-// measurement of this library, not a guarantee of cuBLAS's; below the sizes taken here - T under
-// ~144 at 6144+ rows, under ~408 at 2560 rows - cuBLAS switches one of them to another kernel family and the bits
-// differ, so those keep the FP16 call).  The weight goes through the BF16 path's conversion buffer (126 MiB for the
-// largest, 21 MiB more than that path's own), the activations through its slices.
-// Opt-in, and on Pascal (compute capability 6.x) only: the equality belongs to the cuBLAS build, so run
-// gemm_f32_parity with yours before turning it on; newer cards have tensor cores for the FP16 call.
 __global__ void f16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __half2float(__ushort_as_half(in[i]));
@@ -586,7 +535,7 @@ void f16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
     if (n <= 0) return;
     f16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
 }
-int g_dense_f32 = -1;   // gemm_set_dense_f32 (the parity test: 0 / 1 on any card); -1 = STRATA_DENSE_F32
+int g_dense_f32 = -1;
 bool dense_f32_on() {
     static const bool env = [] {
         const char* v = std::getenv("STRATA_DENSE_F32");
@@ -597,11 +546,6 @@ bool dense_f32_on() {
     const int cc = current_cc();
     return cc >= 60 && cc < 70;
 }
-// The smallest T taken for a weight of N rows and K columns (0: never): the measured shapes only - the 2560-column
-// qkv (10240 rows), query (12288) and gate (6144) projections and the 2560-row output projections (6144 and 4096
-// columns), each from a T where the FP32 route (its conversions included) is the faster one or within ~7% of the FP16
-// call (the gate projection below ~1300 tokens, the 4096-column output projection near 4096) and well above the T
-// where the two stop agreeing bitwise.  Every other shape (a row slice of a weight too) keeps the FP16 call.
 int64_t dense_f32_min_t(int64_t N, int64_t K) {
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
@@ -609,7 +553,7 @@ int64_t dense_f32_min_t(int64_t N, int64_t K) {
     return 0;
 }
 #endif
-}  // namespace
+}
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
 void gemm_set_dense_f32(int mode) { g_dense_f32 = mode; }
@@ -625,11 +569,9 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
                                  "the hyper-connection down projection stays on hipBLAS\n");
         return false;
     }
-    // The kernel copies hipBLASLt solution 1176 / 1177's summation order, which is only true of the library build the
-    // table was calibrated with: take it only when the table makes hipBLASLt pick one of those two for this T.
     const int id = hipblaslt_solution_for(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, T, N, K, N, 0.0f, ldx);
     if (id != 1176 && id != 1177) {
-        if (T >= 4096 && !told.exchange(true))   // (a short chunk may legitimately get another solution: not worth a line)
+        if (T >= 4096 && !told.exchange(true))
             std::fprintf(stderr, "strata: STRATA_HCD_EXACT: the tuning table gives the hyper-connection down projection (N 320, K 10240) "
                                  "solution %d at T %lld, not 1176 / 1177: hipBLASLt runs it (a changed table or library; "
                                  "tools/hip/gfx1151-hipblaslt-100401.txt is the one measured)\n",
@@ -649,8 +591,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
 #if defined(__HIPCC__)
-    if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
-        // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
+    if (f16_io_) {
         if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
         const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
@@ -663,8 +604,6 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
 #ifdef STRATA_USE_HIP
-    // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16: 0 disables, unset/1 uses as fast fallback after hipBLASLt,
-    // 2 forces ahead of hipBLASLt for A/B): RDNA3 / RDNA3.5 / RDNA4 WMMA dense GEMM.
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const int bf16_mode = [] {
         const char* v = std::getenv("STRATA_WMMA_BF16");
@@ -699,13 +638,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     constexpr bool kPascalPath = false;
 #endif
     if (const int path = K > 0 ? bf16_path() : 0; (path == 1 && N > 1 && beta == 0.0f) || (path == 2 && kPascalPath)) {
-        // FP16 (path 1) or FP32 (path 2, Pascal) copies of the weight and of X, converted in tiles.  Issue #1757: when
-        // the buffers did not fit in the VRAM that was left (a stage of a layer split keeps ~100 MiB), this fell through
-        // to the raw BF16 cuBLAS call, which a Pascal card answers with CUBLAS_STATUS_INTERNAL_ERROR (14).  Now the
-        // weight is converted in tiles of N rows (the whole weight when it fits, as before) and X in slices; a card with
-        // no room even for a tile says so.  A single output row stays cuBLAS's GEMV for path 1 (faster than the
-        // conversions).  Every tile is a disjoint block of Y, so each gets the caller's beta.
-        const int mult = path == 2 ? 2 : 1;   // 2-byte elements per converted value
+        const int mult = path == 2 ? 2 : 1;
         int64_t w_rows = N;
         int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
         bool fit = false;
@@ -715,7 +648,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
             w_rows = std::max<int64_t>(std::min<int64_t>(w_rows, 64), w_rows / 2);
             x_rows = std::max<int64_t>(std::min<int64_t>(x_rows, 64), x_rows / 2);
         }
-        if (!fit && path == 2) {   // Pascal has no BF16 cuBLAS call to fall back to; Volta keeps its raw one below
+        if (!fit && path == 2) {
             std::fprintf(stderr, "prefill gemm: no GPU memory left for the %s conversion buffers of a %lld x %lld BF16 weight "
                                  "(Pascal cards run the BF16 products through them); free VRAM on this card: raise "
                                  "--vram-reserve-mib, lower --max-context or --kv-resident, or give it fewer layers\n",
@@ -751,7 +684,6 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         }
     }
 #endif
-    // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
     ck(cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &alpha, W,
                     CUDA_R_16BF, (int) K, X, CUDA_R_16BF, (int) (ldx ? ldx : K), &beta, Y, CUDA_R_32F, (int) ldy,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
@@ -764,9 +696,6 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
-    // S23 (STRATA_PF_GEMM=1) runs first on wide shapes (T >= 64, N >= 512).
-    // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_F16: 0 disables, unset/1 uses as fast fallback after hipBLASLt,
-    // 2 forces ahead of hipBLASLt for A/B): RDNA3 / RDNA3.5 / RDNA4 WMMA dense GEMM.
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const int f16_wmma_mode = [] {
         const char* v = std::getenv("STRATA_WMMA_F16");
@@ -777,7 +706,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
-    if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
+    if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;
 #endif
 #if defined(__HIPCC__)
     if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy); return; }
@@ -803,11 +732,9 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     }
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-    // Pascal, STRATA_DENSE_F32=1: cublasSgemm on FP32 copies (dense_f32_on above: where it is bitwise the FP16 call)
     if (const int64_t min_t = beta == 0.0f ? dense_f32_min_t(N, K) : 0; min_t > 0 && T >= min_t && dense_f32_on()) {
-        const int64_t n_sl = (T * K + kXSliceElems - 1) / kXSliceElems;   // even slices of at most 64 MiB as fp32
+        const int64_t n_sl = (T * K + kXSliceElems - 1) / kXSliceElems;
         const int64_t x_rows = (T + n_sl - 1) / n_sl;
-        // grow() frees a buffer an earlier GEMM on this stream may still read
         if (tc_w_elems_ < 2 * N * K || tc_x_elems_ < 2 * x_rows * K) cudaStreamSynchronize((cudaStream_t) stream_);
         if (grow(tc_w_, tc_w_elems_, 2 * N * K) && grow(tc_x_, tc_x_elems_, 2 * x_rows * K)) {
             static bool said = false;
@@ -828,7 +755,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
             }
             return;
         }
-        cudaGetLastError();   // no room for the copies: the FP16 call below
+        cudaGetLastError();
     }
 #endif
 #if !defined(__HIPCC__)
@@ -837,10 +764,6 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
                             W, CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &beta, Y, CUDA_R_32F, (int) ldy,
                             CUBLAS_COMPUTE_32F, algo);
     };
-    // Issue #1650: with a second CUDA device initialized in the process, cuBLAS 12 answers the default algorithm of a
-    // few shapes - narrow ones, and the set moves with K - with CUBLAS_STATUS_INTERNAL_ERROR; a fixed algorithm keeps
-    // a kernel that state does not break.  Only the shapes that fail are moved (the failing call itself is harmless);
-    // the wide shapes, for which the fixed algorithms are markedly slower, stay on the default.
     const int64_t shape = ((int64_t) K << 32) | (uint32_t) N;
     cublasGemmAlgo_t algo = CUBLAS_GEMM_DEFAULT;
     for (int i = 0; i < f16_algo_n_; ++i)
@@ -870,14 +793,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         return e && e[0] == '1';
     }();
     if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
-    // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
-    // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
-    // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe
-    // because its gather buffers carry a zeroed tail; a dense tensor is passed as-is, so a K that
-    // is not a full chunk multiple (e.g. the 640-value shared-expert down: 20 blocks of 32) stays on
-    // the dequantize + cuBLAS path.
     if (K > kMaxK || K % 256 != 0) return false;
-    int64_t R = scratch_elems_ / (2 * K);   // FP32 activations for a chunk fit in the FP16 dequant scratch
+    int64_t R = scratch_elems_ / (2 * K);
     if (R > kRows) R = kRows;
     if (R > T) R = T;
     if (R < 1) return false;
@@ -935,7 +852,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
        "cublasGemmEx f16 out");
     static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
     widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
-    if (dbg_nan) {   // debug only: a sync per GEMM
+    if (dbg_nan) {
         unsigned long long bad = 0, zero_count = 0;
         (void) hipStreamSynchronize((hipStream_t) stream_);
         if (hipMemcpyFromSymbol(&bad, HIP_SYMBOL(g_f16_nonfinite), sizeof bad) == hipSuccess && bad != 0) {
@@ -952,9 +869,6 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx) {
 #ifdef STRATA_USE_HIP
-    // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
-    // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
-    // channels (gemm_probe8: K 6144 19 -> 29 TFLOPS from W alone, 35 with X padded too).  Bitwise the same products.
     static const bool pad_on = [] { const char* v = std::getenv("STRATA_PF_PAD"); return v && v[0] == '1'; }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
@@ -980,8 +894,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
             if (ok) return;
         }
 #endif
-        // Portable fallback when X arrives padded (ldx > K) on a non-WMMA / CUDA build or unsupported shape:
-        // dequantize W in row slices into scratch_ and pass ldx directly as X's leading dimension to BLAS.
         const int64_t rows = scratch_elems_ / K;
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         if (ldy <= 0) ldy = N;
@@ -1008,7 +920,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
     if (N * K > scratch_elems_) {
-        // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         if (ldy <= 0) ldy = N;
@@ -1023,4 +934,4 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     f16(X, scratch_, Y, T, N, K, ldy, beta);
 }
 
-}  // namespace strata::prefill
+}

@@ -39,7 +39,7 @@ struct csrgemm_args_info_hash {
   }
 };
 
-#ifdef __INTEL_MKL__ // The oneMKL Interfaces Project does not support this.
+#ifdef __INTEL_MKL__
 template <typename handle_t> class handle_manager {
 public:
   handle_manager() {}
@@ -579,7 +579,7 @@ template <typename T> struct csrmv_impl {
 #endif
   }
 };
-} // namespace detail
-} // namespace dpct::sparse
+}
+}
 
-#endif // __DPCT_SPARSE_UTILS_DETAIL_HPP__
+#endif

@@ -11,9 +11,6 @@
 
 namespace strata::kernels::cpu {
 
-// Exact batch version of f32_from_f16, including signed zero, subnormals and NaN
-// payloads. SSE2 is baseline on x86-64; exceptional lanes use the scalar
-// rule, so neither F16C's NaN quieting nor the CPU's floating-point modes matter.
 inline void f16_to_f32_exact(const uint16_t* src, float* dst, size_t n) {
     size_t i = 0;
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__HIP_DEVICE_COMPILE__)
@@ -50,4 +47,4 @@ inline void f16_to_f32_exact(const uint16_t* src, float* dst, size_t n) {
     for (; i < n; ++i) dst[i] = f32_from_f16(src[i]);
 }
 
-}  // namespace strata::kernels::cpu
+}

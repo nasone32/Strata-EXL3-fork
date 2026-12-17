@@ -14,7 +14,7 @@ import numpy as np
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
-from exl3 import ngram                                             # noqa: E402
+from exl3 import ngram
 
 PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
 

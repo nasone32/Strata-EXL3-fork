@@ -67,7 +67,7 @@ class Hardening(unittest.TestCase):
             c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
             c.putrequest("POST", "/v1/chat/completions")
             c.putheader("Content-Type", "application/json")
-            c.putheader("Content-Length", str(10 << 40))          # 10 TiB announced, nothing sent
+            c.putheader("Content-Length", str(10 << 40))
             c.endheaders()
             r = c.getresponse()
             self.assertEqual(r.status, 413)
@@ -92,8 +92,6 @@ class Hardening(unittest.TestCase):
         with mock.patch.dict(os.environ, {"STRATA_MAX_BODY_MIB": "junk"}):
             self.assertEqual(body_limit(), 256 << 20)
 
-    # A request whose sampling field has the wrong JSON type is a 400 that names the field, not a greedy reply.
-    # Only types are checked: in-type values of any range, and null fields, answer as before.
     def test_a_wrong_type_is_a_400_that_names_the_field(self):
         chat = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
         responses = {"model": "m", "input": "hi", "store": False, "max_output_tokens": 8}
@@ -139,7 +137,7 @@ class Hardening(unittest.TestCase):
         req = {"repeat_penalty": 1.3, "repetition_penalty": 1.05, "repeat_last_n": 9, "penalty_last_n": 32}
         check_request_sampling(req)
         self.assertEqual((req["repetition_penalty"], req["penalty_last_n"]), (1.05, 32))
-        req = {"repeat_last_n": 0}                      # off / -1: the engine's default window, nothing is set
+        req = {"repeat_last_n": 0}
         check_request_sampling(req)
         self.assertNotIn("penalty_last_n", req)
         with self.assertRaises(ValueError):

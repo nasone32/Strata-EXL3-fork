@@ -8,10 +8,6 @@
 
 namespace strata::core {
 
-// Instrumented cudaGraphLaunch may block until device work completes. A graph
-// which waits for CPU doorbells must therefore launch outside its service thread.
-// The caller still services exactly the same graph and observes the real launch
-// error before synchronizing or publishing its output.
 class HostGraphLaunch {
 public:
     HostGraphLaunch(cudaGraphExec_t graph, cudaStream_t stream, int device,
@@ -33,8 +29,6 @@ public:
     HostGraphLaunch& operator=(const HostGraphLaunch&) = delete;
 
     ~HostGraphLaunch() {
-        // On an early service failure, release the GPU's mapped waits before
-        // joining a launcher that may be blocked behind those waits.
         if (worker_.joinable() && !finished_) release_waits_();
         if (worker_.joinable()) worker_.join();
     }
@@ -61,4 +55,4 @@ private:
     bool finished_ = false;
 };
 
-} // namespace strata::core
+}

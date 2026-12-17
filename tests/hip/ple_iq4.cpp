@@ -1,5 +1,3 @@
-// Real PLE IQ3_XXS/IQ4_XS matrix parity: ggml CPU dequantization versus HIP native MMVQ.
-// Usage: hip_ple_iq4 <model-shard-1.gguf> [expected-type-id]
 #include <hip/hip_runtime.h>
 
 #include "ggml.h"
@@ -106,7 +104,7 @@ std::vector<float> make_input(uint32_t seed) {
     return x;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc != 2 && argc != 3) {

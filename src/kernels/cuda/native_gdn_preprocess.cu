@@ -59,7 +59,6 @@ __global__ void conv_silu(float* __restrict__ history, const float* __restrict__
     float sum = 0.0f;
 #pragma unroll
     for (int tap = 0; tap < 4; ++tap) sum += values[tap] * weights[c * 4 + tap];
-    // The native SSM kernel adds its zero bias even when there is no bias input.
     sum = __fadd_rn(sum, 0.0f);
     raw_output[c] = sum;
     silu_output[c] = sum / (1.0f + expf(-sum));
@@ -77,7 +76,6 @@ __global__ void l2_norm(float* input, float epsilon, float scale_after) {
     partial = norm_sum(partial, sums);
     const float scale = rsqrtf(partial / S + epsilon);
     if (col < S) {
-        // Preserve the FP32 store boundary between RMSNorm and ggml_scale.
         const float normalized = __fmul_rn(scale, value);
         input[col] = __fmaf_rn(normalized, scale_after, 0.0f);
     }
@@ -92,7 +90,7 @@ __global__ void gate_softplus(const float* __restrict__ alpha, const float* __re
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const float value = __fadd_rn(alpha[i], dt[i]);
-    const float softplus = value > 20.0f ? value : log1pf(expf(value));   // 1 + e^v loses e^v below ~1e-7
+    const float softplus = value > 20.0f ? value : log1pf(expf(value));
     gate[i] = softplus * ssm_a[i];
 }
 
@@ -107,7 +105,6 @@ __global__ void out_norm(const float* __restrict__ input, const float* __restric
     partial = norm_sum(partial, sums);
     const float scale = rsqrtf(partial / S + epsilon);
     if (col < S) {
-        // RMSNorm+gamma is one pinned fused operator, followed by sigmoid*mul.
         const float weighted = __fmul_rn(__fmul_rn(scale, value), gamma[col]);
         output[offset + col] = weighted * sigmoid(z[offset + col]);
     }
@@ -196,4 +193,4 @@ void native_gdn_out_norm(const float* output, const float* z, const float* gamma
     out_norm<<<unsigned(heads), 256, 0, static_cast<cudaStream_t>(stream)>>>(output, z, gamma, destination, epsilon);
     check_launch();
 }
-} // namespace strata::kernels
+}

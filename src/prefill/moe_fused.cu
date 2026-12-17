@@ -1,22 +1,3 @@
-// src/prefill/moe_fused.cu - see include/strata/prefill/moe_fused.hpp (#136: the Q2_0 pack's prompt experts on
-// Strata's own int8 tensor-core kernels, with the grouping on the GPU).
-//
-// The arithmetic.  A Q2_0 block is 64 weights w = d_w * (q - 1), q in 0..3, four codes per byte, weight j of a block
-// in byte j / 4 at bits 2 * (j % 4).  An activation block of 32 values is x = d_x * a with a = round(x / d_x) in
-// -127..127.  Over one 32-value half-block
-//     sum w x = d_w * d_x * (sum q a - sum a),
-// so the int8 product takes the codes as they are (0..3 is a valid s8) and the offset is the activations' own sum,
-// stored with the block.  The dot product (|sum q a| <= 32 * 3 * 127 < 2^22) becomes a float exactly with one
-// integer add: as_float(0x4B400000 + dot) = 1.5 * 2^23 + dot, and the block stores c = -(1.5 * 2^23 + sum a), so
-// as_float(0x4B400000 + dot) + c = dot - sum a with no rounding.  Per output and 64-block that is
-//     acc += d_w * (d_x0 * t0 + d_x1 * t1)        (t = dot - sum a of each half)
-// - two integer adds, two float adds and three multiply-adds.
-//
-// The K order.  mma.sync m16n8k32 takes four consecutive k of a row (A) or column (B) per register.  Four consecutive
-// weights are one code byte; four codes of one register instead come from the same 2-bit field of four consecutive
-// bytes - (word >> 2t) & 0x03030303 holds weights t, t+4, t+8, t+12 of a 16-weight word.  So the kernels use that order
-// for the k of a half-block: mma k index 16h + 4t + j stands for weight (and activation) 16h + t + 4j.  The
-// activations are stored in it (perm32), and a lane's two B registers (h = 0 and 1) are adjacent: one 8-byte load.
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 
@@ -39,26 +20,20 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, then {d0, c0, d1, c1}
-constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
+constexpr int AB = 80;
+constexpr int MAGIC = 0x4B400000;
 constexpr float MAGICF = 12582912.0f;
-// The Strata Q2_0 blob (moe_mmq.cu strata_q2_kernel, kernels.cu blob_dequant_kernel): gate/up codes [1280][640 B]
-// (rows interleaved: gate of feature f at row 2f, its up at 2f + 1), down codes [2560][160 B], gate/up scales
-// [1280][40] fp16, down scales [2560][10] fp16.
 constexpr size_t O_GU_CODES = 0, O_D_CODES = (size_t) 1280 * 640, O_GU_SC = O_D_CODES + (size_t) 2560 * 160,
                  O_D_SC = O_GU_SC + (size_t) 1280 * 40 * 2;
-constexpr int THREADS = 512;            // 16 warps: 4 along the weight rows (64 each) x 4 along the tile rows (16 each)
-constexpr int WROWS = 256;              // weight rows per work item: 128 features of gate/up, or 256 outputs of down
-constexpr int STAGES = 4;               // cp.async pipeline depth, one 64-weight block of K per stage
+constexpr int THREADS = 512;
+constexpr int WROWS = 256;
+constexpr int STAGES = 4;
 constexpr int STAGE_BYTES = WROWS * 16 + kTileRows * AB;
 constexpr size_t smem_bytes(bool gu) {
     return (size_t) WROWS * (gu ? 40 : 10) * 2 + STAGES * STAGE_BYTES + kTileRows * 4;
 }
 
-// the stored position of value k of a 32-value half-block (see "The K order")
 __host__ __device__ __forceinline__ int perm32(int k) { return 8 * (k & 3) + 4 * (k >> 4) + ((k & 15) >> 2); }
-// where value k of a 32-value half-block is stored: perm32 for the CUDA kernel; on HIP the gfx11 WMMA kernel's order
-// (value 4b + t of a 16-value word at 4t + b: see expert_w11_kernel)
 __host__ __device__ __forceinline__ int act_pos(int k) {
 #if defined(__HIPCC__)
     return (k & 16) | ((k & 3) << 2) | ((k >> 2) & 3);
@@ -68,8 +43,8 @@ __host__ __device__ __forceinline__ int act_pos(int k) {
 }
 
 struct Tables {
-    int32_t *cnt, *off, *fill, *ts;      // per expert: rows, first row (E + 1), placement cursor, first tile (E + 1)
-    int2* tiles;                         // {expert, first row}, in expert order
+    int32_t *cnt, *off, *fill, *ts;
+    int2* tiles;
 };
 size_t tiles_at(int n_expert) { return ((size_t) (4 * n_expert + 2) * 4 + 15) / 16 * 16; }
 Tables tables(void* scratch, int n_expert) {
@@ -78,7 +53,6 @@ Tables tables(void* scratch, int n_expert) {
             (int2*) ((uint8_t*) scratch + tiles_at(n_expert))};
 }
 
-// ---- activations: one warp per 64 values
 __global__ void quant_act_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa) {
     const int64_t w = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const int lane = threadIdx.x & 31;
@@ -105,7 +79,6 @@ __global__ void quant_act_kernel(const float* __restrict__ x, int64_t nblk, uint
         *(float4*) (out + 64) = make_float4(a0 / 127.0f, -(MAGICF + (float) s0), a1 / 127.0f, -(MAGICF + (float) s1));
 }
 
-// ---- grouping: counts, offsets and tiles, placement
 __global__ void count_kernel(const int32_t* __restrict__ ids, int64_t n, int E, int32_t* __restrict__ cnt) {
     extern __shared__ int32_t hist[];
     for (int e = threadIdx.x; e < E; e += blockDim.x) hist[e] = 0;
@@ -119,7 +92,6 @@ __global__ void count_kernel(const int32_t* __restrict__ ids, int64_t n, int E, 
         if (hist[e]) atomicAdd(&cnt[e], hist[e]);
 }
 
-// exclusive prefix sum over the block (blockDim a multiple of 32); *total = the block's sum
 __device__ int block_excl_sum(int v, int* total, int* sh) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
     int x = v;
@@ -142,11 +114,10 @@ __device__ int block_excl_sum(int v, int* total, int* sh) {
     __syncthreads();
     const int r = x - v + (w > 0 ? sh[w - 1] : 0);
     *total = sh[nw - 1];
-    __syncthreads();   // sh is reused by the next call
+    __syncthreads();
     return r;
 }
 
-// one block, a thread per expert (E <= 1024)
 __global__ void scan_kernel(Tables tb, int E) {
     __shared__ int sh[32];
     const int e = threadIdx.x;
@@ -170,13 +141,12 @@ __global__ void place_kernel(const int32_t* __restrict__ ids, int64_t n, int k, 
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int e = ids[i];
-    if ((unsigned) e >= (unsigned) E) { slot[i] = 0; return; }   // (the router never writes one)
+    if ((unsigned) e >= (unsigned) E) { slot[i] = 0; return; }
     const int p = atomicAdd(&tb.fill[e], 1);
     slot[i] = p;
     src[p] = (int32_t) (i / k);
 }
 
-// ---- the expert products
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ void cp16(void* dst, const void* src) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((unsigned) __cvta_generic_to_shared(dst)),
@@ -188,7 +158,6 @@ __device__ __forceinline__ void cp4(void* dst, const void* src) {
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
-// d = A (16 x 32 s8, row) * B (32 x 8 s8, col), int32, from zero
 __device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
@@ -196,31 +165,25 @@ __device__ __forceinline__ void mma_s8(int (&d)[4], const uint32_t (&a)[4], uint
 }
 #endif
 
-// One work item = (tile of up to 64 routed rows of expert e, a block of 256 weight rows); a persistent grid walks
-// the batch's items (their count is on the device).  GU: gate/up rows of 128 features against the rows' tokens'
-// activations (`act` per token, 2560 values), SwiGLU, H to int8 per 32 features into `out` (per row, 640 values).
-// !GU: down rows (256 outputs) against H (`act` per row), FP32 into `dm` per row.
-// Warp (wf, wt): weight rows 64 wf.. as four m16 tiles (GU: a tile = 8 features, its gate rows as mma rows 0-7 and
-// its up rows as 8-15, so a lane holds gate and up of one feature: SwiGLU in registers), tile rows 16 wt.. as two n8.
 template <bool GU>
 __global__ void __launch_bounds__(THREADS, 1)
 expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, const int32_t* __restrict__ src,
               uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    constexpr int NKB = GU ? 40 : 10;                 // 64-weight blocks along K
-    constexpr int NFB = GU ? 5 : 10;                  // weight-row blocks per tile
-    constexpr int CODE_LD = GU ? 640 : 160;           // code bytes per weight row
+    constexpr int NKB = GU ? 40 : 10;
+    constexpr int NFB = GU ? 5 : 10;
+    constexpr int CODE_LD = GU ? 640 : 160;
     constexpr size_t O_CODES = GU ? O_GU_CODES : O_D_CODES, O_SC = GU ? O_GU_SC : O_D_SC;
-    constexpr int ACT_LD = NKB * AB;                  // bytes per activation row: 3200 (a token), 800 (a row's H)
+    constexpr int ACT_LD = NKB * AB;
     constexpr unsigned M2 = 0x03030303u;
     extern __shared__ __align__(16) uint8_t smem[];
-    const __half* wsc = (const __half*) smem;                     // [256][NKB] the work item's weight scales
-    uint8_t* stages = smem + WROWS * NKB * 2;                     // [STAGES] x {codes [256][16], act [64][AB]}
-    int* srow = (int*) (stages + STAGES * STAGE_BYTES);           // [64] the activation row of each tile row
+    const __half* wsc = (const __half*) smem;
+    uint8_t* stages = smem + WROWS * NKB * 2;
+    int* srow = (int*) (stages + STAGES * STAGE_BYTES);
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
     const int wf = warp & 3, nb0 = 16 * (warp >> 2);
-    int ra[4], rb[4];                                             // the local weight rows of mma rows g and g + 8
+    int ra[4], rb[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         if (GU) { ra[i] = 2 * (32 * wf + 8 * i + g); rb[i] = ra[i] + 1; }
@@ -232,21 +195,21 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
         const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * WROWS;
-        __syncthreads();                                          // the previous item is done with the buffers
+        __syncthreads();
         if (tid < kTileRows) {
-            const int r = row0 + min(tid, nrows - 1);             // rows past the tile's end repeat its last one
+            const int r = row0 + min(tid, nrows - 1);
             srow[tid] = GU ? src[r] : r;
         }
-        for (int c = tid; c < WROWS * 5; c += THREADS) {          // the scales: 5 x 16 B (GU) or 5 x 4 B a row
+        for (int c = tid; c < WROWS * 5; c += THREADS) {
             const int r = c / 5, q = c % 5;
             if (GU) cp16(smem + r * 80 + q * 16, blob + O_SC + (size_t) (rbase + r) * 80 + q * 16);
             else cp4(smem + r * 20 + q * 4, blob + O_SC + (size_t) (rbase + r) * 20 + q * 4);
         }
-        __syncthreads();                                          // srow
+        __syncthreads();
         auto load = [&](int kb) {
             uint8_t* st = stages + (kb % STAGES) * STAGE_BYTES;
             if (tid < WROWS) cp16(st + tid * 16, blob + O_CODES + (size_t) (rbase + tid) * CODE_LD + kb * 16);
-            const int a = tid - (THREADS - kTileRows * 5);        // the last 320 threads: 64 rows x 5 x 16 B
+            const int a = tid - (THREADS - kTileRows * 5);
             if (a >= 0) {
                 const int r = a / 5, q = a % 5;
                 cp16(st + WROWS * 16 + r * AB + q * 16, act + (size_t) srow[r] * ACT_LD + kb * AB + q * 16);
@@ -257,7 +220,6 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
             if (s < NKB) load(s);
             cp_commit();
         }
-        // a warp whose rows are all past the tile's end only takes part in the loads
         const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
         float acc[4][2][4];
 #pragma unroll
@@ -274,8 +236,8 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
             if (!on0) continue;
             const uint8_t* st = stages + (kb % STAGES) * STAGE_BYTES;
             const uint8_t* sa = st + WROWS * 16;
-            uint2 bq[2][2];                                       // [n8 tile][half]: the B registers
-            float4 sc[2][2];                                      // [n8 tile][column 2 tig + c]: {d0, c0, d1, c1}
+            uint2 bq[2][2];
+            float4 sc[2][2];
 #pragma unroll
             for (int n = 0; n < 2; ++n) {
                 if (n == 1 && !on1) break;
@@ -309,8 +271,6 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
         }
         if (!on0) continue;
         if (GU) {
-            // SwiGLU of feature 32 wf + 8 i + g (lane g of m tile i), tile rows nb0 + 8 n + 2 tig + c; H to int8 per
-            // row over the warp's 32 features (= one 32-value half-block of the down product's K)
             const int blk = 4 * fb + wf;
 #pragma unroll
             for (int n = 0; n < 2; ++n) {
@@ -360,17 +320,6 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
 }
 
 #if defined(__HIPCC__)
-// ---- Aurora (S23): the same products on gfx11 (RDNA3 / RDNA3.5) matrix cores, v_wmma_i32_16x16x16_iu8 (wave32).
-// Fragments (gfx11): A lane l holds the 16 k of row l % 16 (lanes 16..31 repeat lanes 0..15), B lane l the 16 k of
-// column l % 16, C/D lane l holds D[2i + l / 16][l % 16], i = 0..7.  A = 16 weight rows, B = 16 tile rows (tokens):
-// a lane's eight results are eight weight rows of ONE tile row, whose activation scales it already holds.
-// The K order of a 16-weight word (one k-step): A register t = (word >> 2t) & 0x03030303 holds weights t, t+4, t+8,
-// t+12, so k index p = 4t + b stands for weight 4b + t; the activations are stored in that order (act_pos).  The
-// integer dot of each 32-value half (two k-steps) is exact and the epilogue is the CUDA kernel's, so the numbers are
-// those of expert_kernel (another K order inside exact integer sums).
-// No LDS staging: a wave reads its weight rows (16 B per row and 64-weight block) and its tile rows' activation
-// blocks (80 B) straight from global memory (L2: an expert's rows are read by every tile, a token's by every weight
-// block), one block ahead in registers; the work item's weight scales go to LDS once.
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #define STRATA_FUSED_W11 1
 #else
@@ -378,8 +327,8 @@ expert_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, c
 #endif
 typedef int w11_i4 __attribute__((ext_vector_type(4)));
 typedef int w11_i8 __attribute__((ext_vector_type(8)));
-constexpr int W_ROWS = 128;                       // weight rows per work item (GU: 64 features = one H block)
-constexpr int W_THREADS = 256;                    // 8 waves: 4 along the weight rows (32 each) x 2 along the tile (32)
+constexpr int W_ROWS = 128;
+constexpr int W_THREADS = 256;
 
 __device__ __forceinline__ w11_i8 wmma_iu8(w11_i4 a, w11_i4 b, w11_i8 c) {
 #if STRATA_FUSED_W11
@@ -395,15 +344,15 @@ __global__ void __launch_bounds__(W_THREADS)
 expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ act, const int32_t* __restrict__ src,
                   uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if STRATA_FUSED_W11
-    constexpr int NKB = GU ? 40 : 10;                 // 64-weight blocks along K
-    constexpr int NFB = (GU ? 1280 : 2560) / W_ROWS;  // work items per tile
-    constexpr int CODE_LD = GU ? 640 : 160;           // code bytes per weight row
+    constexpr int NKB = GU ? 40 : 10;
+    constexpr int NFB = (GU ? 1280 : 2560) / W_ROWS;
+    constexpr int CODE_LD = GU ? 640 : 160;
     constexpr size_t O_CODES = GU ? O_GU_CODES : O_D_CODES, O_SC = GU ? O_GU_SC : O_D_SC;
-    constexpr int ACT_LD = NKB * AB;                  // bytes per activation row
+    constexpr int ACT_LD = NKB * AB;
     constexpr unsigned M2 = 0x03030303u;
-    __shared__ __align__(16) uint16_t wsc[W_ROWS * NKB];        // the item's weight scales (fp16), [row][kb]
+    __shared__ __align__(16) uint16_t wsc[W_ROWS * NKB];
     __shared__ int srow[kTileRows];
-    __shared__ float hs[GU ? kTileRows : 1][GU ? 65 : 1];      // GU: H of the item's 64 features, [tile row][feature]
+    __shared__ float hs[GU ? kTileRows : 1][GU ? 65 : 1];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int wm = wave & 3, wn = wave >> 2, l16 = lane & 15, hi = lane >> 4;
     const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
@@ -412,9 +361,9 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
         const int fb = w % NFB, e = tl.x, row0 = tl.y, nrows = min(kTileRows, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * W_ROWS;
-        __syncthreads();                                          // the previous item is done with srow / wsc / hs
+        __syncthreads();
         if (tid < kTileRows) {
-            const int r = row0 + min(tid, nrows - 1);             // rows past the tile's end repeat its last one
+            const int r = row0 + min(tid, nrows - 1);
             srow[tid] = GU ? src[r] : r;
         }
         {
@@ -422,7 +371,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
             for (int i = tid; i < W_ROWS * NKB / 8; i += W_THREADS) reinterpret_cast<uint4*>(wsc)[i] = s4[i];
         }
         __syncthreads();
-        const bool on = 32 * wn < nrows;                          // a wave past the tile's rows only stages
+        const bool on = 32 * wn < nrows;
         float acc[2][2][8];
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt)
@@ -454,7 +403,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
                 uint4 nac[2], nbq[2][4];
                 float4 nbs[2];
                 if (kb + 1 < NKB) fetch(kb + 1, nac, nbq, nbs);
-                w11_i8 c[2][2][2];                                // [half][mt][nt]
+                w11_i8 c[2][2][2];
 #pragma unroll
                 for (int h = 0; h < 2; ++h)
 #pragma unroll
@@ -462,7 +411,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
 #pragma unroll
                         for (int nt = 0; nt < 2; ++nt) c[h][mt][nt] = w11_i8{0, 0, 0, 0, 0, 0, 0, 0};
 #pragma unroll
-                for (int ks = 0; ks < 4; ++ks) {                  // k-step = 16-weight word ks of the block
+                for (int ks = 0; ks < 4; ++ks) {
                     w11_i4 A[2];
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt) {
@@ -478,7 +427,6 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
                         for (int mt = 0; mt < 2; ++mt) c[ks >> 1][mt][nt] = wmma_iu8(A[mt], B, c[ks >> 1][mt][nt]);
                     }
                 }
-                // the epilogue: per 64-weight block acc += d_w * (d_x0 * (dot0 - sum0) + d_x1 * (dot1 - sum1))
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
                     float dw[8];
@@ -511,7 +459,6 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
             }
         }
         if constexpr (GU) {
-            // SwiGLU: row 2f is feature f's gate (lanes 0..15), 2f + 1 its up (lanes 16..31) - the same (mt, i)
             if (on) {
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt)
@@ -525,7 +472,6 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
                         }
             }
             __syncthreads();
-            // H block fb (features 64 fb .. 64 fb + 63) to int8: a thread per (tile row, half)
             if (tid < 2 * kTileRows) {
                 const int r = tid >> 1, hh = tid & 1;
                 if (r < nrows) {
@@ -567,7 +513,7 @@ expert_w11_kernel(const Batch b, const Tables tb, const uint8_t* __restrict__ ac
     __builtin_trap();
 #endif
 }
-#endif  // __HIPCC__
+#endif
 
 unsigned blocks(int64_t n, int per) { return (unsigned) ((n + per - 1) / per); }
 
@@ -579,11 +525,6 @@ std::mutex g_mu;
 DevInfo g_dev[32];
 
 #if defined(__HIPCC__)
-// Resident blocks per multiprocessor for the gfx11 WMMA prompt-expert kernels' persistent grids.  HIP counts a gfx11
-// WGP (two CUs, which these kernels use as one in the default WGP mode) as one multiprocessor, and the occupancy query
-// answers 1 block for these kernels where 2 run side by side - so the grid was half the GPU's room.  gfx1151 (20
-// WGPs), 8192 tokens x top 10, IQ3_S / IQ4_NL, one layer: 1 block per WGP 60.7 ms, 2 44.7, 3 49.9, 4 45.2 (the same
-// work items and arithmetic: the results do not change).  STRATA_PF_OCC=N sets the blocks per WGP (an experiment knob).
 static int wgp_blocks(int occ) {
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_OCC");
@@ -600,11 +541,9 @@ const DevInfo& dev_info() {
     if (d.done) return d;
     d.done = true;
 #if defined(STRATA_HIP_GFX906)
-    // gfx906 reports compute capability 9.0 through HIP, but the mma.sync bodies above are CUDA sm_80+ only and
-    // empty in a hipcc build: never available here (the prompt path keeps its own expert GEMMs)
     return d;
 #elif defined(__HIPCC__)
-    {   // gfx11 (RDNA3 / RDNA3.5) with this build's code for it: the WMMA kernels
+    {
         cudaDeviceProp prop;
         cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
         hipFuncAttributes fa{};
@@ -627,7 +566,6 @@ const DevInfo& dev_info() {
     cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
     d.cc = 10 * major + minor;
     if (d.cc < 80) return d;
-    // the device code of this card's arch must have the kernels (a build without an sm_80+ target has an empty body)
     cudaFuncAttributes fa{};
     if (cudaFuncGetAttributes(&fa, expert_kernel<true>) != cudaSuccess || fa.ptxVersion < 80) {
         cudaGetLastError();
@@ -640,24 +578,21 @@ const DevInfo& dev_info() {
        "smem down");
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_gu, expert_kernel<true>, THREADS, smem_bytes(true));
     cudaOccupancyMaxActiveBlocksPerMultiprocessor(&d.occ_d, expert_kernel<false>, THREADS, smem_bytes(false));
-    if (d.occ_gu < 1 || d.occ_d < 1) d.cc = 0;                   // does not fit this card: the MMQ path
+    if (d.occ_gu < 1 || d.occ_d < 1) d.cc = 0;
     cudaGetLastError();
 #endif
     return d;
 }
 
-}  // namespace
+}
 
 bool built() { return true; }
 bool available() { return dev_info().cc >= 80; }
-// 0.1.36: on by default for the Q2_0 pack (+13-23% prompts on an RTX 5070; teacher-forced against the FP16 path as
-// close as MMQ at 8K and closer at 32K: phaseA-tests s18-tf); STRATA_PF_FUSED=0 keeps MMQ.  The native packs' kernels
-// (moe_fused_iq) stay opt-in: STRATA_PF_FUSED=1 (requested()).
 bool enabled() {
     static const bool env = [] {
         const char* v = std::getenv("STRATA_PF_FUSED");
 #if defined(__HIPCC__)
-        return v != nullptr && v[0] == '1';   // Aurora: the gfx11 WMMA kernels are opt-in (STRATA_PF_FUSED=1)
+        return v != nullptr && v[0] == '1';
 #else
         return v == nullptr || v[0] != '0';
 #endif
@@ -708,7 +643,6 @@ void experts(const Batch& b, int n_expert, int64_t n, const void* scratch, const
     const DevInfo& d = dev_info();
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables(const_cast<void*>(scratch), n_expert);
-    // the most tiles the batch can have: every row in it, plus a partial tile per expert
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
 #if defined(__HIPCC__)
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / W_ROWS), (int64_t) d.sms * wgp_blocks(d.occ_gu));
@@ -725,4 +659,4 @@ void experts(const Batch& b, int n_expert, int64_t n, const void* scratch, const
     ck(cudaGetLastError(), "experts");
 }
 
-}  // namespace strata::prefill::fused
+}

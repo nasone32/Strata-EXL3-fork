@@ -35,8 +35,6 @@
 #include <unistd.h>
 #endif
 
-// Format v1 stores integers and floats as this machine holds them in memory; it is defined as little-endian with
-// IEEE-754 floats, so a build where that is not the memory layout is refused rather than writing another format.
 static_assert(std::endian::native == std::endian::little, "session files (format v1) are little-endian only");
 static_assert(std::numeric_limits<float>::is_iec559 && std::numeric_limits<double>::is_iec559,
               "session files (format v1) need IEEE-754 floats");
@@ -48,8 +46,6 @@ constexpr char kEnd[8] = {'S', 'T', 'R', 'S', 'E', 'N', 'D', '\x01'};
 constexpr uint32_t kVersion = 1;
 constexpr size_t kHeader = 64, kTrailer = 16;
 
-// Progress for a transfer: one report after every block that was handed to (or read from) the OS, whatever its size
-// - the last, partial block included - so a small file reports too, and each report follows real movement.
 class Ticker {
 public:
     explicit Ticker(const SessionProgress& fn) : fn_(fn) {}
@@ -76,10 +72,6 @@ uint64_t rotl(uint64_t x, int r) { return (x << r) | (x >> (64 - r)); }
 uint64_t round1(uint64_t acc, uint64_t w) { return rotl(acc + w * P2, 31) * P1; }
 uint64_t load64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 
-// ---- file I/O in aligned 16 MiB blocks.  Linux: O_DIRECT when the filesystem takes it (no page cache, so a
-// 1.2 GB session neither evicts other files nor is charged to the engine's memory cgroup), buffered I/O otherwise
-// (tmpfs, a filesystem that refuses an aligned direct transfer, or STRATA_SESSION_BUFFERED=1).  Windows and other
-// systems: ordinary buffered I/O, same blocks.
 constexpr size_t kAlign = 4096, kBlock = 16u << 20;
 #ifdef _WIN32
 struct AlignedFree { void operator()(uint8_t* p) const { _aligned_free(p); } };
@@ -103,17 +95,14 @@ uint64_t random64() {
     return r;
 }
 
-// The temporary name beside the destination: hidden (a leading dot, which the server never accepts as a session
-// name), unique, and short enough for any filesystem whatever the destination's length.
 std::string temp_name(const std::string& leaf) {
     size_t keep = std::min<size_t>(leaf.size(), 64);
-    while (keep > 0 && keep < leaf.size() && (uint8_t(leaf[keep]) & 0xC0) == 0x80) --keep;   // whole UTF-8 chars
+    while (keep > 0 && keep < leaf.size() && (uint8_t(leaf[keep]) & 0xC0) == 0x80) --keep;
     char hex[17];
     std::snprintf(hex, sizeof hex, "%016llx", (unsigned long long) random64());
     return "." + leaf.substr(0, keep) + "." + hex + ".tmp";
 }
 
-// a test's injected failure at `step`: its errno value (0 = none)
 int injected(const std::function<int(const char*)>* fault, const char* step) {
     return fault && *fault ? (*fault)(step) : 0;
 }
@@ -133,7 +122,6 @@ bool split_path(const std::string& path, std::string& dir, std::string& leaf, st
 }
 
 #ifdef _WIN32
-// paths reach the engine as UTF-8 (the server writes its commands as UTF-8); invalid UTF-8 is refused, not replaced
 bool wide(const std::string& s, std::wstring& w) {
     w.clear();
     if (s.empty()) return true;
@@ -164,15 +152,12 @@ std::string last_error(DWORD code = GetLastError()) {
 class RawFile {
 public:
     ~RawFile() { close(); }
-    // a new file that did not exist (CREATE_NEW: never an existing file or link)
     bool create_new(const std::wstring& path) {
         h_ = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
         if (h_ == INVALID_HANDLE_VALUE) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
         return true;
     }
-    // a session to restore: the name itself is opened, never what a link or reparse point there points to; it must be
-    // an ordinary disk file with one name
     bool open_session(const std::string& path, uint64_t& size) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
@@ -191,7 +176,6 @@ public:
         size = (uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
         return true;
     }
-    // a model input: links followed (model folders are often linked)
     bool open_model(const std::string& path, uint64_t& size) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
@@ -219,7 +203,6 @@ public:
         }
         return true;
     }
-    // bytes read, 0 at the end of the file, -1 on error
     long long read_some(uint8_t* p, size_t n) {
         DWORD r = 0;
         if (!ReadFile(h_, p, (DWORD) std::min<size_t>(n, size_t(1) << 30), &r, nullptr)) {
@@ -261,7 +244,6 @@ public:
     const std::string& error() const { return error_; }
     bool missing() const { return missing_; }
     SessionError kind() const { return kind_; }
-    // a validation refusal (a link, not a regular file, ...): bad input, not an I/O failure
     bool refused() const { return refused_; }
 private:
     HANDLE h_ = INVALID_HANDLE_VALUE;
@@ -271,9 +253,6 @@ private:
     std::string error_;
 };
 
-// Where the file is published.  MoveFileExW replaces an existing destination (std::rename does not on Windows); the
-// replacement is a rename on one volume, but Windows promises no transaction on every filesystem.  A directory cannot
-// be flushed on Windows: the file's data was flushed (FlushFileBuffers) before the move, and the move is write-through.
 class Publisher {
 public:
     bool open(const std::string& path, std::string& error) {
@@ -302,7 +281,6 @@ public:
         if (MoveFileExW(temp_.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             own_ = false;
             st.published = true;
-            // Windows has no folder flush; a test can still make this step fail after the move
             if (const int e = injected(fault, "dir_flush")) {
                 error = std::string("flushing the directory: ") + std::strerror(e);
                 st.error = errno_kind(e);
@@ -316,7 +294,7 @@ public:
         return false;
     }
     SessionError kind() const { return SessionError::io; }
-    ~Publisher() { if (own_) DeleteFileW(temp_.c_str()); }   // only the temporary file this call created
+    ~Publisher() { if (own_) DeleteFileW(temp_.c_str()); }
 private:
     std::wstring prefix_, final_, temp_;
     std::string leaf_;
@@ -333,7 +311,7 @@ bool free_space(const std::string& path, uint64_t& out) {
 }
 #else
 #ifndef O_DIRECT
-#define O_DIRECT 0            // not offered by this system: buffered I/O
+#define O_DIRECT 0
 #endif
 
 bool buffered_forced() {
@@ -346,17 +324,14 @@ static_assert(sizeof(off_t) >= 8, "session files need 64-bit file offsets (large
 class RawFile {
 public:
     ~RawFile() { close(); }
-    // a new file that did not exist (O_CREAT|O_EXCL: never an existing file or link), readable by its owner only
     bool create_new(int dirfd, const std::string& name) {
         fd_ = ::openat(dirfd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd_ < 0) { kind_ = errno_kind(errno); error_ = std::strerror(errno); return false; }
         try_direct();
         return true;
     }
-    // a session to restore: the name itself is opened, never what a symbolic link there points to; it must be a
-    // regular file with one name (no hard link to a file elsewhere).  Checked on the opened descriptor.
     bool open_session(const std::string& path, uint64_t& size) {
-        fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);   // NONBLOCK: a FIFO cannot hang
+        fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
         if (fd_ < 0) {
             refused_ = errno == ELOOP;
             kind_ = errno_kind(errno);
@@ -373,7 +348,6 @@ public:
         try_direct();
         return true;
     }
-    // a model input: links followed (model folders are often linked)
     bool open_model(const std::string& path, uint64_t& size) {
         fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd_ < 0) { missing_ = errno == ENOENT; kind_ = errno_kind(errno); error_ = std::strerror(errno); return false; }
@@ -389,14 +363,12 @@ public:
         while (n) {
             const ssize_t w = ::write(fd_, p, n);
             if (w < 0 && errno == EINTR) continue;
-            // a filesystem that took O_DIRECT at open but refuses this transfer: nothing was written, go buffered
             if (w < 0 && errno == EINVAL && direct_ && leave_direct()) continue;
             if (w <= 0) { kind_ = w < 0 ? errno_kind(errno) : SessionError::io; error_ = w < 0 ? std::strerror(errno) : "short write"; return false; }
             p += w; n -= (size_t) w;
         }
         return true;
     }
-    // bytes read, 0 at the end of the file, -1 on error
     long long read_some(uint8_t* p, size_t n) {
         for (;;) {
             const ssize_t r = ::read(fd_, p, n);
@@ -437,11 +409,8 @@ public:
     const std::string& error() const { return error_; }
     bool missing() const { return missing_; }
     SessionError kind() const { return kind_; }
-    // a validation refusal (a link, not a regular file, ...): bad input, not an I/O failure
     bool refused() const { return refused_; }
 private:
-    // O_DIRECT is switched on the open descriptor: a filesystem that refuses it (EINVAL, e.g. tmpfs) keeps buffered
-    // I/O, and the file is never opened twice
     void try_direct() {
         if (O_DIRECT == 0 || buffered_forced()) return;
         const int fl = ::fcntl(fd_, F_GETFL);
@@ -459,9 +428,6 @@ private:
     std::string error_;
 };
 
-// The destination directory is opened once; the temporary file is created in it exclusively, renamed over the
-// final name in the same directory (a symbolic link at the final name is replaced, never written through), and the
-// directory is flushed after the rename so the new name survives a power loss.
 class Publisher {
 public:
     bool open(const std::string& path, std::string& error) {
@@ -493,11 +459,11 @@ public:
             return false;
         }
         own_ = false;
-        st.published = true;   // the new file is at its name now: a failure below cannot bring the old one back
+        st.published = true;
         if (!durable) return true;
         e = injected(fault, "dir_flush");
         if (!e && ::fsync(dirfd_) != 0) e = errno;
-        if (e == EINVAL) { st.dir_flush_unsupported = true; return true; }   // this filesystem cannot flush a folder
+        if (e == EINVAL) { st.dir_flush_unsupported = true; return true; }
         if (e) {
             error = std::string("flushing the directory: ") + std::strerror(e);
             st.error = errno_kind(e);
@@ -507,7 +473,7 @@ public:
     }
     SessionError kind() const { return kind_; }
     ~Publisher() {
-        if (own_) ::unlinkat(dirfd_, temp_.c_str(), 0);   // only the temporary file this call created
+        if (own_) ::unlinkat(dirfd_, temp_.c_str(), 0);
         if (dirfd_ >= 0) ::close(dirfd_);
     }
 private:
@@ -534,7 +500,6 @@ public:
         return fault_ ? fault_msg_ : f_.error();
     }
     SessionError kind() const { return buf_ ? (fault_ ? fault_kind_ : f_.kind()) : SessionError::memory; }
-    // room in the block for in-place production (avoids a staging copy)
     uint8_t* span(size_t& room) { room = kBlock - used_; return buf_.get() + used_; }
     bool commit(size_t n) { used_ += n; total_ += n; return used_ < kBlock || drain(); }
     bool write(const void* p, size_t n) {
@@ -549,14 +514,13 @@ public:
         }
         return true;
     }
-    // last block padded to the alignment for direct I/O, then the file cut back to its exact size and flushed
     bool finish(bool durable) {
         if (!f_.is_open()) return false;
         if (fault_) { f_.close(); return false; }
         const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
         std::memset(buf_.get() + used_, 0, padded - used_);
         bool ok = f_.write_all(buf_.get(), padded);
-        if (ok && used_ && progress) (*progress)(total_, expected);   // the last, partial block
+        if (ok && used_ && progress) (*progress)(total_, expected);
         ok = ok && (padded == used_ || f_.truncate(total_));
         if (ok && durable && phase) phase("flush", total_);
         if (ok && durable && flush_fault) { fail_with(flush_fault); ok = false; }
@@ -567,7 +531,7 @@ public:
     std::optional<Ticker> progress;
     SessionPhase phase;
     uint64_t expected = 0;
-    int write_fault = 0, flush_fault = 0;   // tests: errno values injected at the first block write / the file flush
+    int write_fault = 0, flush_fault = 0;
 private:
     void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
     bool drain() {
@@ -612,7 +576,7 @@ private:
             if (r < 0) return false;
             if (r == 0) break;
             have_ += (size_t) r;
-            if (f_.direct() && have_ % kAlign) break;   // short aligned read: end of file
+            if (f_.direct() && have_ % kAlign) break;
         }
         const uint64_t before = total_;
         total_ += have_;
@@ -625,7 +589,6 @@ private:
     uint64_t total_ = 0;
 };
 
-// ---- serialization: the same walk counts (f == nullptr) and writes
 struct Out {
     FileSink* f = nullptr;
     SessionHasher* hash = nullptr;
@@ -648,7 +611,6 @@ struct Out {
         u64(b.size());
         b.visit(0, b.size(), [&](const uint8_t* p, size_t c, size_t) { raw(p, c); return ok; });
     }
-    // a K/V part pulled from its owner straight into the file block (sizing pass: counted, never read)
     void source(const SessionKvSource& s, size_t part) {
         const size_t size = s.sizes[part];
         u64(size);
@@ -707,7 +669,6 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
     }
 }
 
-// ---- parsing: every count is checked against the bytes left and the caller's limits before anything is allocated
 struct In {
     FileSource* f;
     SessionHasher hash;
@@ -726,7 +687,6 @@ struct In {
     }
     bool u64(uint64_t& v) { return raw(&v, 8); }
     bool i64(int64_t& v) { return raw(&v, 8); }
-    // `elem`: the fewest file bytes one element takes; `limit`: the most elements the caller accepts
     bool count(uint64_t& n, size_t elem, uint64_t limit = UINT64_MAX) {
         if (!u64(n)) return false;
         if (elem && n > left / elem) return fail("element count exceeds the payload");
@@ -757,14 +717,13 @@ bool get_checkpoint(In& in, ConversationCheckpoint& c) {
     if (!in.count(n, 16, in.limits.max_tokens)) return false;
     c.imgs.resize((size_t) n);
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
-    const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
+    const auto& m = in.limits.max_state_bytes;
     return in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
 
 bool get_payload(In& in, SavedConversation& s) {
     for (auto& g : s.geometry) if (!in.i64(g)) return false;
-    // checked before any state array is read: a file of another geometry allocates nothing
     if (in.limits.geometry && *in.limits.geometry != s.geometry)
         return in.fail("saved with another model geometry than this runtime's");
     uint64_t cvec = 0;
@@ -776,7 +735,6 @@ bool get_payload(In& in, SavedConversation& s) {
     s.cvec = cvec == 1;
     if (!get_checkpoint(in, s.live)) return false;
     uint64_t n = 0;
-    // a checkpoint is at least 8 counts + used = 72 bytes; a K/V layer at least 7 + 5 = 96
     if (!in.count(n, 72, in.limits.max_checkpoints)) return false;
     s.checkpoints.resize((size_t) n);
     for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
@@ -801,8 +759,6 @@ bool has_stage_parts(const SavedConversation& s) {
     return false;
 }
 
-// header v1, little-endian: magic[8] version:u32 header_size:u32 model:u64 config:u64 payload:u64 reserved:u64[2]
-// header_hash:u64 (session_hash64 of bytes 0..55, seed 0)
 void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
     std::memset(h, 0, kHeader);
     std::memcpy(h, kMagic, 8);
@@ -815,7 +771,7 @@ void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
     const uint64_t hh = session_hash64(h, 56, 0);
     std::memcpy(h + 56, &hh, 8);
 }
-} // namespace
+}
 
 SessionHasher::SessionHasher(uint64_t seed)
     : lane_{seed + P1 + P2, seed + P2, seed, seed - P1}, pending_{} {}
@@ -876,7 +832,7 @@ void SessionIdentityBuilder::f64(const std::string& tag, double v) {
 void SessionIdentityBuilder::bytes(const std::string& tag, const void* data, size_t n) { field(tag, 'b', data, n); }
 
 uint64_t session_config_fingerprint(const SessionConfig& c) {
-    SessionIdentityBuilder b(0x434f4e4649473031ull);   // "CONFIG01"
+    SessionIdentityBuilder b(0x434f4e4649473031ull);
     b.str("engine", c.engine_version);
     b.str("backend", c.backend);
     b.str("kv", c.kv);
@@ -920,11 +876,10 @@ std::string session_free_space_dir(const std::string& path, bool windows_rules) 
     for (char& c : p) if (c == '/') c = '\\';
     const size_t cut = p.find_last_of('\\');
     if (cut == std::string::npos) {
-        // "C:chat.bin" (drive-relative): the drive root answers for the same volume
         if (p.size() >= 2 && p[1] == ':') return p.substr(0, 2) + "\\";
-        return std::string();   // the current folder
+        return std::string();
     }
-    return p.substr(0, cut + 1);   // with its trailing backslash: "\\server\share\dir\", "C:\"
+    return p.substr(0, cut + 1);
 }
 
 std::vector<SessionModelFile> session_model_inputs(const SessionInputs& in) {
@@ -944,8 +899,7 @@ bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint6
                                const std::function<void()>& beat) {
     SessionIdentityBuilder h(0x5354524154414d44ull);
     std::vector<uint8_t> buf(1u << 20);
-    // a file in several roles is read once; its sample enters the fingerprint under every role
-    std::unordered_map<std::string, std::pair<bool, uint64_t>> seen;   // path -> (present, sample digest)
+    std::unordered_map<std::string, std::pair<bool, uint64_t>> seen;
     h.u64("files", files.size());
     for (const auto& file : files) {
         auto it = seen.find(file.path);
@@ -959,7 +913,7 @@ bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint6
                     return false;
                 }
             } else {
-                SessionIdentityBuilder one(0x46494c4553414d50ull);   // "FILESAMP"
+                SessionIdentityBuilder one(0x46494c4553414d50ull);
                 one.u64("size", size);
                 const uint64_t head = std::min<uint64_t>(size, buf.size());
                 if (!f.read_at(0, buf.data(), (size_t) head)) {
@@ -995,20 +949,19 @@ bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint6
 namespace {
 uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
 uint64_t sat_mul(uint64_t a, uint64_t b) { return a && b > UINT64_MAX / a ? UINT64_MAX : a * b; }
-} // namespace
+}
 
 uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
     const uint64_t open = UINT64_MAX;
     if (l.max_tokens == open || l.max_checkpoints == open || l.max_kv_layers == open) return l.max_file_bytes;
     for (uint64_t b : l.max_state_bytes) if (b == open) return l.max_file_bytes;
     if (l.max_kv_bytes.size() < l.max_kv_layers) return l.max_file_bytes;
-    // one checkpoint: ids (8 + 4 per token), images (8 + 16 per image), five state arrays (8 + bytes), used (8)
     uint64_t cp = sat_add(16, sat_mul(l.max_tokens, 4 + 16));
     for (uint64_t b : l.max_state_bytes) cp = sat_add(cp, sat_add(8, b));
     cp = sat_add(cp, 8);
-    uint64_t n = kHeader + kTrailer + 18 * 8 + 3 * 8;             // geometry, layer range, cvec
-    n = sat_add(n, cp);                                            // live
-    n = sat_add(n, sat_add(8, sat_mul(l.max_checkpoints, cp)));    // checkpoints
+    uint64_t n = kHeader + kTrailer + 18 * 8 + 3 * 8;
+    n = sat_add(n, cp);
+    n = sat_add(n, sat_add(8, sat_mul(l.max_checkpoints, cp)));
     n = sat_add(n, 8);
     for (uint64_t i = 0; i < l.max_kv_layers; ++i) {
         n = sat_add(n, 7 * 8);
@@ -1019,7 +972,6 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& l) {
 
 uint64_t session_read_peak_bytes(uint64_t file_bytes) {
     const uint64_t segments = file_bytes / kBlock + 1;
-    // the parsed image (about the payload), the read buffer, a page per buffer segment, the small vectors
     return sat_add(sat_add(sat_add(file_bytes, kBlock), sat_mul(segments, 4096)), uint64_t(1) << 20);
 }
 
@@ -1028,7 +980,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
                 const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
                 SessionStatus& st) {
     st = {};
-    st.error = SessionError::invalid;   // refusals before any disk access
+    st.error = SessionError::invalid;
     if (has_stage_parts(image)) { error = "session file: layer-split state cannot be saved"; return false; }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     Out sizing;
@@ -1064,7 +1016,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     if (opt.progress) f.progress.emplace(opt.progress);
     f.phase = opt.phase;
     f.expected = total;
-    if (f.progress) (*f.progress)(0, total);   // the temporary file exists: the transfer starts
+    if (f.progress) (*f.progress)(0, total);
     const std::function<int(const char*)>* fault = opt.fault ? &opt.fault : nullptr;
     f.write_fault = injected(fault, "write");
     f.flush_fault = injected(fault, "file_flush");
@@ -1097,7 +1049,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     }
     error = "session file: writing " + path + " failed" + (why.empty() ? std::string() : ": " + why);
     if (st.published) error += " (the new file has already replaced the old one; its folder entry may not survive a power loss)";
-    return false;   // Publisher removes this call's temporary file, and only that
+    return false;
 }
 
 bool write_guarded(const std::string& path, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
@@ -1115,7 +1067,7 @@ bool write_guarded(const std::string& path, const SavedConversation& image, cons
     if (status) *status = st;
     return ok;
 }
-} // namespace
+}
 
 std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vector<ConversationCheckpoint>& chain) {
     const ConversationCheckpoint* deepest = session_deepest_checkpoint(chain);
@@ -1124,9 +1076,6 @@ std::vector<ConversationCheckpoint> session_checkpoints_to_save(const std::vecto
 }
 
 const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<ConversationCheckpoint>& chain) {
-    // A pinned shared prefix (pin=N) is the resume point the next queries want, so with one in the chain the file
-    // keeps the deepest PINNED checkpoint, not a deeper periodic one a long private suffix made past it.  No pin:
-    // the deepest, as before.
     const ConversationCheckpoint* deepest = nullptr;
     bool any_pinned = false;
     for (const auto& c : chain) any_pinned = any_pinned || c.pinned;
@@ -1136,12 +1085,12 @@ const ConversationCheckpoint* session_deepest_checkpoint(const std::vector<Conve
 }
 
 uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live) {
-    uint64_t n = sat_add(kBlock, uint64_t(1) << 20);                          // write buffer, small vectors
-    if (deepest) n = sat_add(n, sat_mul(2, deepest->bytes()));                // the list and the image's copy
-    n = sat_add(n, live.state_bytes);                                         // the live running state
-    n = sat_add(n, sat_mul(live.tokens, sizeof(int32_t)));                    // its token list
-    n = sat_add(n, sat_mul(live.images, sizeof(ConversationImageKey)));       // its images
-    n = sat_add(n, sat_mul(live.kv_layers, sizeof(SessionKvSource) + 256));   // the K/V source directory
+    uint64_t n = sat_add(kBlock, uint64_t(1) << 20);
+    if (deepest) n = sat_add(n, sat_mul(2, deepest->bytes()));
+    n = sat_add(n, live.state_bytes);
+    n = sat_add(n, sat_mul(live.tokens, sizeof(int32_t)));
+    n = sat_add(n, sat_mul(live.images, sizeof(ConversationImageKey)));
+    n = sat_add(n, sat_mul(live.kv_layers, sizeof(SessionKvSource) + 256));
     return n;
 }
 
@@ -1175,7 +1124,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
     error.clear();
     st = {};
-    st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
+    st.error = SessionError::invalid;
     RawFile raw;
     uint64_t size = 0;
     if (!raw.open_session(path, size)) {
@@ -1192,7 +1141,6 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     FileSource f(raw);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
-    // installed before the first block (the header's) is read: every block reports, the first one included
     if (limits.progress) f.progress.emplace(limits.progress);
     f.expected = size;
     uint8_t h[kHeader];
@@ -1236,7 +1184,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     st.error = SessionError::none;
     return true;
 }
-} // namespace
+}
 
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus* status) {
@@ -1253,4 +1201,4 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
     return ok;
 }
 
-} // namespace strata::core
+}

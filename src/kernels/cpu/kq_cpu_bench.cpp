@@ -1,11 +1,3 @@
-// src/kernels/cpu/kq_cpu_bench.cpp - MODEL-UPDATE: how close the CPU pool's expert rows come to the RAM bandwidth, per
-// expert format.  No GPU, no model: --mb MB of expert blobs (ggml-quantized random weights, far more than any L3) are
-// computed by T threads at once through the engine's own entry points (native_gu_rows + native_down_rows, the pool's
-// calls), each thread walking its own experts, nt tokens per expert - the decode case, where every CPU expert is a
-// fresh read from DRAM.  Prints the weight bytes per second against the --ram-gbs given (a separate read test).
-//
-//     kq_cpu_bench [--pairs q4_K/q5_1,q5_K/q8_0,q6_K/q8_0,q8_0/q8_0,iq3_s/iq4_nl] [--threads 1,8,16,32] [--nt 1,2,4]
-//                  [--mb 4096] [--reps 3] [--ram-gbs N]
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 
@@ -52,8 +44,6 @@ std::vector<std::string> split(const std::string& s) {
     return v;
 }
 
-// one expert blob in the GGUF form: gate rows, up rows (n_ff x n_embd each), down rows (n_embd x n_ff), from random
-// weights quantized by ggml-cpu (valid scales, as a real file has)
 void make_blob(const cpu::NativeFmt& f, uint8_t* blob, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.f, 0.02f);
     std::vector<float> row((size_t) std::max(kH, kFF));
@@ -69,7 +59,7 @@ void make_blob(const cpu::NativeFmt& f, uint8_t* blob, std::mt19937& rng) {
     }
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -105,18 +95,17 @@ int main(int argc, char** argv) {
             std::printf("%s: %s\n", pair.c_str(), err.empty() ? "unknown types" : err.c_str());
             continue;
         }
-        ggml_quantize_init((ggml_type) gt);   // the i-quants' quantizers need their grids first
+        ggml_quantize_init((ggml_type) gt);
         ggml_quantize_init((ggml_type) dt);
         const size_t E = std::max<size_t>(64, ((size_t) mb << 20) / f.bytes);
         std::unique_ptr<uint8_t[]> mem(new uint8_t[E * f.bytes + 4096]);
         uint8_t* blobs = (uint8_t*) (((uintptr_t) mem.get() + 4095) & ~(uintptr_t) 4095);
-        {   // 16 distinct experts, copied over the whole buffer (the bytes in DRAM are what is measured)
+        {
             std::mt19937 rng(1234 + gt * 64 + dt);
             const size_t U = std::min<size_t>(16, E);
             for (size_t e = 0; e < U; ++e) make_blob(f, blobs + e * f.bytes, rng);
             for (size_t e = U; e < E; ++e) std::memcpy(blobs + e * f.bytes, blobs + (e % U) * f.bytes, f.bytes);
         }
-        // activations: kMaxT tokens of x (n_embd) and h (n_ff), quantized the way the pool quantizes them
         std::mt19937 rng(77);
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<std::vector<uint8_t>> xa(kMaxT, std::vector<uint8_t>(cpu::kNativeActBytes)),

@@ -1,4 +1,3 @@
-// src/platform/memory.cpp - see include/strata/platform/memory.hpp.
 #include "strata/platform/memory.hpp"
 
 #if defined(_WIN32)
@@ -30,8 +29,6 @@ LockResult lock_resident(void* p, uint64_t bytes) {
         r.note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
         return r;
     }
-    // Locked pages count against the minimum working set, so it must grow by the region plus headroom for the
-    // rest of the process. Soft limits: the maximum is not enforced, only the minimum is raised.
     const SIZE_T margin = (SIZE_T) 512 << 20;
     const SIZE_T new_min = min_ws + (SIZE_T) bytes + margin;
     const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
@@ -71,7 +68,6 @@ LockResult lock_resident_ranges(const std::vector<std::pair<void*, uint64_t>>& r
         r.note = "GetProcessWorkingSetSizeEx failed (error " + std::to_string(GetLastError()) + ")";
         return r;
     }
-    // same growth as lock_resident, but for the sum of the regions and with ONE margin
     const SIZE_T margin = (SIZE_T) 512 << 20;
     const SIZE_T new_min = min_ws + (SIZE_T) total + margin;
     const SIZE_T new_max = max_ws > new_min + margin ? max_ws : new_min + margin;
@@ -111,7 +107,6 @@ void unlock_resident(void* p, uint64_t bytes) {
 
 bool gpu_shared_memory_budget(const void* luid, uint64_t& budget, uint64_t& usage, std::string& why) {
     budget = usage = 0;
-    // dxgi.dll is loaded when asked, not linked: a start that never needs this keeps the imports it had
     HMODULE dxgi = LoadLibraryA("dxgi.dll");
     if (dxgi == nullptr) { why = "dxgi.dll not found"; return false; }
     using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
@@ -221,7 +216,7 @@ void advise_willneed(const void* p, uint64_t bytes) {
 void advise_willneed(int fd, uint64_t offset, uint64_t bytes) {
     if (fd < 0 || !read_ahead_enabled()) return;
     for (uint64_t at = 0; at < bytes; at += kAdviseStep)
-#if defined(__APPLE__)   // macOS: F_RDADVISE is the read-ahead hint
+#if defined(__APPLE__)
     {
         radvisory ra{(off_t) (offset + at), (int) std::min(kAdviseStep, bytes - at)};
         (void) fcntl(fd, F_RDADVISE, &ra);
@@ -247,7 +242,7 @@ ProcIo proc_io_sample() {
         const size_t n = std::fread(buf, 1, sizeof buf - 1, f);
         buf[n] = 0;
         std::fclose(f);
-        if (const char* p = std::strrchr(buf, ')')) {   // fields after the command: state ppid ... minflt cminflt majflt
+        if (const char* p = std::strrchr(buf, ')')) {
             unsigned long long minflt = 0, cminflt = 0, majflt = 0;
             if (std::sscanf(p + 2, "%*c %*d %*d %*d %*d %*d %*u %llu %llu %llu", &minflt, &cminflt, &majflt) == 3)
                 r.major_faults = majflt;
@@ -257,4 +252,4 @@ ProcIo proc_io_sample() {
     return r;
 }
 
-}  // namespace strata::platform
+}

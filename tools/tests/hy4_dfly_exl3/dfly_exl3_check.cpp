@@ -1,47 +1,3 @@
-// tools/tests/hy4_dfly_exl3/dfly_exl3_check.cpp - standalone fixture runner for the Hy4 DFly2
-// drafter's two weight sources (src/program/hy4_dfly.*).  Not part of any build target: the Python
-// fixture tools/tests/hy4_dfly_exl3/run.py compiles it directly, twice:
-//
-//   without STRATA_HY4_EXL3   the BF16 sidecar path as a GGUF-only runner build sees it
-//   with    STRATA_HY4_EXL3   and the checkpoint reader (src/kernels/cpu/exl3.cpp linked in)
-//
-// PATH is the BF16 sidecar shard (a file) or the EXL3 checkpoint directory; every mode accepts
-// either and says which it loaded.
-//
-//   --selftest
-//       No model: the 16-bit widening kernels against scalar arithmetic (exhaustive), the batched
-//       product against one row at a time, and in an EXL3 build the float->fp16 rounding of the
-//       reconstruction against the repo's converter.
-//   PATH --load-only
-//   PATH --check
-//       The invariant battery of tools/test_hy4_dfly_check.cpp on whichever source PATH is.
-//   PATH --width W --count C --rounds R --data-dir DIR
-//       Episodes from DIR's binary inputs (the format of tools/test_hy4_dfly.py: tokens.bin,
-//       pos0s.bin, hidden.bin, kv.bin): DRAFT lines per round for cross-implementation parity.
-//   DIR --audit
-//       EXL3 only.  Loads through the reader the drafter uses, then rebuilds EVERY linear with the
-//       scalar reference kernel (strata::kernels::cpu::exl3_reconstruct_weight, column chunks in parallel)
-//       and compares the two fp16 matrices bitwise by FNV-1a over the same byte order:
-//       LINEAR lines, then an AUDIT line.
-//   DIR --gemv-check
-//       EXL3 only.  The reconstructed matrix as a product (double-precision dot of the arena rows)
-//       against the native trellis's product (strata::kernels::cpu::exl3_folded_gemv), per linear; a
-//       reversed-row control shows the check would see a mis-mapped weight.
-//   [--hip-device N] [--mask-token N] [--max-arena BYTES]
-//       With a load: asks for the opt-in accelerator.  A BF16 sidecar loads as before in a
-//       STRATA_HY4_DFLY_HIP build and is refused without one; an EXL3 checkpoint is always refused.
-//   DIR --dump-arena OUTDIR
-//       EXL3 only.  Writes every reconstructed linear as the loader holds it ([stored][in] fp16,
-//       little-endian) to OUTDIR/<index>_<name>.f16 and lists them: what the numpy specification
-//       in run.py compares against, value for value.
-//   PATH --replay DUMP
-//       Rounds the runner captured (HY4_SPEC_DUMP: anchor token, position, the target's final
-//       hidden, the gathered latent rows, the drafts it got) through this drafter with the
-//       synthetic embedding and head below, so two weight sources meet the same real target state.
-//
-// The synthetic target side (embeddings and the greedy head) is the deterministic function of
-// tools/test_hy4_dfly_check.cpp, bit for bit, so the NumPy oracle of tools/test_hy4_dfly.py and of
-// this fixture's run.py applies to the drafts.
 #include "../../../src/program/hy4_dfly.hpp"
 #ifdef STRATA_HY4_EXL3
 #include "../../../src/program/hy4_dfly_exl3.hpp"
@@ -78,14 +34,13 @@ uint64_t mix64(uint64_t x) {
 
 inline float unit(uint64_t h) { return float(int(h & 0xFFFF) - 32768) / 32768.0f; }
 
-void embed_fn(void* /*ctx*/, int64_t token, float* out) {
+void embed_fn(void* , int64_t token, float* out) {
     const uint64_t t = uint64_t(token) * 0x9E3779B97F4A7C15ull;
     for (int i = 0; i < kHidden; ++i)
         out[i] = unit(mix64(t ^ (uint64_t(i) * 0xC2B2AE3D27D4EB4Full)));
 }
 
-int64_t greedy_fn(void* /*ctx*/, const float* hidden) {
-    // score_j = sum_{k<64} hidden[k * 48] * r(j, k); the lowest index wins a tie.
+int64_t greedy_fn(void* , const float* hidden) {
     float hs[64];
     for (int k = 0; k < 64; ++k) hs[k] = hidden[k * 48];
     int64_t best = 0;
@@ -131,9 +86,9 @@ using Clock = std::chrono::steady_clock;
     return out;
 }
 
-int hip_device = -1;   // --hip-device N: the opt-in accelerator a checkpoint load must refuse
-int64_t mask_token = -1;  // --mask-token N: a forced mask token (the checkpoint's own must then equal it)
-int64_t max_arena = 0;    // --max-arena N: a host limit on the reconstruction
+int hip_device = -1;
+int64_t mask_token = -1;
+int64_t max_arena = 0;
 
 struct Loaded {
     std::unique_ptr<Drafter> drafter;
@@ -142,7 +97,7 @@ struct Loaded {
         options.block = block;
         options.threads = threads;
         options.hip_device = hip_device;
-        if (mask_token >= 0) options.mask_token = mask_token;  // --mask-token: otherwise the official default
+        if (mask_token >= 0) options.mask_token = mask_token;
         options.max_reconstructed_bytes = uint64_t(max_arena);
         drafter = std::make_unique<Drafter>(options);
         err.clear();
@@ -159,7 +114,6 @@ bool print_source(const Drafter& d) {
     return source != Drafter::Source::none;
 }
 
-// ---- the invariant battery of tools/test_hy4_dfly_check.cpp, over either source
 std::vector<float> synth_hidden(uint64_t seed) {
     std::vector<float> h(size_t(kHidden), 0.f);
     for (int i = 0; i < kHidden; ++i) h[size_t(i)] = unit(mix64(seed ^ (uint64_t(i) * 3ull))) * 0.05f;
@@ -190,7 +144,7 @@ std::vector<float> synth_kv(int count, uint64_t seed, int64_t near_pos) {
 int check_mode(const std::string& path) {
     const TargetIO cb = io();
     std::string err;
-    {  // bad options refuse to load
+    {
         Drafter bad(Drafter::Options{18, kMaskToken, 0});
         if (bad.load_auto(path, err) || bad.loaded()) { std::printf("CHECK bad-block-18 not rejected\n"); return 1; }
         Drafter bad2(Drafter::Options{4, kVocab, 0});
@@ -224,7 +178,7 @@ int check_mode(const std::string& path) {
         std::printf("CHECK width %d ok:", width);
         for (int i = 0; i < width - 1; ++i) std::printf(" %lld", (long long)drafts[size_t(i)]);
         std::printf("\n");
-        if (width == 4) {  // sensitivity: hidden, the target KV, the selection size; an empty history is legal
+        if (width == 4) {
             auto perturbed = synth_hidden(0x5EEDull + uint64_t(width));
             DraftInputs p = in;
             p.target_hidden = perturbed.data();
@@ -313,7 +267,6 @@ int run_mode(const std::string& path, int width, int count, int rounds, const st
 }
 
 #ifdef STRATA_HY4_EXL3
-// ---- the audit: the loader's arena against the scalar reference, every linear, bitwise
 int audit_mode(const std::string& dir, int threads) {
     exl3::Options options;
     options.threads = threads;
@@ -324,13 +277,10 @@ int audit_mode(const std::string& dir, int threads) {
     const double load_s = seconds(t0, Clock::now());
     int bad = 0;
     const auto t1 = Clock::now();
-    // The accessor must outlive the loop: its shards hold every pointer linear() hands out.
     const strata::Exl3Model model(dir);
     for (const exl3::Linear& L : w.linears) {
         const strata::Exl3Linear R = model.linear(L.name);
-        // the loader's bytes: [stored][in], fp16
         const uint64_t loader = fnv1a(L.w16, size_t(L.stored) * size_t(L.in) * 2);
-        // the reference: [in][stored], by the scalar kernel, in column chunks of 32 tiles
         std::vector<uint16_t> ref(size_t(L.in) * size_t(L.stored));
         const int chunks = (R.nj + 31) / 32;
 #pragma omp parallel for schedule(dynamic, 1)
@@ -343,11 +293,10 @@ int audit_mode(const std::string& dir, int threads) {
             strata::kernels::cpu::exl3_reconstruct_weight(tiles.data(), R.ki, count, R.bits,
                                                           strata::kernels::cpu::Exl3Codebook(R.cb), R.suh,
                                                           R.svh + size_t(first) * 16, part.data());
-            for (int i = 0; i < L.in; ++i)  // `first` counts tiles: column first * 16
+            for (int i = 0; i < L.in; ++i)
                 std::memcpy(ref.data() + size_t(i) * L.stored + size_t(first) * 16, part.data() + size_t(i) * count * 16,
                             size_t(count) * 16 * 2);
         }
-        // the same byte order as the arena: output row by output row, input by input
         uint64_t reference = 1469598103934665603ull;
         for (int j = 0; j < L.stored; ++j)
             for (int i = 0; i < L.in; ++i) {
@@ -355,7 +304,6 @@ int audit_mode(const std::string& dir, int threads) {
                 reference = (reference ^ (v & 0xFF)) * 1099511628211ull;
                 reference = (reference ^ (v >> 8)) * 1099511628211ull;
             }
-        // and the canonical order of the audit hashes: input row by input row
         uint64_t canonical = 1469598103934665603ull;
         for (int i = 0; i < L.in; ++i)
             for (int j = 0; j < L.stored; ++j) {
@@ -377,7 +325,6 @@ int audit_mode(const std::string& dir, int threads) {
     return bad ? 1 : 0;
 }
 
-// ---- the arena on disk, exactly as the loader holds it, for the numpy specification to compare
 int dump_arena_mode(const std::string& dir, const std::string& out_dir, int threads) {
     exl3::Options options;
     options.threads = threads;
@@ -400,7 +347,6 @@ int dump_arena_mode(const std::string& dir, const std::string& out_dir, int thre
     return 0;
 }
 
-// ---- the product: the arena as a matrix against the native trellis's folded product
 int gemv_check_mode(const std::string& dir) {
     exl3::Options options;
     exl3::Weights w;
@@ -416,7 +362,7 @@ int gemv_check_mode(const std::string& dir) {
         const int tokens = 4, stored = R.nj * 16;
         std::vector<float> x(size_t(tokens) * L.in);
         std::vector<uint16_t> x16(x.size());
-        for (size_t i = 0; i < x.size(); ++i) x[i] = float(next() % 513 - 256) / 16.f;  // fp16-exact
+        for (size_t i = 0; i < x.size(); ++i) x[i] = float(next() % 513 - 256) / 16.f;
         for (size_t i = 0; i < x.size(); ++i) x16[i] = strata::kernels::f16_from_f32(x[i]);
         std::vector<float> ref(size_t(tokens) * stored);
         strata::kernels::cpu::exl3_folded_gemv(R.trellis, R.ki, R.nj, R.bits, strata::kernels::cpu::Exl3Codebook(R.cb), R.suh, R.svh,
@@ -446,7 +392,6 @@ int gemv_check_mode(const std::string& dir) {
 }
 #endif
 
-// ---- the runner's HY4_SPEC_DUMP: one record per speculative round
 struct Record {
     int64_t anchor = 0, pos0 = 0, n = 0, block = 0;
     std::vector<float> hidden;
@@ -532,7 +477,7 @@ int replay_mode(const std::string& path, const std::string& dump, int threads) {
     return failures ? 1 : 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc == 2 && std::string(argv[1]) == "--selftest") {

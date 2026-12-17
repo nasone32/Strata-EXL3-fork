@@ -21,8 +21,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import setup  # noqa: E402
-from test_setup_golden import PROFILES, card, install  # noqa: E402
+import setup
+from test_setup_golden import PROFILES, card, install
 
 
 def arg(cfg, flag):
@@ -87,18 +87,17 @@ class Context(unittest.TestCase):
     def test_the_ram_rule(self):
         self.assertEqual(setup.ram_ctx("IQ3_S", 63.7), 131072)
         self.assertEqual(setup.ram_ctx("IQ3_XXS", 63.7), 131072)
-        self.assertEqual(setup.ram_ctx("IQ3_XXS", 95.8), 524288)      # 43 + 7.2 + 24 GB fits 96
+        self.assertEqual(setup.ram_ctx("IQ3_XXS", 95.8), 524288)
         self.assertEqual(setup.ram_ctx("IQ3_S", 76.5), 131072)
         self.assertEqual(setup.ram_ctx("IQ3_S", 78.5), 262144)
-        # #608: where the 200K estimate fits and the 256K one does not, the rule stays at 128K (200K is a menu step)
         self.assertLessEqual(setup.ctx_ram_need("IQ3_S", 204800), 78.5)
         self.assertGreater(setup.ctx_ram_need("IQ3_S", 262144), 77.5)
         self.assertEqual(setup.ram_ctx("IQ3_S", 77.5), 131072)
         for ram in range(16, 200):
             for model in ("IQ3_S", "IQ3_XXS", "Q2_0"):
                 self.assertNotEqual(setup.ram_ctx(model, float(ram)), 204800)
-        self.assertEqual(setup.ram_ctx("Q2_0", 31.9), 524288)          # other sizes: no RAM rule
-        self.assertEqual(setup.ram_ctx("IQ3_XXS", 31.9, low_ram=True), 524288)   # the KV cache is in VRAM there
+        self.assertEqual(setup.ram_ctx("Q2_0", 31.9), 524288)
+        self.assertEqual(setup.ram_ctx("IQ3_XXS", 31.9, low_ram=True), 524288)
         self.assertIsNone(setup.ctx_ram_need("IQ3_XXS", 262144, low_ram=True))
         self.assertAlmostEqual(setup.ctx_ram_need("IQ3_S", 262144), 77.9, places=1)
 
@@ -134,7 +133,7 @@ class Context(unittest.TestCase):
         self.assertIn("Kept as you chose", out)
 
     def test_low_ram_mode_keeps_262k_without_a_ram_note(self):
-        ram, found = PROFILES["32GB-2x24GB"]                              # #364
+        ram, found = PROFILES["32GB-2x24GB"]
         code, out, cfg, _ = install(ram, found, ["--family", "qwen", "--model", "IQ3_XXS", "--no-start",
                                                  "--context", "262144"])
         self.assertEqual(code, 0, out)
@@ -164,7 +163,7 @@ class BrokenEarlierConfig(unittest.TestCase):
 
     def setup_with(self, files):
         with tempfile.TemporaryDirectory() as d:
-            for i, (name, text) in enumerate(files):                  # in order, oldest first
+            for i, (name, text) in enumerate(files):
                 (Path(d) / name).write_text(text, encoding="utf-8")
                 os.utime(Path(d) / name, (1_700_000_000 + i, 1_700_000_000 + i))
             return install(self.RAM64, self.GPU32, [], extra=[
@@ -179,7 +178,7 @@ class BrokenEarlierConfig(unittest.TestCase):
                 self.assertIn("skipped the earlier config ", out)
                 self.assertIn(f"strata-iq3_s.json ({why}): setting this copy up without it", out)
                 self.assertNotIn("Found your earlier install", out)
-                self.assertIsNotNone(cfg)                                # the fresh install's config
+                self.assertIsNotNone(cfg)
 
     def test_the_newest_readable_config_is_used(self):
         good = json.dumps({"args": ["--max-context", "262144", "--kv", "int8"], "port": 8080})
@@ -196,19 +195,17 @@ class BrokenEarlierConfig(unittest.TestCase):
             p.write_text("old", encoding="utf-8")
             setup.write_config(p, {"args": ["--kv", "int8"]})
             self.assertEqual(p.read_text(encoding="utf-8"), json.dumps({"args": ["--kv", "int8"]}, indent=1))
-            self.assertEqual([f.name for f in Path(d).iterdir()], ["strata-iq3_s.json"])   # no .tmp left
+            self.assertEqual([f.name for f in Path(d).iterdir()], ["strata-iq3_s.json"])
             with mock.patch.object(Path, "write_text", side_effect=OSError(28, "No space left on device")):
                 with self.assertRaises(OSError):
                     setup.write_config(p, {"args": []})
-            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"args": ["--kv", "int8"]})   # kept whole
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8")), {"args": ["--kv", "int8"]})
 
 
 class LowRamGpus(unittest.TestCase):
     """S2/S3 (#364 #384): one GPU recommended in the low-RAM mode, all of them when asked for."""
 
     def setUp(self):
-        # the behaviour before RESIDENT_SPLIT_ENGINE (an engine from before 0.1.40); the tests of the newer engine
-        # patch MIN_ENGINE themselves, and the default (MIN_ENGINE = 0.1.40) is covered by test_setup_golden
         p = mock.patch.object(setup, "MIN_ENGINE", (0, 1, 39))
         p.start()
         self.addCleanup(p.stop)
@@ -229,7 +226,7 @@ class LowRamGpus(unittest.TestCase):
                 self.assertIn("low-RAM mode on 2 GPUs", out)
 
     def test_the_share_counts_every_card(self):
-        ram, found = PROFILES["47GB-2x16GB"]                              # #384: 2 x 16 GB, 47 GB, IQ3_XXS at 64K
+        ram, found = PROFILES["47GB-2x16GB"]
         code, out, cfg, _ = install(ram, found, ["--family", "qwen", "--model", "IQ3_XXS", "--no-start",
                                                  "--gpus", "0,1"])
         one = setup.low_ram_gpu_gb("IQ3_XXS", 15.9, 65536, "int8")
@@ -294,8 +291,6 @@ class StartOnSeveralGpus(unittest.TestCase):
     """A resident low-RAM config started on several GPUs reads the experts through the file cache (#364 #384)."""
 
     def setUp(self):
-        # the behaviour before RESIDENT_SPLIT_ENGINE (an engine from before 0.1.40); the tests of the newer engine
-        # patch MIN_ENGINE themselves, and the default (MIN_ENGINE = 0.1.40) is covered by test_setup_golden
         p = mock.patch.object(setup, "MIN_ENGINE", (0, 1, 39))
         p.start()
         self.addCleanup(p.stop)
@@ -321,15 +316,15 @@ class StartOnSeveralGpus(unittest.TestCase):
             return code, out, asked, json.loads(p.read_text())
 
     def test_offer_together_recommends_one_gpu_for_a_resident_config(self):
-        code, out, asked, cfg = self.offer(["--resident-experts"], None)       # --yes: the recommendation
+        code, out, asked, cfg = self.offer(["--resident-experts"], None)
         self.assertIsNone(code, out)
         self.assertNotIn("gpu", cfg)
         self.assertEqual(cfg["args"], ["--resident-experts"])
         code, out, asked, cfg = self.offer(["--resident-experts"], "y")
         self.assertIn("[n]", asked[0])
         self.assertEqual(cfg["gpu"], [0, 1])
-        self.assertEqual(cfg["args"], ["--mmap-experts"])   # #1447: no helper cache, no --remote-expert-opt
-        code, out, asked, cfg = self.offer(["--mmap-experts"], None)           # other configs: as before
+        self.assertEqual(cfg["args"], ["--mmap-experts"])
+        code, out, asked, cfg = self.offer(["--mmap-experts"], None)
         self.assertEqual(cfg["gpu"], [0, 1])
 
     def test_resident_split_engine_keeps_a_resident_config(self):
@@ -338,7 +333,7 @@ class StartOnSeveralGpus(unittest.TestCase):
             cfg = {"args": ["--pack", "p", "--resident-experts", "--kv", "int8"]}
             self.assertFalse(setup.split_mmap(cfg))
             self.assertEqual(cfg["args"], ["--pack", "p", "--resident-experts", "--kv", "int8"])
-            code, out, asked, cfg = self.offer(["--resident-experts"], None)   # --yes: the recommendation
+            code, out, asked, cfg = self.offer(["--resident-experts"], None)
             self.assertIsNone(code, out)
             self.assertEqual(cfg["gpu"], [0, 1])
             self.assertEqual(cfg["args"], ["--resident-experts"])
@@ -360,7 +355,7 @@ class StartOnSeveralGpus(unittest.TestCase):
             cfg = json.loads(p.read_text())
         self.assertIsNone(code, out)
         self.assertEqual(cfg["gpu"], [0, 1])
-        self.assertEqual(cfg["args"], ["--mmap-experts"])   # #1447: no helper cache, no --remote-expert-opt
+        self.assertEqual(cfg["args"], ["--mmap-experts"])
         self.assertIn("no layer split yet", out)
         self.assertTrue(call.called)
 
@@ -386,7 +381,7 @@ class SmallCard(unittest.TestCase):
     def test_not_named_is_not_offered(self):
         code, out, cfg, _ = install(63.7, self.FOUND, ["--family", "qwen", "--model", "Q2_0", "--no-start"])
         self.assertEqual(code, 0, out)
-        self.assertEqual(cfg["gpu"], 0)                                   # one card: as before
+        self.assertEqual(cfg["gpu"], 0)
 
 
 class SplitShortCard(unittest.TestCase):
@@ -399,7 +394,7 @@ class SplitShortCard(unittest.TestCase):
         self.assertEqual(setup.split_short(PROFILES["32GB-2x24GB"][1]), [])
         self.assertEqual(setup.split_short(PROFILES["47GB-2x16GB"][1]), [])
         eights = [card(i, "NVIDIA GeForce RTX 3070", 8.0, "86") for i in range(2)]
-        self.assertEqual(setup.split_short(eights), [])                   # neither card alone reads more
+        self.assertEqual(setup.split_short(eights), [])
 
     def test_yes_takes_the_first_card(self):
         code, out, cfg, _ = install(127.8, self.FOUND, ["--family", "qwen", "--model", "Q2_0", "--no-start"])
@@ -454,7 +449,7 @@ class KvStreaming(unittest.TestCase):
         self.assertIn("KV streaming off, as you chose", out)
 
     def test_on_past_the_ram_test(self):
-        code, out, cfg, _ = self.go("IQ3_S", "--kv-streaming", "on")         # auto leaves it off on 64 GB
+        code, out, cfg, _ = self.go("IQ3_S", "--kv-streaming", "on")
         self.assertEqual(code, 0, out)
         self.assertEqual(arg(cfg, "--kv-resident"), "32768")
         self.assertIn("Kept as you chose (--kv-streaming on)", out)
@@ -488,7 +483,7 @@ class RulesAgreeWithTheWrittenConfig(unittest.TestCase):
     def go(self, ram, cards, model, *flags):
         return install(ram, cards, ["--family", "qwen", "--model", model, "--no-start", *flags])
 
-    @mock.patch.object(setup, "is_wsl", lambda: False)   # #974: not WSL, as in install()
+    @mock.patch.object(setup, "is_wsl", lambda: False)
     def test_the_streaming_rule_is_the_flag_setup_writes(self):
         for model, ctx, kv, choice in itertools.product(("Q2_0", "IQ3_XXS", "IQ3_S"), ("32768", "131072"),
                                                         ("int8", "q4_0", "k8v4"), ("auto", "on", "off")):
@@ -500,7 +495,7 @@ class RulesAgreeWithTheWrittenConfig(unittest.TestCase):
                              f"{model} at {ctx} with {kv}, --kv-streaming {choice}: setup wrote {cfg['args']}")
 
     def test_the_low_ram_rule_is_the_flag_setup_writes(self):
-        pcs = [(self.RAM64, self.CARDS64), (self.RAM32, self.CARDS32)]      # auto is on here, off there
+        pcs = [(self.RAM64, self.CARDS64), (self.RAM32, self.CARDS32)]
         for (ram, cards), model, choice in itertools.product(pcs, ("Q2_0", "IQ3_XXS", "IQ3_S"),
                                                               ("auto", "on", "off", "mmap")):
             code, out, cfg, _ = self.go(ram, cards, model, "--low-ram", choice)

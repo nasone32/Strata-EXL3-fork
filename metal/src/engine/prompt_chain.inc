@@ -1,15 +1,3 @@
-// metal/src/engine/prompt_chain.inc (included by window.cpp) - the prompt through mac-kern's prompt kernels
-// (metal/tests/prompt_chain.cpp's chain, 6f6c555b), into the decode window's own state: chunks of C rows, every
-// dense matrix dequantized to fp16 and multiplied on the matrix units, the routed experts as grouped GEMMs, the GDN
-// state by the parallel prompt scan, QSA K/V and indexer keys into the window's caches.  Added for the engine:
-// the PLE block after layer 0 (GEMMs + msl/ple.metal), every row's final residual (the drafter's prompt rows), the
-// window's history parity, RoPE table and pending fold.  No head: the last prompt token runs as a decode window.
-//
-// The 8-row-window prompt path stays as the fallback: STRATA_METAL_PROMPT=window, and prompts shorter than
-// STRATA_METAL_PROMPT_MIN rows (default 32).  STRATA_METAL_PROMPT_CHUNK = C (default 2048).  The kernel variants
-// follow prompt_chain's defaults: matrix-unit register operands where the GPU has the M5's right-input layout
-// (COOP_K4, function constant 7), else the older expert and attention kernels (the M4).
-
 namespace {
 constexpr int PC_QB = 2051, PC_QCHUNKS = 33, PC_TM = 16;
 struct PcDqArgs { uint32_t n_in, n_out, row_bytes, perm; };
@@ -21,7 +9,7 @@ struct PcMmArgs { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint
 int pc_unit_of(int t) {
     return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 || t == 18 || t == 16 || t == 17 || t == 22 ? 16 : 32;
 }
-}  // namespace
+}
 
 bool Window::coop_k4() {
     if (const char* e = std::getenv("COOP_K4")) return std::atoi(e) != 0;
@@ -57,7 +45,7 @@ bool Window::pc_setup(int C) {
         b.lqsa = cx_->compile({"qsa.metal", "qsa_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
         b.k4 = coop_k4();
     }
-    b = PromptBufs{b.lib, b.lgdn, b.lqsa, b.k4};   // (re)allocated below for the larger chunk
+    b = PromptBufs{b.lib, b.lgdn, b.lqsa, b.k4};
     b.C = C;
     const size_t MT = (size_t) C;
     const int MB = (int) max_cells_ / 4 + 2;
@@ -85,12 +73,9 @@ bool Window::pc_setup(int C) {
     b.Wq = F16((size_t) 12288 * N); b.Wk = F16((size_t) 512 * N); b.Wv = F16((size_t) 512 * N); b.Wiq = F16((size_t) 512 * N);
     b.Wik = F16((size_t) 128 * N); b.Wr = F16((size_t) NEXP * N); b.Wsg = F16((size_t) N); b.Wshg = F16((size_t) NFF * N);
     b.Wshu = F16((size_t) NFF * N); b.Wshd = F16((size_t) N * NFF);
-    // the PLE block's rows and projections
     b.pemb = F32(MT * N); b.pembh = F16(MT * N); b.pkey = F32(MT * 10240); b.pval = F32(MT * N); b.keyn = F32(MT * 10240);
     b.qn = F32(MT * 10240); b.gated = F32(MT * 10240); b.normW = F32(MT * 10240);
     b.Wpk = F16((size_t) 10240 * N); b.Wpv = F16((size_t) N * N);
-    // the expert GEMM tiles (prompt_chain's defaults): v3 gate/up 16,32,32,4 and down 16,64,32,2 with the M5 layout,
-    // else v2
     b.gu3[0] = 16; b.gu3[1] = 32; b.gu3[2] = 32; b.gu3[3] = 4;
     b.dn3[0] = 16; b.dn3[1] = 64; b.dn3[2] = 32; b.dn3[3] = 2;
     b.meta.as<uint32_t>()[2] = b.k4 ? NFF / (b.gu3[1] * b.gu3[3]) : NFF / 64;
@@ -101,12 +86,10 @@ bool Window::pc_setup(int C) {
     return true;
 }
 
-// one chunk of nT rows at cells pos0.. (the window state is exactly at pos0 before, at pos0 + nT after)
 bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& err) {
     PromptBufs& b = pb_;
     strata::core::SessionState& ss = *ss_;
     const double th0 = now_ms();
-    // ---- the rows: the embedding into every stream; the PLE table rows
     const gguf::Tensor& te = T("token_embd.weight");
     const size_t rb = ref::row_bytes(te.type, N);
     mrope_sync(pos0, nT);
@@ -131,7 +114,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     std::vector<mtl::Dispatch> ds;
     ds.reserve(2400);
     nb_ = false;
-    if (pend_fold_ > 0) {   // the last window's commit, first
+    if (pend_fold_ > 0) {
         fold(ds, pend_fold_, 1 - hp_);
         pend_fold_ = 0;
     }
@@ -235,7 +218,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(tail_[(size_t) qi]),
                mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)},
               33, nT, 256);
-            if (pos0 + nT > PC_QB) {   // some row's context is past the budget: the indexer selects
+            if (pos0 + nT > PC_QB) {
                 if (b.k4)
                     D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
                                                  mtl::Arg::B(b.scores), mtl::Arg::V(a)},
@@ -264,7 +247,6 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             gemm(b.xqh, b.Wout, b.bo, nT, N, 6144);
             ++qi;
         }
-        // ---- MoE
         hc_read(bl + "hc_ffn", true);
         const gguf::Tensor &eg = T(bl + "ffn_gate_exps.weight"), &eu = T(bl + "ffn_up_exps.weight"), &ed = T(bl + "ffn_down_exps.weight");
         dq(T(bl + "ffn_gate_inp.weight"), b.Wr);
@@ -335,7 +317,6 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         D(P_(b.lib, "moe_out"), {mtl::Arg::B(b.yr), mtl::Arg::B(b.ys), mtl::Arg::B(b.sgv), mtl::Arg::B(b.bo), mtl::Arg::V(oa)},
           (nT * N + 255) / 256, 1, 256);
         if (l == 0 && ple_on_) {
-            // layer 0's FFN write applied to R, then the PLE block (as the window: msl/ple.metal over nT rows)
             GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
             D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
                                     mtl::Arg::B(W_, T("blk.1.hc_attn_norm.weight").offset), mtl::Arg::B(b.xn), mtl::Arg::V(a)},
@@ -359,7 +340,6 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(b.R), mtl::Arg::V(pa2)}, HC * N / 256, nT, 256);
         }
     }
-    // every row's final residual (the last write applied): the drafter's prompt rows
     {
         GrArgs a{N, HC, LR, (uint32_t) nT, 1u, eps_};
         D(P_(b.lib, "gr_norm"), {mtl::Arg::B(b.R), mtl::Arg::B(b.bo), mtl::Arg::B(b.inj[cur_inj]),
@@ -368,7 +348,6 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     const double g = cx_->run(ds);
     b.gpu_ms += 1000.0 * g;
     hp_ = 1 - hp_;
-    // the host side of the commit: the PLE history (the last 9 normalized rows) and the n-gram context
     if (ple_on_) {
         using namespace strata::kernels;
         const float* nw = b.normW.as<float>();
@@ -387,7 +366,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         ss.ple_prev[0] = ss.ple_prev[1];
         ss.ple_prev[1] = (int32_t) tokens[t];
     }
-    last_T_ = 0;   // nothing to commit
+    last_T_ = 0;
     return true;
 }
 
@@ -406,7 +385,7 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
         if (!pc_chunk(tokens + c, nT, pos0 + c, err)) return false;
         if (on_chunk) {
             const double tm0 = now_ms();
-            mpsrc_ = &pb_.R;   // the drafter's prompt rows are this chunk's final residuals
+            mpsrc_ = &pb_.R;
             const bool ok = on_chunk(nullptr, nT, pos0 + c, err);
             mpsrc_ = nullptr;
             pb_.mtp_ms += now_ms() - tm0;

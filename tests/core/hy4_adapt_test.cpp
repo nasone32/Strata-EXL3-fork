@@ -1,38 +1,3 @@
-// tests/core/hy4_adapt_test.cpp - src/program/hy4_adapt.hpp: which routed rows of a speculative verify
-// window reach the runtime expert placement, in which order, and what each of them adds up to.
-//
-// The header is pure data over a window's journal, so the test needs no model and no GPU.
-//   * layer_rows: a journal groups into one span per MoE layer holding exactly the window's rows; a
-//     short, a long or a split layer is refused before anything is returned; the journal's own layer
-//     order is kept.
-//   * replay_committed: exactly rows 0..keep-1 are fed, once each, row after row, every row's layers
-//     in decoder order whatever the journal's order; a keep past the window is refused; through the
-//     real plan_round() of hy4_verify.hpp the rows fed are the committed ones in every verdict -
-//     nothing accepted, a partial window, a fully accepted one with its bonus, a full-cap win, an
-//     accepted eos draft and a bonus that is eos - and the final row of a full-cap win or of an
-//     accepted eos draft, evaluated once and not kept, is never fed.
-//   * observe_row: every route counts once under the tier that served it, and a row's misses are the
-//     experts the CPU tier served, first seen first.
-//   * a stand-in placement fed two ways over one committed token stream - the serial layer calls, and
-//     rounds run as the runner runs them: what landed is published at the round's start, the window
-//     journals all of its rows under that one placement, and the committed rows are replayed through
-//     the header - with fills that land on a fixed schedule.  With every round committing its anchor
-//     alone (the forced-rejection shape) the two end in the same placement whatever the discarded rows
-//     routed through: usage, every layer's call count, what each device holds, the fill counters and
-//     every decision.  The routes per tier agree as well when no fill is in flight when a round
-//     starts; with one still on its way the window served a route on the CPU tier that serial's later
-//     call had on a device, and the journal's tier is the one counted.  With longer commits the usage
-//     and the call counts still equal serial's, and two speculative runs whose discarded rows route to
-//     different experts end in identical states.  Two mutants show the checks have teeth: a driver
-//     that feeds the discarded rows ends elsewhere, and so does one that feeds committed rows layer
-//     by layer instead of row by row.
-//
-// The stand-in follows the runner's rule in miniature (hy4.cpp's adapt_step and plan_swaps: a miss
-// with min_usage counts takes a free slot, the main device's first; every `every` calls the hottest
-// non-residents replace the coldest residents by `margin` and the usage ages).  It is not that code,
-// and nothing here says the runner's placement is right.  What the test covers of the runner is the
-// header, which is what decides what reaches the placement, and that the freeze itself leaves alone:
-// that a window sees one placement is hy4.cpp's (the window_ flag and its journal-tier check).
 #include "../../src/program/hy4_adapt.hpp"
 #include "../../src/program/hy4_verify.hpp"
 
@@ -60,7 +25,6 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 
-// True when `fn` throws an exception whose message holds `message`.
 template <class Fn>
 bool refuses(Fn&& fn, const char* message) {
     try {
@@ -71,33 +35,27 @@ bool refuses(Fn&& fn, const char* message) {
     return false;
 }
 
-constexpr int kTop = 4;         // routes a row (hy4.cpp: Top = 16)
-constexpr int kExperts = 24;    // experts a layer (512)
-constexpr int kEos = 7;         // the end-of-sequence token id of the toy
-constexpr int kMaxRows = 8;     // window rows: the anchor and up to seven drafts
+constexpr int kTop = 4;
+constexpr int kExperts = 24;
+constexpr int kEos = 7;
+constexpr int kMaxRows = 8;
 
-// The MoE layers by decoder index, as the journal names them.  Layer 0 is dense in hy4.cpp and so
-// are a few more here, so a layer's index among the MoE layers is not its decoder index.
 constexpr int kMoE[] = {1, 3, 4, 7, 9, 10};
 constexpr int kLayers = int(std::size(kMoE));
 
-// A journal entry with hy4.cpp's RouteEntry members: the picks of one rank() call and the tier that
-// served each (0 the CPU tier, 1 the main GPU, 2 the peer).
 struct Entry {
     int layer = 0;
     std::array<int, kTop> experts{};
     std::array<uint8_t, kTop> tiers{};
 };
 
-// A journal of `rows` rows over every MoE layer, written layer-major as rank() writes it; the
-// layers come in `order` (indices into kMoE) and entry.experts[0] is the row's tag.
 std::vector<Entry> journal(int rows, const int* order, int tag_base) {
     std::vector<Entry> log;
     for (int g = 0; g < kLayers; ++g)
         for (int row = 0; row < rows; ++row) {
             Entry e;
             e.layer = kMoE[order[g]];
-            e.experts[size_t(row % kTop)] = tag_base * 100 + row;   // a tag the test can read back
+            e.experts[size_t(row % kTop)] = tag_base * 100 + row;
             log.push_back(e);
         }
     return log;
@@ -130,14 +88,13 @@ void test_layer_rows() {
     long_log.push_back(log.back());
     check(refuses([&] { (void)hya::layer_rows(long_log, 5); }, "not one entry per row"), "a layer one row long is refused");
     std::vector<Entry> split_log = log;
-    std::rotate(split_log.begin(), split_log.begin() + 2, split_log.end());   // layer 10's rows now wrap around
+    std::rotate(split_log.begin(), split_log.begin() + 2, split_log.end());
     check(refuses([&] { (void)hya::layer_rows(split_log, 5); }, "not one entry per row"),
           "a layer's rows split over two groups are refused");
     check(refuses([&] { (void)hya::layer_rows(log, 0); }, "a verify window has no rows"), "a window without rows is refused");
     check(refuses([&] { (void)hya::layer_rows(log, 1); }, "not one entry per row"),
           "a row count that is not the journal's is refused");
 
-    // The grouping keeps the journal's order: the decoder order is the replay's business.
     const int scrambled[kLayers] = {4, 0, 5, 2, 1, 3};
     const auto other_groups = hya::layer_rows(journal(2, scrambled, 1), 2);
     bool order = other_groups.size() == size_t(kLayers);
@@ -154,7 +111,7 @@ void test_replay_order() {
             const auto log = journal(rows, scrambled, 1);
             const auto groups = hya::layer_rows(log, rows);
             std::vector<int> visits(size_t(kLayers) * rows, 0);
-            std::vector<std::pair<int, int>> fed;   // (the layer's index among the MoE layers, the row)
+            std::vector<std::pair<int, int>> fed;
             const auto call = [&](int row, const Entry& e) {
                 const int moi = int(std::find(kMoE, kMoE + kLayers, e.layer) - kMoE);
                 fed.emplace_back(moi, tag_of(e) - 100);
@@ -189,7 +146,7 @@ void test_verdicts() {
     std::printf("the rows of every verdict, through hy4v::plan_round\n");
     struct Shape {
         const char* name;
-        int drafts, accepted, keep;     // accepted before the terminal rules; keep: the rows committed
+        int drafts, accepted, keep;
         bool cap_win = false, eos_draft = false, bonus_eos = false;
     };
     const Shape shapes[] = {
@@ -207,12 +164,11 @@ void test_verdicts() {
         int draft[kMaxRows + 1] = {}, choice[kMaxRows + 1] = {};
         for (int i = 0; i < s.drafts; ++i) {
             draft[i] = 20 + i;
-            choice[i] = 999;                       // the target's pick differs: a mismatch
+            choice[i] = 999;
         }
         for (int i = 0; i < s.accepted; ++i) choice[i] = draft[i];
         if (s.eos_draft) draft[s.accepted - 1] = choice[s.accepted - 1] = kEos;
         if (s.bonus_eos) choice[s.accepted] = kEos;
-        // emitted counts the anchor; a cap of 1 + drafts leaves no room for a bonus after every draft.
         const int64_t cap = s.cap_win ? 1 + s.drafts : 0;
         const hyv::RoundPlan plan = hyv::plan_round(draft, s.drafts, choice, kEos, 1, cap);
         std::vector<int> fed;
@@ -232,7 +188,7 @@ void test_observe() {
     std::printf("observe_row: what one journaled row adds up to\n");
     Entry e;
     e.experts = {3, 5, 3, 9};
-    e.tiers = {0, 1, 0, 0};                        // a CPU-tier route repeated, a device route between
+    e.tiers = {0, 1, 0, 0};
     uint8_t seen[kExperts] = {};
     std::vector<std::pair<int, int>> counted;
     std::vector<int> misses;
@@ -268,8 +224,6 @@ void test_observe() {
           "observe_route, one route at a time as a live call uses it, adds up to the same");
 }
 
-// ---- a stand-in for the runtime placement ----
-
 struct Rng {
     uint64_t s = 0;
     uint64_t next() {
@@ -279,16 +233,13 @@ struct Rng {
     int below(int n) { return int(next() % uint64_t(n)); }
 };
 
-// The toy target's routes: a function of the layer, the position and the token only, skewed so that
-// some experts are hot.  (In the runner a row's routes also depend on the placement, through the two
-// tiers' arithmetic.  Here they do not, which is what lets one committed token stream feed both ways.)
 void routes(int moi, int pos, int token, int out[kTop]) {
     uint64_t h = (uint64_t(moi) + 1) * 0x9E3779B97F4A7C15ull ^ uint64_t(pos) * 0xBF58476D1CE4E5B9ull ^
                  uint64_t(token + 1) * 0x94D049BB133111EBull;
     for (int i = 0; i < kTop; ++i) {
         h = h * 6364136223846793005ull + 1442695040888963407ull;
         const int a = int((h >> 20) % kExperts), b = int((h >> 45) % kExperts);
-        out[i] = std::min(a, b);                   // low ids are hot
+        out[i] = std::min(a, b);
     }
 }
 
@@ -305,12 +256,12 @@ struct Toy {
         for (auto& d : held) d.assign(size_t(kLayers) * size_t(p.slots), -1);
     }
     const Params par;
-    std::vector<float> usage;               // [MoE index][expert]
-    std::vector<uint8_t> incoming, tier;    // [MoE index][expert]
-    std::vector<uint64_t> windows;          // [MoE index]: the layer calls seen
-    std::array<std::vector<int>, 2> held;   // [device][MoE index][slot]: the expert a slot holds or is receiving
+    std::vector<float> usage;
+    std::vector<uint8_t> incoming, tier;
+    std::vector<uint64_t> windows;
+    std::array<std::vector<int>, 2> held;
     struct Fill { int device, moi, slot, expert, at; };
-    std::vector<Fill> flight;               // in flight, the oldest first; lands at call `at`
+    std::vector<Fill> flight;
     uint64_t calls = 0, compulsory = 0, swaps = 0, published = 0, rounds = 0;
     std::array<std::array<uint64_t, 3>, 2> counted{};
     std::vector<std::string> decisions;
@@ -327,7 +278,6 @@ struct Toy {
         return int(std::count_if(flight.begin(), flight.end(), [&](const Fill& f) { return f.device == device; }));
     }
 
-    // The fills whose copy landed are resident from here on: the safe point at a call's start.
     void publish_landed() {
         size_t k = 0;
         while (k < flight.size() && flight[k].at <= int(calls)) {
@@ -339,7 +289,6 @@ struct Toy {
         }
         flight.erase(flight.begin(), flight.begin() + ptrdiff_t(k));
     }
-    // The end of a run: everything lands.
     void land() {
         calls += uint64_t(par.latency + 1);
         publish_landed();
@@ -380,7 +329,7 @@ struct Toy {
             }
             if (best < 0) break;
             const Victim& victim = victims[size_t(best)][taken[size_t(best)]];
-            if (heat < victim.usage + par.margin) break;   // the hottest no longer beats the coldest: none does
+            if (heat < victim.usage + par.margin) break;
             slot(best, moi, victim.slot) = -1;
             tier[at(moi, victim.expert)] = 0;
             submit(best, moi, victim.slot, e);
@@ -395,7 +344,6 @@ struct Toy {
     }
     void step(int moi, const std::vector<int>& misses) {
         for (const int e : misses) {
-            // Resident now (a journaled miss whose fill landed since), on its way, or routed too little.
             if (tier[at(moi, e)] || incoming[at(moi, e)] || usage[at(moi, e)] < par.min_usage) continue;
             for (int d = 0; d < par.devices; ++d) {
                 if (ring_use(d) == par.ring) continue;
@@ -414,7 +362,6 @@ struct Toy {
             for (int e = 0; e < kExperts; ++e) usage[at(moi, e)] *= par.decay;
         }
     }
-    // One layer call: what a serial call does outside a window and what a replayed committed row does.
     void call(int moi, const std::array<int, kTop>& experts, const std::array<uint8_t, kTop>& served) {
         publish_landed();
         Entry entry;
@@ -429,7 +376,6 @@ struct Toy {
         step(moi, misses);
         ++calls;
     }
-    // A live row of a serial call: the tier is read at the call.
     void live(int moi, int pos, int token) {
         int out[kTop];
         routes(moi, pos, token, out);
@@ -441,8 +387,6 @@ struct Toy {
         }
         call(moi, experts, served);
     }
-    // An expert is held by at most one device, exactly when the tier table says so unless its fill is
-    // still on its way, and every fill submitted is in flight or published.
     bool consistent() const {
         for (int moi = 0; moi < kLayers; ++moi)
             for (int e = 0; e < kExperts; ++e) {
@@ -461,8 +405,6 @@ struct Toy {
     }
 };
 
-// Everything but `counted`, the routes per tier: which tier served a route is the one thing a
-// window and a serial call may honestly disagree on (a fill still in flight when a round starts).
 bool same_placement(const Toy& a, const Toy& b) {
     return a.usage == b.usage && a.windows == b.windows && a.tier == b.tier && a.incoming == b.incoming &&
            a.held == b.held && a.calls == b.calls && a.compulsory == b.compulsory && a.swaps == b.swaps &&
@@ -471,42 +413,36 @@ bool same_placement(const Toy& a, const Toy& b) {
 
 bool same_state(const Toy& a, const Toy& b) { return same_placement(a, b) && a.counted == b.counted; }
 
-// ---- one committed token stream, and the rounds it was committed in ----
-
 struct Round {
-    int pos0 = 0, rows = 0, keep = 0;   // keep: rows committed, the anchor's row 0 included
-    std::vector<int> window;            // rows tokens: [0, keep) committed, the rest discarded drafts
+    int pos0 = 0, rows = 0, keep = 0;
+    std::vector<int> window;
 };
 
-// `count` rounds from position `pos0`.  A seed fixes the rounds' shapes and their committed tokens;
-// `discarded` fixes only what the discarded rows route through.  With `anchor_alone` every round
-// commits its anchor and nothing else, the forced-rejection shape; otherwise the verdicts mix nothing
-// accepted, partial and full windows, full-cap wins, accepted eos drafts and a bonus that is eos.
 std::vector<Round> make_stream(uint64_t seed, uint64_t discarded, int count, int pos0, bool anchor_alone) {
     Rng committed{seed * 7919 + 13}, shape{seed * 104729 + 7}, draft_tokens{discarded * 15485863 + 3};
     std::vector<Round> rounds;
     int pos = pos0;
     for (int r = 0; r < count; ++r) {
-        const int drafts = 1 + shape.below(kMaxRows - 1);   // 1..7 drafts, so 2..8 rows
+        const int drafts = 1 + shape.below(kMaxRows - 1);
         int accepted = 0, kind = 0;
         int64_t cap = 0;
         if (!anchor_alone) {
             kind = shape.below(8);
             accepted = kind == 0 ? 0 : kind <= 3 ? 1 + shape.below(drafts) : drafts;
-            if (kind == 5) cap = 1 + drafts;                 // every draft fits, a bonus does not
+            if (kind == 5) cap = 1 + drafts;
             if (kind == 6) accepted = 1 + shape.below(drafts);
             if (kind == 7) accepted = shape.below(drafts);
         }
         int draft[kMaxRows + 1] = {}, choice[kMaxRows + 1] = {};
         for (int i = 0; i < drafts; ++i) {
             draft[i] = 20 + i;
-            choice[i] = 999;                                 // the target's pick differs: a mismatch
+            choice[i] = 999;
         }
         for (int i = 0; i < accepted; ++i) choice[i] = draft[i];
         if (kind == 6) draft[accepted - 1] = choice[accepted - 1] = kEos;
         if (kind == 7) choice[accepted] = kEos;
         const hyv::RoundPlan plan = hyv::plan_round(draft, drafts, choice, kEos, 1, cap);
-        if (plan.keep < 1) continue;                         // cannot happen: a round that does not stop emits
+        if (plan.keep < 1) continue;
         Round round;
         round.pos0 = pos;
         round.rows = drafts + 1;
@@ -519,21 +455,15 @@ std::vector<Round> make_stream(uint64_t seed, uint64_t discarded, int count, int
     return rounds;
 }
 
-// Serial decode: every committed row's layer calls, row by row.
 void serial(Toy& toy, const std::vector<Round>& stream) {
     for (const Round& r : stream)
         for (int t = 0; t < r.keep; ++t)
             for (int moi = 0; moi < kLayers; ++moi) toy.live(moi, r.pos0 + t, r.window[size_t(t)]);
 }
 
-// Speculative decode, as the runner runs a round: the fills that landed are published at the round's
-// start, nothing is published inside the window, and every row is journaled with the tier it has
-// under that one placement; the committed rows are then fed through the header, each call publishing
-// what landed since.  `all_rows` is the mutant that feeds the discarded rows too, `layer_major` the
-// one that feeds committed rows layer by layer.
 void spec(Toy& toy, const std::vector<Round>& stream, bool all_rows = false, bool layer_major = false) {
     for (const Round& r : stream) {
-        toy.publish_landed();   // the round's safe point, before the window
+        toy.publish_landed();
         std::vector<Entry> log;
         for (int moi = 0; moi < kLayers; ++moi)
             for (int t = 0; t < r.rows; ++t) {
@@ -562,12 +492,8 @@ void spec(Toy& toy, const std::vector<Round>& stream, bool all_rows = false, boo
 
 void test_placement() {
     std::printf("the stand-in placement: serial layer calls against journaled windows\n");
-    // Every round commits its anchor alone (the forced-rejection shape): the committed rows are
-    // serial's rows.  Whatever the discarded rows routed through, and whatever the landing schedule,
-    // the placement the two feedings end in is the same - usage, call counts, residency, the fill
-    // counters and every decision.
     bool placement_same = true, consistent = true, churn = true, served_differs = false;
-    int runs = 0, quick_runs = 0;   // every run, and those with no fill in flight at a round's start
+    int runs = 0, quick_runs = 0;
     bool quick = true;
     for (uint64_t seed = 0; seed < 12; ++seed)
         for (int latency : {1, 2, 5})
@@ -585,8 +511,6 @@ void test_placement() {
                 placement_same &= same_placement(a, b);
                 consistent &= a.consistent() && b.consistent();
                 churn &= a.compulsory == uint64_t(kLayers * p.slots * devices) && a.swaps >= 10;
-                // latency 1: every fill has landed before a round starts, so the window served every
-                // route the way serial's call did, and the routes per tier agree too.
                 if (latency == 1) {
                     quick &= same_state(a, b);
                     ++quick_runs;
@@ -609,8 +533,6 @@ void test_placement() {
     check(churn, "every one of those runs filled all its slots and replaced at least ten experts");
     check(consistent, "in every run each expert had at most one owner, the tier table agreed, the fills add up");
 
-    // Longer commits: the usage and the call counts depend on the committed rows alone, and nothing
-    // else depends on what the discarded rows routed through.
     bool usage_same = true, independent = true, shapes = false;
     runs = 0;
     for (uint64_t seed = 0; seed < 12; ++seed)
@@ -621,7 +543,7 @@ void test_placement() {
             const auto stream = make_stream(seed, 1000 + seed, 30, 40, false);
             serial(a, stream);
             spec(b, stream);
-            spec(c, make_stream(seed, 5000 + seed, 30, 40, false));   // the same shapes and committed rows
+            spec(c, make_stream(seed, 5000 + seed, 30, 40, false));
             a.land();
             b.land();
             c.land();
@@ -642,7 +564,6 @@ void test_placement() {
     check(independent, line);
     check(consistent, "in every one of those runs ownership and the fill counts were consistent");
 
-    // Teeth: the two ways of getting this wrong are seen.
     bool fed_discarded = false;
     int order_seen = 0;
     runs = 0;
@@ -668,7 +589,7 @@ void test_placement() {
     check(order_seen > 0, line);
 }
 
-}  // namespace
+}
 
 int main() {
     test_layer_rows();

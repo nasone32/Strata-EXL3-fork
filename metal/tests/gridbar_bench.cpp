@@ -1,6 +1,3 @@
-// metal/tests/gridbar_bench.cpp - phases of a streaming read separated by dispatch boundaries vs by an in-kernel
-// grid barrier (gridbar.metal), and whether a phase sees the previous phase's writes of the other threadgroups.
-//   gridbar_bench [MiB per phase] [phases]
 #include "mtl_rt.h"
 
 #include <algorithm>
@@ -20,7 +17,6 @@ int main(int argc, char** argv) {
                 flag = cx.alloc(4 * 64 * (size_t)phases), bad = cx.alloc(4);
     for (size_t i = 0; i < src.bytes / 4; i += 1024) src.as<uint32_t>()[i] = (uint32_t)i;
     std::printf("device %s: %d phases of %.1f MiB\n", cx.device_name().c_str(), phases, mib);
-    // dispatch boundaries
     for (uint32_t groups : {40u, 160u, 640u}) {
         std::vector<mtl::Dispatch> ds;
         for (int p = 0; p < phases; ++p) {
@@ -39,7 +35,6 @@ int main(int argc, char** argv) {
         std::printf("dispatch per phase, %4u x 1024 threads: %7.2f us a phase  %6.1f GB/s\n", groups,
                     t[2] / phases * 1e6, n * 16.0 * phases / t[2] / 1e9);
     }
-    // grid barrier, at most one threadgroup a core
     for (uint32_t groups : {10u, 20u, 40u}) {
         mtl::Dispatch d;
         d.p = &pp;

@@ -17,4 +17,4 @@ inline int64_t message_checkpoint_boundary(const std::vector<int64_t>& ids, int6
     return -1;
 }
 
-} // namespace strata::program
+}

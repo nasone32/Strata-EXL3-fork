@@ -65,7 +65,6 @@ for mode in ['baseline','off','mtp']:
   boosted=tok.encode(' banana',parse_special=False)[0]
   positive=call('positive-bias',logit_bias={str(boosted):100},max_tokens=3)
   assert positive['token_ids'][0]==boosted
-  # Changing requests must not inherit a prior mask, including after a rejected request.
   call('invalid-id',expect=400,logit_bias={str(len(tokens)):1},stream=True)
   call('invalid-value',expect=400,logit_bias={'0':101},stream=True)
   again=call('cleared-bias')

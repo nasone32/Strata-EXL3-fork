@@ -1,31 +1,3 @@
-// bench/micro/exl3_resident_dma_bench.cpp - R1 prototype's static route-replay microbench.
-//
-// Measures EXACTLY the staging-transport delta the opt-in STRATA_EXL3_RESIDENT_DIRECT_DMA
-// changes, on the REAL model's bytes and geometry, with no engine, server or drafter in
-// the loop: one resident backing (real cudaHostRegister, the exl3_resident_host_options
-// registrar, the machine's REAL available-RAM guard) is loaded for a layer SUBSET of the
-// real packed cache, then two Exl3ExpertStreams over that SAME backing replay one fixed
-// miss schedule each - one constructed with the flag unset (today's gather transport:
-// memcpy arena -> pinned slab -> one DMA), one with STRATA_EXL3_RESIDENT_DIRECT_DMA=1
-// (one DMA straight from the registered arena).  Passes alternate AB, BA, AB, BA (armed
-// arms warmed first) so a monotonic drift cancels in the paired means; every pass stages
-// the same experts through the same destination layouts, and EVERY call's output rows are
-// compared BITWISE between the arms (memcmp over finite floats) - a work-count mismatch
-// is a hard failure, not a print.
-//
-// Reported per pass: wall ms, staged experts/MiB (work parity), the engine's own staging
-// JOIN ms (STRATA_EXL3_CACHE_STATS stage_host_ms deltas), and the direct arm's counters
-// (jobs/bytes/fallback - the fast path must not be vacuous).  The header lines record the
-// exact command, the binary's sha256, the STRATA_* environment and MemAvailable, so a log
-// is self-describing.
-//
-// STRICTLY READ-ONLY on the packed cache: the store is opened with allow_build=false, so a
-// missing/mismatched generation REFUSES instead of becoming an implicit ~80 GiB pack job -
-// the artifact-side test exl3_band8_store_test covers that refusal; this bench never
-// writes.  Needs one GPU.  Not a benchmark of the engine: no router, drafter, peer or CPU
-// tier runs here, and NO end-to-end engine speed claim may be derived from its numbers
-// (the staging here is deliberately the dominant term).
-
 #include "strata/artifact/exl3_band8_store.hpp"
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/artifact/exl3_resident.hpp"
@@ -60,11 +32,6 @@ double ms_since(Clock::time_point t) {
     return std::chrono::duration<double, std::milli>(Clock::now() - t).count();
 }
 
-// The REAL sha256 of THIS binary.  /proc/self/exe must be resolved in the PARENT: passing
-// the literal path through a shell hands the CHILD its own /proc/self/exe (= sha256sum
-// itself), which is exactly the bug this replaced.  Resolution happens here first, then
-// fork/execvp feeds the absolute path to sha256sum as a single argv entry - no shell, no
-// quoting, nothing injectable.  Falls back to size+mtime when the tool is unavailable.
 std::string binary_identity() {
     std::error_code ec;
     const auto self = std::filesystem::canonical("/proc/self/exe", ec);
@@ -72,7 +39,7 @@ std::string binary_identity() {
     int pipefd[2];
     if (::pipe(pipefd) != 0) return "identity:no-pipe";
     const pid_t pid = ::fork();
-    if (pid == 0) {   // child: sha256sum <resolved path>, stdout into the pipe
+    if (pid == 0) {
         ::close(pipefd[0]);
         ::dup2(pipefd[1], STDOUT_FILENO);
         ::close(pipefd[1]);
@@ -99,7 +66,7 @@ std::string binary_identity() {
     return identity;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc < 5) {
@@ -130,10 +97,6 @@ int main(int argc, char** argv) {
     { std::ifstream mi("/proc/meminfo"); std::string line;
       while (std::getline(mi, line)) if (line.rfind("MemAvailable:", 0) == 0) std::printf("# %s\n", line.c_str()); }
 
-    // The engine's exact packed-cache request list (mimo_engine.cu): every MoE layer's
-    // every expert, three projections, in that order - the SAME list, and the open is
-    // READ-ONLY (allow_build=false): the generation must already exist or the bench fails
-    // loudly; it never creates, locks or partials anything under the cache root.
     std::ifstream config_in(model + "/config.json", std::ios::binary);
     std::string config((std::istreambuf_iterator<char>(config_in)), std::istreambuf_iterator<char>());
     strata::core::MimoGeometry geo = strata::core::mimo_geometry_from_config(config);
@@ -156,7 +119,7 @@ int main(int argc, char** argv) {
     }
     const auto t_open = Clock::now();
     strata::Exl3Band8BuildOptions ro;
-    ro.allow_build = false;   // READ-ONLY: a missing generation refuses, never rebuilds
+    ro.allow_build = false;
     auto store = strata::Exl3Band8Store::build_or_open(model, cache, prefixes, ro);
     std::error_code fec;
     const auto payload = std::filesystem::file_size(store->payload_path(), fec);
@@ -164,9 +127,6 @@ int main(int argc, char** argv) {
                 store->record_count(), (double) payload / 1073741824.0,
                 (unsigned long long) store->fingerprint(), ms_since(t_open) / 1000.0);
 
-    // The resident subset: only the benchmarked layers load into pinned RAM.  The RAM guard
-    // is the REAL one (the registrar's own available-memory check, no override), so a
-    // machine without headroom for the subset refuses instead of overcommitting.
     std::vector<strata::Exl3ResidentBacking::Group> groups;
     for (int l = layer_lo; l < layer_hi; ++l) {
         if (!geo.is_moe(l)) continue;
@@ -176,7 +136,7 @@ int main(int argc, char** argv) {
                                      strata::mimo_expert_tensor(l, e, "down")}});
     }
     auto options = strata::kernels::exl3_resident_host_options();
-    options.progress = nullptr;   // keep the default RAM/headroom discipline
+    options.progress = nullptr;
     const auto t_ram = Clock::now();
     auto ram = strata::Exl3ResidentBacking::create(model, groups, store);
     ram->activate({}, options);
@@ -195,8 +155,6 @@ int main(int argc, char** argv) {
             model, embd, (int) geo.n_layers, slots, nullptr, 0, (size_t) 512 << 20,
             layer_lo, layer_hi, 8, "model.layers.", ram);
     };
-    // Arm A: the flag unset (the default gather transport).  Arm B: the opt-in, constructed
-    // under the flag.  (The flag is a CONSTRUCTION-time read.)
     unsetenv("STRATA_EXL3_RESIDENT_DIRECT_DMA");
     auto a = make();
     setenv("STRATA_EXL3_RESIDENT_DIRECT_DMA", "1", 1);
@@ -208,11 +166,6 @@ int main(int argc, char** argv) {
     a->resident_direct_dma_debug(nullptr, nullptr, nullptr, &off_flag);
     if (!on_flag || off_flag) { std::fprintf(stderr, "bench: arms did not arm as intended\n"); return 1; }
 
-    // One pass = every benchmarked layer stages `per_call` DISTINCT experts (a window
-    // complement's shape).  Pass p reads experts [(p*per_call) % window, +per_call): all
-    // misses at `slots` slots/layer, identical for both arms.  NOTE the WARM pass below
-    // pre-admits `slots` experts per layer, so measured pass 0 stages slightly fewer
-    // experts than later passes - identically in both arms, which the parity checks verify.
     const int n_expert = (int) geo.n_expert;
     const int calls_per_pass = layer_hi - layer_lo;
     auto one_pass = [&](strata::kernels::Exl3ExpertStream& s, int pass,
@@ -243,17 +196,12 @@ int main(int argc, char** argv) {
         out_sample.bytes = after.staged_bytes - before.staged_bytes;
         return true;
     };
-    // Warm both arms (first-touch, JIT, worker pools) outside the measurement.  The warm
-    // pass also leaves each arm's cache holding the same `slots` experts per layer, so the
-    // measured passes see identical miss patterns.
     {
         Sample warm{};
         if (!measure(*a, 0, warm, nullptr) || !measure(*b, 0, warm, nullptr)) return 1;
     }
     std::vector<Sample> sa((size_t) passes), sb((size_t) passes);
     std::vector<std::vector<float>> rows_a, rows_b;
-    // Strict pairwise AB, BA, AB, BA: pass p runs the SAME expert window in both arms,
-    // with the arm ORDER alternating so a monotonic machine drift cancels in the means.
     for (int p = 0; p < passes; ++p) {
         const bool direct_first = p % 2 == 1;
         const size_t mark_a = rows_a.size(), mark_b = rows_b.size();
@@ -261,8 +209,6 @@ int main(int argc, char** argv) {
                 ? (measure(*b, p, sb[(size_t) p], &rows_b) && measure(*a, p, sa[(size_t) p], &rows_a))
                 : (measure(*a, p, sa[(size_t) p], &rows_a) && measure(*b, p, sb[(size_t) p], &rows_b));
         if (!ran) return 1;
-        // BITWISE output parity for every call of this pass (memcmp over finite floats):
-        // the transports may differ, the computed rows may not.
         if (rows_a.size() - mark_a != rows_b.size() - mark_b) {
             std::fprintf(stderr, "bench: pass %d call-count mismatch %zu vs %zu\n", p,
                          rows_a.size() - mark_a, rows_b.size() - mark_b);
@@ -279,7 +225,6 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        // Work parity is a REQUIREMENT, not an observation.
         if (sa[(size_t) p].experts != sb[(size_t) p].experts || sa[(size_t) p].bytes != sb[(size_t) p].bytes) {
             std::fprintf(stderr, "bench: pass %d work mismatch %llu/%llu experts, "
                                  "%llu/%llu bytes\n", p,

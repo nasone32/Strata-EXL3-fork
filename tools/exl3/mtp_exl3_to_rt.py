@@ -71,7 +71,6 @@ def decode_exl3_linear_f32_transposed(trellis_u16: np.ndarray, suh_f16: np.ndarr
         b_end = (v + 1) * K
     else:
         K = two_k // 2
-        # Half-integer EXL3 trellis alternates K+1 and K bits per value.
         b_end = ((v + 1) // 2) * (K + 1) + (v + 1 - (v + 1) // 2) * K
     b0 = b_end - 16 + ring_bits
     b2 = b0 + 16

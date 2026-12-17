@@ -1,6 +1,3 @@
-// alias_scan: allocate device buffers of assorted sizes, keep them, and run strata::arena_alias_check on each: where does
-// the xe page table alias pages (a write to one 2 MiB page showing at another)?  Prints each buffer's address mod 1 GiB.
-//   alias_scan [n=40] [seed=1] [max_mib=6000]
 #include <sycl/sycl.hpp>
 #include <cstdio>
 #include <cstdlib>

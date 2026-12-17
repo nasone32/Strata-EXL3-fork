@@ -1,37 +1,3 @@
-// tests/core/hy4_verify_test.cpp - src/program/hy4_verify.hpp rollback and greedy acceptance on
-// a synthetic engine that mirrors hy4.cpp's append semantics exactly: history push, ring KV for
-// sliding layers (position i at row i % Window), appended KV rows plus pooled group rows and the
-// partial group's index_v/index_g slots for sparse layers, where a pooled row is computed from all
-// Group slots so a wrong partial-group rollback shows up in the pooled state too. No model, no
-// GPU.
-//
-//   * every guarded window is compared bit for bit against a serial reference that only ever saw
-//     the accepted tokens, both at commit time and after three further common tokens (the state
-//     must not merely look right, it must roll forward correctly);
-//   * forced rejections at the sliding-ring wrap (a window crossing the ring multiple overwrites
-//     rows of still-live tokens), at the sparse selection boundary 2048, with everything accepted,
-//     nothing accepted, and a partial k-pool state whose accepted slots a later rejected window
-//     token rewrote (positions p and p + Group share a slot);
-//   * serial windows (token-major taps) and batched windows in eval_batch's exact shape: the whole
-//     window appended to history first, then each layer writing all its rows with a layer-major
-//     tap_layer hook right after every row, before the next token can reuse the slot;
-//   * early-exit taps (fewer tokens evaluated than planned), guarded misuse (double commit, out-of
-//     order taps, kept past the evaluated count, history mismatch, window longer than the ring);
-//   * commit atomicity: a layer that has not journaled the accepted prefix refuses commit before
-//     anything is mutated and the guard stays usable; tap_layer bounds are enforced;
-//   * the same windows through a layer type with hy4.cpp's exact member shapes
-//     (std::array<float, Group*I> index state) to prove the duck-typed compatibility;
-//   * greedy(): full and empty acceptance, the correction bonus, EOS truncating the accepted
-//     prefix (a matching tail behind an accepted eos is not committed), a bonus eos the cap
-//     removes, the output cap clamping the prefix and dropping the bonus, and argmax taking the
-//     first index on ties;
-//   * sanity that the comparison itself can fail: the same window without the guard diverges;
-//   * the anchor-inclusive round of hy4_verify.hpp (Pending, open_round, plan_round) on a
-//     deterministic mock target and a drafter that knows it: every run against plain greedy
-//     decode for the emitted ids, the committed state and routes after each round, and the row
-//     each draft was given - the first round and consecutive rounds that accepted nothing,
-//     mixed verdicts, eos and the budget at every phase, the ring and pool boundaries of both
-//     geometries - and mutants that each break one of those checks.
 #include "../../src/program/hy4_verify.hpp"
 
 #include <array>
@@ -54,14 +20,12 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 
-// index state as plain vectors (small geometries)
 struct VecLayer {
     bool sliding = false;
     std::vector<float> kv, pooled;
     std::vector<float> index_v, index_g;
 };
 
-// hy4.cpp's exact member shapes: Layer::index_v/index_g are std::array<float, Group*I>
 struct ArrayLayer {
     bool sliding = false;
     std::vector<float> kv, pooled;
@@ -75,7 +39,6 @@ struct TModel {
 };
 using Model = TModel<VecLayer>;
 
-// deterministic per (layer, position, token, component) values: every rejected write is detectable
 float val(int layer, int pos, int token, int c) {
     const uint32_t h = uint32_t(layer) * 1315423911u + uint32_t(pos) * 2654435761u +
                        uint32_t(token) * 40503u + uint32_t(c) * 97u;
@@ -88,7 +51,7 @@ TModel<LayerT> make_model(const hyv::Geometry& g, int layers) {
     m.layers.resize(size_t(layers));
     for (int i = 0; i < layers; ++i) {
         auto& l = m.layers[size_t(i)];
-        l.sliding = i % 2 == 0; // interleave sliding and sparse like hy4's window pattern
+        l.sliding = i % 2 == 0;
         if (l.sliding) l.kv.assign(size_t(g.window) * g.kv_row, 0.f);
         l.index_v.assign(size_t(g.group) * g.index_len, -1.f);
         l.index_g.assign(size_t(g.group) * g.index_len, -2.f);
@@ -96,7 +59,6 @@ TModel<LayerT> make_model(const hyv::Geometry& g, int layers) {
     return m;
 }
 
-// one layer's writes for one token: the exact state hy4.cpp's attend/select touch for that layer
 template <class LayerT>
 void eval_layer(LayerT& l, const hyv::Geometry& g, int i, int pos, int token) {
     if (l.sliding) {
@@ -117,7 +79,7 @@ void eval_layer(LayerT& l, const hyv::Geometry& g, int i, int pos, int token) {
         float* prow = l.pooled.data() + l.pooled.size() - g.index_len;
         for (int c = 0; c < g.index_len; ++c) {
             float v = 0.f, s = 0.f;
-            for (int q = 0; q < g.group; ++q) { // a pooled row reads every partial slot
+            for (int q = 0; q < g.group; ++q) {
                 v += l.index_v[size_t(q) * g.index_len + c];
                 s += l.index_g[size_t(q) * g.index_len + c];
             }
@@ -126,7 +88,6 @@ void eval_layer(LayerT& l, const hyv::Geometry& g, int i, int pos, int token) {
     }
 }
 
-// one token through every layer, in hy4.cpp's eval order
 template <class LayerT>
 void eval_token(TModel<LayerT>& m, const hyv::Geometry& g, int pos, int token) {
     m.history.push_back(token);
@@ -146,9 +107,6 @@ bool same_model(const TModel<LayerT>& a, const TModel<LayerT>& b) {
     return true;
 }
 
-// Serial-evaluates `start` tokens into a reference and a mimic, runs a guarded tentative window of
-// n tokens (only `taps` of them evaluated, `kept` accepted), commits, then continues both with
-// three common tokens. Both checkpoints must match the reference bit for bit.
 template <class LayerT = VecLayer>
 void window_case(const char* what, const hyv::Geometry& g, int layers, int start, int n, int taps,
                  int kept) {
@@ -173,10 +131,6 @@ void window_case(const char* what, const hyv::Geometry& g, int layers, int start
     check(at_commit && same_model(ref, mimic), what);
 }
 
-// The batched shape hy4.cpp's eval_batch uses: the whole window enters history first, then each
-// layer writes all its rows in its own token loop, and the layer-major tap_layer hook journals
-// each sparse slot immediately after it is written - before the loop's next token can reuse the
-// slot. Compared against the serial reference and continued serially, like window_case.
 template <class LayerT = VecLayer>
 void batch_case(const char* what, const hyv::Geometry& g, int layers, int start, int n, int kept) {
     auto ref = make_model<LayerT>(g, layers);
@@ -186,8 +140,8 @@ void batch_case(const char* what, const hyv::Geometry& g, int layers, int start,
                               start, n);
     std::vector<int> draft(size_t(n), 0);
     for (int t = 0; t < n; ++t) draft[size_t(t)] = 900 + t;
-    mimic.history.insert(mimic.history.end(), draft.begin(), draft.end()); // eval_batch inserts first
-    for (size_t i = 0; i < mimic.layers.size(); ++i) // layer-major, like attention_batch
+    mimic.history.insert(mimic.history.end(), draft.begin(), draft.end());
+    for (size_t i = 0; i < mimic.layers.size(); ++i)
         for (int t = 0; t < n; ++t) {
             eval_layer(mimic.layers[i], g, int(i), start + t, draft[size_t(t)]);
             guard.tap_layer(int(i), t);
@@ -202,13 +156,12 @@ void batch_case(const char* what, const hyv::Geometry& g, int layers, int start,
     check(at_commit && same_model(ref, mimic), what);
 }
 
-// the same window with no guard at all: the reference comparison must catch it
 void no_guard_case(const char* what, const hyv::Geometry& g, int layers, int start, int n,
                    int kept) {
     auto ref = make_model<VecLayer>(g, layers);
     for (int p = 0; p < start; ++p) eval_token(ref, g, p, 500 + p);
     auto mimic = ref;
-    for (int t = 0; t < n; ++t) eval_token(mimic, g, start + t, 900 + t); // never rolled back
+    for (int t = 0; t < n; ++t) eval_token(mimic, g, start + t, 900 + t);
     for (int t = 0; t < kept; ++t) eval_token(ref, g, start + t, 900 + t);
     check(!same_model(ref, mimic), what);
 }
@@ -225,21 +178,11 @@ void throws(const char* what, Fn&& fn) {
     check(false, what);
 }
 
-// ---- anchor-inclusive rounds: Pending, open_round and plan_round of hy4_verify.hpp ----
-//
-// A deterministic mock target and a drafter that knows it. The target's greedy pick
-// depends only on the context; a row's hidden, sparse selection and expert routes depend
-// only on (layer, position, token). A run is then checked against plain greedy decode on
-// the same mock at three levels: the emitted ids; the committed state after every round
-// (history, KV, pooled and partial-group slots as one hash, plus the route counts); and
-// what every draft was given - which row's hidden and selection.
-
-// The target. eos never comes out of the hash; it comes where eos_at says.
 struct Toy {
     static constexpr int V = 4096, Experts = 16, Top = 3, Hidden = 4;
-    int eos = 7;                    // the id that ends generation
-    size_t prompt = 0;              // where the generated tokens start
-    std::vector<uint8_t> eos_at;    // generated index whose greedy pick is eos
+    int eos = 7;
+    size_t prompt = 0;
+    std::vector<uint8_t> eos_at;
     int pick(const std::vector<int>& ctx) const {
         const size_t k = ctx.size() - prompt;
         if (k < eos_at.size() && eos_at[k]) return eos;
@@ -252,8 +195,6 @@ struct Toy {
     static void hidden(int pos, int token, float* out) {
         for (int c = 0; c < Hidden; ++c) out[c] = val(101, pos, token, c);
     }
-    // The rows a sparse layer's indexer keeps for a row: itself and a hashed choice among
-    // its three predecessors. No two rows share one.
     static std::vector<int> selection(int layer, int pos, int token) {
         std::vector<int> rows{pos};
         for (int k = 1; k <= std::min(pos, 3); ++k)
@@ -268,10 +209,6 @@ struct Toy {
     }
 };
 
-// The mock engine over the synthetic layers above: eval_layer's row write plus the three
-// expert routes every layer counts for it. Routes count committed rows only (a window
-// subtracts the rows it does not keep); `seen` lists, per position, every row evaluated
-// there as (token, the context it was evaluated under), committed or not.
 template <class LayerT>
 struct ToyModel {
     TModel<LayerT> m;
@@ -279,7 +216,6 @@ struct ToyModel {
     std::vector<std::vector<std::pair<int, uint64_t>>> seen;
 };
 
-// A context as one number: the tokens of the prefix, folded in order.
 inline uint64_t fold(uint64_t h, int token) {
     return (h ^ uint64_t(uint32_t(token))) * 1099511628211ull;
 }
@@ -294,8 +230,6 @@ template <class LayerT>
 ToyModel<LayerT> toy_make(const hyv::Geometry& g, int layers) {
     ToyModel<LayerT> t;
     if constexpr (std::is_same_v<LayerT, ArrayLayer>) {
-        // hy4.cpp's member shapes: the index slots are a fixed std::array (the real
-        // geometry's 4 x 128), so only the sliding rings are sized here.
         t.m.layers.resize(size_t(layers));
         for (int i = 0; i < layers; ++i) {
             auto& l = t.m.layers[size_t(i)];
@@ -309,8 +243,6 @@ ToyModel<LayerT> toy_make(const hyv::Geometry& g, int layers) {
     return t;
 }
 
-// One row of one layer: eval_layer's write plus the three expert routes the layer
-// counts for it.
 template <class LayerT>
 void toy_row(ToyModel<LayerT>& t, const hyv::Geometry& g, int i, int pos, int token) {
     eval_layer(t.m.layers[size_t(i)], g, i, pos, token);
@@ -318,16 +250,12 @@ void toy_row(ToyModel<LayerT>& t, const hyv::Geometry& g, int i, int pos, int to
         ++t.routes[size_t(i)][size_t(Toy::route(i, pos, token, slot))];
 }
 
-// A row the target evaluates at `pos`: its token and its context. A refused draft can
-// carry, by coincidence, the id that is later committed at its position; behind another
-// context it is another row, and only a committed row must never come round twice.
 template <class LayerT>
 void toy_note(ToyModel<LayerT>& t, int pos, int token, uint64_t context) {
     if (t.seen.size() <= size_t(pos)) t.seen.resize(size_t(pos) + 1);
     t.seen[size_t(pos)].emplace_back(token, context);
 }
 
-// One serial token through every layer, in eval()'s order.
 template <class LayerT>
 void toy_eval(ToyModel<LayerT>& t, const hyv::Geometry& g, int token) {
     const int pos = int(t.m.history.size());
@@ -336,8 +264,6 @@ void toy_eval(ToyModel<LayerT>& t, const hyv::Geometry& g, int token) {
     for (size_t i = 0; i < t.m.layers.size(); ++i) toy_row(t, g, int(i), pos, token);
 }
 
-// The committed state as one number: the history and every layer's KV, pooled and
-// partial-group slots, by their float bit patterns.
 template <class LayerT>
 uint64_t state_hash(const ToyModel<LayerT>& t) {
     uint64_t h = 1469598103934665603ull;
@@ -366,12 +292,10 @@ uint64_t state_hash(const ToyModel<LayerT>& t) {
 
 using Routes = std::vector<std::array<uint64_t, Toy::Experts>>;
 
-// Plain greedy decode on the mock: the reference. After e tokens are emitted the e-th is
-// not evaluated yet - or ever, when it is final.
 template <class LayerT>
 struct Serial {
     std::vector<int> out;
-    std::vector<uint64_t> state;   // after e tokens are emitted: state[e - 1]
+    std::vector<uint64_t> state;
     std::vector<Routes> routes;
     ToyModel<LayerT> model;
 };
@@ -387,20 +311,17 @@ Serial<LayerT> toy_serial(const hyv::Geometry& g, int layers, const std::vector<
         r.out.push_back(next);
         r.state.push_back(state_hash(r.model));
         r.routes.push_back(r.model.routes);
-        // as hy4.cpp's loop: a token is evaluated only when another one will follow it
         if (next == toy.eos || (cap > 0 && int64_t(r.out.size()) >= cap)) break;
         toy_eval(r.model, g, next);
     }
     return r;
 }
 
-// What a sabotage breaks. Each mutant stands for one way to get a round wrong.
 enum class Mutate { none, keep_final_row, count_final_row, own_row_source, stale_source, no_gate };
 
-// What a published row hands the next draft: what plan.source_row selects.
 struct Source {
     std::array<float, Toy::Hidden> hidden{};
-    std::vector<std::vector<int>> selection;   // per layer; sparse layers carry entries
+    std::vector<std::vector<int>> selection;
 };
 
 struct DraftCall {
@@ -408,14 +329,10 @@ struct DraftCall {
     Source source;
 };
 
-// A drafter that knows the target. It proposes the true greedy continuation for a scripted
-// number of leading drafts, then ids the target refuses (or eos). Its inputs never change
-// its proposals, so a wrong source row costs lineage alone and the other checks keep their
-// meaning. It records what it was given.
 struct Oracle {
     const Toy* toy;
-    std::vector<int> schedule;      // correct leading drafts per round, cycled
-    bool wrong_is_eos = false;      // the refused tail is eos, not a wrong id
+    std::vector<int> schedule;
+    bool wrong_is_eos = false;
     std::vector<DraftCall> calls;
     void propose(int anchor, int pos0, const Source& source, int n, const std::vector<int>& committed,
                  int* out) {
@@ -434,25 +351,20 @@ struct Oracle {
 template <class LayerT>
 struct Spec {
     std::vector<int> out;
-    std::vector<hyv::RoundPlan> plan;   // one per round
-    std::vector<int> before;            // tokens emitted as each round opened
-    std::vector<int> rows;              // window rows of each round
-    std::vector<int> matched;           // leading drafts that equaled the target's pick, before
-                                        // eos and the budget cut the run
-    std::vector<size_t> held;           // history length after each commit
-    std::vector<uint64_t> state;        // committed state after each round
+    std::vector<hyv::RoundPlan> plan;
+    std::vector<int> before;
+    std::vector<int> rows;
+    std::vector<int> matched;
+    std::vector<size_t> held;
+    std::vector<uint64_t> state;
     std::vector<Routes> routes;
     std::vector<DraftCall> calls;
-    hyv::Stop halt = hyv::Stop::none;   // how the loop ended
-    bool by_gate = false;               // ... by open_round, not by a round
-    int illegal = 0;                    // rounds the mutant ran after open_round said 0
+    hyv::Stop halt = hyv::Stop::none;
+    bool by_gate = false;
+    int illegal = 0;
     ToyModel<LayerT> model;
 };
 
-// Anchor-inclusive rounds on the mock, in the shape hy4.cpp's eval_batch has: the whole
-// window enters the history first, then every layer writes all its rows with a layer-major
-// tap after each. The drafter reads a published row - the last prompt row first, then the
-// window row the plan names.
 template <class LayerT>
 Spec<LayerT> toy_spec(const hyv::Geometry& g, int layers, const std::vector<int>& prompt, const Toy& toy,
                       int block, int64_t cap, const std::vector<int>& schedule, Mutate mutate,
@@ -471,19 +383,17 @@ Spec<LayerT> toy_spec(const hyv::Geometry& g, int layers, const std::vector<int>
         Toy::hidden(pos, token, s.hidden.data());
         return s;
     };
-    // The first anchor: the target's pick of the last prompt row, emitted, not evaluated.
     hyv::Pending cur{toy.pick(r.model.m.history), 1};
     r.out.push_back(cur.token);
     Source source = publish(int(prompt.size()) - 1, prompt.back());
     Oracle oracle{&toy, schedule, wrong_is_eos, {}};
-    // A loop that stops making progress is a failure to report, not a hang.
     const size_t round_limit = size_t(prompt.size()) + size_t(cap > 0 ? cap : 4096) + 64;
     for (size_t round = 0;; ++round) {
         if (round >= round_limit) throw std::runtime_error("toy: the rounds do not converge");
         const hyv::RoundStart start = hyv::open_round(cur, block, toy.eos, cap);
         int n = start.drafts;
         if (n == 0 && mutate == Mutate::no_gate && start.halt == hyv::Stop::eos) {
-            n = block - 1;   // the mutant proposes after the anchor turned out final
+            n = block - 1;
             ++r.illegal;
         }
         if (n == 0) {
@@ -493,7 +403,7 @@ Spec<LayerT> toy_spec(const hyv::Geometry& g, int layers, const std::vector<int>
         }
         const int rows = n + 1, pos = int(r.model.m.history.size());
         int draft[8] = {}, window[9] = {}, choice[9] = {}, out[9] = {};
-        if (mutate == Mutate::own_row_source) source = publish(pos, cur.token);  // the anchor's own row
+        if (mutate == Mutate::own_row_source) source = publish(pos, cur.token);
         oracle.propose(cur.token, pos, source, n, r.model.m.history, draft);
         hyv::window_tokens(window, cur.token, draft, n);
         std::vector<Source> published(size_t(rows), Source{});
@@ -502,7 +412,7 @@ Spec<LayerT> toy_spec(const hyv::Geometry& g, int layers, const std::vector<int>
             r.model.m.history.insert(r.model.m.history.end(), window, window + rows);
             uint64_t context = context_of(std::vector<int>(r.model.m.history.begin(),
                                                            r.model.m.history.begin() + pos));
-            for (int t = 0; t < rows; ++t) {   // each row under the context the window gives it
+            for (int t = 0; t < rows; ++t) {
                 toy_note(r.model, pos + t, window[t], context);
                 context = fold(context, window[t]);
             }
@@ -523,7 +433,7 @@ Spec<LayerT> toy_spec(const hyv::Geometry& g, int layers, const std::vector<int>
             int keep = plan.keep;
             if (mutate == Mutate::keep_final_row && plan.final_row >= 0) keep = plan.final_row + 1;
             guard.commit(keep);
-            for (int t = keep; t < rows; ++t) {   // evaluated, not counted
+            for (int t = keep; t < rows; ++t) {
                 if (mutate == Mutate::count_final_row && t == plan.final_row) continue;
                 for (int i = 0; i < layers; ++i)
                     for (int slot = 0; slot < Toy::Top; ++slot)
@@ -550,8 +460,6 @@ Spec<LayerT> toy_spec(const hyv::Geometry& g, int layers, const std::vector<int>
     return r;
 }
 
-// Every draft read row P-1: the hidden and the selection of the row whose pick became its
-// anchor, with the anchor itself, its position and the drafts open_round allowed.
 template <class LayerT>
 bool lineage(const Spec<LayerT>& r, const std::vector<int>& prompt, int block, int64_t cap) {
     if (r.calls.size() != r.plan.size()) return false;
@@ -561,8 +469,8 @@ bool lineage(const Spec<LayerT>& r, const std::vector<int>& prompt, int block, i
     int64_t emitted = 1;
     for (size_t q = 0; q < r.calls.size(); ++q) {
         const DraftCall& c = r.calls[q];
-        const int pos = int(prompt.size()) + int(emitted) - 1;   // where the anchor belongs
-        const int token = at(pos - 1);                           // the row whose pick became it
+        const int pos = int(prompt.size()) + int(emitted) - 1;
+        const int token = at(pos - 1);
         int64_t want = block - 1;
         if (cap > 0) want = std::min(want, cap - emitted);
         float hidden[Toy::Hidden];
@@ -578,17 +486,16 @@ bool lineage(const Spec<LayerT>& r, const std::vector<int>& prompt, int block, i
     return true;
 }
 
-// What one run's checks say.
 struct Audit {
-    bool stream = false;   // the emitted ids are plain greedy decode's
-    bool rounds = false;   // one proposal per round, none once the anchor was final
-    bool plans = false;    // each plan agrees with its window and with how the loop went
-    bool held = false;     // after every round the history holds prompt + emitted - 1 rows
-    bool state = false;    // ... and equals the serial state at that point
-    bool routes = false;   // ... routes included: only rows serial decode evaluates count
-    bool lineage = false;  // every draft read the row whose pick became its anchor
-    bool once = false;     // every committed row was evaluated exactly once: nothing replayed
-    bool end = false;      // the final state and routes equal serial's; eos or the budget ended it
+    bool stream = false;
+    bool rounds = false;
+    bool plans = false;
+    bool held = false;
+    bool state = false;
+    bool routes = false;
+    bool lineage = false;
+    bool once = false;
+    bool end = false;
 };
 
 bool all(const Audit& ok) {
@@ -645,8 +552,6 @@ Audit audit(const Spec<LayerT>& r, const Serial<LayerT>& s, const std::vector<in
         ok.routes &= r.routes[q] == s.routes[e - 1];
     }
     ok.lineage = lineage(r, prompt, block, cap);
-    // Every committed row was evaluated exactly once, as the row it is: position, token
-    // and context. Nothing accepted was evaluated a second time.
     ok.once = true;
     const size_t held = r.model.m.history.size();
     if (r.model.seen.size() < held) ok.once = false;
@@ -668,7 +573,6 @@ std::vector<int> toy_prompt(int len) {
     return prompt;
 }
 
-// One configuration of a run. eos_at names the generated index whose pick is eos.
 struct Setup {
     int prompt = 6, block = 4, layers = 6, eos_at = -1;
     int64_t cap = 24;
@@ -691,7 +595,6 @@ std::pair<Spec<LayerT>, Serial<LayerT>> both(const hyv::Geometry& g, const Setup
             toy_serial<LayerT>(g, c.layers, prompt, toy, c.cap)};
 }
 
-// One round as figures: accepted drafts, rows kept, bonus kept, final row, stop, window rows.
 using RoundFigures = std::tuple<int, int, int, int, int, int>;
 
 template <class LayerT>
@@ -700,8 +603,6 @@ RoundFigures figures(const Spec<LayerT>& r, size_t q) {
     return std::make_tuple(p.correct, p.keep, int(p.bonus >= 0), p.final_row, int(p.stop), r.rows[q]);
 }
 
-// A planner value as figures: correct, keep, bonus, source row, evaluated, emitted, final
-// row, stop.
 using PlanFigures = std::tuple<int, int, int, int, int, int, int, int>;
 
 PlanFigures figures(const hyv::RoundPlan& p) {
@@ -718,7 +619,6 @@ bool same_hidden(const Source& source, int pos, int token) {
     return std::equal(hidden, hidden + Toy::Hidden, source.hidden.begin());
 }
 
-// The tokens of every row the target evaluated at a position, whatever their context.
 template <class LayerT>
 std::vector<int> evaluated_at(const Spec<LayerT>& r, size_t pos) {
     std::vector<int> tokens;
@@ -727,7 +627,7 @@ std::vector<int> evaluated_at(const Spec<LayerT>& r, size_t pos) {
     return tokens;
 }
 
-}  // namespace
+}
 
 int main() {
     std::printf("hy4_verify_test\n");
@@ -747,26 +647,26 @@ int main() {
 
     std::printf("  greedy acceptance\n");
     {
-        const int draft[] = {5, 6, 7}, choice[] = {5, 6, 9, 2}; // mismatch at the last draft
+        const int draft[] = {5, 6, 7}, choice[] = {5, 6, 9, 2};
         const auto p = hyv::greedy(draft, 3, choice, -1, 0, 0);
         check(p.kept == 2 && p.bonus == 9 && !p.eos && p.row == 1,
               "mismatch: kept prefix, correction bonus, tap row kept-1");
     }
     {
-        const int draft[] = {5, 6, 7}, choice[] = {5, 6, 7, 2}; // everything accepted
+        const int draft[] = {5, 6, 7}, choice[] = {5, 6, 7, 2};
         const auto p = hyv::greedy(draft, 3, choice, -1, 0, 0);
         check(p.kept == 3 && p.bonus == 2 && !p.eos && p.row == 2,
               "full acceptance: continuation bonus from the last row");
     }
     {
-        const int draft[] = {9}, choice[] = {4}; // first draft already wrong
+        const int draft[] = {9}, choice[] = {4};
         const auto p = hyv::greedy(draft, 1, choice, -1, 0, 0);
         check(p.kept == 0 && p.bonus == 4 && p.row == -1,
               "empty acceptance: correction from the pre-window logits");
     }
     {
         const int draft[] = {5, 6}, choice[] = {5, 6, 8};
-        const auto p = hyv::greedy(draft, 2, choice, -1, 0, 0); // k = 0 drafts
+        const auto p = hyv::greedy(draft, 2, choice, -1, 0, 0);
         check(p.kept == 2 && p.bonus == 8, "no-cap greedy leaves a two-token window alone");
     }
     {
@@ -791,25 +691,25 @@ int main() {
               "bonus equal to eos is flagged and still tapped");
     }
     {
-        const int draft[] = {5, 6}, choice[] = {5, 6, 8}; // draft[1] == eos == choice[1]
+        const int draft[] = {5, 6}, choice[] = {5, 6, 8};
         const auto p = hyv::greedy(draft, 2, choice, 6, 0, 0);
         check(p.kept == 2 && p.bonus == -1 && p.eos && p.row == -1,
               "an accepted eos keeps its prefix, ends generation and drops the bonus");
     }
     {
-        const int draft[] = {5, 6, 7, 8}, choice[] = {5, 6, 7, 8, 9}; // eos accepted at index 1
+        const int draft[] = {5, 6, 7, 8}, choice[] = {5, 6, 7, 8, 9};
         const auto p = hyv::greedy(draft, 4, choice, 6, 0, 0);
         check(p.kept == 2 && p.eos && p.bonus == -1 && p.row == -1,
               "an accepted eos truncates kept: the matching tail behind it is not committed");
     }
     {
-        const int draft[] = {6, 7, 8}, choice[] = {6, 7, 8, 9}; // eos accepted first
+        const int draft[] = {6, 7, 8}, choice[] = {6, 7, 8, 9};
         const auto p = hyv::greedy(draft, 3, choice, 6, 0, 0);
         check(p.kept == 1 && p.eos && p.bonus == -1,
               "an accepted eos at window position 0 truncates kept to one");
     }
     {
-        const int draft[] = {5, 6}, choice[] = {5, 6, 7}; // eos accepted, then cap clamps below it
+        const int draft[] = {5, 6}, choice[] = {5, 6, 7};
         const auto p = hyv::greedy(draft, 2, choice, 6, 4, 5);
         check(p.kept == 1 && p.eos && p.bonus == -1 && p.row == -1,
               "cap clamps below an accepted eos; the bonus eos still ends generation");
@@ -926,33 +826,30 @@ int main() {
 
     std::printf("  commit atomicity and layer-major bounds\n");
     {
-        // layer 0 sparse with a rejected tail to trim, layer 1 never journaled: commit(1) must
-        // refuse before layer 0's trim touches anything (a partial commit would show here)
         auto m = make_model<VecLayer>(tiny, 2);
-        std::swap(m.layers[0].sliding, m.layers[1].sliding); // sparse first: its commit mutates
-        m.layers[0].kv.clear();                 // the sparse layer appends from empty
-        m.layers[1].kv.assign(size_t(tiny.window) * tiny.kv_row, 0.f); // the ring, fully sized
+        std::swap(m.layers[0].sliding, m.layers[1].sliding);
+        m.layers[0].kv.clear();
+        m.layers[1].kv.assign(size_t(tiny.window) * tiny.kv_row, 0.f);
         for (int p = 0; p < 6; ++p) eval_token(m, tiny, p, 500 + p);
         hyv::WindowRollback guard(m.layers.data(), int(m.layers.size()), &m.history, tiny, 6, 3);
         eval_token(m, tiny, 6, 900);
         guard.tap_layer(0, 0);
-        const auto after_first = m; // the state a correct kept = 1 commit must produce
+        const auto after_first = m;
         eval_token(m, tiny, 7, 901);
         guard.tap_layer(0, 1);
-        const auto before_commit = m; // both tentative tokens applied, nothing rolled back
+        const auto before_commit = m;
         check(guard.tapped() == 0 && guard.tapped(0) == 2 && guard.tapped(1) == 0,
               "tapped() is the every-layer count; tapped(l) is per layer");
         throws("commit refuses when a layer has not journaled the accepted prefix",
                [&] { guard.commit(1); });
         check(same_model(before_commit, m), "the refused commit mutated nothing");
-        guard.tap_layer(1, 0); // the late journal of layer 1's already-written rows
+        guard.tap_layer(1, 0);
         guard.tap_layer(1, 1);
         guard.commit(1);
         check(same_model(after_first, m) && m.history.size() == 7,
               "after the late journals the guard commits, keeping only the accepted token");
     }
     {
-        // a negative kept is refused without mutating
         auto m = make_model<VecLayer>(tiny, 2);
         for (int p = 0; p < 3; ++p) eval_token(m, tiny, p, 500 + p);
         hyv::WindowRollback guard(m.layers.data(), int(m.layers.size()), &m.history, tiny, 3, 2);
@@ -963,7 +860,6 @@ int main() {
         check(same_model(before, m), "the negative-kept commit mutated nothing");
     }
     {
-        // double journaling one token for a layer (tap then tap_layer) is refused
         auto m = make_model<VecLayer>(tiny, 2);
         for (int p = 0; p < 3; ++p) eval_token(m, tiny, p, 500 + p);
         hyv::WindowRollback guard(m.layers.data(), int(m.layers.size()), &m.history, tiny, 3, 2);
@@ -1044,7 +940,7 @@ int main() {
         check(next.token == 9 && next.emitted == 6, "advance: the bonus is the next anchor, the ids add up");
         throws("advance: a round without a bonus has no next round",
                [&] { hyv::advance({5, 5}, hyv::plan_round(d3, 3, all, -1, 5, 8)); });
-        const hyv::RoundPlan spinning = [] {   // a verdict that neither stops nor emits
+        const hyv::RoundPlan spinning = [] {
             hyv::RoundPlan p;
             p.bonus = 4;
             p.emitted_tokens = 0;
@@ -1063,7 +959,7 @@ int main() {
 
     std::printf("  anchor-inclusive rounds: a mock target and a drafter that knows it\n");
     {
-        Setup c;   // six prompt tokens, block 4, six layers; nothing is ever accepted
+        Setup c;
         c.schedule = {0};
         c.cap = 12;
         const auto run = both(tiny, c);
@@ -1072,7 +968,7 @@ int main() {
         check(all(ok), "nothing accepted, eleven rounds in a row: ids, state, routes and lineage equal serial");
         bool rounds = spec.plan.size() == 11 && spec.calls.size() == 11 && spec.halt == hyv::Stop::budget &&
                       spec.by_gate && spec.out.size() == 12;
-        const auto window_rows = [&](size_t q) { return std::min(4, 12 - int(q)); };   // the budget runs out
+        const auto window_rows = [&](size_t q) { return std::min(4, 12 - int(q)); };
         for (size_t q = 0; q < spec.plan.size(); ++q)
             rounds &= figures(spec, q) == RoundFigures{0, 1, 1, -1, kNoStop, window_rows(q)} && spec.matched[q] == 0;
         check(rounds, "nothing accepted: one id a round, eleven rounds for twelve tokens, the budget gate ends it");
@@ -1083,9 +979,9 @@ int main() {
                   first.source.selection[5] == Toy::selection(5, c.prompt - 1, 505),
               "first round: the block reads the last prompt row, whose pick was the first anchor");
         bool lineage_ok = true;
-        for (size_t q = 1; q < spec.calls.size(); ++q) {   // every later round follows a zero round
+        for (size_t q = 1; q < spec.calls.size(); ++q) {
             const DraftCall& call = spec.calls[q];
-            const int pos = c.prompt + int(q);   // where this round's anchor belongs
+            const int pos = c.prompt + int(q);
             lineage_ok &= call.anchor == spec.out[q] && call.pos0 == pos && call.drafts == window_rows(q) - 1 &&
                           same_hidden(call.source, pos - 1, spec.out[q - 1]) &&
                           call.source.selection[3] == Toy::selection(3, pos - 1, spec.out[q - 1]);
@@ -1110,7 +1006,7 @@ int main() {
               "mixed verdicts: a bonus that fills the budget ends the loop at the next open_round");
     }
     {
-        Setup c;   // every draft accepted
+        Setup c;
         c.schedule = {3};
         c.cap = 20;
         auto run = both(tiny, c);
@@ -1124,20 +1020,20 @@ int main() {
               "full-cap win: the last round emits three drafts, keeps two of their rows and the anchor's, and stops");
         check(evaluated_at(spec, 25) == std::vector<int>{spec.out[19]},
               "full-cap win: the final id's row was evaluated once, rolled back, never replayed");
-        c.cap = 21;   // the bonus is the last id
+        c.cap = 21;
         run = both(tiny, c);
         spec = run.first;
         ok = audit(spec, run.second, toy_prompt(c.prompt), c.block, c.cap);
         check(all(ok) && spec.plan.size() == 5 && figures(spec, 4) == RoundFigures{3, 4, 1, -1, kNoStop, 4} &&
                   spec.by_gate && spec.halt == hyv::Stop::budget && spec.model.m.history.size() == 6 + 21 - 1,
               "budget met by a bonus: the round keeps four rows; the gate, not the round, ends the loop");
-        c.cap = 19;   // two drafts fit
+        c.cap = 19;
         run = both(tiny, c);
         spec = run.first;
         ok = audit(spec, run.second, toy_prompt(c.prompt), c.block, c.cap);
         check(all(ok) && figures(spec, 4) == RoundFigures{2, 2, 0, 2, kStopBudget, 3} && spec.out.size() == 19,
               "budget with room for two drafts: a three-row window, both accepted, no bonus");
-        c.cap = 18;   // one draft fits
+        c.cap = 18;
         run = both(tiny, c);
         spec = run.first;
         ok = audit(spec, run.second, toy_prompt(c.prompt), c.block, c.cap);
@@ -1145,7 +1041,7 @@ int main() {
               "budget with room for one draft: a two-row window; only the anchor's row stays");
     }
     {
-        Setup c;   // the first id is eos
+        Setup c;
         c.eos_at = 0;
         const auto run = both(tiny, c);
         const auto& spec = run.first;
@@ -1155,7 +1051,7 @@ int main() {
               "eos before any proposal: the first id is final, no window runs, the prompt's state stands");
     }
     {
-        Setup c;   // seven drafts, all the target's own picks, the third of them eos
+        Setup c;
         c.block = 8;
         c.schedule = {7};
         c.eos_at = 3;
@@ -1170,7 +1066,7 @@ int main() {
               "accepted eos draft: its row was evaluated once and rolled back, as plain decode never evaluates it");
     }
     {
-        Setup c;   // eos as the bonus of a round that accepted nothing
+        Setup c;
         c.eos_at = 2;
         c.schedule = {0};
         const auto run = both(tiny, c);
@@ -1182,7 +1078,7 @@ int main() {
               "eos bonus after a zero round: the anchor's row stays, the eos is emitted and never evaluated");
     }
     {
-        Setup c;   // eos drafted where the target picks something else
+        Setup c;
         c.schedule = {1};
         c.wrong_is_eos = true;
         c.cap = 9;
@@ -1196,7 +1092,7 @@ int main() {
               "refused eos drafts: each is corrected by the bonus and generation goes on");
     }
     {
-        Setup c;   // the budget removes what would have been an eos bonus
+        Setup c;
         c.schedule = {3};
         c.eos_at = 4;
         c.cap = 4;
@@ -1234,7 +1130,7 @@ int main() {
               "eos at the first draft: one id, the anchor's row alone, a three-row window evaluated");
     }
     {
-        Setup c;   // one id of budget with a draft that fits it
+        Setup c;
         c.schedule = {3};
         c.cap = 2;
         const auto run = both(tiny, c);
@@ -1259,7 +1155,7 @@ int main() {
               "the anchor alone fills the budget: no proposal, no window, the prompt's state stands");
     }
     {
-        Setup c;   // no budget at all: only eos ends it, here as an accepted draft
+        Setup c;
         c.cap = 0;
         c.eos_at = 9;
         c.schedule = {0, 3, 1, 0, 2};
@@ -1296,8 +1192,6 @@ int main() {
                                                        {0, 0, 3, 0, 2, 0, 1, 0, 0},
                                                        {2, 0, 0, 1, 0},
                                                        {0, 3, 3, 0}};
-        // 33 prompt lengths: the 8-row ring wraps four times over and the 4-token pool sits
-        // in every phase; 4 block widths; 4 budgets; 6 scripts; eos at index 5 or never.
         size_t runs = 0, bad = 0;
         std::string first;
         for (int prompt = 1; prompt <= 33; ++prompt)
@@ -1326,8 +1220,6 @@ int main() {
         if (!first.empty()) std::printf("    first failure: %s\n", first.c_str());
     }
     {
-        // hy4's geometry: the 512-row ring and the 4-token pool, with windows that open on
-        // the wrap and on each pool phase, on both layer shapes.
         const std::vector<std::vector<int>> scripts = {{0}, {0, 0, 3, 0, 2, 0, 1, 0, 0}};
         size_t runs = 0, bad = 0;
         std::string first;
@@ -1363,10 +1255,10 @@ int main() {
 
     std::printf("  anchor-inclusive rounds: the checks can fail\n");
     {
-        Setup win;   // ends in a full-cap win
+        Setup win;
         win.schedule = {3};
         win.cap = 20;
-        Setup eos;   // accepts an eos draft
+        Setup eos;
         eos.schedule = {7};
         eos.block = 8;
         eos.eos_at = 3;
@@ -1386,7 +1278,7 @@ int main() {
         }
         check(caught, "keeping the final id's row, or counting its routes: the state and route checks see it");
         {
-            Setup c;   // two rounds, so the second block has a row to read
+            Setup c;
             c.schedule = {0};
             c.cap = 9;
             const Audit right = audit(both(tiny, c).first, both(tiny, c).second, toy_prompt(c.prompt), c.block, c.cap);
@@ -1400,7 +1292,7 @@ int main() {
                   "a block that reads the anchor's own row, or the round-before's: only the lineage check sees it");
         }
         {
-            Setup c;   // the first id is eos
+            Setup c;
             c.eos_at = 0;
             const Audit right = audit(both(tiny, c).first, both(tiny, c).second, toy_prompt(c.prompt), c.block, c.cap);
             c.mutate = Mutate::no_gate;

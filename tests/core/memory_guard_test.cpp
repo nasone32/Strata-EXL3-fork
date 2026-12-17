@@ -1,5 +1,3 @@
-// available_host_bytes(): MemAvailable, the cgroup limits above this process, and the operator's cap, on fixture
-// directories standing in for /proc/meminfo, /proc/self/cgroup and /sys/fs/cgroup.  CPU only, no GPU.
 #include "strata/core/conversation_memory.hpp"
 
 #ifdef _WIN32
@@ -54,10 +52,9 @@ struct Fixture {
     std::optional<HostMemoryReading> sample(uint64_t explicit_limit = 0) const { return sample_host_memory(paths(), explicit_limit); }
 };
 
-}  // namespace
+}
 
 int main() {
-    // no cgroup limit anywhere ("max" at every level, and the root without memory files): plain MemAvailable
     {
         Fixture f;
         f.meminfo(120 * GiB, 25 * GiB);
@@ -69,13 +66,12 @@ int main() {
         check(r && r->available == 25 * GiB && r->source == MemorySource::meminfo, "max everywhere is plain MemAvailable");
         check(r->limit == 120 * GiB && r->current == 95 * GiB && r->mem_available == 25 * GiB, "meminfo reading: MemTotal and used");
     }
-    // nested v2 limits: the tightest room of the group and its ancestors wins, "max" levels are skipped
     {
         Fixture f;
         f.meminfo(120 * GiB, 80 * GiB);
         f.self("0::/a/b");
-        f.put("cgroup/memory.max", 100 * GiB); f.put("cgroup/memory.current", 90 * GiB);   // 10 GiB of room
-        f.put("cgroup/a/memory.max", 60 * GiB); f.put("cgroup/a/memory.current", 58 * GiB);  // 2 GiB of room
+        f.put("cgroup/memory.max", 100 * GiB); f.put("cgroup/memory.current", 90 * GiB);
+        f.put("cgroup/a/memory.max", 60 * GiB); f.put("cgroup/a/memory.current", 58 * GiB);
         f.put("cgroup/a/b/memory.max", "max\n"); f.put("cgroup/a/b/memory.current", 50 * GiB);
         auto r = f.sample();
         check(r && r->available == 2 * GiB && r->source == MemorySource::cgroup, "tightest ancestor wins");
@@ -90,12 +86,10 @@ int main() {
         r = f.sample();
         check(r && r->available == 10 * GiB && r->limit == 100 * GiB, "the root's room wins once the group has more");
         check(r->source == MemorySource::cgroup, "source cgroup");
-        // the room under a limit larger than MemAvailable is bounded by MemAvailable
         f.meminfo(120 * GiB, 4 * GiB);
         r = f.sample();
         check(r && r->available == 4 * GiB && r->source == MemorySource::meminfo, "MemAvailable bounds a roomy cgroup");
     }
-    // memory.high below memory.max counts, and a high of "max" does not
     {
         Fixture f;
         f.meminfo(120 * GiB, 80 * GiB);
@@ -111,10 +105,9 @@ int main() {
         r = f.sample();
         check(r && r->available == 0, "memory.high alone, already exceeded");
     }
-    // the operator's cap: the container cannot see its real limit (memory.max is "max" at the namespace root)
     {
         Fixture f;
-        f.meminfo(120 * GiB, 25 * GiB);   // the stale view: MemAvailable says 25 GiB
+        f.meminfo(120 * GiB, 25 * GiB);
         f.self("0::/system.slice/strata.service");
         f.put("cgroup/memory.max", "max\n"); f.put("cgroup/memory.high", "max\n");
         f.put("cgroup/memory.current", 99 * GiB + 724 * MiB);
@@ -129,28 +122,22 @@ int main() {
         check(r && r->available == 0 && r->source == MemorySource::flag, "usage over the cap is a known zero");
         r = f.sample(200 * GiB);
         check(r && r->available == 25 * GiB && r->source == MemorySource::meminfo, "a cap above everything else changes nothing");
-        // a real limit visible and tighter than the cap: the tighter one
         f.put("cgroup/system.slice/memory.max", 98 * GiB); f.put("cgroup/system.slice/memory.current", 97 * GiB + 512 * MiB);
         r = f.sample(100 * GiB);
         check(r && r->available == 300 * MiB && r->source == MemorySource::flag, "cap tighter than the visible cgroup limit");
         r = f.sample(150 * GiB);
         check(r && r->available == 512 * MiB && r->source == MemorySource::cgroup, "visible cgroup limit tighter than the cap");
-        // equal rooms: the operator's number is the one reported
         r = f.sample(99 * GiB + 724 * MiB + 512 * MiB);
         check(r && r->available == 512 * MiB && r->source == MemorySource::flag, "a tie goes to the operator's cap");
-        // no memory.current at the root: used = MemTotal - MemAvailable
         fs::remove(f.dir / "cgroup/system.slice/memory.max");
         fs::remove(f.dir / "cgroup/memory.current");
         r = f.sample(100 * GiB);
         check(r && r->available == 5 * GiB && r->source == MemorySource::flag && r->current == 95 * GiB,
               "without the root's memory.current the meminfo-derived usage is used");
-        // ... and with no MemTotal either, the usage is unknown: unknown, not a guess
         f.put("meminfo", "MemAvailable: 1024 kB\n");
         check(!f.sample(100 * GiB), "cap with unknown usage is unknown");
         check(f.sample().has_value(), "no cap, no usage needed");
     }
-    // malformed or unusable files: without a cap the guard falls back to MemAvailable alone (meminfo source, once-warned);
-    // with a cap the sample is unknown (admission refuses), never a guess
     {
         const char* bad_values[] = {"garbage\n", "", "\n", "-5\n", "+5\n", "12x\n", "1 2\n", "18446744073709551616\n",
                                     "0x10\n", "MAX\n"};
@@ -199,7 +186,6 @@ int main() {
         f.self("garbage without colons");
         check(f.sample() && f.sample()->available == 25 * GiB, "unparsable /proc/self/cgroup lines are ignored");
     }
-    // a path from /proc/self/cgroup that this mount does not show: the deepest group that is there (at worst the root)
     {
         Fixture f;
         f.meminfo(120 * GiB, 25 * GiB);
@@ -211,7 +197,6 @@ int main() {
         r = f.sample();
         check(r && r->available == 1 * GiB - 256 * MiB, "the deepest visible prefix is read too");
     }
-    // no /proc/self/cgroup file: the mount's root group; no mount: MemAvailable alone
     {
         Fixture f;
         f.meminfo(120 * GiB, 25 * GiB);
@@ -224,7 +209,6 @@ int main() {
         check(f.sample(100 * GiB) && f.sample(100 * GiB)->source == MemorySource::flag &&
                   f.sample(100 * GiB)->available == 5 * GiB, "no cgroup mount, a cap: meminfo-derived usage");
     }
-    // cgroup v1
     {
         Fixture f;
         f.meminfo(120 * GiB, 80 * GiB);
@@ -244,7 +228,6 @@ int main() {
         check(f.sample() && f.sample()->source == MemorySource::meminfo, "v1 malformed limit, no cap: MemAvailable alone");
         check(!f.sample(100 * GiB), "v1 malformed limit with the cap is unknown");
     }
-    // hybrid: a v2 line, but the memory controller lives in the v1 tree
     {
         Fixture f;
         f.meminfo(120 * GiB, 80 * GiB);
@@ -258,7 +241,6 @@ int main() {
         r = f.sample();
         check(r && r->available == 80 * GiB, "v2 memory files win over v1 when both exist");
     }
-    // the one credited kind of reclaimable memory: clean inactive file cache from the same group's memory.stat
     {
         const auto stat = [](uint64_t inactive, uint64_t active, uint64_t shmem, uint64_t dirty = 0, uint64_t wb = 0) {
             return "anon 1\nfile 2\nshmem " + std::to_string(shmem) + "\ninactive_file " + std::to_string(inactive) +
@@ -273,7 +255,6 @@ int main() {
         f.put("cgroup/memory.stat", stat(3 * GiB + 800 * MiB, 27 * GiB, 65 * GiB));
         f.put("cgroup/system.slice/strata.service/memory.max", "max\n");
         f.put("cgroup/system.slice/strata.service/memory.current", 90 * GiB);
-        // the operator's cap: the root's memory.current less the root's inactive_file; active_file and shmem are not credited
         auto r = f.sample(99 * GiB);
         check(r && r->source == MemorySource::flag && r->available == 99 * GiB - (98 * GiB + 324 * MiB - 3 * GiB - 800 * MiB),
               "the cap path credits the root's inactive_file");
@@ -281,20 +262,17 @@ int main() {
         f.put("cgroup/memory.stat", stat(0, 27 * GiB, 65 * GiB));
         r = f.sample(99 * GiB);
         check(r && r->available == 700 * MiB && r->credit == 0, "only inactive_file counts: active_file and shmem give nothing");
-        // dirty and writeback pages are not clean: taken off the credit
         f.put("cgroup/memory.stat", stat(3 * GiB, 0, 0, 1 * GiB, 512 * MiB));
         r = f.sample(99 * GiB);
         check(r && r->credit == 1 * GiB + 512 * MiB && r->available == 700 * MiB + 1 * GiB + 512 * MiB, "dirty and writeback come off");
         f.put("cgroup/memory.stat", stat(3 * GiB, 0, 0, 2 * GiB, 2 * GiB));
         r = f.sample(99 * GiB);
         check(r && r->credit == 0 && r->available == 700 * MiB, "dirty plus writeback over inactive_file leaves no credit");
-        // inactive_file larger than the usage: the credit stops at the usage, headroom never exceeds the cap
         f.put("cgroup/memory.stat", stat(500 * GiB, 0, 0));
-        f.meminfo(300 * GiB, 200 * GiB);   // so the cap's room (not MemAvailable) is the smallest term
+        f.meminfo(300 * GiB, 200 * GiB);
         r = f.sample(99 * GiB);
         check(r && r->credit == 98 * GiB + 324 * MiB && r->available == 99 * GiB && r->source == MemorySource::flag,
               "inactive_file above the usage cannot lift headroom over the cap");
-        // no memory.stat, or one that cannot be read: no credit, still a sample
         fs::remove(f.dir / "cgroup/memory.stat");
         r = f.sample(99 * GiB);
         check(r && r->available == 700 * MiB && r->credit == 0, "no memory.stat: no credit");
@@ -305,7 +283,6 @@ int main() {
             r = f.sample(99 * GiB);
             check(r && r->available == 700 * MiB && r->credit == 0, "unparsable memory.stat: no credit, not unknown");
         }
-        // a cgroup limit's own group is credited from its own memory.stat
         f.put("cgroup/memory.stat", stat(0, 0, 0));
         f.put("cgroup/system.slice/strata.service/memory.max", 92 * GiB);
         f.put("cgroup/system.slice/strata.service/memory.stat", stat(1 * GiB, 0, 0));
@@ -316,7 +293,6 @@ int main() {
         f.meminfo(300 * GiB, 200 * GiB);
         r = f.sample();
         check(r && r->available == 92 * GiB && r->credit == 90 * GiB, "cgroup term: the credit stops at the usage too");
-        // cgroup v1: total_inactive_file (and total_dirty / total_writeback)
         Fixture g;
         g.meminfo(120 * GiB, 80 * GiB);
         g.self("4:memory:/m");
@@ -331,13 +307,12 @@ int main() {
         r = g.sample();
         check(r && r->available == 2 * GiB && r->credit == 0, "v1 ignores the non-total inactive_file");
     }
-    // the process-wide setting and the real files
     {
         check(memory_limit_bytes() == 0, "no cap by default");
         set_memory_limit_bytes(123 * MiB);
         check(memory_limit_bytes() == 123 * MiB, "cap round trip");
 #if defined(__linux__)
-        set_memory_limit_bytes(1);   // one byte: whatever this machine uses, nothing is left
+        set_memory_limit_bytes(1);
         const auto r = sample_host_memory();
         check(!r || (r->available == 0 && r->source == MemorySource::flag && available_host_bytes() == 0u),
               "the real files honour the process-wide cap");

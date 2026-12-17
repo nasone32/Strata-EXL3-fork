@@ -114,7 +114,6 @@ bool Exl3PeerOutput::enqueue(const uint16_t* rows, const int* destinations, int 
     }
     if(e==cudaSuccess) e=cudaEventRecord(m.done,st);
     if(e!=cudaSuccess) {
-        // Failure-only drain: never free a frame under a partially queued DMA.
         (void)cudaStreamSynchronize(st);
         err=cudaGetErrorString(e); return false;
     }
@@ -144,7 +143,7 @@ void Exl3PeerOutput::release() {
 }
 void Exl3PeerOutput::test_desynchronize() {
     if(!impl_ || impl_->released.load()) return;
-    ++impl_->host->expected;   // every queued signal is now stale: ready < expected forever
+    ++impl_->host->expected;
     std::atomic_thread_fence(std::memory_order_release);
 }
-} // namespace strata::kernels
+}

@@ -25,7 +25,7 @@ toks = [None] * len(vocab)
 for t, i in vocab.items():
     toks[i] = t
 tok = ST.Tokenizer(toks, (tp / "merges.txt").read_text().split("\n"), json.loads((tp / "token_type.json").read_text()))
-if os.environ.get("GPUS"):   # e.g. GPUS=0,1: a layer split over those cards (SPLIT=auto)
+if os.environ.get("GPUS"):
     cfg["gpu"] = [int(x) for x in os.environ["GPUS"].split(",")]
     cfg["layer_split"] = os.environ.get("SPLIT", "auto")
 args = engine_args(cfg) + os.environ.get("STRATA_EXTRA_ARGS", "").split()
@@ -79,10 +79,9 @@ reqs = [(int(a), int(b)) for a, b in re.findall(r"strata serve: prompt (\d+) tok
 print("requests (prompt tokens, reused):", reqs)
 print("slot gave back lines:", len(re.findall(r"gave back", text)), " conversation cache restores:",
       len(re.findall(r"conversation cache: restored", text)))
-# rounds 2 and 3 are the last 4 requests of the log
 ok = len(reqs) >= 6
 for p, r in reqs[2:]:
-    if r < 0.9 * (p - 140):   # the previous prompt + answer is ~all of it but the new turn
+    if r < 0.9 * (p - 140):
         ok = False
 print("PASS" if ok else "FAIL")
 sys.exit(0 if ok else 1)

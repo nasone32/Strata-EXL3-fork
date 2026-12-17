@@ -39,7 +39,7 @@ struct TileA { uint32_t x[4]; };
 struct TileB { uint32_t x[2]; };
 struct TileC { float x[4]={0.0f,0.0f,0.0f,0.0f}; };
 #if !defined(__HIPCC__)
-#if 0   // SYCL: inline PTX (mma/ldmatrix/cp.async) - the XMX port is pending; see tools/fixups.py
+#if 0
 __dpct_inline__ void load_a(TileA &a, const float *p) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const float *src = p + (item_ct1.get_local_id(2) % 16) * STRIDE +
@@ -66,10 +66,6 @@ __dpct_inline__ void load_b(TileB &b, const float *p) {
 #endif
 }
 __dpct_inline__ void mma(TileC &c, const TileA &a, const TileB &b) {
-    // Deliberately no cvt.rn.tf32: pinned mma.cuh passes raw F32 bits directly.
-    /*
-    DPCT1053: Migration of device assembly code is not supported.
-    */
     asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, "
         "{%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c.x[0]), "+f"(c.x[1]), "+f"(c.x[2]), "+f"(c.x[3])
@@ -77,12 +73,6 @@ __dpct_inline__ void mma(TileC &c, const TileA &a, const TileB &b) {
           "r"(b.x[1]));
 }
 #endif
-/*
-DPCT1110: The total declared local variable size in device function
-score_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void score_kernel(const float *__restrict__ pooled,
                                   const float *__restrict__ query,
                                   const float *__restrict__ bias,
@@ -95,9 +85,7 @@ __dpct_inline__ void score_kernel(const float *__restrict__ pooled,
     const int row0 = item_ct1.get_group(2) * ROWS;
     if(row0>full)return;
     const int lane = item_ct1.get_local_id(2), warp = item_ct1.get_local_id(1);
-#if 1   // SYCL: the scalar path (the PTX one above is not ported yet)
-    // Turing (STRATA_EXPERIMENTAL_SM75, a layer-split stage): no tf32 mma.  The same scores with FP32 FMAs, one row
-    // per thread of the first warp - rounded differently from the tensor-core path (FP32 instead of TF32 inputs).
+#if 1
     if(warp!=0)return;
     const int row=row0+lane;
     if(row>full)return;
@@ -117,8 +105,6 @@ __dpct_inline__ void score_kernel(const float *__restrict__ pooled,
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     float* tile=shared+warp*16*STRIDE;
     TileC c[2];
-    // mmf's launch heuristic picks2warps for K128. Each warp accumulates
-    // K[warp*32,warp*32+32), then K[warp*32+64,warp*32+96).
     for(int col=warp*32+lane;col<D;col+=WARPS*32){
         TileA a[2][4];
 #pragma unroll
@@ -146,11 +132,6 @@ __dpct_inline__ void score_kernel(const float *__restrict__ pooled,
             for(int ia=0;ia<2;++ia)mma(c[ia],a[ia][k],b);
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
 #pragma unroll
     for(int ia=0;ia<2;++ia){
@@ -161,64 +142,20 @@ __dpct_inline__ void score_kernel(const float *__restrict__ pooled,
             shared[h*COMBINE+i]=c[ia].x[l];
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
-    // In the reference: +0 then warp0 partial then warp1 partial, followed
-    // by materialized ReLU, CONT(head0), ADD(head1), ADD(head2), ADD(head3).
     if(warp==0){
         const int row=row0+lane;
         if(row>full)return;
         float h[HEADS];
 #pragma unroll
         for(int j=0;j<HEADS;++j){
-            /*
-            DPCT1013: The rounding mode could not be specified and the
-            generated code may have different accuracy than the original code.
-            Verify the correctness. SYCL math built-in function rounding mode is
-            aligned with OpenCL C 1.2 standard.
-            */
             float v = 0.0f + shared[j * COMBINE + lane];
-            /*
-            DPCT1013: The rounding mode could not be specified and the
-            generated code may have different accuracy than the original code.
-            Verify the correctness. SYCL math built-in function rounding mode is
-            aligned with OpenCL C 1.2 standard.
-            */
             v = v + shared[j * COMBINE + ROWS + lane];
             h[j] = sycl::fmax(v, 0.0f);
         }
-        /*
-        DPCT1013: The rounding mode could not be specified and the
-        generated code may have different accuracy than the original code.
-        Verify the correctness. SYCL math built-in function rounding mode is
-        aligned with OpenCL C 1.2 standard.
-        */
         float sum = h[0] + h[1] + h[2] + h[3];
-        /*
-        DPCT1013: The rounding mode could not be specified and the
-        generated code may have different accuracy than the original code.
-        Verify the correctness. SYCL math built-in function rounding mode is
-        aligned with OpenCL C 1.2 standard.
-        */
         if (bias) sum = sum + bias[row];
-        /*
-        DPCT1013: The rounding mode could not be specified and the
-        generated code may have different accuracy than the original code.
-        Verify the correctness. SYCL math built-in function rounding mode is
-        aligned with OpenCL C 1.2 standard.
-        */
         sum = sum + (row == full && n % R ? 1e9f : 0.0f);
-        // The live causal mask is +0. Invalid/padded cells are never exported.
-        /*
-        DPCT1013: The rounding mode could not be specified and the
-        generated code may have different accuracy than the original code.
-        Verify the correctness. SYCL math built-in function rounding mode is
-        aligned with OpenCL C 1.2 standard.
-        */
         sum = sum + 0.0f;
 #pragma unroll
         for (int i = row * R; i < n && i < (row + 1) * R; ++i) cells[i] = sum;
@@ -226,10 +163,6 @@ __dpct_inline__ void score_kernel(const float *__restrict__ pooled,
 #endif
 }
 #else
-// gfx1100 has no CUDA ldmatrix/mma instruction sequence. Keep the same entry point and
-// score contract with an ordered scalar F32 dot for each indexer head. The four heads
-// run independently; their ReLU'd scores are then added in the documented head order.
-// This path favors a well-defined fallback over pretending the CUDA PTX is portable.
 __global__ void scalar_score_kernel(
         const float* __restrict__ pooled,const float* __restrict__ query,
         const float* __restrict__ bias,const int32_t* __restrict__ step,
@@ -270,7 +203,7 @@ bool overlaps(Span a,Span b){
     const auto x=reinterpret_cast<uintptr_t>(a.p),y=reinterpret_cast<uintptr_t>(b.p);
     return x<y+b.n&&y<x+a.n;
 }
-} // namespace
+}
 void native_qsa_score_set_enabled(bool value){enabled.store(value,std::memory_order_relaxed);}
 bool native_qsa_score_enabled(){return enabled.load(std::memory_order_relaxed);}
 void native_qsa_score(const float* pooled,const float* query,const float* bias,
@@ -308,25 +241,8 @@ void native_qsa_score(const float* pooled,const float* query,const float* bias,
                     });
     }
 #endif
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const auto error = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (error !=
         0) throw std::runtime_error(dpct::get_error_string_dummy(error));
 }
-} // namespace strata::kernels
+}

@@ -1,4 +1,3 @@
-// metal/tests/alu_bench.cpp - per-operation instruction rates of the GPU (Gops/s, one op = one lane-operation).
 #include "mtl_rt.h"
 
 #include <algorithm>

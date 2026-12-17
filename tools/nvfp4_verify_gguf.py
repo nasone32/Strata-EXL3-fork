@@ -28,10 +28,10 @@ from safetensors import safe_open
 
 LLAMA = pathlib.Path(__file__).resolve().parents[1] / "third_party" / "llama.cpp"
 sys.path.insert(0, str(LLAMA / "gguf-py"))
-from gguf import GGUFReader, GGMLQuantizationType as Q, quants  # noqa: E402
+from gguf import GGUFReader, GGMLQuantizationType as Q, quants
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from nvfp4_verify import modelopt_dequant  # noqa: E402
+from nvfp4_verify import modelopt_dequant
 
 PROJ = {"gate": "gate_proj", "up": "up_proj", "down": "down_proj"}
 
@@ -51,8 +51,8 @@ def check_experts(model: pathlib.Path, T: dict, samples: int, rng: random.Random
             print("  blk.%d.ffn_%s_exps is %s, not NVFP4" % (layer, role, g.tensor_type.name))
             bad += 1
             continue
-        raw = np.asarray(g.data).reshape(512, -1)[expert]                 # one expert's block_nvfp4 bytes
-        rows = int(g.shape[1])                                             # ggml shape: [cols, rows, experts]
+        raw = np.asarray(g.data).reshape(512, -1)[expert]
+        rows = int(g.shape[1])
         cols = int(g.shape[0])
         got = quants.dequantize(np.ascontiguousarray(raw), Q.NVFP4).reshape(rows, cols).astype(np.float32)
         scale_file = float(np.asarray(s.data).reshape(-1)[expert])

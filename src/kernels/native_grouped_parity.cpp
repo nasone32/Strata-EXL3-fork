@@ -1,17 +1,3 @@
-// src/kernels/native_grouped_parity.cpp - native_expert_grouped's group stride (grid_groups) and its fused SwiGLU +
-// q8_1 pass, against the launches before them (native_grouped_set_v1: a block row per possible group, SwiGLU and the
-// q8_1 quantization as two kernels over all cap_entries).  Synthetic blobs, no model.
-//
-//     build/native_grouped_parity           the checks (a ctest; needs the GPU)
-//     build/native_grouped_parity --bench   the checks, then v1/new timings of 48 calls in a graph (a window's layers)
-//
-// Every gate/up format with every down format; calls of 0..cap groups of 1..T entries each (an empty call is what the
-// verify window's PCIe call usually is), entries from 0 and from past 0 (the PCIe call's follow the VRAM call's),
-// scattered destinations, stale scratch, grid_groups 0 (= cap), 1, 2, 3, 4 and above cap: the output must be BITWISE
-// equal to v1's, the rows the call must not write included (both start from the same NaN pattern).
-//
-// Random bytes are valid codes for every format here (every grid index is in range); only the fp16 block scales are
-// set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -68,7 +54,6 @@ const char* name_of(int t) {
 }
 int block_values(int t) { return t == 20 || t == 7 || t == 8 ? 32 : t == 42 ? 64 : 256; }
 
-// `rows` rows of `n` values of format t: random bytes, then a finite fp16 scale in every block
 std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
     const size_t rb = k::iq_row_bytes(t, n), bs = k::iq_row_bytes(t, block_values(t));
     std::vector<uint8_t> w((size_t) rows * rb);
@@ -76,16 +61,13 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
     for (auto& b : w) b = (uint8_t) byte(rng);
     for (size_t o = 0; o < w.size(); o += bs) {
         if (t == 29) {
-            // IQ1_M: the fp16 scale is the top nibbles of its four scale words (bytes 48..55), the sign and the
-            // exponent's top bits in the last: 0x1 / 0x2 there (0x9 / 0xA negative) keeps it in 2^-11 .. 2^-3
             const uint8_t nib = (uint8_t) ((sgn(rng) ? 0x8 : 0x0) | (1 + (byte(rng) & 1)));
             w[o + 55] = (uint8_t) ((w[o + 55] & 0x0F) | (nib << 4));
-        } else {   // the other formats start their block with the fp16 scale: 2^-13 .. 2^-6
-            // (Q4_K / Q5_K: 2^-14 .. 2^-11, their 6-bit sub-scales multiply it by up to 63)
+        } else {
             const int e = (t == 12 || t == 13) ? 1 + ex(rng) % 4 : ex(rng);
             const uint16_t h = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (e << 10) | man(rng));
             std::memcpy(&w[o], &h, 2);
-            if (t == 12 || t == 13 || t == 7) {   // Q4_K / Q5_K: dmin, Q5_1: m - the second fp16, as small
+            if (t == 12 || t == 13 || t == 7) {
                 const int em = (t == 7) ? ex(rng) : 1 + ex(rng) % 4;
                 const uint16_t m = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (em << 10) | man(rng));
                 std::memcpy(&w[o + 2], &m, 2);
@@ -95,7 +77,6 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
     return w;
 }
 
-// one window's worth of expert calls on one format pair: blobs, T tokens' q8_1 activations, cap = T * K entries
 struct Setup {
     k::NativeExpertLayout L;
     int T = 0, K = 0, cap = 0, n_blobs = 0;
@@ -116,7 +97,6 @@ struct Setup {
         slot = (L.bytes + 255) & ~(size_t) 255;
         blobs = dalloc<uint8_t>(slot * (size_t) n_blobs);
         for (int b = 0; b < n_blobs; ++b) {
-            // gate rows | up rows (format gu, H values each) | down rows (format dt, FF values each)
             auto blob = random_rows(gu, 2 * FF, H, rng);
             const auto down = random_rows(dt, H, FF, rng);
             blob.insert(blob.end(), down.begin(), down.end());
@@ -146,7 +126,6 @@ struct Setup {
         cudaFree(blobs); cudaFree(xq); cudaFree(scr); cudaFree(out);
         cudaFree(ptr); cudaFree(start); cudaFree(n); cudaFree(dst); cudaFree(tok);
     }
-    // a plan: `groups` groups of 1..T entries from entry `base` on (as many as fit in cap)
     int plan(int groups, int base, std::mt19937& rng) {
         std::uniform_int_distribution<int> size(1, T);
         std::vector<int> sizes;
@@ -159,8 +138,6 @@ struct Setup {
         }
         return plan_sizes(sizes, base, rng);
     }
-    // groups of these sizes from entry `base` on, each its own blob (as long as there are enough: a window's groups
-    // are different experts); scattered destinations, random tokens
     int plan_sizes(const std::vector<int>& sizes, int base, std::mt19937& rng) {
         std::uniform_int_distribution<int> tk(0, T - 1);
         std::vector<int> order(n_blobs);
@@ -175,7 +152,7 @@ struct Setup {
         if (st.back() > cap) { std::fprintf(stderr, "plan: %d entries > cap %d\n", st.back(), cap); std::exit(2); }
         const int ng = (int) p.size();
         std::iota(ds.begin(), ds.end(), 0);
-        std::shuffle(ds.begin(), ds.end(), rng);                  // scattered rows of `out`
+        std::shuffle(ds.begin(), ds.end(), rng);
         for (int e = 0; e < cap; ++e) tk_v.push_back(tk(rng));
         if (ng) ck(cudaMemcpy(ptr, p.data(), p.size() * 8, cudaMemcpyHostToDevice), "ptr");
         ck(cudaMemcpy(start, st.data(), st.size() * 4, cudaMemcpyHostToDevice), "start");
@@ -187,7 +164,6 @@ struct Setup {
     void call(int64_t grid_groups, cudaStream_t s) {
         k::native_expert_grouped(L, ptr, start, n, dst, tok, cap, cap, xq, scr, out, s, grid_groups);
     }
-    // `out` after one call from the NaN pattern, the scratch holding `junk` (what earlier calls left there)
     std::vector<uint32_t> result(bool v1, int64_t grid_groups, int junk, cudaStream_t s) {
         ck(cudaMemset(out, 0xFF, out_floats * 4), "memset");
         ck(cudaMemset(scr, junk, scr_bytes), "memset");
@@ -202,7 +178,7 @@ struct Setup {
 };
 
 void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
-    Setup S(gu, dt, H, FF, 6, 4, 9, rng, s);   // 6 tokens x 4 experts: cap 24 entries
+    Setup S(gu, dt, H, FF, 6, 4, 9, rng, s);
     int calls = 0, bad = 0;
     size_t written = 0;
     for (const int base : {0, 7}) {
@@ -231,13 +207,9 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     g_fail += bad;
 }
 
-// ------------------------------------------------------------------------------------------------ --bench
-// A window's 48 calls, one per layer, each with ITS OWN experts as the layers have: copies of the Setup's blobs in one
-// arena, so the weights stream from DRAM as in the engine.  (48 calls re-reading the same 28 experts - 73 MB, about an
-// Ada L2 - would read part of them from L2; the engine's layers share none.)
 struct Layers {
     uint8_t* arena = nullptr;
-    std::vector<unsigned long long*> ptr;           // per layer: its groups' blobs (device)
+    std::vector<unsigned long long*> ptr;
     Layers(Setup& S, int ng) {
         const int per = std::max(ng, 1);
         arena = dalloc<uint8_t>(S.slot * (size_t) (48 * per));
@@ -262,7 +234,6 @@ struct Layers {
     }
 };
 
-// the 48 calls of one variant captured in one graph
 cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, int64_t gy) {
     k::native_grouped_set_v1(v1);
     cudaGraph_t g;
@@ -277,7 +248,6 @@ cudaGraphExec_t make_graph(cudaStream_t s, Setup& S, const Layers& Ls, bool v1, 
     return ge;
 }
 
-// one launch of the graph: microseconds per call
 float launch_us(cudaStream_t s, cudaGraphExec_t ge, cudaEvent_t e0, cudaEvent_t e1) {
     ck(cudaEventRecord(e0, s), "record");
     ck(cudaGraphLaunch(ge, s), "launch");
@@ -293,19 +263,15 @@ float median(std::vector<float> v) {
     return v[v.size() / 2];
 }
 
-// The two variants' launches ALTERNATE (v1-new, new-v1, ...) after a warm-up, and each reports its median: a card
-// under sustained load steps its clock down after a fraction of a second (an RTX 4080 SUPER went from 80 to 89 us
-// per gate/up call within one run), and whichever variant ran before the step would look faster.
 constexpr int kWarmPairs = 20, kPairs = 40;
 
 void bench(cudaStream_t s, std::mt19937& rng) {
     std::printf("\n--bench: microseconds per call, a window's 48 calls in a graph, each layer with its own experts (the\n"
                 "weights stream from DRAM as in the engine); v1 / new (grid_groups): medians of %d launches each,\n"
                 "alternating, after %d warm-up pairs - idle GPU assumed\n", kPairs, kWarmPairs);
-    // a verify window's shape: 4 tokens x 10 experts, 2560 x 768 IQ3_S / IQ4_XS experts
     Setup S(21, 23, 2560, 768, 4, 10, 32, rng, s);
     std::vector<int> vram(16, 1);
-    vram.insert(vram.end(), 12, 2);                                   // 28 groups, 40 entries
+    vram.insert(vram.end(), 12, 2);
     const struct { const char* what; std::vector<int> sizes; int64_t gy; } rows[] = {
         {"no group (the PCIe call at pcie_frac 0)", {}, 4},
         {"1 group of 2 entries (a PCIe call)", {2}, 4},
@@ -316,7 +282,7 @@ void bench(cudaStream_t s, std::mt19937& rng) {
     ck(cudaEventCreate(&e1), "event");
     for (const auto& r : rows) {
         const int ng = S.plan_sizes(r.sizes, 0, rng);
-        const Layers Ls(S, ng);                                       // 48 x 28 experts: 3.7 GB for the VRAM call
+        const Layers Ls(S, ng);
         cudaGraphExec_t ga = make_graph(s, S, Ls, true, 0), gb = make_graph(s, S, Ls, false, r.gy);
         std::vector<float> ta, tb;
         for (int i = 0; i < kWarmPairs + kPairs; ++i) {
@@ -334,7 +300,7 @@ void bench(cudaStream_t s, std::mt19937& rng) {
     cudaEventDestroy(e1);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -345,9 +311,9 @@ int main(int argc, char** argv) {
 #ifdef STRATA_Q6K_EXPERTS
                    14,
 #endif
-                   8})        // STRATA_GU_FMTS
-        for (int dt : {20, 23, 42, 7, 8}) check(gu, dt, 512, 256, s, rng);   // STRATA_D_FMTS; IQ4_XS: n_ff % 256
-    check(21, 20, 2560, 640, s, rng);                                   // a model's shapes
+                   8})
+        for (int dt : {20, 23, 42, 7, 8}) check(gu, dt, 512, 256, s, rng);
+    check(21, 20, 2560, 640, s, rng);
     check(21, 23, 2560, 768, s, rng);
     if (do_bench) bench(s, rng);
     std::printf("native_grouped_parity: %d failures\n", g_fail);

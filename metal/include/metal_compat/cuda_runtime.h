@@ -1,22 +1,13 @@
-// metal/include/metal_compat/cuda_runtime.h - the CUDA runtime names the host files use, on Metal.
-//
-// The HIP build's approach (include/strata/hip_compat/cuda_runtime.h maps every cudaX the host code calls to hipX),
-// applied to Metal: this directory goes first on the Metal build's include path, so the shared host files compile for
-// Metal UNCHANGED, and the CUDA / HIP builds never see this file (their objects stay byte-identical by construction).
-// Every name forwards to strata::gpu's Metal implementation (metal/src/gpu/runtime.cpp), whose semantics are the
-// CUDA ones.  Only the names in the Phase 1 inventory (phaseA-tests/mac-design.md §1.3) are provided; a host file that
-// uses another one fails to compile on Metal, which is the point.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 
-#include <immintrin.h>               // metal_compat/immintrin.h: CUDA's headers bring the x86 one in on a PC
-#include "strata/gpu/runtime.hpp"    // metal/include/strata/gpu: the Metal runtime
+#include <immintrin.h>
+#include "strata/gpu/runtime.hpp"
 
 namespace strata::gpu::compat_detail { inline Error bad() { return kErrorUnsupported; } }
 
-// ---- types and constants
 using cudaError_t = strata::gpu::Error;
 using cudaStream_t = strata::gpu::Stream;
 using cudaEvent_t = strata::gpu::Event;
@@ -48,7 +39,6 @@ inline constexpr unsigned cudaStreamNonBlocking = strata::gpu::kStreamNonBlockin
 enum cudaStreamCaptureMode { cudaStreamCaptureModeGlobal = 0, cudaStreamCaptureModeThreadLocal = 1, cudaStreamCaptureModeRelaxed = 2 };
 enum cudaDeviceAttr { cudaDevAttrClockRate = 13, cudaDevAttrMultiProcessorCount = 16, cudaDevAttrIntegrated = 18 };
 
-// ---- errors, devices
 inline cudaError_t cudaGetLastError() { return strata::gpu::get_last_error(); }
 inline cudaError_t cudaPeekAtLastError() { return strata::gpu::peek_last_error(); }
 inline const char* cudaGetErrorString(cudaError_t e) { return strata::gpu::error_string(e); }
@@ -71,7 +61,6 @@ inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int d) {
 inline cudaError_t cudaDeviceCanAccessPeer(int* v, int d, int p) { return strata::gpu::device_can_access_peer(v, d, p); }
 inline cudaError_t cudaDeviceEnablePeerAccess(int p, unsigned f) { return strata::gpu::device_enable_peer_access(p, f); }
 
-// ---- memory and copies
 template <class T> inline cudaError_t cudaMalloc(T** p, size_t n) { return strata::gpu::malloc_device(p, n); }
 inline cudaError_t cudaFree(void* p) { return strata::gpu::free_device(p); }
 template <class T> inline cudaError_t cudaHostAlloc(T** p, size_t n, unsigned f) { return strata::gpu::host_alloc(p, n, f); }
@@ -94,7 +83,6 @@ inline cudaError_t cudaMemcpyPeerAsync(void* d, int dd, const void* s, int sd, s
     return strata::gpu::memcpy_peer_async(d, dd, s, sd, n, st);
 }
 
-// ---- streams, events, host functions
 inline cudaError_t cudaStreamCreate(cudaStream_t* s) { return strata::gpu::stream_create(s); }
 inline cudaError_t cudaStreamCreateWithFlags(cudaStream_t* s, unsigned f) { return strata::gpu::stream_create(s, f); }
 inline cudaError_t cudaStreamDestroy(cudaStream_t s) { return strata::gpu::stream_destroy(s); }
@@ -110,7 +98,6 @@ inline cudaError_t cudaEventQuery(cudaEvent_t e) { return strata::gpu::event_que
 inline cudaError_t cudaEventSynchronize(cudaEvent_t e) { return strata::gpu::event_synchronize(e); }
 inline cudaError_t cudaEventElapsedTime(float* ms, cudaEvent_t a, cudaEvent_t b) { return strata::gpu::event_elapsed_ms(ms, a, b); }
 
-// ---- graphs
 inline cudaError_t cudaStreamBeginCapture(cudaStream_t s, cudaStreamCaptureMode m) {
     return m == cudaStreamCaptureModeThreadLocal ? strata::gpu::begin_capture(s) : strata::gpu::compat_detail::bad();
 }

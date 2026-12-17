@@ -12,7 +12,6 @@ import sys
 import time
 
 
-# the cards sycl/setup_intel.py names by PCI id (INTEL_ARC)
 ARC_NAMES = {"e223": "Arc Pro B70", "e221": "Arc Pro B60", "e211": "Arc Pro B60", "e20b": "Arc B580", "e20c": "Arc B570",
              "e212": "Arc B50", "56a0": "Arc A770", "56a1": "Arc A750", "56a2": "Arc A580", "56a5": "Arc A380",
              "56a6": "Arc A310", "5690": "Arc A770M"}
@@ -27,7 +26,7 @@ class _XeGpu:
     def __init__(self, index=0):
         import glob
         self.dev = None
-        cards = []                              # #2001: the Intel cards in sysfs order, as setup numbers them
+        cards = []
         for d in sorted(glob.glob("/sys/class/drm/card[0-9]*/device")):
             try:
                 if open(f"{d}/vendor").read().strip() == "0x8086" and os.path.isdir(f"{d}/tile0"):
@@ -39,7 +38,7 @@ class _XeGpu:
         self.hwmon = None
         for n in glob.glob(f"{self.dev}/hwmon/hwmon*/name") if self.dev else []:
             self.hwmon = os.path.dirname(n)
-        self._e = None                          # (t, card energy uJ) for power without the sampler
+        self._e = None
 
     def ok(self):
         return self.dev is not None and sys.platform.startswith("linux")
@@ -48,7 +47,7 @@ class _XeGpu:
         st = self._stat()
         if (st or {}).get("name"):
             return st["name"]
-        try:                                    # the PCI id's name (setup_intel.INTEL_ARC), not a generic one
+        try:
             with open(f"{self.dev}/device") as f:
                 return "Intel " + ARC_NAMES.get(f.read().strip().lower().replace("0x", ""), "Arc GPU")
         except (OSError, TypeError):
@@ -113,5 +112,5 @@ class _XeGpu:
                 cap = self._rd(f"{self.hwmon}/power1_cap")
                 out["power_limit"] = int(cap) / 1e6 if cap and cap.isdigit() and int(cap) > 0 else None
         out["pcie_gen"], out["pcie_gen_max"], out["pcie_width"] = self._link()
-        out["pcie_rx_mb"] = out["pcie_tx_mb"] = None    # xe exposes no PCIe traffic counters
+        out["pcie_rx_mb"] = out["pcie_tx_mb"] = None
         return out

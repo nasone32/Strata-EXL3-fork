@@ -7,7 +7,6 @@ from serve.frontend import OutputParser
 
 
 class ReferenceParser(OutputParser):
-    # Keep the original string storage as well as the original tracking algorithm.
     line = ""
 
     def _track(self, text):
@@ -66,8 +65,6 @@ class TrackTests(unittest.TestCase):
     def test_long_line_snapshots_restore_and_append(self):
         actual, expected = OutputParser(), ReferenceParser()
         for parser in (actual, expected):
-            # Include Unicode and backticks: string materialization must preserve
-            # characters and the code decision, even after a restored snapshot.
             for _ in range(4096):
                 parser._track("abc café 🙂 `")
         self.assert_state(actual, expected)
@@ -104,13 +101,11 @@ class TrackTests(unittest.TestCase):
                 expected._track(text)
             saved = actual.line
             self.assert_state(actual, expected)
-            # Reading a joined line must not lose it when another block fills.
             for i in range(129):
                 text = f"{i}: more"
                 actual._track(text)
                 expected._track(text)
             self.assert_state(actual, expected)
-            # Replacing the line discards every old block, including a partial tail.
             for parser in (actual, expected):
                 parser.line = saved
                 parser._track("\n```python\n")

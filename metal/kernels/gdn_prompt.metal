@@ -1,26 +1,10 @@
-// metal/kernels/gdn_prompt.metal - a GDN layer's recurrence for a PROMPT chunk of T tokens, in three passes: the work
-// that does not touch the state runs parallel over the tokens; only the state update is a scan, and the columns of a
-// head's state are independent in it (column j needs k, q, v_j, the gate and beta), so a lane owns one column.
-//
-//   gdn_pre    per (token, head): conv (4 taps; history oldest first) -> SiLU; q, k L2 norm * 1/sqrt(128) (the decode
-//              step's arithmetic); kq = k . q per key head; gate = exp(softplus(alpha + dt) * a), beta = sigmoid(beta);
-//              the chunk's last 3 conv inputs -> hist_out
-//   gdn_scan   per (value head, 32 columns x CB simdgroups): the state column in registers (128 floats a lane);
-//              per token a = S^T k, b = S^T q (old state), delta = (v - g a) beta, o = (g b + delta kq) / sqrt(128)
-//              (= S_new^T q / sqrt(128)), S = g S + k delta^T; q and k staged per TB tokens in threadgroup memory
-//   gdn_post   per (token, head): y = o * rsqrt(mean(o^2) + eps) * gamma * sigmoid(z) -> fp16 (the out GEMM's operand)
-//              and, with `f32`, fp32
-//
-// State layout as Strata's: S[(i * h_v + h) * 128 + j].  Value head h reads q/k head h % h_k.
-// The kernels are new entries (nothing of gdn.metal changes).
-
 struct GdnPArgs {
     uint n_tok;
-    uint h_k;        // 16
-    uint h_v;        // 48
-    uint channels;   // 10240
-    float eps;       // 1e-6
-    uint f32;        // gdn_post: also write fp32 y
+    uint h_k;
+    uint h_v;
+    uint channels;
+    float eps;
+    uint f32;
 };
 
 static inline float gp_conv(device const float* qkv, device const float* hist, device const float* cw, int ch, int t,
@@ -35,8 +19,6 @@ static inline float gp_conv(device const float* qkv, device const float* hist, d
     return s / (1.0f + exp(-s));
 }
 
-// grid (h_k + h_v / 2, T), 256 threads.  x < h_k: q (threads 0..127) and k (128..255) of key head x; else value heads
-// 2 (x - h_k) and + 1.
 kernel void gdn_pre(device const float* qkv [[buffer(0)]], device const float* hist [[buffer(1)]],
                     device const float* conv_w [[buffer(2)]], device const float* alpha [[buffer(3)]],
                     device const float* beta [[buffer(4)]], device const float* dt [[buffer(5)]],
@@ -74,7 +56,7 @@ kernel void gdn_pre(device const float* qkv [[buffer(0)]], device const float* h
         if (tid >= 128) {
             kn[(t * hk_n + x) * S + tid - 128] = nv;
             const float p = simd_sum(nv * prod[tid - 128]);
-            if (lane == 0) part[sg] = p;   // simdgroups 4..7 (q's slots 0..3 are read already)
+            if (lane == 0) part[sg] = p;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) kq[t * hk_n + x] = (part[4] + part[5]) + (part[6] + part[7]);
@@ -90,7 +72,6 @@ kernel void gdn_pre(device const float* qkv [[buffer(0)]], device const float* h
     }
 }
 
-// grid (h_v * 4 / CB), CB * 32 threads; TB tokens of q and k staged at a time
 template <int CB, int TB>
 kernel void gdn_scan_t(device float* state [[buffer(0)]], device const float4* qn [[buffer(1)]],
                        device const float4* kn [[buffer(2)]], device const float* vc [[buffer(3)]],
@@ -151,13 +132,9 @@ kernel void gdn_scan_t(device float* state [[buffer(0)]], device const float4* q
     for (int i = 0; i < S; ++i) state[(i * hv + h) * S + j] = st[i];
 }
 
-// a probe for the bench (function constant 6): 1 = no per-token exchange (wrong results), 2 = no state update
 constant int GDN_PROBE [[function_constant(6)]];
 constant int gdn_probe = is_function_constant_defined(GDN_PROBE) ? GDN_PROBE : 0;
 
-// the rows of a column split over IB simdgroups (128 / IB rows a lane, fewer registers): grid (h_v * 4), IB * 32
-// threads; lane = column (32 columns a threadgroup); per token the IB partial dots are exchanged through threadgroup
-// memory (double-buffered: one barrier a token)
 template <int IB, int TB>
 kernel void gdn_scan_r(device float* state [[buffer(0)]], device const float4* qn [[buffer(1)]],
                        device const float4* kn [[buffer(2)]], device const float* vc [[buffer(3)]],
@@ -169,7 +146,7 @@ kernel void gdn_scan_r(device float* state [[buffer(0)]], device const float4* q
     threadgroup float4 qs[TB][32], ks[TB][32];
     threadgroup float2 red[2][IB][32];
     threadgroup float vs[TB][32];
-    threadgroup float4 gk[TB];   // gate, beta, kq
+    threadgroup float4 gk[TB];
     const int h = int(tg.x) / 4, hk = h % int(a.h_k), hv = int(a.h_v), hkn = int(a.h_k);
     const int j = (int(tg.x) % 4) * 32 + lane, i0 = sg * R;
     const int T = int(a.n_tok);
@@ -231,7 +208,6 @@ kernel void gdn_scan_r(device float* state [[buffer(0)]], device const float4* q
     for (int i = 0; i < R; ++i) state[((i0 + i) * hv + h) * S + j] = st[i];
 }
 
-// gdn_scan_r<8, 16> with the 16 state rows of a lane in four float4 variables (no array): a register-allocation check
 kernel void gdn_scan_v(device float* state [[buffer(0)]], device const float4* qn [[buffer(1)]],
                        device const float4* kn [[buffer(2)]], device const float* vc [[buffer(3)]],
                        device const float2* gb [[buffer(4)]], device const float* kq [[buffer(5)]],
@@ -294,7 +270,6 @@ kernel void gdn_scan_v(device float* state [[buffer(0)]], device const float4* q
     sp[12 * rs] = s3.x; sp[13 * rs] = s3.y; sp[14 * rs] = s3.z; sp[15 * rs] = s3.w;
 }
 
-// grid (h_v, T), 128 threads
 kernel void gdn_post(device const float* o [[buffer(0)]], device const float* z [[buffer(1)]],
                      device const float* gamma [[buffer(2)]], device half* yh [[buffer(3)]], device float* y [[buffer(4)]],
                      constant GdnPArgs& a [[buffer(5)]],
@@ -322,18 +297,8 @@ template [[host_name("gdn_scanr_4")]] kernel decltype(gdn_scan_r<4, 16>) gdn_sca
 template [[host_name("gdn_scanr_8")]] kernel decltype(gdn_scan_r<8, 16>) gdn_scan_r<8, 16>;
 template [[host_name("gdn_scanr_4_8")]] kernel decltype(gdn_scan_r<4, 8>) gdn_scan_r<4, 8>;
 
-// ---- the chunked form (chunks of GC = 32 tokens), the WY / UT form of the gated delta rule.  With G_t the product
-// of the chunk's gates up to t (log space: lg_t) and S0 the state entering the chunk:
-//   (I + A) D = B,  A_ts = beta_t (k_t . k_s) G_t / G_s (s < t),  B = [beta v | beta G k]   ->   D = [U | W]
-//   delta = U - W S0,   o_t = G_t S0^T q_t + sum_{s <= t} (q_t . k_s) G_t / G_s delta_s,
-//   S_L = G_L S0 + sum_s G_L / G_s k_s delta_s^T
-// (the sequential recurrence's algebra; the rounding differs).  Three kernels:
-//   gdn_cprep   per (head, chunk): lg, A, the forward substitution for U and W (a thread per column of B)
-//   gdn_cstate  per (head, 32 state columns): the chunks in order - delta, the inter-chunk output, the state update
-//   gdn_cout    per (head, chunk): o += the intra-chunk part, times 1/sqrt(128)
 constant constexpr int GC = 32;
 
-// grid (h_v, chunks), 256 threads.  U, W: [h][chunk][GC][128]; lgo: [h][chunk][GC]
 kernel void gdn_cprep(device const float* qn [[buffer(0)]], device const float* kn [[buffer(1)]],
                       device const float* vc [[buffer(2)]], device const float2* gb [[buffer(3)]],
                       device float* U [[buffer(4)]], device float* W [[buffer(5)]], device float* lgo [[buffer(6)]],
@@ -366,7 +331,6 @@ kernel void gdn_cprep(device const float* qn [[buffer(0)]], device const float* 
         A[t][s] = v;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // forward substitution, column j of B a thread (threads 0..127: beta v; 128..255: beta G k)
     const int j = tid & 127;
     const bool isw = tid >= 128;
     float x[GC];
@@ -381,7 +345,6 @@ kernel void gdn_cprep(device const float* qn [[buffer(0)]], device const float* 
     if (tid < GC) lgo[(h * NC + c) * GC + tid] = lg[tid];
 }
 
-// grid (h_v * 4), 256 threads = 8 row blocks of 16 x 32 columns; the state's 128 x 32 block in registers (16 a thread)
 kernel void gdn_cstate(device float* state [[buffer(0)]], device const float* qn [[buffer(1)]],
                        device const float* kn [[buffer(2)]], device const float* U [[buffer(3)]],
                        device const float* W [[buffer(4)]], device const float* lgo [[buffer(5)]],
@@ -401,7 +364,6 @@ kernel void gdn_cstate(device float* state [[buffer(0)]], device const float* qn
         device const float* Uc = U + (ulong(h) * NC + c) * GC * S;
         device const float* Wc = W + (ulong(h) * NC + c) * GC * S;
         device const float* lg = lgo + (h * NC + c) * GC;
-        // pass 0: delta = U - W S0;  pass 1: o_inter = G_t S0^T q_t;  16 tokens at a time
         for (int pass = 0; pass < 2; ++pass) {
             for (int hf = 0; hf < 2; ++hf) {
                 float p[16];
@@ -436,7 +398,6 @@ kernel void gdn_cstate(device float* state [[buffer(0)]], device const float* qn
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // S = G_L S0 + sum_s G_L / G_s k_s delta_s^T
         const float lgl = lg[nb - 1], gl = exp(lgl);
         for (int r = 0; r < RB; ++r) st[r] *= gl;
         for (int s = 0; s < nb; ++s) {
@@ -449,7 +410,6 @@ kernel void gdn_cstate(device float* state [[buffer(0)]], device const float* qn
     for (int r = 0; r < RB; ++r) state[((i0 + r) * hv + h) * S + j] = st[r];
 }
 
-// grid (h_v, chunks), 128 threads (column j): o_t = (o_inter_t + sum_{s <= t} (q_t . k_s) G_t / G_s delta_s) / sqrt(128)
 kernel void gdn_cout(device const float* qn [[buffer(0)]], device const float* kn [[buffer(1)]],
                      device const float* delta [[buffer(2)]], device const float* lgo [[buffer(3)]],
                      device float* o [[buffer(4)]], constant GdnPArgs& a [[buffer(5)]],

@@ -29,10 +29,10 @@ import os
 import threading
 import time
 
-BLOCK = 64                          # tokens per hashed block of a prompt
-LOAD_TOKENS = 3000                  # the cost of one request already running on a replica, in prompt tokens
-INDEX_MAX = 262144                  # block hashes kept (about 17M tokens of prompts)
-HEAL_COOLDOWN_S = 60.0              # a replica that died is started again at most this often
+BLOCK = 64
+LOAD_TOKENS = 3000
+INDEX_MAX = 262144
+HEAL_COOLDOWN_S = 60.0
 
 
 class ReplicaConfigError(ValueError):
@@ -95,7 +95,7 @@ def replica_cfg(cfg: dict, i: int, gpus: list[int]) -> dict:
     entry = spec[i] if isinstance(spec, list) and isinstance(spec[i], dict) else {}
     c.pop("replicas", None)
     c["gpu"] = gpus if len(gpus) > 1 else gpus[0]
-    c.pop("hip_ordinal", None)                 # a one-card config's Windows ordinal: not for a group
+    c.pop("hip_ordinal", None)
     c["log"] = _suffixed(cfg.get("log"), i)
     if cfg.get("expert_profile_save"):
         c["expert_profile_save"] = _suffixed(cfg["expert_profile_save"], i)
@@ -173,7 +173,7 @@ class Router:
 class ReplicaEngine:
     """Stands in for one engine (the interface Service uses), over several."""
 
-    NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}       # not offered: one conversation file / VRAM resize / control line
+    NOT_HERE = {"session_file", "vram", "ctl", "slot_cv"}
     PROPAGATE = {"silence_s", "gpu_busy"}
 
     def __init__(self, engines: list, load_tokens: int = LOAD_TOKENS):
@@ -184,7 +184,7 @@ class ReplicaEngine:
         d["router"] = Router(len(engines))
         d["load_tokens"] = load_tokens
         d["inflight"] = [0] * len(engines)
-        d["run_locks"] = [threading.Lock() for _ in engines]    # an engine without batch slots: one request at a time
+        d["run_locks"] = [threading.Lock() for _ in engines]
         d["lock"] = threading.Lock()
         d["tl"] = threading.local()
         d["healing"] = {}
@@ -192,7 +192,6 @@ class ReplicaEngine:
         d["routed"] = [0] * len(engines)
         d["gen_seen"] = [getattr(e, "gen", 0) for e in engines]
 
-    # ---- attribute plumbing
     @property
     def current(self):
         return getattr(self.tl, "cur", None) or self.engines[0]
@@ -303,7 +302,6 @@ class ReplicaEngine:
         return [{"replica": k, "alive": e.alive(), "running": self.inflight[k], "routed": self.routed[k],
                  "batch": int(getattr(e, "batch", 0) or 0)} for k, e in enumerate(self.engines)]
 
-    # ---- life cycle
     def restart(self, tries: int = 3):
         dead = [k for k, e in enumerate(self.engines) if not e.alive()]
         errors: dict[int, BaseException] = {}
@@ -312,7 +310,7 @@ class ReplicaEngine:
             try:
                 self.engines[k].restart(tries)
                 self.router.forget(k)
-            except BaseException as e:           # noqa: BLE001
+            except BaseException as e:
                 errors[k] = e
         ts = [threading.Thread(target=one, args=(k,), daemon=True) for k in dead]
         for t in ts:
@@ -335,12 +333,11 @@ class ReplicaEngine:
         for e in self.engines:
             try:
                 e.close()
-            except BaseException as x:           # noqa: BLE001
+            except BaseException as x:
                 err = err or x
         if err:
             raise err
 
-    # ---- routing
     def route(self, ids) -> int:
         """The replica for this prompt (and its running count raised): lowest cost among the living ones."""
         got = self.router.matched(ids)
@@ -349,7 +346,6 @@ class ReplicaEngine:
             if not alive:
                 return -1
             cost = {k: (len(ids) - got[k]) + self.load_tokens * self.inflight[k] for k in alive}
-            # the least loaded wins a tie of cost (equal cards, nothing cached): spread, do not pile on replica 0
             k = min(alive, key=lambda k: (cost[k], self.inflight[k], self.routed[k]))
             self.inflight[k] += 1
             self.routed[k] += 1
@@ -374,14 +370,13 @@ class ReplicaEngine:
                     self.engines[k].restart()
                     self.router.forget(k)
                     print(f"[strata] replica {k} is running again", flush=True)
-                except BaseException as x:       # noqa: BLE001
+                except BaseException as x:
                     print(f"[strata] replica {k} did not start again: {x}", flush=True)
                 finally:
                     self.healing[k] = False
             threading.Thread(target=run, daemon=True).start()
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
-        # imported here: serve.server imports this module
         from serve.server import EngineDied, EngineNonFinite
         k = self.route(ids)
         if k < 0:
@@ -393,7 +388,7 @@ class ReplicaEngine:
         nonfinite = False
         try:
             self.router.note(k, ids)
-            if not int(getattr(e, "batch", 0) or 0):          # no slots: this replica takes one request at a time
+            if not int(getattr(e, "batch", 0) or 0):
                 lock = self.run_locks[k]
                 while not lock.acquire(timeout=0.25):
                     if cancel is not None and cancel.is_set():
@@ -415,7 +410,7 @@ class ReplicaEngine:
                 self.run_locks[k].release()
             with self.lock:
                 self.inflight[k] -= 1
-            if nonfinite:                       # #879: the engine dropped every cached conversation
+            if nonfinite:
                 self.router.forget(k)
             elif produced:
                 self.router.note(k, list(ids) + produced)

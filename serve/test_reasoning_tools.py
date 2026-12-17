@@ -15,9 +15,9 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate, OutputParser  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
-from serve.test_server import CTX, UnfinishedToolCall  # noqa: E402
+from serve.frontend import ChatTemplate, OutputParser
+from serve.server import ByteTokenizer, MockEngine, Service, serve
+from serve.test_server import CTX, UnfinishedToolCall
 
 ROOT = Path(__file__).resolve().parents[1]
 CALL = "<tool_call>\n<function=read_file>\n<parameter=limit>\n120\n</parameter>\n<parameter=path>\nfile.txt\n</parameter>\n</function>\n</tool_call>"
@@ -39,7 +39,7 @@ def joined(evs, kind):
 
 class Parser(unittest.TestCase):
     def test_a_declared_call_in_the_reasoning_is_a_call(self):
-        text = "before\n" + CALL + "\n</think>\n\nanswer"      # at a line start, nothing but whitespace after it (#1058)
+        text = "before\n" + CALL + "\n</think>\n\nanswer"
         for width in (1, 2, 7, 100_000):
             with self.subTest(width=width):
                 evs = run(text, width)
@@ -48,7 +48,7 @@ class Parser(unittest.TestCase):
                                  [("read_file", {"limit": 120, "path": "file.txt"})])
                 self.assertEqual(joined(evs, "reasoning"), "before\n")
                 self.assertEqual(joined(evs, "content"), "answer")
-                self.assertFalse([e for e in evs if e.kind in ("tool_start", "tool_args")])   # never streamed
+                self.assertFalse([e for e in evs if e.kind in ("tool_start", "tool_args")])
 
     def test_an_undeclared_name_stays_reasoning(self):
         text = "see " + OTHER + " done</think>\n\nanswer"
@@ -100,7 +100,7 @@ class Parser(unittest.TestCase):
         with unittest.mock.patch.object(frontend, "RCALL_MAX", 1000):
             evs = run(text, 50)
         first_reasoning_at = next(i for i, e in enumerate(evs) if e.kind == "reasoning" and len(e.text) > 100)
-        self.assertLess(first_reasoning_at, 100)                     # streamed, not kept until </think>
+        self.assertLess(first_reasoning_at, 100)
         self.assertEqual(joined(evs, "reasoning"), text.split("</think>")[0])
         self.assertEqual(joined(evs, "content"), "answer")
 
@@ -133,13 +133,13 @@ class QuotedThinkEnd(unittest.TestCase):
         for width in (1, 7, 100_000):
             with self.subTest(width=width):
                 evs = run(text, width)
-                self.assertEqual(len([e for e in evs if e.kind == "tool_call"]), 1)      # the answer's own call
+                self.assertEqual(len([e for e in evs if e.kind == "tool_call"]), 1)
                 self.assertIn(CALL + " in the answer.", joined(evs, "reasoning"))
                 self.assertEqual(joined(evs, "content"), "")
 
     def test_the_end_after_a_quote_still_ends_the_thinking(self):
         for thought in ('she said "yes"', "it is `x`", "it is 'x'"):
-            for sep in ("\n\n", ""):   # Qwen3.8 writes \n\n after </think>; Qwen4 writes tight </think>answer or </think><tool_call>
+            for sep in ("\n\n", ""):
                 for width in (1, 7, 100_000):
                     with self.subTest(thought=thought, sep=repr(sep), width=width):
                         evs = run(thought + "</think>" + sep + "answer", width)
@@ -166,7 +166,6 @@ class OverHttp(unittest.TestCase):
         self.assertEqual((a["openai", False][0], [json.loads(x) for x in a["openai", False][1]]),
                          ("tool_calls", [{"path": "file.txt"}]))
         self.assertEqual(a["anthropic", False], ("tool_use", [{"path": "file.txt"}]))
-        # the order of the Anthropic stream's blocks: thinking, the call, the answer
         tok = ByteTokenizer()
         svc = Service(MockEngine(tok, script, max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)

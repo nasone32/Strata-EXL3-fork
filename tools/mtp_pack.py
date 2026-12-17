@@ -31,9 +31,9 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _paths import add_gguf_py  # noqa: E402
+from _paths import add_gguf_py
 add_gguf_py()
-import gguf  # noqa: E402  (the pinned llama.cpp gguf-py, which knows Q2_0 = type 42)
+import gguf
 
 EXPERT_TENSORS = ("mtp.layers.0.mlp.experts.gate_up_proj", "mtp.layers.0.mlp.experts.down_proj")
 
@@ -54,14 +54,12 @@ def load_bf16(path: Path, shape: list[int]) -> np.ndarray:
     return (raw.astype(np.uint32) << 16).view(np.float32).reshape(shape)
 
 
-# ------------------------------------------------------------------------------------------------ quantizers
 def q2_0(w: np.ndarray) -> np.ndarray:
     """[..., n] float32 -> bytes of Q2_0 blocks (fp16 d, 16 bytes of 2-bit codes, code = q + 1, 4 per byte)."""
     x = w.reshape(-1, 64).astype(np.float32)
     amax = np.abs(x).max(axis=1, keepdims=True)
     best_err = np.full((x.shape[0], 1), np.inf, dtype=np.float32)
     best_d = np.zeros_like(amax)
-    # Candidate scales span amax/2 (the +2 level reaches the max) to amax (the ggml reference); 17 steps.
     for f in np.linspace(0.5, 1.0, 17, dtype=np.float32):
         d = amax * f
         inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
@@ -71,9 +69,9 @@ def q2_0(w: np.ndarray) -> np.ndarray:
         best_err = np.where(better, err, best_err)
         best_d = np.where(better, d, best_d)
     d16 = best_d.astype(np.float16)
-    d = d16.astype(np.float32)                                   # quantize against the STORED scale
+    d = d16.astype(np.float32)
     inv = np.where(d > 0, 1.0 / np.where(d > 0, d, 1.0), 0.0)
-    codes = (np.clip(np.rint(x * inv), -1, 2) + 1).astype(np.uint8)          # 0..3
+    codes = (np.clip(np.rint(x * inv), -1, 2) + 1).astype(np.uint8)
     c = codes.reshape(-1, 16, 4)
     packed = (c[:, :, 0] | (c[:, :, 1] << 2) | (c[:, :, 2] << 4) | (c[:, :, 3] << 6)).astype(np.uint8)
     out = np.empty((x.shape[0], 18), dtype=np.uint8)
@@ -152,20 +150,17 @@ def main() -> int:
         name, shape = t["name"], t["shape"]
         t0 = time.time()
         if name in EXPERT_TENSORS:
-            # Streamed one expert at a time from a read-only view: the fused gate_up tensor alone is 6.7 GB as
-            # float32, so it is never materialized whole.
             raw = np.memmap(src / t["file"], dtype="<u2", mode="r", shape=tuple(shape))
             x = _Experts(raw)
             if shape[-1] % block:
                 raise ValueError(f"{name}: inner dim {shape[-1]} not a multiple of {block}")
-            parts = [fn(x[e]) for e in range(shape[0])]            # one expert at a time bounds memory
+            parts = [fn(x[e]) for e in range(shape[0])]
             blob = np.concatenate(parts)
             errs = []
             for e in range(min(a.check_experts, shape[0])):
                 ref = x[e].reshape(-1)
                 got = dequant(a.experts, parts[e], ref.size)
                 errs.append(float(np.sqrt(((got - ref) ** 2).mean()) / (np.sqrt((ref ** 2).mean()) + 1e-12)))
-            # gguf-py takes the quantized bytes with the ELEMENT shape; ggml order is innermost-first.
             w.add_tensor(name, blob, raw_shape=list(shape[:-1]) + [shape[-1] // block * block_bytes], raw_dtype=qtype)
             report.append({"tensor": name, "format": a.experts, "bytes": int(blob.size),
                            "relative_rms_error_first_experts": round(float(np.mean(errs)), 5),

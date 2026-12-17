@@ -21,7 +21,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 GOLDEN = Path(__file__).with_name("test_setup_golden.json")
 
@@ -30,15 +30,13 @@ def card(i, name, vram, arch):
     return {"index": i, "name": name, "vram_gb": vram, "arch": arch, "driver": "580.97"}
 
 
-# the PCs: total RAM as ram_gb() reads it (a little under the label), the cards as nvidia-smi lists them
 PROFILES = {
-    "64GB-1x32GB": (63.7, [card(0, "NVIDIA GeForce RTX 5090", 31.8, "120")]),                  # #406
-    "32GB-2x24GB": (31.9, [card(i, "NVIDIA GeForce RTX 3090", 24.0, "86") for i in range(2)]),  # #364
-    "47GB-2x16GB": (47.0, [card(i, "NVIDIA GeForce RTX 5060 Ti", 15.9, "120") for i in range(2)]),   # #384
+    "64GB-1x32GB": (63.7, [card(0, "NVIDIA GeForce RTX 5090", 31.8, "120")]),
+    "32GB-2x24GB": (31.9, [card(i, "NVIDIA GeForce RTX 3090", 24.0, "86") for i in range(2)]),
+    "47GB-2x16GB": (47.0, [card(i, "NVIDIA GeForce RTX 5060 Ti", 15.9, "120") for i in range(2)]),
     "96GB-1x16GB": (95.8, [card(0, "NVIDIA GeForce RTX 5080", 15.9, "120")]),
     "128GB-1x24GB": (127.8, [card(0, "NVIDIA GeForce RTX 4090", 24.0, "89")]),
 }
-# (family, model): None = the recommended size
 MODELS = [("qwen", None), ("qwen", "Q2_0"), ("qwen", "IQ3_XXS"), ("qwen", "IQ3_S"), ("unsloth", "UD-Q4_K_XL")]
 
 
@@ -56,7 +54,7 @@ def normalize(v, t: Path):
     if isinstance(v, list):
         return [normalize(x, t) for x in v]
     if isinstance(v, str):
-        return re.sub(rf"(?<![w.-]){re.escape(setup.EXE)}(?![w.-])", "<EXE>", v.replace(str(t), "<T>").replace("\\", "/"))   # #973: only the whole name, not "strata-x.log" on Linux
+        return re.sub(rf"(?<![w.-]){re.escape(setup.EXE)}(?![w.-])", "<EXE>", v.replace(str(t), "<T>").replace("\\", "/"))
     return v
 
 
@@ -82,7 +80,7 @@ def install(ram, found, argv, answers=None, extra=(), avx512=False, configs=()):
                 raise AssertionError(f"asked {prompt!r} with --yes")
             if isinstance(answers, list):
                 return answers.pop(0) if answers else ""
-            if isinstance(answers, dict):                  # {words of the question: answer}, else Enter
+            if isinstance(answers, dict):
                 return next((v for k, v in answers.items() if k in prompt), "")
             return answers
 
@@ -101,10 +99,10 @@ def install(ram, found, argv, answers=None, extra=(), avx512=False, configs=()):
             mock.patch.object(setup, "amd_gpus", lambda: []),
             mock.patch.object(setup, "ram_gb", lambda: ram),
             mock.patch.object(setup, "cpu_info", lambda: ("Test CPU", True, avx512)),
-            mock.patch.object(setup, "cpu_cores", lambda: None),   # #642: not a hybrid CPU
+            mock.patch.object(setup, "cpu_cores", lambda: None),
             mock.patch.object(setup, "page_file_gb", lambda: 16.0),
             mock.patch.object(setup, "is_wsl", lambda: False),
-            mock.patch.object(setup, "rotational_disk", lambda p: None),   # #605: the test PC's own disk
+            mock.patch.object(setup, "rotational_disk", lambda p: None),
             mock.patch.object(setup, "free_gb", lambda p: 900.0),
             mock.patch.object(setup, "pip_install", lambda *a, **k: None),
             mock.patch.object(setup, "get_llama_cpp", lambda: t / "llama.cpp"),
@@ -173,10 +171,10 @@ class Golden(unittest.TestCase):
     def test_the_baseline_covers_every_kind_of_pc(self):
         written = [k for k, v in self.golden.items() if v["code"] == 0]
         self.assertGreaterEqual(len(written), 20)
-        lowram_multi = self.golden["32GB-2x24GB qwen IQ3_XXS"]["config"]   # #364 -> #642: low-RAM, two cards -> both
+        lowram_multi = self.golden["32GB-2x24GB qwen IQ3_XXS"]["config"]
         self.assertIn("--resident-experts" if "--resident-experts" in lowram_multi["args"] else "--mmap-experts",
                       lowram_multi["args"])
-        self.assertEqual(lowram_multi.get("gpu"), [0, 1])                   # 0.1.40 (#642): resident on both cards
+        self.assertEqual(lowram_multi.get("gpu"), [0, 1])
 
     def test_yes(self):
         for key, ram, found, family, model in self.cases():
@@ -188,8 +186,8 @@ class Golden(unittest.TestCase):
 
     def test_enter_for_every_question(self):
         for key, ram, found, family, model in self.cases():
-            if "UD-Q4_K_XL" in key and ram < 48:               # --yes consents to the risk; Enter declines it (the
-                continue                                       # "Install it anyway? [n]" question), by design
+            if "UD-Q4_K_XL" in key and ram < 48:
+                continue
             with self.subTest(key):
                 code, out, cfg, asked = install(ram, found, argv_for(family, model), answers="")
                 self.assertEqual(code, 0, out[-3000:])

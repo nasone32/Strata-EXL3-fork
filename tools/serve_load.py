@@ -63,11 +63,11 @@ def one(url, key, model, i, words, max_tokens, res, extra, think, nonce=""):
                     if piece:
                         if first is None:
                             first = time.perf_counter() - t0
-                        n += 1                      # one SSE chunk = one token (the server flushes per token)
+                        n += 1
                         text.append(piece)
                 if j.get("usage"):
                     n = j["usage"].get("completion_tokens", n)
-    except Exception as e:                          # noqa: BLE001
+    except Exception as e:
         err = repr(e)
     res[i] = {"first": first, "tokens": n, "total": time.perf_counter() - t0, "text": "".join(text), "err": err}
 

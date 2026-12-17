@@ -1,7 +1,3 @@
-// #835: the FP16-in / FP16-out prompt GEMMs (Gemm::set_f16_io, STRATA_HIP_PROMPT_F16=1) against a CPU reference.
-// f16() and bf16() (its weights BF16, its activations the FP16 image) write FP16 into Y's own rows and widen them in
-// place; the columns past N must stay untouched and a beta = 1 call must keep the ordinary FP32 path.  The tolerance
-// is FP16's: one rounding of each output.
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -24,7 +20,6 @@ struct Buffer {
     ~Buffer() { if (p) (void) hipFree(p); }
 };
 
-// bf16_w: the weights are BF16 (the bf16() entry); the activations are always the FP16 image on this path.
 bool run(strata::prefill::Gemm& gemm, hipStream_t stream, bool bf16_w, int t, int n, int k, int ldy, float beta) {
     std::mt19937 rng(835 + t + n + (bf16_w ? 1 : 0));
     std::uniform_real_distribution<float> dist(-0.25f, 0.25f);
@@ -37,7 +32,6 @@ bool run(strata::prefill::Gemm& gemm, hipStream_t stream, bool bf16_w, int t, in
     }
     for (size_t i = 0; i < w.size(); ++i) {
         if (bf16_w) {
-            // round to nearest even by hand (hip_bfloat16's host constructor gave zeros on ROCm 7.14)
             const float f = dist(rng);
             uint32_t bits;
             std::memcpy(&bits, &f, 4);
@@ -82,9 +76,8 @@ bool run(strata::prefill::Gemm& gemm, hipStream_t stream, bool bf16_w, int t, in
     for (size_t j = 0; j < got.size(); ++j)
         if (!active[j]) ok = ok && got[j] == initial[j];
     const double rel = std::sqrt(diff2 / std::max(ref2, 1e-300));
-    // one FP16 rounding of the output (beta = 0), or the ordinary FP32 path (beta = 1)
     ok = ok && rel < (beta == 0.0f ? 2e-3 : 1e-4);
-    ok = ok && ref2 > 0;   // an all-zero reference would pass anything
+    ok = ok && ref2 > 0;
     std::printf("%s %s T=%d N=%d K=%d ldy=%d beta=%.1f rel_l2=%.3g max_abs=%.3g ref_rms=%.3g\n", ok ? "PASS" : "FAIL",
                 bf16_w ? "BF16W" : "F16", t, n, k, ldy, beta, rel, maximum, std::sqrt(ref2 / ((double) t * n)));
     return ok;
@@ -100,12 +93,12 @@ int main() {
         std::string error;
         if (!gemm.init(stream, 2560 * 640, error)) { std::fprintf(stderr, "%s\n", error.c_str()); return 2; }
         gemm.set_f16_io(true);
-        ok = run(gemm, stream, false, 32, 640, 2560, 648, 0) && ok;     // N < ldy: the columns past N stay untouched
+        ok = run(gemm, stream, false, 32, 640, 2560, 648, 0) && ok;
         ok = run(gemm, stream, false, 64, 2560, 640, 2560, 0) && ok;
-        ok = run(gemm, stream, false, 17, 96, 2560, 96, 0) && ok;       // T and N not multiples of the block
-        ok = run(gemm, stream, true, 16, 96, 2560, 100, 0) && ok;       // BF16 weights through the FP16 scratch
+        ok = run(gemm, stream, false, 17, 96, 2560, 96, 0) && ok;
+        ok = run(gemm, stream, true, 16, 96, 2560, 100, 0) && ok;
         ok = run(gemm, stream, true, 48, 640, 2560, 640, 0) && ok;
-        ok = run(gemm, stream, false, 64, 640, 640, 640, 1) && ok;      // beta = 1 keeps the FP32 path
+        ok = run(gemm, stream, false, 64, 640, 640, 640, 1) && ok;
     }
     CHECK(hipStreamDestroy(stream));
     return ok ? 0 : 1;

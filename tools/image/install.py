@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tools" / "image"))
-import qimage as QI  # noqa: E402
+import qimage as QI
 
 
 def detect_gpu(S) -> tuple[dict | None, bool]:
@@ -29,14 +29,14 @@ def detect_gpu(S) -> tuple[dict | None, bool]:
         g = S.gpu_info()
         if g:
             return {**g, "vendor": "nvidia"}, False
-    except Exception:                                   # noqa: BLE001 - no NVIDIA driver
+    except Exception:
         pass
     try:
         amd = S.amd_gpus_win() if S.WIN else S.amd_gpus()
         if amd:
             g = min(amd, key=S.amd_rank)
             return S.amd_apply_uma(dict(g)), True
-    except Exception:                                   # noqa: BLE001
+    except Exception:
         pass
     return None, False
 

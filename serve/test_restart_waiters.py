@@ -24,7 +24,6 @@ from serve import test_parallel
 REAL_POPEN = subprocess.Popen
 
 class RestartWaiters(unittest.TestCase):
-    # the fake-engine helpers of test_parallel (its module, not its class, is imported: no duplicate tests)
     chat = test_parallel.ParallelService.chat
     _start, tearDown = test_parallel.ParallelService.start, test_parallel.ParallelService.tearDown
 
@@ -44,7 +43,7 @@ class RestartWaiters(unittest.TestCase):
             out[i] = ("ok", self.chat(text)["choices"][0]["message"]["content"])
         except urllib.error.HTTPError as e:
             out[i] = ("http", e.code, json.loads(e.read().decode())["error"]["message"])
-        except Exception as e:      # noqa: BLE001 - reported by the assertions
+        except Exception as e:
             out[i] = ("exc", repr(e))
 
     def waiters(self, n):
@@ -81,15 +80,15 @@ class RestartWaiters(unittest.TestCase):
         cv, ctl, old_proc = e.slot_cv, e.ctl, e.proc
         out, threads = self.waiters(3)
         self.kill()
-        restarter = threading.Thread(target=e.restart)               # what ensure_loaded does for the next request
+        restarter = threading.Thread(target=e.restart)
         restarter.start()
         time.sleep(0.2)
-        e.ctl.release()                                              # the request that held the lines is gone
+        e.ctl.release()
         restarter.join(120)
         self.joined(threads)
         self.assertEqual(out, {i: ("ok", "ok, done.") for i in range(3)})
         self.assertIsNot(e.proc, old_proc)
-        self.assertIs(e.slot_cv, cv)                                 # the same condition variable and lock
+        self.assertIs(e.slot_cv, cv)
         self.assertIs(e.ctl, ctl)
         self.clean()
 
@@ -110,7 +109,6 @@ class RestartWaiters(unittest.TestCase):
             self.assertNotIn("list.remove", out[i][2])
             self.assertIn("engine", out[i][2])
         self.clean()
-        # the next request starts the engine again and is served
         self.assertEqual(self.chat("after")["choices"][0]["message"]["content"], "ok, done.")
         self.clean()
 
@@ -126,7 +124,7 @@ class RestartWaiters(unittest.TestCase):
         out, threads = self.waiters(2)
         self.kill()
 
-        def refuse(*a, **k):                    # as __init__ when the new engine exits before READY
+        def refuse(*a, **k):
             e.proc = REAL_POPEN([sys.executable, "-c", "pass"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 text=True)
             raise RuntimeError("the engine exited before it was ready")
@@ -177,9 +175,9 @@ class RestartWaiters(unittest.TestCase):
         from serve.server import EngineDied
         self.start(2)
         self.kill()
-        self.engine.close()                                           # what restart() does first
+        self.engine.close()
         self.assertIsNone(self.engine.proc)
-        self.assertTrue(self.engine.death_note())                    # a sentence, no AttributeError
+        self.assertTrue(self.engine.death_note())
         self.assertFalse(self.engine.alive())
         with self.assertRaises(EngineDied):
             self.engine._send("STOP")
@@ -204,7 +202,7 @@ class RestartWaiters(unittest.TestCase):
         self.refused(0)
 
     def test_solo_engine_is_unchanged(self):
-        self.start(4, fit=0)                                          # the engine turns batching off
+        self.start(4, fit=0)
         self.kill()
         self.assertEqual(self.chat("hi")["choices"][0]["message"]["content"], "ok, done.")
 

@@ -39,8 +39,6 @@ bool copy(void* dst, const void* src, size_t bytes, std::string& error) {
     return false;
 }
 
-// The session's carve (#216): `qsa_states` keeps global ordinals and holds the owned ones
-// [qsa_ord0, qsa_ord0 + qsa_alloc); `gdn_state` holds `gdn_alloc` rows. A whole-model session owns every layer.
 size_t owned_qsa(const SessionState& ss) { return (size_t) std::max<int64_t>(ss.qsa_alloc, 0); }
 const QsaState& owned(const SessionState& ss, size_t j) { return ss.qsa_states[(size_t) ss.qsa_ord0 + j]; }
 
@@ -102,7 +100,7 @@ bool metadata_bytes(const ConversationCheckpoint& c, size_t& total) {
         if (!add(total, n)) return false;
     return true;
 }
-} // namespace
+}
 
 bool conversation_state_sizes(const ModelGeometry& g, ConversationStateSizes& z, std::string& error) {
     z = {};
@@ -135,7 +133,6 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
     if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
         ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
         return fail(error, "invalid session layer carve");
-    // z.gdn is n_gdn whole rows; the session holds gdn_alloc of them (all of them for the default full range)
     z.gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn * (size_t) ss.gdn_alloc : 0;
     return true;
 }
@@ -153,12 +150,11 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
 }
 
 #if defined(STRATA_GPU_METAL)
-}  // namespace strata::core
+}
 namespace strata::metal_engine {
-// the running state lives in the Metal decode window (metal/src/engine/window.cpp), not in the session's buffers
 bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& error);
 bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& error);
-}  // namespace strata::metal_engine
+}
 namespace strata::core {
 #endif
 
@@ -196,7 +192,7 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     if (!conversation_checkpoint_validate(c, ss, g, error)) return false;
     ConversationStateSizes z;
     if (!conversation_session_sizes(g, ss, z, error)) return false;
-    if (!sync(error)) return false;   // the copies below no longer ride the legacy stream's implicit ordering
+    if (!sync(error)) return false;
     if (!copy(ss.gdn_state, c.gdn.data(), c.gdn.size(), error) ||
         !copy(ss.ple_hist, c.ple.data(), c.ple.size(), error)) return false;
     for (size_t j = 0; j < owned_qsa(ss); ++j) {
@@ -233,7 +229,7 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
         if (!add(bytes, n)) return fail(error, "snapshot byte count overflow");
     for (const auto& c : view.checkpoints)
         if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
-    const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
+    const int64_t upto = (int64_t) view.ids.size();
     for (uint64_t i = 0; i < qsa + (draft ? 1 : 0); ++i) {
         const auto& st = i == qsa ? *draft : owned(ss, (size_t) i);
         const size_t n = conversation_kv_bytes(st, g, upto, i != qsa);
@@ -273,7 +269,6 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 ConversationKvReuse reuse, size_t* reused_bytes) {
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
-    // Build into a new object so a failure cannot publish a partial snapshot.
     SavedConversation captured;
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
@@ -288,8 +283,6 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
                                   unchanged, reused_bytes)) return false;
-    // The draft's final cell may not have been computed when the output cap was
-    // reached. Refresh that page even when the main prefix continued unchanged.
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
                                        std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
     image = std::move(captured);
@@ -329,7 +322,7 @@ bool conversation_session_read_limits(SessionReadLimits& limits, const SessionSt
     size_t tails = 0, dead = 0, block_pos = 0;
     if (!product(tails, {layers, z.tail}) || !product(dead, {layers, z.dead}) ||
         !product(block_pos, {layers, z.block_pos})) return fail(error, "indexer byte count overflow");
-    SessionReadLimits l = limits;   // keeps the caller's admit / progress / max_file_bytes
+    SessionReadLimits l = limits;
     l.max_tokens = tokens;
     l.max_checkpoints = max_checkpoints;
     l.max_kv_layers = layers + 1;
@@ -353,7 +346,6 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     if (!image.live.stage_parts.empty())
         return fail(error, "a running checkpoint's stage parts belong in the stage images, not in live.stage_parts");
     if (image.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
-    // an image holds exactly one carve's running state and K/V: same layer range or nothing
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
@@ -379,7 +371,6 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
     return ConversationRestore::restored;
 }
 
-// the draft layer's K/V included (the stage that owns the draft head, or no layer split)
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
                                  const QsaState& draft, size_t& bytes, std::string& error) {
     return conversation_snapshot_bytes(view, ss, g, &draft, bytes, error);
@@ -396,7 +387,6 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 }
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& ss, const ModelGeometry& g,
                                     const QsaState& draft, std::string& error) {
-    // the whole-session form: a layer split's image (stage images) is restored stage by stage, never through here
     if (!image.stage_images.empty()) return fail(error, "a layer split's image restored as a single session");
     return conversation_snapshot_validate(image, ss, g, &draft, error);
 }
@@ -404,4 +394,4 @@ ConversationRestore conversation_snapshot_restore(const SavedConversation& image
                                                    const ModelGeometry& g, const QsaState& draft, std::string& error) {
     return conversation_snapshot_restore(image, ss, g, &draft, error);
 }
-} // namespace strata::core
+}

@@ -60,11 +60,11 @@ class KeepAwake:
             try:
                 self._call(ES_CONTINUOUS | ES_SYSTEM_REQUIRED if want else ES_CONTINUOUS)
                 held = want
-            except Exception:         # noqa: BLE001  never fail a request over this
+            except Exception:
                 held = want
         try:
             self._call(ES_CONTINUOUS)
-        except Exception:             # noqa: BLE001
+        except Exception:
             pass
 
     def _start(self):

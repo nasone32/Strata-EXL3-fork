@@ -1,4 +1,3 @@
-// src/kernels/cpu/pool.cpp - P2.S3: the CPU expert pool.  Read pool.hpp first; it explains the protocol.
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -10,7 +9,7 @@
 #include <chrono>
 #include <immintrin.h>
 #if defined(_MSC_VER)
-#include <intrin.h>   // __cpuidex, __rdtsc (STRATA_POOL_UMWAIT)
+#include <intrin.h>
 #endif
 
 #include <cstdio>
@@ -30,16 +29,11 @@
 namespace strata::kernels::cpu {
 
 namespace {
-// STRATA_POOL_UMWAIT=<TSC cycles> (experimental, x86 WAITPKG only): a parked worker waits with UMONITOR/UMWAIT on the
-// epoch's cache line instead of spinning on _mm_pause.  It wakes when the host publishes (a write to that line) or
-// after the cycles, in the light C0.1 state; on a laptop the CPU then gives back the power the spin took, which the
-// GPU's share of the budget gets.  0 or unset (or no WAITPKG): the spin, unchanged.  STRATA_POOL_UMWAIT_C02=1: the
-// deeper C0.2 state (slower wake).  MSVC x64 only for now (the intrinsics need no target flag there); other builds spin.
 uint64_t umwait_cycles() {
     static const uint64_t c = [] {
         const char* e = std::getenv("STRATA_POOL_UMWAIT");
         if (e == nullptr || std::atoll(e) <= 0) return (uint64_t) 0;
-#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
         int r[4] = {0, 0, 0, 0};
         __cpuidex(r, 7, 0);
         if (((r[2] >> 5) & 1) == 0) {
@@ -56,10 +50,8 @@ uint64_t umwait_cycles() {
 }
 unsigned umwait_state() {
     static const unsigned s = [] { const char* e = std::getenv("STRATA_POOL_UMWAIT_C02"); return e && *e == '1' ? 0u : 1u; }();
-    return s;   // 1 = C0.1 (light), 0 = C0.2
+    return s;
 }
-// STRATA_POOL_UMWAIT_ESC=<TSC cycles> (experimental): an escalating wait - C0.1 for the first cycles of a park, C0.2 after
-// (a wait that has lasted that long is a GPU phase, a draft or a prompt read, where a slower wake costs little).
 uint64_t umwait_escalate() {
     static const uint64_t c = [] { const char* e = std::getenv("STRATA_POOL_UMWAIT_ESC"); return e ? (uint64_t) (std::max)(0LL, std::atoll(e)) : (uint64_t) 0; }();
     return c;
@@ -68,11 +60,11 @@ uint64_t umwait_escalate() {
 constexpr uint64_t pack_head(uint32_t epoch, uint32_t n, uint32_t i) {
     return ((uint64_t) epoch << 32) | ((uint64_t) n << 16) | (uint64_t) i;
 }
-}  // namespace
+}
 
 namespace {
 std::atomic<int> g_host_core{(int) HostCore::First};
-}  // namespace
+}
 
 void set_host_core(HostCore where) { g_host_core.store((int) where); }
 HostCore host_core_setting() { return (HostCore) g_host_core.load(); }
@@ -81,7 +73,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
 
 CpuTopology detect_cpu_topology(bool skip_first, PoolAffinity affinity) {
     CpuTopology topo = detect_cpu_topology_impl(skip_first, affinity);
-    // --host-core last: the host takes the last core, the workers the others (the first included)
     if (skip_first && host_core_setting() == HostCore::Last && !topo.is_hybrid && topo.host_core >= 0 &&
         !topo.worker_cores.empty()) {
         const int last = topo.worker_cores.back();
@@ -97,13 +88,9 @@ int planned_host_core(PoolAffinity affinity) { return detect_cpu_topology(true, 
 static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affinity) {
     CpuTopology topo;
 #if defined(_WIN32)
-    // Ask the OS rather than assuming a layout.  `hardware_concurrency()` returns LOGICAL processors, and on
-    // every SMT machine half of them are siblings - pinning one worker to each of the first N would put two
-    // workers on each physical core and halve the bandwidth the expert kernel is bound by.
     DWORD len = 0;
     GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
     if (len == 0) {
-        // Preserve group identity even when detailed core topology is unavailable.
         const WORD groups = GetActiveProcessorGroupCount();
         for (WORD group = 0; group < groups; ++group) {
             const DWORD count = GetActiveProcessorCount(group);
@@ -170,9 +157,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         }
 
         if (affinity == PoolAffinity::All || !topo.is_hybrid) {
-            // #642 (from Hardin22's fork): on a hybrid CPU the P-cores first (the host takes the first of them), so a
-            // pool smaller than the core count (setup's --pool-workers for a hybrid CPU) runs on the P-cores and the
-            // first E-cores rather than on whatever the OS numbered first.  All cores alike: the order is unchanged.
             if (topo.is_hybrid)
                 std::stable_sort(descs.begin(), descs.end(),
                                  [](const CoreDesc& x, const CoreDesc& y) { return x.efficiency > y.efficiency; });
@@ -184,11 +168,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
             return topo;
         }
 
-        // Hybrid CPU with Auto or PCores affinity:
-        // Prioritize Performance cores:
-        // 1. Primary logical processor of each P-core (avoids SMT resource contention)
-        // 2. SMT sibling logical processors of P-cores
-        // 3. E-cores (only as overflow in Auto mode)
         std::vector<int> p_primaries;
         std::vector<int> p_siblings;
         std::vector<int> e_cores;
@@ -217,10 +196,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         return topo;
     }
 #else
-    // The logical CPUs this process may run on, ONE PER PHYSICAL CORE (issue #40): SMT siblings share a core's
-    // load/store bandwidth, so a worker on each would put two workers on one core, as the Windows branch above
-    // explains.  sysfs names each CPU's (package, core); the first allowed CPU of each pair is kept, so a taskset
-    // that leaves out the first sibling still gets its core.  Without sysfs every allowed CPU counts, as before.
     auto topo_read = [](int cpu, const char* what) -> long {
         char path[96];
         std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
@@ -242,7 +217,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         return v;
     };
 
-    // #798: a cpulist ("0-7,16") of one of the hybrid PMU's CPU sets: /sys/devices/cpu_core/cpus and cpu_atom/cpus
     auto cpulist_read = [](const char* path, std::vector<int>& out) -> bool {
         std::FILE* f = std::fopen(path, "r");
         if (!f) return false;
@@ -304,10 +278,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         all_cpus.push_back(cl);
     }
 
-    // #798: which CPUs are E-cores.  Intel's hybrid PMU lists them (cpu_atom/cpus beside cpu_core/cpus); without it a
-    // CPU is an E-core when its capacity is under 90% of the largest.  Turbo Boost Max 3.0 gives the "favored"
-    // P-cores a slightly higher capacity (1024 against 1012 on a Core Ultra 7 270K Plus): "capacity == the maximum"
-    // counted 2 of its 8 P-cores and started 1 pool worker.
     std::vector<int> pmu_core, pmu_atom;
     const bool pmu = cpulist_read("/sys/devices/cpu_core/cpus", pmu_core) &&
                      cpulist_read("/sys/devices/cpu_atom/cpus", pmu_atom);
@@ -333,7 +303,7 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
     }
 
     if (affinity == PoolAffinity::All || !topo.is_hybrid) {
-        if (topo.is_hybrid)   // #642: the P-cores first (see the Windows branch)
+        if (topo.is_hybrid)
             std::stable_sort(all_cpus.begin(), all_cpus.end(),
                              [&](const CoreLinux& x, const CoreLinux& y) {
                                  return is_e(x) != is_e(y) ? !is_e(x) : x.cap > y.cap;
@@ -348,7 +318,6 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         return topo;
     }
 
-    // Hybrid CPU on Linux:
     std::vector<int> p_primaries;
     std::vector<int> p_siblings;
     std::vector<int> e_cores;
@@ -396,7 +365,7 @@ bool pin_this_thread(int core, [[maybe_unused]] int worker = -1) {
 #endif
 }
 
-}  // namespace
+}
 
 ThreadAffinity pin_current_thread(int core) {
     if (core < 0) return {};
@@ -427,8 +396,6 @@ ThreadAffinity pin_current_thread(int core) {
 void restore_thread_affinity(const ThreadAffinity& previous) {
     if (!previous.valid) return;
 #if defined(_WIN32)
-    // Clearing an originally empty selection restores process-default/all-group eligibility without
-    // turning the caller's implicit Windows 11 affinity into an explicit single-group hard mask.
     if (!SetThreadSelectedCpuSets(GetCurrentThread(), previous.cpu_sets.empty() ? nullptr : previous.cpu_sets.data(),
                                  (ULONG) previous.cpu_sets.size()))
         std::fprintf(stderr, "strata cpu pool: host CPU Set restoration failed: %lu\n",
@@ -449,7 +416,7 @@ int64_t now_ms() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
         .count();
 }
-}  // namespace
+}
 
 void ExpertPool::diag(std::FILE* f) const {
     const uint64_t h = head_.load();
@@ -475,7 +442,7 @@ void ExpertPool::diag(std::FILE* f) const {
 ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity affinity, int tasks)
     : tasks_(tasks), host_works_(host_works), affinity_(affinity), topo_(detect_cpu_topology(true, affinity)) {
     if (tasks < 0 || tasks > kMaxTasks) throw std::invalid_argument("expert pool tasks must be in 0..4096");
-    if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))   // a test knob; see kSpinBeforeSleep
+    if (const char* e = std::getenv("STRATA_POOL_SPIN_US"))
         spin_before_sleep_ = std::chrono::microseconds((std::max)(0, std::atoi(e)));
     if (n_workers > 0) {
         n_ = n_workers;
@@ -497,7 +464,7 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     for (int i = 0; i < n_; ++i) {
         const int core = pin ? (i < (int) topo_.worker_cores.size() ? topo_.worker_cores[(size_t) i] : -1) : -1;
         threads_.emplace_back([this, i, core] {
-            strata::aux_cpus::note_owned_thread();   // --aux-cpus never moves a worker
+            strata::aux_cpus::note_owned_thread();
             pin_this_thread(core, i);
             worker(i);
         });
@@ -508,17 +475,11 @@ ExpertPool::~ExpertPool() {
     const ExpertPool* self = this;
     g_diag_pool.compare_exchange_strong(self, nullptr);
     stop_.store(true, std::memory_order_release);
-    // Bump the epoch so a PARKED worker notices the stop flag rather than sleeping through it.
     publish();
     for (auto& t : threads_) t.join();
 }
 
 void ExpertPool::publish() {
-    // Both sides are seq_cst, and that is the whole lost-wakeup argument: a worker going to sleep does
-    // `sleepers_++` and then reads `epoch_`, the host does `epoch_++` and then reads `sleepers_`.  In one total
-    // order at least one of them sees the other's write - the worker sees the new epoch and does not sleep, or
-    // the host sees the sleeper and notifies under the mutex the worker holds until it is inside `wait`.
-    // On x86 the fetch_add is a locked xadd either way, so this costs the token path nothing.
     epoch_.fetch_add(1, std::memory_order_seq_cst);
     if (sleepers_.load(std::memory_order_seq_cst) != 0) {
         std::lock_guard<std::mutex> lk(sleep_mu_);
@@ -528,40 +489,25 @@ void ExpertPool::publish() {
 
 void ExpertPool::worker(int id) {
     uint32_t seen = 0;
-    // ARRIVE at the park before the first wait, so `parked_ == n_` is true from construction.  Counting only
-    // on the RETURN from a drain leaves `parked_` at 0 until each worker has finished one batch, and the first
-    // `run()` - which waits for `parked_ == n_` before publishing - then deadlocks.  It deadlocks on the very
-    // first call, which is the good case; a version that deadlocked on the second would be far worse.
     parked_.fetch_add(1, std::memory_order_acq_rel);
     for (;;) {
-        // Park: wait for work.  `_mm_pause` rather than a bare spin because it yields the pipeline to the
-        // sibling hyperthread; `epoch_` is bumped once per LAYER, not once per expert, so most of these
-        // iterations are spent here with nothing to do.
-        //
-        // **AND NOTHING ELSE HAPPENS IN HERE.**  This loop used to do `pauses_.fetch_add(1)` on every iteration
-        // - a locked read-modify-write, five workers against one cache line - so the workers spent their wait
-        // invalidating each other's caches and the very line the host writes to publish work.  The counter was
-        // diagnostic and nothing branched on it.  See the note on the atomics in pool.hpp.
-        //
-        // After `kSpinBeforeSleep` with no work the worker sleeps instead (issue #4).  The clock is read once
-        // every 1024 pauses, so the spin itself is unchanged.
         const auto parked_at = std::chrono::steady_clock::now();
         uint32_t spins = 0;
         const uint64_t um = umwait_cycles();
-#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
         const uint64_t um_esc = umwait_escalate();
         const uint64_t um_t0 = um != 0 && um_esc != 0 ? __rdtsc() : 0;
 #endif
         while (epoch_.load(std::memory_order_acquire) == seen) {
             if (stop_.load(std::memory_order_relaxed)) return;
-#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)   // MSVC proper: clang-cl (the Windows HIP build) has no WAITPKG intrinsics by default
-            if (um != 0) {   // STRATA_POOL_UMWAIT: wake on the publish's write to epoch_, or after `um` cycles
+#if defined(_MSC_VER) && defined(_M_X64) && !defined(__clang__)
+            if (um != 0) {
                 _umonitor((void*) &epoch_);
                 if (epoch_.load(std::memory_order_acquire) != seen) break;
                 const uint64_t now = __rdtsc();
                 const unsigned st = um_esc != 0 ? (now - um_t0 < um_esc ? 1u : 0u) : umwait_state();
                 _umwait(st, now + um);
-                if ((++spins & 15u) != 0) continue;   // each wait is ~um cycles: look at the clock more often
+                if ((++spins & 15u) != 0) continue;
             } else
 #endif
             {
@@ -579,26 +525,22 @@ void ExpertPool::worker(int id) {
             wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
         }
         if (stop_.load(std::memory_order_acquire)) return;
-        // acquire: the batch this epoch published (`head`, and the description before it) is visible from here
         seen = epoch_.load(std::memory_order_acquire);
-        parked_.fetch_sub(1, std::memory_order_acq_rel);   // leaving the park
+        parked_.fetch_sub(1, std::memory_order_acq_rel);
 
-        // Drain: one claim per iteration, so a slow worker takes fewer experts and a fast one takes more.
-        // Every job is the same size (all experts are 1,382,400 bytes), so there is nothing to schedule.  Only
-        // this epoch's jobs: if the host has already moved on, the claims fail and the worker parks again.
         wstate_[(size_t) id].store(kBetween, std::memory_order_relaxed);
         drain(id, scratch_[(size_t) id], seen);
         wstate_[(size_t) id].store(kParked, std::memory_order_relaxed);
-        parked_.fetch_add(1, std::memory_order_acq_rel);   // back at the park
+        parked_.fetch_add(1, std::memory_order_acq_rel);
     }
 }
 
 int ExpertPool::claim(uint32_t epoch) {
     uint64_t h = head_.load(std::memory_order_acquire);
     for (;;) {
-        if ((uint32_t) (h >> 32) != epoch) return -1;               // not the batch this thread woke for
+        if ((uint32_t) (h >> 32) != epoch) return -1;
         const uint32_t n = (uint32_t) (h >> 16) & 0xffffu, i = (uint32_t) h & 0xffffu;
-        if (i >= n) return -1;                                       // exhausted
+        if (i >= n) return -1;
         if (head_.compare_exchange_weak(h, h + 1, std::memory_order_acq_rel, std::memory_order_acquire))
             return (int) i;
     }
@@ -609,10 +551,8 @@ uint32_t ExpertPool::begin_batch(int n) {
         std::fprintf(stderr, "strata: expert pool batch of %d jobs is out of range\n", n);
         std::abort();
     }
-    // Every job of the previous batch has completed (`wait_done`), and a claim of it can no longer succeed, so
-    // nothing adds to `done` until this batch's first claim - which the release below orders after the reset.
     done_.store(0, std::memory_order_relaxed);
-    const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;   // only the host bumps the epoch
+    const uint32_t e = epoch_.load(std::memory_order_relaxed) + 1;
     head_.store(pack_head(e, (uint32_t) n, 0), std::memory_order_release);
     publish();
     return e;
@@ -632,7 +572,7 @@ void ExpertPool::wait_parked(const char* what) {
             std::fprintf(stderr, "strata: the CPU expert pool stalled %s (%u of %d workers parked) - stopping the engine "
                                  "so the server can start it again (issue #29)\n",
                          what, parked_.load(), n_);
-            strata::core::release_gpu_waits(stderr);   // #267: the GPU may be spinning on this layer's flag
+            strata::core::release_gpu_waits(stderr);
             std::fflush(stderr);
             std::abort();
         }
@@ -646,16 +586,16 @@ void ExpertPool::wait_done(int n) {
     std::chrono::steady_clock::time_point t0{};
     for (;;) {
         const uint32_t d = done_.load(std::memory_order_acquire);
-        if (d >= (uint32_t) n) return;                                // `>=`: never a wait that an overshoot outlives
+        if (d >= (uint32_t) n) return;
         _mm_pause();
         if ((++spins & 1023u) != 0) continue;
         const auto now = std::chrono::steady_clock::now();
-        if (spins == 1024u || d != seen) { t0 = now; seen = d; }     // progress restarts the clock
+        if (spins == 1024u || d != seen) { t0 = now; seen = d; }
         else if (now - t0 > kStall) {
             std::fprintf(stderr, "strata: the CPU expert pool stalled: %u of %d jobs done, %u of %d workers parked - "
                                  "stopping the engine so the server can start it again (issue #29)\n",
                          d, n, parked_.load(), n_);
-            strata::core::release_gpu_waits(stderr);   // #267
+            strata::core::release_gpu_waits(stderr);
             std::fflush(stderr);
             std::abort();
         }
@@ -682,8 +622,6 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
             const int r0 = H * part / parts_b_, r1 = H * (part + 1) / parts_b_;
             s2_expert_down_rows(jobs_[e].blob, split_[(size_t) e].a2, jobs_[e].out, r0, r1);
         } else if (mode_ >= 5) {
-            // plan v0.3 P6: native layers, 5 = gate/up rows, 6 = down rows (the layer's own n_ff / n_embd: Flash-Next's
-            // FF / H, or another family's smaller expert)
             const int per = mode_ == 5 ? (int) nfmt_->n_ff : (int) nfmt_->n_embd;
             const int64_t g0 = mrows_ * (int64_t) i / mtasks_, g1 = mrows_ * (int64_t) (i + 1) / mtasks_;
             for (int64_t r = g0; r < g1;) {
@@ -691,7 +629,6 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 const int r1 = (int) std::min<int64_t>(per, r0 + (g1 - r));
                 SplitBufMulti& sb = split_multi_[(size_t) e];
                 if (mode_ == 5 && q2_native_kernels(nfmt_->gu_type)) {
-                    // a native Q2_0 pack: gate and up rows on the Q2_0 kernels, then SwiGLU
                     thread_local float gbuf[MAXT][FF], ubuf[MAXT][FF];
                     float* gp[MAXT];
                     float* up[MAXT];
@@ -707,7 +644,6 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                     for (int t = 0; t < mjobs_[e].nt; ++t) ff[t] = sb.ff[t];
                     native_gu_rows(*nfmt_, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
                 } else if (q2_native_kernels(nfmt_->d_type)) {
-                    // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
                     const ActQ* a2[MAXT];
                     for (int t = 0; t < mjobs_[e].nt; ++t) a2[t] = &sb.a2[t];
                     q2_rows_any(mjobs_[e].blob + nfmt_->down_off, nfmt_->d_row, (int) (nfmt_->n_ff / 64), a2,
@@ -720,7 +656,6 @@ void ExpertPool::drain(int id, ExpertScratch& scratch, uint32_t epoch) {
                 r += r1 - r0;
             }
         } else {
-            // plan v0.3 P6: an equal range of the phase's rows across ALL its experts (a range may span two)
             const int per = mode_ == 3 ? FF : H;
             const int64_t g0 = mrows_ * (int64_t) i / mtasks_, g1 = mrows_ * (int64_t) (i + 1) / mtasks_;
             for (int64_t r = g0; r < g1;) {
@@ -761,7 +696,6 @@ void ExpertPool::run_split(ExpertJob* jobs, int n) {
     const auto t0 = std::chrono::steady_clock::now();
     jobs_ = jobs;
     const int threads = n_ + (host_works_ ? 1 : 0);
-    // about three tasks per thread in each phase, so the tail is short
     parts_a_ = (std::max)(1, (3 * threads + n - 1) / n);
     parts_b_ = parts_a_;
     run_phase(1, n * parts_a_);
@@ -778,7 +712,6 @@ int ExpertPool::phase_tasks(int64_t rows) const {
 void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     if (n > kMaxSplitMulti || expert_oracle_q8_0_enabled()) {
-        // one token at a time through the single-token path (the oracle contract has no multi kernel)
         std::vector<ExpertJob> single;
         for (int e = 0; e < n; ++e)
             for (int t = 0; t < jobs[e].nt; ++t) {
@@ -817,7 +750,6 @@ void ExpertPool::run_split_multi(ExpertJobMulti* jobs, int n) {
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     const auto t0 = std::chrono::steady_clock::now();
-    // more distinct experts than buffers: run them in batches
     for (int b0 = 0; b0 < n; b0 += kMaxSplitMulti) {
         const int nb = (std::min)(kMaxSplitMulti, n - b0);
         mjobs_ = jobs + b0;
@@ -847,37 +779,18 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
 
 void ExpertPool::run(ExpertJob* jobs, int n) {
     if (n <= 0) return;
-    if (n_ == 1) {   // no workers: run inline, so a single-core machine still produces a token
+    if (n_ == 1) {
         for (int i = 0; i < n; ++i) s2_expert_vnni_q(jobs[i].blob, *jobs[i].act, jobs[i].out, scratch_[0]);
         return;
     }
-    // Wait for every worker to be parked BEFORE touching the batch, so the publish below is the only thing
-    // that can move a worker into the drain loop.
-    //
-    // THE THREE PHASES ARE TIMED SEPARATELY.  They were one number, which cannot distinguish a pool that is
-    // slow at the WORK from one that is slow at the SYNCHRONISATION - and those need opposite fixes.
     const auto t_a = std::chrono::steady_clock::now();
     wait_parked("before a batch");
     const auto t_b = std::chrono::steady_clock::now();
     jobs_ = jobs;
     njobs_ = n;
     mode_ = 0;
-    const uint32_t e = begin_batch(n);   // done, then head (release), then the epoch: the batch is described first
+    const uint32_t e = begin_batch(n);
 
-    // ---- **THE HOST DRAINS TOO (R2.2), INSTEAD OF SPINNING ON `done_`.**
-    //
-    // The loop below used to be `while (done_ != n) _mm_pause();`.  The host is pinned to core 0 - the core
-    // `physical_cores(true)` deliberately keeps the five workers off - so for the whole drain that core was
-    // idle while five cores did six cores' worth of work.  Measured before the change: 33.7 GB/s against
-    // 5/6 x 44.14 = 36.8 for five workers and 44.14 for six.
-    //
-    // The host claims through the SAME `head_` counter, so this is not a second scheduler and nothing about
-    // the ordering changes: `head_` is a single `fetch_add`, every job is the same size, and a thread that
-    // arrives late simply claims nothing.  `done_` is still the completion signal and the host still waits for
-    // it - what changed is only that the host arrives at that wait having done a share of the work.
-    //
-    // The host's `done_.fetch_add` is a release for the same reason a worker's is: `j.out` is read by the
-    // device after `run()` returns, so the write must be published, not merely performed.
     if (host_works_) {
         for (;;) {
             const int ci = claim(e);
@@ -891,8 +804,6 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
     }
 
     wait_done(n);
-    // And park again, so the next `run` starts from a known state.  See the header for why `done` alone is
-    // not enough.
     const auto t_c = std::chrono::steady_clock::now();
     wait_parked("after a batch");
     hstate_.store(kIdle, std::memory_order_relaxed);
@@ -904,4 +815,4 @@ void ExpertPool::run(ExpertJob* jobs, int n) {
     ms_repark_ += std::chrono::duration<double, std::milli>(t_d - t_c).count();
 }
 
-}  // namespace strata::kernels::cpu
+}

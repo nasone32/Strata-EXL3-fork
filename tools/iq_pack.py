@@ -53,23 +53,12 @@ import numpy as np
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import gguf_reader as G  # noqa: E402
+import gguf_reader as G
 
 FLOAT = {"BF16", "F32", "F16"}
 ROUTERS = ("ffn_gate_inp.weight", "ffn_gate_inp_shexp.weight")
-NOT_IN_PACK = {"per_layer_token_embd.weight"}      # the 28.8 GB PLE table: read from its GGUF by the engine
+NOT_IN_PACK = {"per_layer_token_embd.weight"}
 
-# The float form the engine reads each pack tensor in (name without `blk.N.`; from eddoursul/Strata's FORM table).
-# The residual, router, GDN, QSA and PLE kernels read these small projections as BF16, the norms as F32 and the PLE
-# conv as F16.  GSQ-RCO files already store them that way; other files do not (Unsloth's UD-Q4_K_XL: the routers,
-# SSM gates and injections F32, the hyper-connection projections and the PLE value Q8_0, the PLE conv F32), so a
-# tensor stored otherwise is converted, and every conversion is recorded in conversions.json:
-#   F32 -> BF16 whose values are exactly BF16 (low 16 bits zero)    exact, by default
-#   F32 with other values, F16 or a quantized type -> BF16          rounds (nearest-even): only with --compat-bf16
-#   F32 -> F16 (ple_conv1d)                                         index kind 3, narrowed by the loader (#255),
-#                                                                   by default - the kernel reads nothing else
-#   F16 / BF16 -> F32                                               exact widening, by default
-# Tensors not named here are written as stored (floats) or served from the GGUF (quantized), as before.
 FORM = {
     "ffn_gate_inp.weight": "BF16", "ffn_gate_inp_shexp.weight": "BF16",
     "hc_attn_down.weight": "BF16", "hc_attn_up.weight": "BF16", "hc_attn_inject.weight": "BF16",
@@ -84,8 +73,6 @@ FORM = {
     "ple_norm_query.weight": "F32", "ssm_a": "F32", "ssm_conv1d.weight": "F32", "ssm_dt.bias": "F32",
     "ssm_norm.weight": "F32",
 }
-# PLE key encodings left in the GGUF for the engine's native PLE key: the formats NativeDense serves (Q2_0; Q8_0 in
-# UD-Q4_K_XL; IQ3_XXS and IQ4_XS, #381).  Other quantized keys take the BF16 path (--compat-bf16), as before.
 NATIVE_PLE_KEY = {"Q2_0", "Q8_0", "IQ3_XXS", "IQ4_XS"}
 KIND = {"BF16": "4", "F16": "5", "F32": "2"}
 
@@ -122,7 +109,6 @@ def bf16_bytes(raw: np.ndarray, type_name: str) -> bytes:
     values = quants.dequantize(raw, Q[type_name])
     if not np.isfinite(values).all():
         raise ValueError("cannot convert non-finite weights to BF16")
-    # ggml's round-to-nearest-even conversion, including correct halfway rounding.
     return quants.quantize(values, Q.BF16).tobytes()
 
 
@@ -201,7 +187,7 @@ def check_split(files) -> None:
 ROLES = ("gate", "up", "down")
 N_EXPERT = 512
 ALIGN = 64
-NVFP4_TAIL = 16          # {s_gate, s_up, s_down, 0} after an NVFP4 expert blob
+NVFP4_TAIL = 16
 
 
 def read_index(path: pathlib.Path):
@@ -237,7 +223,7 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
         if u is not None and not np.count_nonzero(u & 0xFFFF):
             if not np.isfinite(values).all():
                 return f"{name} is F32 with non-finite values; refused rather than converted"
-            data = (u >> 16).astype("<u2").tobytes()       # the exact BF16 values
+            data = (u >> 16).astype("<u2").tobytes()
             rec.update(method="f32->bf16: the values are BF16's (low 16 bits zero)", exact=True, max_abs_err=0.0)
             return "4", data, len(data), rec
         if not compat_bf16:
@@ -257,14 +243,11 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
         err = float(np.max(np.abs(h.astype(np.float64) - values))) if values.size else 0.0
         rec.update(exact=bool(np.array_equal(h.astype(np.float32), values)), max_abs_err=err)
         if type_name == "F32":
-            # The F32 bytes go into dense.bin as index kind 3 and the loader narrows them to F16 (nearest-even), the
-            # form the PLE conv kernel reads (#255, gopinath87607): 4 B/elem in, 2 B/elem out.
             rec.update(method="f32->f16 by the loader (index kind 3, round-to-nearest-even)")
             return "3", raw.tobytes(), raw.nbytes // 2, rec
         rec.update(method="%s->f16 round-to-nearest-even (--compat-bf16)" % type_name.lower())
         data = h.astype("<f2").tobytes()
         return "5", data, len(data), rec
-    # form == "F32"
     if type_name not in ("F16", "BF16") and not compat_bf16:
         return f"{name} is {type_name}, but the engine reads F32; use --compat-bf16"
     data = values.astype("<f4").tobytes()
@@ -282,15 +265,12 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
             return 1
-        # quantized: served from the GGUF unless the engine reads it from the pack (FORM), which takes
-        # --compat-bf16 to dequantize - except the native PLE key encodings
         form = form_of(name)
         native = t.type_name not in FLOAT and (form is None or (
             name == "blk.1.ple_key.weight" and t.type_name in NATIVE_PLE_KEY))
         if t.type_name not in FLOAT and not native and not compat_bf16:
             problems.append(f"{name} is {t.type_name}, but the engine requires {form}; use --compat-bf16")
         todo.append((name, g, t, mm, p, native))
-    # refused before anything is written: the previous pack stays as it was
     if problems:
         for m in problems[:8]:
             print(m)
@@ -323,7 +303,7 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
                 rec = {"name": name, "shard": p.name, **rec,
                        "source_sha256": hashlib.sha256(raw.tobytes()).hexdigest()}
                 records.append(rec)
-                if "--compat-bf16" in rec["method"]:          # the rounding the flag allowed
+                if "--compat-bf16" in rec["method"]:
                     converted.append({"name": name, "source_type": t.type_name, "bytes": len(data)})
             rows.append([t.name, "0", kind, str(at), str(len(data)), "0", str(dst_bytes), str(ne0), str(ne1),
                          "0", "0", "1"] + ["0"] * 7)
@@ -338,9 +318,6 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
         "source_shards": [{"name": q.name, "size": s} for q, s in zip(model.paths, model.sizes)],
         "tensors": records,
     }, indent=1) + "\n", encoding="utf-8")
-    # published together, and the completion marker (native_experts.txt, written last by main) goes first: a stop
-    # from here on leaves a pack that setup and the engine see as unfinished, never a new dense.bin under an old
-    # index or the reverse
     (out / "native_experts.txt").unlink(missing_ok=True)
     (out / "dense.bin.tmp").replace(out / "dense.bin")
     (out / "index.txt.tmp").replace(out / "index.txt")
@@ -406,7 +383,6 @@ def index_from_base(a, src, base, out, g, T, mm) -> int:
             nbytes = t.expected_bytes()
             off = sum(len(b) + (-len(b)) % ALIGN for b in extra)
             extra.append(tensor_bytes(mm, g, t).tobytes())
-            # file 3 = extra.bin, raw BF16 (index kind 4)
             new_rows.append([name, "3", "4", str(off), str(nbytes), "0", str(nbytes), f[7], f[8]] + ["0"] * 10)
         else:
             served += 1
@@ -437,7 +413,7 @@ def expert_layout(model: Model, src: pathlib.Path):
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
     n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
-    n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
+    n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"
     layout, lines, offset, n_split = [], [], 0, 0
@@ -454,11 +430,6 @@ def expert_layout(model: Model, src: pathlib.Path):
         blob = per[0] + per[1] + per[2]
         nvfp4 = ts[0].type_name == "NVFP4" or ts[2].type_name == "NVFP4"
         if nvfp4:
-            # NVFP4 (ModelOpt) carries one F32 weight_scale_2 per expert and projection, which the block format has
-            # no room for. Each blob gets a 16-byte tail {s_gate, s_up, s_down, 0} so every consumer that already
-            # moves whole blobs (the arena, the device cache, the prefill staging, a second GPU) moves the scales
-            # with the weights; the gate/up kernels read it. See tools/nvfp4_convert.py.
-            # a mixed expert (e.g. NVFP4 gate/up + Q8_0 down) has the tail too, with 1.0 for the other projection
             if any(t.type_name == "NVFP4" and "blk.%d.ffn_%s_exps.scale" % (l, r) not in T for t, r in zip(ts, ROLES)):
                 return "layer %d: NVFP4 experts without their .scale tensors" % l
             blob += NVFP4_TAIL
@@ -467,7 +438,7 @@ def expert_layout(model: Model, src: pathlib.Path):
         files = ["" if w[3] == src else w[3].name for w in ws]
         column = files[0] if len(set(files)) == 1 else ",".join(files)
         n_split += len(set(files)) != 1
-        if nvfp4:   # no GGUF offsets: experts.bin is the only source that carries the scale tails
+        if nvfp4:
             lines.append("%d %d %d %d %d" % (l, ts[0].type_id, ts[2].type_id, offset, blob))
             offset += blob * n_expert
             continue
@@ -519,8 +490,6 @@ def main() -> int:
     a = ap.parse_args()
     if a.compat_bf16 and a.base:
         ap.error("--compat-bf16 cannot reuse --base dense weights")
-    # HF snapshot files are symlinks to hash-named blobs. Keep the shard filename for discovery: .absolute(), not
-    # .resolve(), which would follow the link to the blob and lose the -0000N-of-0000M name.
     src = pathlib.Path(a.gguf).absolute()
     base = pathlib.Path(a.base).resolve() if a.base else None
     out = pathlib.Path(a.out)
@@ -531,14 +500,13 @@ def main() -> int:
     model = Model(src)
     if len(model.paths) > 1:
         print("model shards: " + ", ".join(p.name for p in model.paths))
-    # ---- the expert table first: a model that cannot be packed is refused before any file of the pack changes
     got = expert_layout(model, src)
     if isinstance(got, str):
         print(got)
         return 1
     layout, text, n_expert, offset = got
     if any(t.type_name == "NVFP4" for *_, ts in layout for t in ts):
-        a.experts_bin = True   # the GGUF holds the weights without the scale tails: the engine must read experts.bin
+        a.experts_bin = True
     path = out / "experts.bin"
     sidecar = out / "experts.bin.src.json"
     want = experts_source(model, text, offset)
@@ -569,9 +537,6 @@ def main() -> int:
         return chunk
 
     if reuse:
-        # the sidecar names the shards by name and size, which a re-quantized or fine-tuned checkpoint of the same
-        # geometry packed into the same folder can share: compare the first and last blobs of the first, middle and
-        # last layers with the GGUF too (six blobs, so an unchanged pack is still reused at once)
         with open(path, "rb") as f:
             for l, gt, dt, off, blob, ts in (layout[0], layout[len(layout) // 2], layout[-1]):
                 for e in (0, n_expert - 1):
@@ -603,11 +568,8 @@ def main() -> int:
         return rc
     if not (out / "tokenizer" / "vocab.json").exists() or not (out / "tokenizer" / "chat_template.jinja").exists():
         subprocess.run([sys.executable, str(HERE / "strata_tokenizer.py"), "--gguf", str(src), "--out", str(out)],
-                       check=True)   # writes <out>/tokenizer/
+                       check=True)
 
-    # ---- the experts.  native_experts.txt is written to a temporary name and renamed only when every layer is
-    # in: a stop part-way (a layer split across shards, #171) left a partial native_experts.txt that the next setup
-    # run took as a finished pack (#172).  It is the pack's completion marker, so it is published last.
     tmp = out / "native_experts.txt.tmp"
     with open(tmp, "w", encoding="utf-8", newline="\n") as fo:
         fo.write(text)
@@ -619,8 +581,6 @@ def main() -> int:
     if reuse:
         print("experts.bin was cut from this model's shards (%s); not rewritten" % sidecar.name)
         return 0
-    # written under a temporary name and renamed when complete, then the sidecar: an interrupted write leaves no
-    # experts.bin, and an experts.bin without its sidecar is never reused
     sidecar.unlink(missing_ok=True)
     part = out / "experts.bin.tmp"
     with open(part, "wb") as fo:

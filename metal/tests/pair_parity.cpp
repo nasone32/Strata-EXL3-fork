@@ -1,5 +1,3 @@
-// metal/tests/pair_parity.cpp - gemv_pair (the shared expert's gate + up + SwiGLU in one dispatch) vs double, for
-// format pairs of the packs, 1 / 3 / 8 tokens; and the raw-activation Q2_0 GEMV (type 142) the down then uses.
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -19,7 +17,7 @@ int xkind(int t) {
         default: return 0;
     }
 }
-}  // namespace
+}
 
 int main() {
     mtl::Context cx;
@@ -84,7 +82,6 @@ int main() {
         cx.free(Wg);
         cx.free(Wu);
     }
-    // the raw-activation Q2_0 GEMV
     {
         const int ni = 640, no = 2560;
         const size_t rb = ref::row_bytes(ref::Q2_0, ni);

@@ -1,7 +1,3 @@
-// gemm_launch: what does one expert-sized FP16 GEMM (oneMKL, half in, float out) cost back to back, by row count?
-// The prompt path issues one gate/up and one down GEMM per routed expert (~25k experts per 4K prompt on the 48 layers); if the
-// per-call time barely moves with the rows, the path is bound by launches, not by the XMX units.
-//   gemm_launch [calls=2000]
 #include <sycl/sycl.hpp>
 #include <oneapi/mkl.hpp>
 #include <dpct/dpct.hpp>

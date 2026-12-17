@@ -14,9 +14,8 @@ import pathlib
 import struct
 from typing import Any
 
-GGUF_MAGIC = 0x46554747  # "GGUF" little-endian
+GGUF_MAGIC = 0x46554747
 
-# ggml_type values. 42 = Q2_0, the GSQ-RCO routed-expert encoding, absent from gguf-py as of 0.19.
 GGML_TYPES: dict[int, str] = {
     0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 4: "Q4_2", 5: "Q4_3", 6: "Q5_0", 7: "Q5_1",
     8: "Q8_0", 9: "Q8_1", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K",
@@ -27,15 +26,12 @@ GGML_TYPES: dict[int, str] = {
     39: "MXFP4", 40: "NVFP4", 41: "Q4_0_8_8", 42: "Q2_0",
 }
 
-# GGUF metadata value type ids
 GGUF_META = {
     0: ("u8", 1), 1: ("i8", 1), 2: ("u16", 2), 3: ("i16", 2), 4: ("u32", 4), 5: ("i32", 4),
     6: ("f32", 4), 7: ("bool", 1), 8: ("string", None), 9: ("array", None),
     10: ("u64", 8), 11: ("i64", 8), 12: ("f64", 8),
 }
 
-# ggml block geometry for the encodings this model uses: (block elements, bytes per block)
-# This is what makes a per-tensor byte count checkable, and it is the contract the kernels share.
 BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {
     "F32": (1, 4), "F16": (1, 2), "BF16": (1, 2), "F64": (1, 8),
     "Q4_0": (32, 18), "Q4_1": (32, 20), "Q5_0": (32, 22), "Q5_1": (32, 24),
@@ -84,7 +80,6 @@ class GGUFFile:
             self._parse(fh)
         self.data_start = self._data_start
 
-    # ------------------------------------------------------------------ internals
     def _parse(self, fh) -> None:
         magic = struct.unpack("<I", fh.read(4))[0]
         if magic != GGUF_MAGIC:
@@ -131,7 +126,6 @@ class GGUFFile:
                "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}[name]
         return struct.unpack(f"<{fmt}", fh.read(size))[0]
 
-    # ------------------------------------------------------------------ helpers
     def by_type(self) -> dict[str, int]:
         out: dict[str, int] = {}
         for t in self.tensors:

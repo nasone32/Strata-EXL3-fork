@@ -1,44 +1,3 @@
-// src/mimo/mimo_dflash_parity.cpp - GPU DFlash drafter vs the fp64 CPU reference
-// (notes/MIMO-V2-PORT.md §1, include/strata/mimo/dflash.hpp).
-//
-// No model: the test writes a SYNTHETIC dflash dir on the fly (scaled: hidden 512, 5 layers,
-// 8 q / 8 kv heads x 128 - head_dim stays 128 because q_norm/k_norm are that wide - inter 1024,
-// window 256, drop page 64 -> ring 384, block 8, taps 3 x 512) as real safetensors files and
-// loads it through the real loader (from_dir + dflash_load), so the BF16 -> F16 conversion, the
-// o_proj x 0.612 fold and the config reader are under test too.
-//
-// The CPU reference is deliberately independent of the drafter but MIRRORS ITS STORAGE: every
-// weight is held as the F16 image of the same BF16 bits the file carries (built here through the
-// same bf16 -> f32 -> f16 widening, not read back from the loader), every value the GPU stores
-// as F16 (normed inputs, projected q/k/v, attention output before o_proj, silu*up, ring rows)
-// is snapped to F16 in the reference too, and the math between those points runs in fp64.  The
-// comparison then measures the GPU's fp32 arithmetic alone, and the gates sit at 2e-2 like the
-// MTP drafter's test.  A pick whose fp64 logit margin is within 1e-3 relative of the GPU's is a
-// near-tie, not a failure.
-//
-// Cases:
-//   kernel    mimo_attn_block alone: parity (GQA 1 and 8), the RIGHT extent honored and capped,
-//             the LEFT window clamp, sinks dominating the softmax max, and BIDIRECTIONALITY
-//             (row 0's output moves when a FUTURE row's V is perturbed - a causal-only kernel
-//             cannot pass this).
-//   drafter   one full round trip: commit(300 rows) -> draft -> commit(3 rows, overwriting the
-//             speculative block) -> draft -> commit(303 rows, RING SHIFT) -> draft at P=606 >
-//             ring 384.  Ring K/V and state rows are compared against the reference after every
-//             step; proposals must match (near-ties excepted).  The erasure case also proves the
-//             committed rows equal the taps-derived values, not the stale speculative ones.
-//   order     q/k_norm BEFORE rope: a reference that swaps them (rope first) must sit far from
-//             the GPU while the correct order sits close.
-//   mask      the mask rows use mask_embedding, not the target's embedding of mask_token: a
-//             reference that embeds the mask token must sit far from the GPU.
-//   exl3      the whole drafter flow runs a SECOND time on a synthetic QUANTIZED dir (every
-//             linear a random K=4 mul1 trellis + suh/svh, the raw tensors BF16/F16 in-file, no
-//             separate mask file) through the real reconstruction path, against a reference
-//             whose linears are the same trellises decoded by the shared CPU function.
-//   real dir  STRATA_DFLASH_REAL_DIR (or the on-disk model) loads the REAL dflash/ (EXL3) and
-//             dflash-bf16/ dirs: mask_embedding and the norms BIT-IDENTICAL between the two
-//             variants, sinks F16-close, and a reconstructed o_proj row vs the bf16 dir's same
-//             row x 0.612 (cosine + norm ratio: the fold applied exactly once).  Skipped with a
-//             line of output when the dir is absent.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -67,8 +26,6 @@ using strata::kernels::f32_from_f16;
 
 namespace {
 
-// The GPU-call guards: CHK returns 1 from an int context (main, the int-returning lambdas);
-// CU exits outright where no value can be returned (the void hooks, void capture lambdas).
 #define CHK(e, what)                                                                              \
     do {                                                                                          \
         const cudaError_t _e = (e);                                                               \
@@ -86,22 +43,17 @@ namespace {
         }                                                                                         \
     } while (0)
 
-// ----------------------------------------------------------------------------------- test geometry
-
 constexpr int L = 5, H = 512, INTER = 1024;
 constexpr int NQ = 8, NKV = 8, HD = 128, ROT = 64, TH = 512, TAPS = 3;
 constexpr int BLOCK = 8, WINDOW = 256, RIGHT = 255, PAGE = 64, RING = 384;
 constexpr double EPS = 1e-6, THETA = 1e4, VSCALE = 0.612;
 constexpr int QD = NQ * HD, KVD = NKV * HD, FCIN = TAPS * TH;
 constexpr int VOCAB = 1024, VOCAB_LM = 256;
-constexpr double SM = 0.08838834764831845;   // 128^-0.5
-constexpr double TOL = 2e-2;         // one commit pass (fc + norms + rope)
-constexpr double STACK_TOL = 5e-2;   // the 5-layer draft stack (see Compare::ok)
-
-// ------------------------------------------------------------ BF16 + safetensors fixture writer
+constexpr double SM = 0.08838834764831845;
+constexpr double TOL = 2e-2;
+constexpr double STACK_TOL = 5e-2;
 
 uint16_t bf16_bits(double v) {
-    // round-to-nearest-even f32 -> bf16, enough for a synthetic fixture
     uint32_t x;
     const float f = (float) v;
     std::memcpy(&x, &f, 4);
@@ -116,13 +68,8 @@ struct Fixture {
     };
     std::vector<Layer> layers;
     std::vector<double> fc, hidden_norm, mask_embed, final_norm;
-    std::vector<double> embed, lm;   // the "target's" tables (hook-side, never in the dir)
+    std::vector<double> embed, lm;
 
-    // QUANTIZED variant: when the qimg_* images are non-empty, the linears ship as trellis
-    // (written by write_dir_quantized below) and the reference uses these F16 images - which
-    // the test derives from the SAME trellises through the shared CPU decode, so the loader's
-    // band/transpose/fold path is checked against an independently computed oracle.  o's image
-    // is the FOLDED one, exactly as uploaded.  sinks_f16: the quantized dir stores sinks F16.
     bool quant = false;
     bool sinks_f16 = false;
     std::vector<uint16_t> qimg_fc;
@@ -164,8 +111,6 @@ Fixture make_fixture(uint64_t seed) {
         ly.kn = ones_noisy(rng, HD, 0.05);
         ly.sink.resize(NQ);
         for (int h = 0; h < NQ; ++h)
-            // half the heads' sinks dominate the softmax max: a kernel that scales the sink by
-            // sm_scale, or skips it, cannot match the reference on those heads
             ly.sink[h] = (h % 2) == 0 ? -1.0 + 2.0 * std::generate_canonical<double, 10>(rng)
                                       : 6.0 + 6.0 * std::generate_canonical<double, 10>(rng);
         ly.gate = rand_norm(rng, (size_t) INTER * H, 0.05);
@@ -173,7 +118,6 @@ Fixture make_fixture(uint64_t seed) {
         ly.down = rand_norm(rng, (size_t) H * INTER, 0.05);
         fx.layers.push_back(std::move(ly));
     }
-    // the embed rows are snapped to F16 values so the hook's H2D copy is exact on both sides
     fx.embed = rand_norm(rng, (size_t) VOCAB * H, 0.5);
     for (double& x : fx.embed) x = (double) f32_from_f16(f16_from_f32((float) x));
     fx.lm = rand_norm(rng, (size_t) VOCAB_LM * H, 0.1);
@@ -183,7 +127,7 @@ Fixture make_fixture(uint64_t seed) {
 struct StTensorOut {
     std::string name;
     std::vector<uint16_t> data;
-    int64_t rows = 1;   // 2-D [rows, cols] when cols > 0, else 1-D [rows]
+    int64_t rows = 1;
     int64_t cols = 0;
 };
 
@@ -194,7 +138,7 @@ void st_write(const std::string& path, const std::vector<StTensorOut>& tensors) 
     std::vector<uint8_t> data;
     for (const StTensorOut& t : tensors) {
         const size_t bytes = t.data.size() * 2;
-        char buf[512];   // tensor names here are short and fixed
+        char buf[512];
         if (t.cols > 0)
             std::snprintf(buf, sizeof buf,
                           "%s\"%s\":{\"dtype\":\"BF16\",\"shape\":[%lld,%lld],\"data_offsets\":[%zu,%zu]}",
@@ -225,7 +169,6 @@ void st_write(const std::string& path, const std::vector<StTensorOut>& tensors) 
     std::fclose(f);
 }
 
-/// The fixture's config.json text, shared by the bf16 and quantized dir writers.
 std::string write_dir_config_text() {
     return std::string(R"({
   "architectures": ["DFlashDraftModel"],
@@ -307,17 +250,10 @@ void write_dir(const std::string& dir, const Fixture& fx) {
     st_write(dir + "/mask_embedding.safetensors", {vec1d(fx.mask_embed, "mask_embedding")});
 }
 
-// ----------------------------------------------------- the QUANTIZED (EXL3) dflash dir writer
-//
-// Every linear becomes a RANDOM K=4 mul1 trellis + suh/svh (the exl3_frac_k_test convention:
-// random 16-bit codes, scales in a sane F16 range) and the expected F16 image is derived here
-// through the SAME shared CPU decode the loader calls - the oracle is independent of the
-// loader's banding/transpose/upload, the trellis math itself is exl3_parity's scope.
-
 struct StRaw {
-    std::string name, dtype;         // "BF16" / "F16" / "I16" / "I32"
+    std::string name, dtype;
     std::vector<int64_t> shape;
-    std::vector<uint8_t> bytes;      // little-endian, packed
+    std::vector<uint8_t> bytes;
 };
 
 void st_write_raw(const std::string& path, const std::vector<StRaw>& ts) {
@@ -351,7 +287,7 @@ void st_write_raw(const std::string& path, const std::vector<StRaw>& ts) {
     std::fclose(f);
 }
 
-const uint32_t kMul1Marker = 2212286765u;   // the real quantization_config's mul1_multiplier
+const uint32_t kMul1Marker = 2212286765u;
 
 StRaw u16_tensor(const std::string& name, const std::string& dtype,
                  const std::vector<int64_t>& shape, const std::vector<uint16_t>& vals) {
@@ -370,7 +306,7 @@ struct TrellisSynth {
 };
 
 TrellisSynth synth_trellis(std::mt19937_64& rng, int64_t in, int64_t out) {
-    constexpr int64_t kWords = 64;   // 16 * K for the integer K = 4 the real dflash dir uses
+    constexpr int64_t kWords = 64;
     TrellisSynth t;
     t.in = in;
     t.out = out;
@@ -383,10 +319,6 @@ TrellisSynth synth_trellis(std::mt19937_64& rng, int64_t in, int64_t out) {
     t.svh.resize((size_t) out);
     for (auto& s : t.svh) s = scale16();
     for (auto& s : t.suh) s = scale16();
-    // SIZING PASS: random trellis codes decode to wild magnitudes (the mul1 codebook is the
-    // fp16-mantissa LUT), which blows the 5-layer residual stack up to inf.  The image is
-    // linear in suh, so one decode with the base scales measures sigma and a single factor on
-    // suh lands the weight sigma at the bf16 fixture's 0.05.
     {
         std::vector<uint16_t> probe((size_t) in * out);
         strata::kernels::cpu::exl3_reconstruct_weight(
@@ -400,12 +332,10 @@ TrellisSynth synth_trellis(std::mt19937_64& rng, int64_t in, int64_t out) {
     return t;
 }
 
-/// The oracle's F16 image [out, in] of one trellis: the shared CPU decode (which emits the
-/// input-major [in, out] image), transposed here, with the o_proj fold rounded like the loader.
 std::vector<uint16_t> image_of(const TrellisSynth& t, double fold) {
     std::vector<uint16_t> rec((size_t) t.in * t.out);
     strata::kernels::cpu::exl3_reconstruct_weight(
-        t.trellis.data(), (int) (t.in / 16), (int) (t.out / 16), /*bits=*/4,
+        t.trellis.data(), (int) (t.in / 16), (int) (t.out / 16), 4,
         strata::kernels::cpu::Exl3Codebook::Mul1, t.suh.data(), t.svh.data(), rec.data(), 0);
     std::vector<uint16_t> w((size_t) t.out * t.in);
     for (int64_t i = 0; i < t.in; ++i)
@@ -416,12 +346,10 @@ std::vector<uint16_t> image_of(const TrellisSynth& t, double fold) {
     return w;
 }
 
-/// Writes the quantized dir shape (ONE model.safetensors, raw tensors in-file, no separate
-/// mask file) and fills `fx`'s quant images so RefModel builds from the same trellises.
 void write_dir_quantized(const std::string& dir, Fixture& fx, uint64_t seed) {
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
-    {   // same config as the bf16 fixture; the trellis tensors carry the quantization
+    {
         FILE* f = std::fopen((dir + "/config.json").c_str(), "wb");
         if (!f) { std::fprintf(stderr, "cannot write config\n"); std::exit(1); }
         const std::string cfg = write_dir_config_text();
@@ -451,11 +379,11 @@ void write_dir_quantized(const std::string& dir, Fixture& fx, uint64_t seed) {
         ts.push_back(u16_tensor(name, "BF16", {(int64_t) v.size()}, bits));
     };
     fx.quant = true;
-    fx.sinks_f16 = true;   // the real quantized dir stores the sinks F16
+    fx.sinks_f16 = true;
     fx.qimg_fc = lin("fc", FCIN, H, 1.0);
     bf16raw("hidden_norm.weight", fx.hidden_norm);
     bf16raw("norm.weight", fx.final_norm);
-    bf16raw("mask_embedding", fx.mask_embed);   // INSIDE the file in this variant
+    bf16raw("mask_embedding", fx.mask_embed);
     fx.qlayers.resize(L);
     for (int l = 0; l < L; ++l) {
         const std::string p = "layers." + std::to_string(l);
@@ -469,7 +397,7 @@ void write_dir_quantized(const std::string& dir, Fixture& fx, uint64_t seed) {
         fx.qlayers[l].q = lin(p + ".self_attn.q_proj", H, QD, 1.0);
         fx.qlayers[l].k = lin(p + ".self_attn.k_proj", H, KVD, 1.0);
         fx.qlayers[l].v = lin(p + ".self_attn.v_proj", H, KVD, 1.0);
-        fx.qlayers[l].o = lin(p + ".self_attn.o_proj", QD, H, 1.0);   // the trellis is pre-folded; the loader folds nothing here
+        fx.qlayers[l].o = lin(p + ".self_attn.o_proj", QD, H, 1.0);
         fx.qlayers[l].gate = lin(p + ".mlp.gate_proj", H, INTER, 1.0);
         fx.qlayers[l].up = lin(p + ".mlp.up_proj", H, INTER, 1.0);
         fx.qlayers[l].down = lin(p + ".mlp.down_proj", INTER, H, 1.0);
@@ -477,17 +405,9 @@ void write_dir_quantized(const std::string& dir, Fixture& fx, uint64_t seed) {
     st_write_raw(dir + "/model.safetensors", ts);
 }
 
-// ----------------------------------------------------------------------------------- fp64 reference
-
 struct Compare {
     double max_abs = 0.0, max_rel = 0.0, norm_rel = 0.0;
     size_t bad = 0;
-    // The tolerance ladder: one commit pass through fc/norm/rope lands at ~4e-3 max_rel; a
-    // 5-layer draft stack at ~2.5e-2 (a single F16 ulp flip in a rope'd key seeds a smooth
-    // perturbation the residual stack carries forward - the device sincosf in mimo_rope_f16
-    // cannot be bit-mirrored on the host).  Both sit far below a structural failure, which the
-    // norm_rel gate (1e-2) catches separately: the WRONG-order and WRONG-input references below
-    // land at norm_rel O(0.1..1).
     bool ok(double tol) const { return bad == 0 && max_rel < tol && norm_rel < 1e-2; }
     bool ok() const { return ok(TOL); }
 };
@@ -510,13 +430,10 @@ Compare compare(const std::vector<double>& gpu, const std::vector<double>& ref) 
     return c;
 }
 
-// Weights as the F16 images the LOADER uploads (bf16 file bits widened to f16, built here from
-// the fixture doubles through the same bf16 rounding the file takes; o_proj folded first).
-// Math runs in fp64 over these images, snapped back to F16 at every GPU staging point.
 struct RefModel {
     const Fixture& fx;
     int64_t window_beg = 0, committed = 0;
-    std::vector<double> rk, rv;   // [L][RING * KVD], values F16-snapped
+    std::vector<double> rk, rv;
 
     struct Layer {
         std::vector<uint16_t> ln1, ln2, q, k, v, o_folded, qn, kn, gate, up, down;
@@ -532,7 +449,7 @@ struct RefModel {
         std::vector<uint16_t> out;
         out.reserve(v.size());
         for (double x : v) {
-            const double b = bf16_value(x);   // what the file carries
+            const double b = bf16_value(x);
             out.push_back(scale == 1.0 ? f16(b) : f16(b * scale));
         }
         return out;
@@ -548,11 +465,11 @@ struct RefModel {
             Layer ly;
             ly.ln1 = image(f.layers[l].ln1);
             ly.ln2 = image(f.layers[l].ln2);
-            if (f.quant) {   // the images the shared CPU decode produced from the same trellises
+            if (f.quant) {
                 ly.q = f.qlayers[l].q;
                 ly.k = f.qlayers[l].k;
                 ly.v = f.qlayers[l].v;
-                ly.o_folded = f.qlayers[l].o;   // already folded, like the loader's upload
+                ly.o_folded = f.qlayers[l].o;
                 ly.gate = f.qlayers[l].gate;
                 ly.up = f.qlayers[l].up;
                 ly.down = f.qlayers[l].down;
@@ -590,13 +507,13 @@ struct RefModel {
             y[o] = s;
         }
     }
-    static void headnorm(double* h, const uint16_t* w) {   // one HD-wide head, in place
+    static void headnorm(double* h, const uint16_t* w) {
         double ss = 0.0;
         for (int i = 0; i < HD; ++i) ss += h[i] * h[i];
         const double inv = 1.0 / std::sqrt(ss / HD + EPS);
         for (int i = 0; i < HD; ++i) h[i] = snap(h[i] * inv * d16(w[i]));
     }
-    static void rope(double* h, int64_t pos) {   // NEOX partial: pairs (i, i + ROT/2), i < ROT/2
+    static void rope(double* h, int64_t pos) {
         const int half = ROT / 2;
         for (int i = 0; i < half; ++i) {
             const double freq = std::pow(THETA, -2.0 * i / ROT);
@@ -619,11 +536,7 @@ struct RefModel {
         }
     }
 
-    // commit: fc -> hidden_norm -> per layer k (k_norm, rope at ABSOLUTE positions) and v into
-    // the ring; mirrors DflashDrafter::commit_from_taps's bookkeeping exactly.  When
-    // `speculative` is non-null it receives the k/v rows sitting at [position, position + n)
-    // BEFORE the overwrite (the stale draft block, for the erasure check).
-    void commit(const std::vector<double>& taps /* [TAPS][rows][TH] flattened, F16-snapped */,
+    void commit(const std::vector<double>& taps ,
                 int64_t position, int rows, std::vector<double>* speculative = nullptr) {
         int64_t cache_pos = position - window_beg;
         if (cache_pos + rows > RING) {
@@ -663,7 +576,7 @@ struct RefModel {
                     const uint16_t* wtr = wr + (size_t) t * TH;
                     for (int i = 0; i < TH; ++i) s += tr[i] * d16(wtr[i]);
                 }
-                ctx[(size_t) r * H + o] = snap(s);   // the F16 round before hidden_norm
+                ctx[(size_t) r * H + o] = snap(s);
             }
         for (int r = 0; r < n; ++r) rmsnorm(&ctx[(size_t) r * H], hidden_norm.data(), H);
 
@@ -690,12 +603,6 @@ struct RefModel {
         committed = position + rows;
     }
 
-    // One draft round; returns the final-normed state [BLOCK][H] (F16-snapped).  When `ids` is
-    // given it also fills it and the per-row LM logits.  swap_norm_rope runs rope BEFORE the
-    // per-head norms (the wrong order, for the order check); embed_mask_with_target fills the
-    // mask rows with the target's embed of the mask token instead of mask_embedding (the wrong
-    // input, for the mask check).  Both variants still append their own k/v rows to the ring,
-    // like the real one - the callers arrange for everything after them to overwrite.
     std::vector<double> draft(int32_t carry, int64_t P, std::vector<int>* ids,
                               std::vector<double>* logits = nullptr,
                               bool swap_norm_rope = false, bool embed_mask_with_target = false) {
@@ -791,7 +698,7 @@ struct RefModel {
                 rmsnorm(nx.data(), ly.ln2.data(), H);
                 gemv(nx.data(), ly.gate.data(), &gate[(size_t) r * INTER], H, INTER);
                 gemv(nx.data(), ly.up.data(), &up[(size_t) r * INTER], H, INTER);
-                for (int i = 0; i < INTER; ++i) {   // gate/up stay wide; the PRODUCT rounds
+                for (int i = 0; i < INTER; ++i) {
                     const double g = gate[(size_t) r * INTER + i];
                     act[(size_t) r * INTER + i] = snap(g / (1.0 + std::exp(-g)) * up[(size_t) r * INTER + i]);
                 }
@@ -826,11 +733,9 @@ struct RefModel {
     }
 };
 
-// ------------------------------------------------------------------------------- hook side (target)
-
 struct Hooks {
     const Fixture* fx;
-    std::vector<uint16_t> state_stash;   // [n][H] F16, refreshed by every argmax call
+    std::vector<uint16_t> state_stash;
 
     static void embed(int32_t token_id, uint16_t* out_row, void* user) {
         Hooks* h = (Hooks*) user;
@@ -863,15 +768,11 @@ struct Hooks {
     }
 };
 
-// ------------------------------------------------------------------------- mimo_attn_block alone
-
 uint16_t rand16(std::mt19937_64& rng) {
     std::uniform_real_distribution<float> u(-1.0f, 1.0f);
     return f16_from_f32(u(rng));
 }
 
-// One mimo_attn_block case: fp64 parity of the base run, then (perturb_row >= 0) a second run
-// with V[perturb_row] zeroed; the two outputs are handed back for the mask-semantics checks.
 int run_block_kernel(const char* name, int rows, int64_t p0, int total, int capacity, int window,
                      int right, int n_q, int n_kv, uint64_t seed, int perturb_row,
                      std::vector<float>* out_a, std::vector<float>* out_b) {
@@ -973,11 +874,6 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b, in
 }
 
 
-// ---- one full drafter round trip against the fp64 reference; BOTH dir shapes run this ----
-//
-// The dir must already be written (bf16 or quantized); the Fixture carries the reference's
-// weights for whichever shape it is.  Returns the fail count, or 100 on a catastrophic failure
-// (a load that did not even complete - the caller stops the whole test there).
 int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
     int fails = 0;
     const std::string pfx = std::string("[") + tag + "] ";
@@ -1021,7 +917,6 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
     int32_t* d_ids = nullptr;
     CHK(cudaMalloc(&d_ids, (BLOCK - 1) * 4), "ids alloc");
 
-    // taps: snapped to F16 values so the GPU's F16 input is bit-identical to the reference's
     std::mt19937_64 rng(7777);
     const auto make_taps = [&](int rows, std::vector<double>& flat, std::vector<uint16_t*>& ptrs) {
         flat.assign((size_t) TAPS * rows * TH, 0.0);
@@ -1061,7 +956,7 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
             const Compare c = compare(gpu, want);
             if (c.max_rel > worst.max_rel) {
                 worst = c;
-                if (!c.ok(tol)) {   // worst-element diagnostics, same intent as check_state's
+                if (!c.ok(tol)) {
                     size_t wi = 0;
                     double w = -1.0, ref_max = 0.0;
                     for (double v : want) ref_max = std::max(ref_max, std::fabs(v));
@@ -1088,7 +983,6 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
         for (size_t i = 0; i < gpu.size(); ++i) gpu[i] = f32_from_f16(hooks.state_stash[i]);
         return gpu;
     };
-    // ids must match; a pick whose fp64 logit sits within 1e-3 relative of the top is a near-tie
     const auto check_ids = [&](const char* what, const std::vector<int>& ref_ids,
                                const std::vector<double>& ref_logits) {
         int32_t ids[BLOCK - 1];
@@ -1110,8 +1004,8 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
         const std::vector<double> gpu = gpu_state_rows();
         const std::vector<double> want(ref_state.begin() + H, ref_state.end());
         const Compare c = compare(gpu, want);
-        if (!c.ok(tol)) {   // worst element diagnostics: a real divergence is actionable, a
-            size_t wi = 0;   // near-zero ref element is gate noise
+        if (!c.ok(tol)) {
+            size_t wi = 0;
             double worst = -1.0;
             double ref_max = 0.0;
             for (double v : want) ref_max = std::max(ref_max, std::fabs(v));
@@ -1129,7 +1023,6 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
         return ok ? 0 : 1;
     };
 
-    // 1. commit 300 rows at 0 (a prefill-shaped commit)
     {
         std::vector<double> flat;
         std::vector<uint16_t*> ptrs;
@@ -1140,16 +1033,12 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
         for (auto p : ptrs) CU(cudaFree(p), "taps free");
     }
 
-    // 2. draft at P=300 (ring rows 300..307 become speculative).  The same round is replayed in
-    //    the reference with the WRONG norm/rope order and the WRONG mask input for the order and
-    //    mask checks - both variants rewrite the same speculative rows, which everything after
-    //    this point overwrites, so the ring state stays canonical for the later rounds
     std::vector<double> gpu_round2, state_correct, state_swapped, state_masked;
     std::vector<int> ref_ids;
     {
-        state_swapped = ref.draft(123, 300, nullptr, nullptr, /*swap_norm_rope=*/true);
-        state_masked = ref.draft(123, 300, nullptr, nullptr, /*swap_norm_rope=*/false,
-                                 /*embed_mask_with_target=*/true);
+        state_swapped = ref.draft(123, 300, nullptr, nullptr, true);
+        state_masked = ref.draft(123, 300, nullptr, nullptr, false,
+                                 true);
         std::vector<double> ref_logits;
         state_correct = ref.draft(123, 300, &ref_ids, &ref_logits);
         if (!dr.draft(123, 300, d_ids)) { std::printf("%sdraft 1 failed\n", pfx.c_str()); return 100; }
@@ -1179,8 +1068,6 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
         fails += ok_mask ? 0 : 1;
     }
 
-    // 3. commit 3 rows at 300, overwriting the speculative block: the committed rows must equal
-    //    the taps-derived values and sit far from the stale speculative ones
     {
         std::vector<double> flat, stale;
         std::vector<uint16_t*> ptrs;
@@ -1206,7 +1093,6 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
         for (auto p : ptrs) CU(cudaFree(p), "taps free");
     }
 
-    // 4. draft at P=303 (its attention must read the taps-derived rows 300..302)
     {
         std::vector<double> ref_logits;
         const std::vector<double> st = ref.draft(77, 303, &ref_ids, &ref_logits);
@@ -1215,8 +1101,6 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
         fails += check_state((pfx + "draft @303 state rows 1..7").c_str(), st, ids_ok, STACK_TOL);
     }
 
-    // 5. commit 303 rows at 303 -> position 606: cache_pos 303 + 303 > 384, so the ring drops
-    //    256 rows from the front (page 64)
     {
         std::vector<double> flat;
         std::vector<uint16_t*> ptrs;
@@ -1234,7 +1118,6 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
         for (auto p : ptrs) CU(cudaFree(p), "taps free");
     }
 
-    // 6. draft at P=606 > ring 384 (wraparound: the window lives at ring rows 350..357)
     {
         std::vector<double> ref_logits;
         const std::vector<double> st = ref.draft(55, 606, &ref_ids, &ref_logits);
@@ -1250,13 +1133,6 @@ int drafter_flow(const Fixture& fx, const std::string& dir, const char* tag) {
     return fails;
 }
 
-// ---- the REAL dirs side by side: quantized dflash/ (EXL3) against dflash-bf16/
-//
-// The two variants carry the SAME raw tensors (norms, mask_embedding) and the same linears, one
-// quantized.  So: mask_embedding and the norms must upload BIT-IDENTICAL, the sinks F16-close
-// (the quantized dir stores them F16, the bf16 dir BF16), and a reconstructed o_proj row must
-// sit near the bf16 dir's same row scaled by 0.612 - the cosine checks the reconstruction, the
-// NORM RATIO checks the fold was applied exactly once (twice: ~0.61x off; never: ~1.63x off).
 int real_dir_smoke(const std::string& root) {
     namespace fs = std::filesystem;
     int fails = 0;
@@ -1286,7 +1162,7 @@ int real_dir_smoke(const std::string& root) {
         std::printf("%sdir-shape detection wrong (FAIL)\n", pfx.c_str());
         return 1;
     }
-    const int H2 = dq.cfg.hidden;   // the real geometry
+    const int H2 = dq.cfg.hidden;
 
     const auto eq_bits = [&](const uint16_t* a, const uint16_t* b, int64_t n) {
         std::vector<uint16_t> va((size_t) n), vb((size_t) n);
@@ -1303,7 +1179,7 @@ int real_dir_smoke(const std::string& root) {
                 ok ? "yes" : "NO", ok ? "" : "  (FAIL)");
     fails += ok ? 0 : 1;
 
-    {   // sinks: F16 vs BF16 storage of the same values
+    {
         std::vector<float> sa(dq.cfg.n_q_head), sb(dq.cfg.n_q_head);
         CU(cudaMemcpy(sa.data(), dq.layers[0].sink, sa.size() * 4, cudaMemcpyDeviceToHost), "sink q");
         CU(cudaMemcpy(sb.data(), db.layers[0].sink, sb.size() * 4, cudaMemcpyDeviceToHost), "sink b");
@@ -1315,10 +1191,6 @@ int real_dir_smoke(const std::string& root) {
         fails += sok ? 0 : 1;
     }
 
-    // o_proj row 0 layer 0: the reconstruction (which the loader does NOT fold - the trellis
-    // is pre-folded by exllamav3's converter) vs the bf16 dir's raw row x 0.612: the cosine
-    // checks the reconstruction, the norm ratio checks the fold sits on exactly one side
-    // (0.612x off would mean the loader folded what was already folded)
     {
         const strata::SafetensorsFile bf(root + "/dflash-bf16/dflash_draft_model.safetensors");
         const strata::StTensor* t = bf.find("layers.0.self_attn.o_proj.weight");
@@ -1346,7 +1218,6 @@ int real_dir_smoke(const std::string& root) {
                     (pfx + "o_proj L0 row0: EXL3 vs bf16 x0.612").c_str(), cos, ratio,
                     ook ? "" : "  (FAIL)");
         fails += ook ? 0 : 1;
-        // a fold-free sanity on a linear that is NOT folded
         std::vector<uint16_t> gq((size_t) n);
         const strata::StTensor* tq = bf.find("layers.0.self_attn.q_proj.weight");
         const int64_t nq_in = tq->shape[1];
@@ -1375,7 +1246,7 @@ int real_dir_smoke(const std::string& root) {
     return fails;
 }
 
-}  // namespace
+}
 
 int main() {
     int devices = 0;
@@ -1385,8 +1256,6 @@ int main() {
     }
     int fails = 0;
 
-    // ---- mimo_attn_block on its own: parity (GQA 1 and 8) with sinks half-dominating the max,
-    //       bidirectionality, the right extent honored, the left window clamp
     {
         fails += run_block_kernel("block g1 w256 r255 sinks parity", 8, 100, 108, 200, 256, 255,
                                   NQ, NKV, 101, -1, nullptr, nullptr);
@@ -1394,7 +1263,7 @@ int main() {
         run_block_kernel("block g1 (bidir setup)", 8, 100, 108, 200, 256, 255, NQ, NKV, 101, 107,
                          &a, &b);
         const double d0 = max_abs_diff(a, b, 0, NQ * HD);
-        const bool ok = d0 > 1e-4 && std::isfinite(d0);   // noise ~4e-6; causal gives exactly 0
+        const bool ok = d0 > 1e-4 && std::isfinite(d0);
         std::printf("%-46s row0 delta=%.3e%s\n", "block g1 bidirectional (v[107] moves row 0)", d0,
                     ok ? "" : "  (FAIL)");
         fails += ok ? 0 : 1;
@@ -1421,13 +1290,12 @@ int main() {
         run_block_kernel("block g8 (bidir setup)", 8, 2000, 2008, 2100, 1024, 1023, 64, 8, 104,
                          2007, &c, &d);
         const double dg8 = max_abs_diff(c, d, 0, 64 * HD);
-        const bool okg = dg8 > 1e-4;   // noise ~9e-6; causal gives exactly 0
+        const bool okg = dg8 > 1e-4;
         std::printf("%-46s row0 delta=%.3e%s\n", "block g8 bidirectional (v[2007] moves row 0)",
                     dg8, okg ? "" : "  (FAIL)");
         fails += okg ? 0 : 1;
     }
 
-    // ---- the drafter flow, once per dir shape, against the fp64 reference
     {
         const Fixture fx = make_fixture(20261027u);
         const std::string dir = "dflash_parity_fixture";
@@ -1447,7 +1315,6 @@ int main() {
         fails += f;
     }
 
-    // ---- optional real-model check, only when explicitly selected
     {
         const char* env = std::getenv("STRATA_DFLASH_REAL_DIR");
         if (env && *env) fails += real_dir_smoke(env);

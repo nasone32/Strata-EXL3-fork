@@ -37,16 +37,14 @@ import threading
 import time
 from pathlib import Path
 
-# Qwen-Image-2.1-Turbo's own schedule (model_index.json "sample_sigmas") plus the terminal 0, as Unsloth's card passes
-# it to sd-cli; it is an 8-step schedule, so another step count leaves the schedule to sd.cpp
 TURBO_SIGMAS = "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"
 TURBO_STEPS = 8
 MODEL_NAME = "qwen-image-2.1-turbo"
 POLICIES = ("auto", "keep", "shrink", "unload")
-SIZE_STEP = 32                     # sd.cpp's Qwen-Image-2.1 docs: dimensions divisible by 32
+SIZE_STEP = 32
 MIN_SIDE = 256
 FILE_NAME = re.compile(r"^[0-9a-f]{32}\.png$")
-STEP_LINE = re.compile(r"\|\s*(\d+)/(\d+)\s*-")      # sd.cpp's progress bar: "|====    | 3/8 - 14.1s/it"
+STEP_LINE = re.compile(r"\|\s*(\d+)/(\d+)\s*-")
 
 
 class ImageRequestError(ValueError):
@@ -123,7 +121,7 @@ def sd_cli_args(cfg: dict, job: dict, out_pattern: str) -> list[str]:
         cmd += ["-b", str(job["n"])]
     cmd += ["-o", out_pattern]
     cmd += [str(a) for a in (cfg.get("args") or [])]
-    if cfg.get("native") is True:                   # Strata's DiT runner inside sd-cli (CUDA / HIP builds)
+    if cfg.get("native") is True:
         cmd += ["--model-args", "qwen_image_2_1_native=1"]
     return cmd
 
@@ -186,10 +184,10 @@ class ImageGen:
         self.dir = Path(out) if out else Path(tempfile.mkdtemp(prefix="strata-images-"))
         self.dir.mkdir(parents=True, exist_ok=True)
         self.keep_files = int(self.cfg.get("keep_files") or 64)
-        self.lock = threading.Lock()              # one sd-cli at a time even when the service's turn is not taken
+        self.lock = threading.Lock()
         self.totals = {"images": 0, "jobs": 0, "seconds": 0.0, "failed": 0}
-        self.last = None                           # the last job's figures (/v1/status)
-        self.progress = None                       # (step, steps) of the running job
+        self.last = None
+        self.progress = None
 
     def missing(self) -> list[str]:
         return [self.cfg[k] for k in ("exe", "diffusion_model", "vae", "llm") if not Path(self.cfg[k]).exists()]
@@ -237,7 +235,7 @@ class ImageGen:
                     raise ImageJobFailed(f"sd-cli did not start ({cmd[0]}): {e}") from e
                 try:
                     from serve.winjob import contain
-                    contain(proc)                 # ends with the server (Windows)
+                    contain(proc)
                 except Exception:
                     pass
                 why = None
@@ -325,7 +323,6 @@ class ImageGen:
         return out
 
 
-# ------------------------------------------------------------------------------------------- the GPU turn
 def resolve_policy(svc, gen: ImageGen, need: int) -> str:
     """auto -> keep / shrink / unload for this job (see the module's docstring); a fixed policy is kept, except that
     an engine that is not running has nothing to give back (keep)."""
@@ -336,7 +333,7 @@ def resolve_policy(svc, gen: ImageGen, need: int) -> str:
     if gen.policy != "auto":
         return gen.policy
     if gen.cfg.get("uma"):
-        return "keep"                         # an APU: the image job and the engine share the RAM either way
+        return "keep"
     free = svc.free_vram_mib()
     if free is None or free >= need:
         return "keep"
@@ -380,7 +377,7 @@ def gpu_turn(svc, gen: ImageGen, job: dict, cancel: threading.Event | None = Non
                     if cancel is not None and cancel.is_set():
                         raise _client_gone(svc)
             try:
-                if ctl is not None:                   # running parallel requests finish first
+                if ctl is not None:
                     while getattr(svc, "live_reqs", None):
                         if cancel is not None and cancel.is_set():
                             raise _client_gone(svc)
@@ -415,7 +412,7 @@ def _make_room(svc, gen: ImageGen, policy: str, need: int):
             out = eng.vram(need)
             gen._say(f"image job: the engine's expert cache gave VRAM back ({out.get('vram_free_mib')} MiB free)")
             return "shrunk"
-        except Exception as e:                       # noqa: BLE001 - the job still runs, with what is free
+        except Exception as e:
             gen._say(f"image job: the engine could not give VRAM back ({e}); the job runs with what is free")
             return None
     if policy == "unload":
@@ -426,7 +423,7 @@ def _make_room(svc, gen: ImageGen, policy: str, need: int):
                 r = eng.session_file("save", path)
                 saved = path
                 gen._say(f"image job: the conversation ({r.get('tokens')} tokens) saved; unloading the model")
-            except Exception as e:                   # noqa: BLE001 - unloading still frees the GPU
+            except Exception as e:
                 gen._say(f"image job: the conversation could not be saved ({e}); unloading the model")
                 with contextlib.suppress(OSError):
                     os.unlink(path)
@@ -441,16 +438,16 @@ def _give_back(svc, gen: ImageGen, policy: str, restore) -> None:
     eng = svc.engine
     if restore == "shrunk":
         try:
-            eng.vram(svc.vram_reserve)               # the reserve asked for last (None: the start's)
-        except Exception as e:                       # noqa: BLE001
+            eng.vram(svc.vram_reserve)
+        except Exception as e:
             gen._say(f"image job: the expert cache did not grow back ({e}); POST /v1/vram can retry")
     elif policy == "unload" and restore:
         if restore != "unloaded":
-            svc.restore_after_load = restore         # Service.ensure_loaded restores it after the next start
+            svc.restore_after_load = restore
         if gen.reload == "eager":
             try:
-                svc.ensure_loaded()                  # the caller still holds the FIFO
-            except Exception as e:                   # noqa: BLE001 - the next request tries again
+                svc.ensure_loaded()
+            except Exception as e:
                 gen._say(f"image job: the model did not load again yet ({e}); the next request loads it")
 
 
@@ -463,7 +460,7 @@ def restore_session(svc) -> None:
     try:
         r = svc.engine.session_file("restore", path)
         print(f"[strata] the conversation from before the image job is back ({r.get('tokens')} tokens)", flush=True)
-    except Exception as e:                           # noqa: BLE001 - the engine runs, without the old cache
+    except Exception as e:
         print(f"[strata] the conversation from before the image job was not restored ({e}); the next request "
               "reads its prompt again", flush=True)
     finally:

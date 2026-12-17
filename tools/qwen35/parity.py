@@ -22,7 +22,7 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 TEMPLATE = "<|im_start|>user\n{p}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 N_EMBD, N_LAYER = 2048, 40
-EOS = 248046                                    # <|im_end|>
+EOS = 248046
 
 
 def run(cmd: list[str], lock: str, log: Path) -> str:
@@ -70,8 +70,6 @@ def main() -> int:
                      a.lock, out / f"{tag}.strata.log")
             (out / f"{tag}.strata.gen").write_text(so, encoding="utf-8")
         sgen = ids_of((out / f"{tag}.strata.gen").read_text(encoding="utf-8"), "gen")
-        # the answer ends at llama.cpp's first <|im_end|> (included); past it both engines run on in a context no chat
-        # ever reaches, so the comparison stops there (--past-eos compares all --n tokens)
         upto = min(len(sgen), len(lgen))
         if not a.past_eos and EOS in lgen[:upto]:
             upto = lgen.index(EOS) + 1
@@ -84,13 +82,11 @@ def main() -> int:
         if same < upto:
             div = {"step": same, "strata": [int(sl[same, 0]), float(sl[same, 1] - sl[same, 3])],
                    "llama": [int(ll[same, 0]), float(ll[same, 1] - ll[same, 3])]}
-        # the layer outputs up to the divergence (after it the two engines read different tokens)
         sL = np.fromfile(out / f"{tag}.strata.layers", dtype=np.float32).reshape(-1, N_LAYER, N_EMBD)
         lL = np.fromfile(out / f"{tag}.llama.layers", dtype=np.float32).reshape(-1, N_LAYER, N_EMBD)
         npos = min(len(sL), len(lL), len(prompt_ids) + same)
         ln = np.linalg.norm(lL[:npos], axis=2)
-        err = np.linalg.norm(sL[:npos] - lL[:npos], axis=2) / np.maximum(ln, 1e-30)   # [pos, layer]
-        # llama.cpp keeps only the output rows of the last layer of a prompt batch: rows it did not compute are 0
+        err = np.linalg.norm(sL[:npos] - lL[:npos], axis=2) / np.maximum(ln, 1e-30)
         err = np.where(ln > 0, err, np.nan)
         per_layer = np.nanmax(err, axis=0)
         rec = {"prompt": i, "tokens": len(prompt_ids), "same": same, "of": upto,

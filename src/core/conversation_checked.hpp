@@ -21,4 +21,4 @@ inline bool product(size_t& out, std::initializer_list<uint64_t> factors) {
     out = value;
     return true;
 }
-} // namespace strata::core::conversation_detail
+}

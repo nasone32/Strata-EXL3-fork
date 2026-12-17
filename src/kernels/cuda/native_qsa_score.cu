@@ -48,7 +48,6 @@ __device__ __forceinline__ void load_b(TileB& b,const float* p) {
         : "=r"(b.x[0]),"=r"(b.x[1]):"l"(src));
 }
 __device__ __forceinline__ void mma(TileC& c,const TileA& a,const TileB& b) {
-    // Deliberately no cvt.rn.tf32: pinned mma.cuh passes raw F32 bits directly.
     asm("mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
         : "+f"(c.x[0]),"+f"(c.x[1]),"+f"(c.x[2]),"+f"(c.x[3])
         : "r"(a.x[0]),"r"(a.x[1]),"r"(a.x[2]),"r"(a.x[3]),"r"(b.x[0]),"r"(b.x[1]));
@@ -65,8 +64,6 @@ __global__ __launch_bounds__(64,1) void score_kernel(
     if(row0>full)return;
     const int lane=threadIdx.x,warp=threadIdx.y;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    // Turing (STRATA_EXPERIMENTAL_SM75, a layer-split stage): no tf32 mma.  The same scores with FP32 FMAs, one row
-    // per thread of the first warp - rounded differently from the tensor-core path (FP32 instead of TF32 inputs).
     if(warp!=0)return;
     const int row=row0+lane;
     if(row>full)return;
@@ -84,8 +81,6 @@ __global__ __launch_bounds__(64,1) void score_kernel(
     __shared__ __align__(16) float shared[WARPS*16*STRIDE];
     float* tile=shared+warp*16*STRIDE;
     TileC c[2];
-    // mmf's launch heuristic picks2warps for K128. Each warp accumulates
-    // K[warp*32,warp*32+32), then K[warp*32+64,warp*32+96).
     for(int col=warp*32+lane;col<D;col+=WARPS*32){
         TileA a[2][4];
 #pragma unroll
@@ -122,8 +117,6 @@ __global__ __launch_bounds__(64,1) void score_kernel(
         }
     }
     __syncthreads();
-    // In the reference: +0 then warp0 partial then warp1 partial, followed
-    // by materialized ReLU, CONT(head0), ADD(head1), ADD(head2), ADD(head3).
     if(warp==0){
         const int row=row0+lane;
         if(row>full)return;
@@ -137,17 +130,12 @@ __global__ __launch_bounds__(64,1) void score_kernel(
         float sum=__fadd_rn(__fadd_rn(__fadd_rn(h[0],h[1]),h[2]),h[3]);
         if(bias)sum=__fadd_rn(sum,bias[row]);
         sum=__fadd_rn(sum,row==full&&n%R?1e9f:0.0f);
-        // The live causal mask is +0. Invalid/padded cells are never exported.
         sum=__fadd_rn(sum,0.0f);
         for(int i=row*R;i<n&&i<(row+1)*R;++i)cells[i]=sum;
     }
 #endif
 }
 #else
-// gfx1100 has no CUDA ldmatrix/mma instruction sequence. Keep the same entry point and
-// score contract with an ordered scalar F32 dot for each indexer head. The four heads
-// run independently; their ReLU'd scores are then added in the documented head order.
-// This path favors a well-defined fallback over pretending the CUDA PTX is portable.
 __global__ void scalar_score_kernel(
         const float* __restrict__ pooled,const float* __restrict__ query,
         const float* __restrict__ bias,const int32_t* __restrict__ step,
@@ -188,7 +176,7 @@ bool overlaps(Span a,Span b){
     const auto x=reinterpret_cast<uintptr_t>(a.p),y=reinterpret_cast<uintptr_t>(b.p);
     return x<y+b.n&&y<x+a.n;
 }
-} // namespace
+}
 void native_qsa_score_set_enabled(bool value){enabled.store(value,std::memory_order_relaxed);}
 bool native_qsa_score_enabled(){return enabled.load(std::memory_order_relaxed);}
 void native_qsa_score(const float* pooled,const float* query,const float* bias,
@@ -215,4 +203,4 @@ void native_qsa_score(const float* pooled,const float* query,const float* bias,
     const auto error=cudaGetLastError();
     if(error!=cudaSuccess)throw std::runtime_error(cudaGetErrorString(error));
 }
-} // namespace strata::kernels
+}

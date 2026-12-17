@@ -10,7 +10,6 @@ namespace strata::core {
 class RemoteExperts;
 class ExpertSource;
 
-// Remote Expert Decode Optimization v1 on existing helper caches. One instance per serial engine.
 class RemoteExpertOpt {
 public:
     RemoteExpertOpt() = default;
@@ -18,14 +17,13 @@ public:
     RemoteExpertOpt(const RemoteExpertOpt&) = delete;
     RemoteExpertOpt& operator=(const RemoteExpertOpt&) = delete;
 
-    void attach(RemoteExperts& remote); // before RemoteExperts::open
-    bool init(std::string& err);        // after all helper caches are open
+    void attach(RemoteExperts& remote);
+    bool init(std::string& err);
     bool owns(int64_t layer, int32_t expert) const;
     bool adapt(const std::vector<float>& usage, const std::vector<int32_t>& primary,
                const std::vector<std::pair<int32_t, int32_t>>& pending, int max_swaps,
                ExpertSource& source);
 
-    // Bracket the existing pool callback; its signature and dispatch remain unchanged.
     void begin(const float* weights, int token_begin, int tokens);
     void end() { weights_ = nullptr; }
     void copy_rows(float* dst, const float* src, int token_begin, int tokens,
@@ -50,4 +48,4 @@ private:
     const float* weights_ = nullptr;
     int token_begin_ = 0, tokens_ = 0;
 };
-} // namespace strata::core
+}

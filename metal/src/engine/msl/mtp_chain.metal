@@ -1,25 +1,9 @@
-// metal/src/engine/msl/mtp_chain.metal - the two steps that keep a whole MTP draft round on the GPU (one command
-// buffer for every draft step; compiled after mac-kern's quant.metal and units.metal):
-//
-//   mtp_pick     draft j: the pick's token id (through the draft vocabulary) and its probability, the softmax of
-//                the draft head's logits at the pick (the host computed it after every step before)
-//   mtp_embed_F  the next step's input: the picked token's embedding row dequantized from the model's token_embd
-//                (format F) - the host dequantized it before
-//
-// mtp_embed reads a row with mac-kern's unit decoders (units.metal Dec<F>): a unit's dot with x is
-//   d1 * sum_{j < UNIT/2} q[j] xs[j] + d2 * sum_{j >= UNIT/2} q[j] xs[j] - (m1 xsum0 + m2 xsum1)
-// with xs the prepared x (raw x times the kind's 2^-k) and xsum the raw sums of 16, so weight j of the unit is
-//   w = d * (q[j] * 2^-k) - m        (d = d1 or d2 by half, m = m1 for the first 16 x values, m2 for the rest;
-//                                     a 16-wide unit has one sum: m1)
-// and its position in the row is what X<F>::load reads when x holds the positions 0 .. n-1.
-
 struct PickArgs {
-    uint nv;        // the draft head's rows (the draft vocabulary, or the whole vocabulary)
-    uint j;         // the draft step
-    uint use_map;   // 1: map the head's row through the draft vocabulary
+    uint nv;
+    uint j;
+    uint use_map;
 };
 
-// one threadgroup of 1024
 kernel void mtp_pick(device const float* lg [[buffer(0)]], device const int* pick [[buffer(1)]],
                      device const int* vmap [[buffer(2)]], device int* dout [[buffer(3)]], device float* dprob [[buffer(4)]],
                      constant PickArgs& a [[buffer(5)]], ushort tid [[thread_index_in_threadgroup]],
@@ -41,9 +25,9 @@ kernel void mtp_pick(device const float* lg [[buffer(0)]], device const int* pic
 }
 
 struct EmbArgs {
-    uint n;           // the row's width
+    uint n;
     uint row_bytes;
-    uint j;           // dout[j] is the token
+    uint j;
 };
 
 template <int F> static inline float kind_scale(int pos) {
@@ -60,7 +44,6 @@ template <int F> static inline float kind_scale(int pos) {
     return 1.0f;
 }
 
-// one threadgroup of 256; posv = the floats 0 .. n-1
 template <int F>
 kernel void mtp_embed(device const uchar* W [[buffer(0)]], device const int* dout [[buffer(1)]],
                       device const float* posv [[buffer(2)]], device float* y [[buffer(3)]], constant EmbArgs& a [[buffer(4)]],
@@ -85,7 +68,6 @@ kernel void mtp_embed(device const uchar* W [[buffer(0)]], device const int* dou
     }
 }
 
-// host names by the format's GGUF type number (mtp_embed_11 = Q3_K): EMB expands F before EMB_ stringifies it
 #define EMB_(F) template [[host_name("mtp_embed_" #F)]] kernel decltype(mtp_embed<F>) mtp_embed<F>;
 #define EMB(F) EMB_(F)
 EMB(T_BF16) EMB(T_Q8_0) EMB(T_Q4_0) EMB(T_Q5_0) EMB(T_IQ4_NL) EMB(T_IQ4_XS) EMB(T_Q2_0) EMB(T_IQ3_S) EMB(T_Q3_K)

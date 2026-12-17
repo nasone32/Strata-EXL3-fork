@@ -1,22 +1,13 @@
-// metal/kernels/qsa2.metal - QSA decode v2 (after qsa.metal): the same selection and attention math, more parallel.
-//
-//   qsa_attn2   chunks of 32 cells, the 12 query heads of a kv head in 2 groups of 6: 4x the threadgroups of
-//               qsa_attn (at a 1K context 128 instead of 32); V loads 8 cells at a time.
-//   qsa_merge2  qsa_merge for that chunking.
-//   qsa_topk2   the digit of each radix pass found by a parallel suffix scan of the 256 bins (simdgroup prefix
-//               sums) instead of one thread; cells emitted from contiguous block ranges per thread after one scan.
-
 #define QCH2 32
 #define QHG 2
 
-// partials: [n_tok][chunks2][QH][QD + 2].  grid (chunks2, QKV * QHG, n_tok), 256 threads.
 kernel void qsa_attn2(device const float* qcur [[buffer(0)]], device const char* kq [[buffer(1)]],
                       device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
                       device const half* vsc [[buffer(4)]], device const int* ids [[buffer(5)]],
                       device float* part [[buffer(6)]], constant QsaArgs& a [[buffer(7)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = QH / QKV / QHG;   // 6
+    constexpr int HPG = QH / QKV / QHG;
     threadgroup float qs[HPG][QD];
     threadgroup float s[HPG][QCH2];
     threadgroup float mh[HPG], lh[HPG];
@@ -146,7 +137,6 @@ kernel void qsa_topk2(device const float* scores [[buffer(0)]], device int* ids 
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // thread i < 256 holds bin 255 - i: an exclusive prefix over i = the cells of the higher digits
         uint cnt = 0, ex = 0;
         if (tid < 256) {
             cnt = atomic_load_explicit(&hist[255 - tid], memory_order_relaxed);
@@ -198,16 +188,13 @@ kernel void qsa_topk2(device const float* scores [[buffer(0)]], device int* ids 
     }
 }
 
-// qsa_attn3: qsa_attn's chunking and partial layout (qsa_merge reads it), without a reduction per (cell, head):
-// for q.k a lane owns a cell (8 simdgroups = 2 halves of the 64 cells x 4 groups of 3 heads; q from threadgroup
-// memory, read by every lane alike), for p.v a thread owns a dimension.  grid (33, QKV, n_tok), 256 threads.
 kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char* kq [[buffer(1)]],
                       device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
                       device const half* vsc [[buffer(4)]], device const int* ids [[buffer(5)]],
                       device float* part [[buffer(6)]], constant QsaArgs& a [[buffer(7)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = QH / QKV;   // 12
+    constexpr int HPG = QH / QKV;
     threadgroup float qs[HPG][QD];
     threadgroup float s[HPG][QCH];
     threadgroup float mh[HPG], lh[HPG];
@@ -223,7 +210,7 @@ kernel void qsa_attn3(device const float* qcur [[buffer(0)]], device const char*
     if (tid < QCH) cid[tid] = tid < nc ? ids[t * QBUDGET + c0 + tid] : 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     {
-        const int half_ = sg & 1, hgrp = sg >> 1;     // cells 32 * half_ + lane, heads 3 * hgrp .. + 3
+        const int half_ = sg & 1, hgrp = sg >> 1;
         const int c = 32 * half_ + lane;
         if (c < nc) {
             const uint rowi = uint(cid[c]) * QKV + uint(g);

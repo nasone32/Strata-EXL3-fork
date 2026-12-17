@@ -12,7 +12,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-import strata_inspect as SI  # noqa: E402
+import strata_inspect as SI
 
 
 class Verdict(unittest.TestCase):
@@ -32,7 +32,7 @@ class Verdict(unittest.TestCase):
 
     def test_same_layout_other_file(self):
         fp = self.fp("qwen/Q2_0")
-        fp["bytes"] += 1234                                  # a fine-tune with the same recipe
+        fp["bytes"] += 1234
         kind, sentence = SI.verdict(fp, self.table)
         self.assertEqual(kind, "layout")
         self.assertIn("qwen/Q2_0", sentence)
@@ -57,7 +57,7 @@ class Verdict(unittest.TestCase):
         self.assertEqual(kind, "no")
         self.assertIn("IQ1_S", sentence)
 
-    def test_untested_names_the_new_tensors(self):   # Unsloth UD-Q2_K_XL's case: known expert types, a new head type
+    def test_untested_names_the_new_tensors(self):
         fp = self.fp("qwen/IQ3_XXS")
         fp["expert_bytes"] = {"IQ2_XS": 1, "IQ3_XXS": 2, "IQ4_NL": 3}
         fp["roles"] = {"output.weight": ["Q4_K"], "token_embd.weight": ["Q3_K"]}

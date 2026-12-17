@@ -26,7 +26,7 @@ class FakeClient:
         reused = 100 if content in self.cache else 0
         self.cache.pop(content, None)
         self.cache[content] = True
-        while len(self.cache) > 5:  # active plus four parked entries
+        while len(self.cache) > 5:
             self.cache.popitem(last=False)
         self.history.append({'time': len(self.history) + 1, 'reused': reused, 'output_tokens': 5,
                              'finish': 'disconnect' if stream else 'stop'})

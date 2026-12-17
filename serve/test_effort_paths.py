@@ -17,8 +17,8 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.frontend import ChatTemplate
+from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 MSG = [{"role": "user", "content": "hello"}]
@@ -72,7 +72,6 @@ class EffortPaths(unittest.TestCase):
         self.assertEqual(status, 200, (path, body))
         return level_of(self.tok.decode(self.engine.last_prompt))
 
-    # ---------------------------------------------------------------- the request's own level, every spelling
     def test_openai_reasoning_effort(self):
         for given, want in ((None, "xhigh"), ("none", "none"), ("off", "none"), ("minimal", "none"), ("low", "low"),
                             ("medium", "medium"), ("high", "xhigh"), ("xhigh", "xhigh"), ("max", "xhigh"),
@@ -104,7 +103,7 @@ class EffortPaths(unittest.TestCase):
                                                              "thinking": {"type": "enabled", "budget_tokens": budget}}), want)
         self.assertEqual(self.level("/v1/messages", {"messages": MSG, "max_tokens": 50, "thinking": {"type": "disabled"}}),
                          "none")
-        self.assertEqual(self.level("/v1/messages", {"messages": MSG, "max_tokens": 50}), "xhigh")   # nothing asked: it thinks
+        self.assertEqual(self.level("/v1/messages", {"messages": MSG, "max_tokens": 50}), "xhigh")
 
     def test_responses_reasoning_effort(self):
         for given, want in (("low", "low"), ("medium", "medium"), ("high", "xhigh"), ("none", "none"), ("minimal", "none")):
@@ -112,14 +111,13 @@ class EffortPaths(unittest.TestCase):
                 self.assertEqual(self.level("/v1/responses", {"input": "hello", "reasoning": {"effort": given}}), want)
         self.assertEqual(self.level("/v1/responses", {"input": "hello"}), "xhigh")
 
-    # ---------------------------------------------------------------- the level of a request that names none
     def test_config_level_reaches_every_api(self):
         for cfg, want in (("low", "low"), ("medium", "medium"), ("high", "xhigh"), ("xhigh", "xhigh"), ("none", "none")):
             self.svc.config_effort = cfg
             with self.subTest(config=cfg):
                 self.assertEqual(self.level("/v1/chat/completions", {"messages": MSG}), want)
                 self.assertEqual(self.level("/v1/messages", {"messages": MSG, "max_tokens": 50}), want)
-                self.assertEqual(self.level("/v1/responses", {"input": "hello"}), want)      # 0.1.44.1: it ignored the config
+                self.assertEqual(self.level("/v1/responses", {"input": "hello"}), want)
 
     def test_the_requests_own_level_beats_the_config(self):
         self.svc.config_effort = "low"
@@ -145,7 +143,6 @@ class EffortPaths(unittest.TestCase):
                 self.assertEqual(self.level(path, body), "none")
 
     def test_the_web_apps_request_shape(self):
-        # serve/web/app.js: {model, messages, stream, reasoning_effort: settings.thinking} with none / low / medium / high / xhigh
         for given, want in (("none", "none"), ("low", "low"), ("medium", "medium"), ("high", "xhigh"), ("xhigh", "xhigh")):
             with self.subTest(given=given):
                 self.assertEqual(self.level("/v1/chat/completions", {"model": "m", "messages": MSG, "stream": True,

@@ -1,5 +1,3 @@
-// Capacity 262144, live prefill up to the register boundary, and the legacy fallbacks.
-// Compare selected IDs only: unused output padding is not part of the API contract.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -51,23 +49,10 @@ bool check(Case c) {
     ck(DPCT_CHECK_ERROR(
         db = sycl::malloc_device<int32_t>((size_t)(c.queries * cap),
                                           dpct::get_in_order_queue())));
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
         ds, scores.data(), scores.size() * sizeof(float)).wait()));
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
         dt, steps.data(), steps.size() * sizeof(int32_t)).wait()));
-    // No bound: the exact capacity-based dispatch used by captured decode.
     k::qsa_block_topk(ds, dt, c.queries, stride, cap, s, da, nullptr);
     k::qsa_block_topk(ds, dt, c.queries, stride, cap, s, db, nullptr, active);
     ck(DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()));
@@ -102,7 +87,6 @@ int main() try {
         std::puts("SKIP: no CUDA device");
         return 77;
     }
-    // the active-bound dispatch is Turing's in the engine; forced here so every CUDA card checks it
 #if defined(_WIN32)
     _putenv_s("STRATA_TOPK_ACTIVE_ANY", "1");
 #else
@@ -113,7 +97,6 @@ int main() try {
         {131075, 255, 0}, {135164, 256, 0}, {135168, 256, 0}, {250022, 256, 0},
         {262144, 256, 0}, {131072, 1, 0}, {131072, 8, 0}, {131072, 257, 0},
         {131072, 256, 1}, {131072, 256, 2}, {131072, 256, 3}, {131072, 256, 4},
-        // either side of the Turing wide-kernel bound (22,528 blocks), and ties above the register limit
         {90108, 256, 0}, {90112, 256, 0}, {200000, 256, 2}, {262144, 256, 1},
     };
     for (const auto c : cases) if (!check(c)) return 1;

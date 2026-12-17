@@ -33,7 +33,6 @@ def main():
 
     def request(path, data=None):
         headers = {"Content-Type": "application/json"}
-        # The optional API key stays in memory; no request headers are written to the report.
         if cfg.get("api_key"): headers["Authorization"] = "Bearer " + cfg["api_key"]
         req = urllib.request.Request(base + path, data=None if data is None else json.dumps(data).encode(), headers=headers)
         with opener.open(req, timeout=180) as response: return json.load(response)

@@ -1,7 +1,3 @@
-// arena_rw: does a big device arena keep what is copied into it?  The engine's expert-cache fill (pinned host batches of
-// 64 blobs, queue.memcpy into odd-sized slots, the arena zeroed by chunked kernels first) read back with 2 MiB pages of the
-// arena holding wrong bytes on an Arc Pro B70 (xe).  This reproduces the shape without the engine.
-//   arena_rw GIB [slot_bytes=1971200] [batch=64] [zero=1] [verify_after_fill=1]
 #include <sycl/sycl.hpp>
 #include <chrono>
 #include <cstdint>
@@ -29,7 +25,7 @@ int main(int argc, char** argv) {
     std::printf("device %s\n", q.get_device().get_info<sycl::info::device::name>().c_str());
     uint8_t* arena = (uint8_t*) sycl::malloc_device(n_slots * stride + (2 << 20), q);
     if (!arena) { std::printf("alloc failed\n"); return 1; }
-    arena = (uint8_t*) (((uintptr_t) arena + (2 << 20) - 1) & ~(uintptr_t) ((2 << 20) - 1));   // as the engine's: 2 MiB aligned
+    arena = (uint8_t*) (((uintptr_t) arena + (2 << 20) - 1) & ~(uintptr_t) ((2 << 20) - 1));
     std::printf("arena %p, %zu slots of %zu (stride %zu)\n", (void*) arena, n_slots, slot, stride);
     if (zero) strata::big_fill_zero(q, arena, n_slots * stride);
     uint8_t* pin = sycl::malloc_host<uint8_t>(2 * batch * stride, q);

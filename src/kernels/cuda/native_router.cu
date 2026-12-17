@@ -44,8 +44,6 @@ __device__ __forceinline__ float warp_max(float value) {
 __launch_bounds__(256, 1)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
                       float* __restrict__ weights) {
-    // Preserve the pinned 32x8 block geometry; only row zero is active here.
-    // blockIdx.x = the token (a multi-token launch; 0 for the single one)
     logits += (size_t) blockIdx.x * 512; ids += (size_t) blockIdx.x * 10; weights += (size_t) blockIdx.x * 10;
     if (threadIdx.y != 0) return;
     const int lane = threadIdx.x;
@@ -86,8 +84,6 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
         if ((expert & 31) == lane) {
             values[expert / 32] = -INFINITY;
             ids[rank] = expert;
-            // Deliberately accumulate by WINNING EXPERT lane, not output rank.
-            // Multiple selected experts in one lane add in selection order.
             selected_sum += best;
         }
         if (rank == lane) selected = best;
@@ -148,9 +144,6 @@ __global__ void route_multi(const float* __restrict__ logits, int32_t* __restric
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < 10) weights[lane] = selected * inverse_selected_sum;
 }
-// The same contract for other (experts, top-k) shapes - Qwen3.6-35B-A3B's 256 / 8 - one warp per token, n_tok tokens
-// (8 per block).  The 512 / 10 path keeps its own kernels above (the Flash-Next bits), this template is only used
-// for the other shapes.
 template <int NE, int K>
 __launch_bounds__(256, 1)
 __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
@@ -205,8 +198,6 @@ __global__ void route_topk(const float* __restrict__ logits, int32_t* __restrict
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < K) weights[lane] = selected * inverse_selected_sum;
 }
-// The same contract with the runtime k (1..32): one warp per token, NE = 256 or 512 experts.  The fixed-k template
-// above stays on its (256, 8), (256, 16), (512, 16) shapes; every other k of --experts takes this one.
 template <int NE>
 __launch_bounds__(256, 1)
 __global__ void route_topk_dyn(const float* __restrict__ logits, int32_t* __restrict__ ids,
@@ -261,8 +252,6 @@ __global__ void route_topk_dyn(const float* __restrict__ logits, int32_t* __rest
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < k) weights[lane] = selected * inverse_selected_sum;
 }
-// Token Alpha (Eq. 4, arXiv:2612.13386): select top-K experts (writing ids/weights [n_tok, K]), while normalizing by
-// the sum of the top-KN training-time probabilities (K_LOOP = max(K, KN), works for both K >= KN and K < KN).
 template <int NE, int K, int KN>
 __launch_bounds__(256, 1)
 __global__ void route_topk_norm(const float* __restrict__ logits, int32_t* __restrict__ ids,
@@ -402,14 +391,11 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-// 512 / 10 (Flash-Next) and 256 / 8 (Qwen4-35B): the compiled shapes, exactly as before.  The template kernels
-// take any k of 1..32 on 256 or 512 experts (one warp per token: `lane < K`), so a runtime --experts k in that
-// range is supported too; 16 has its own launch, the rest take route_topk_dyn.
 bool native_router_topk_supported(int n_expert, int k) {
     return (n_expert == 256 || n_expert == 512) && k >= 1 && k <= 32;
 }
 void native_router_topk(const float* logits, int32_t* ids, float* weights, int n_expert, int k, int n_tok, void* stream) {
-    if (n_expert == 512 && k == 10) {   // Flash-Next: the pinned kernels above, unchanged
+    if (n_expert == 512 && k == 10) {
         if (n_tok == 1) native_router_top10(logits, ids, weights, stream);
         else native_router_top10_multi(logits, ids, weights, n_tok, stream);
         return;
@@ -420,7 +406,7 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
         throw std::invalid_argument("native_router_topk: a stream, a supported (experts, k) and aligned buffers");
     const unsigned blocks = (unsigned) ((n_tok + 7) / 8);
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
-    if (n_expert == 256 && k == 8)                    // the compiled Qwen4-35B shape, unchanged
+    if (n_expert == 256 && k == 8)
         route_topk<256, 8><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok);
     else if (n_expert == 256 && k == 16)
         route_topk<256, 16><<<blocks, dim3(32, 8), 0, st>>>(logits, ids, weights, n_tok);
@@ -460,18 +446,6 @@ void native_router_topk(const float* logits, int32_t* ids, float* weights, int n
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 
-// STRATA_ROUTE_RESIDENT (EXPERIMENTAL, opt-in, changes the output): residency-biased routing for 512 x 10.
-// After the top-10: for the ranks lo..hi a non-resident expert is replaced by the best resident expert not already
-// picked when its logit is within `margin` of the replaced one; the weights are then the softmax of the selected
-// logits (the router's renormalisation).  Tokens without a swap keep the router's exact bits.
-// stats (device, 4 x uint64): [0] tail entries seen, [1] swaps, [2] non-resident entries before, [3] after.
-//
-// One warp per token.  This used to be one THREAD per token scanning all 512 experts (4 ranks x 512 x 12 scalar
-// ops on up to 6 threads): 45 us per layer, 2.2 ms of a 19.4 ms window, which is exactly what the option saved in
-// PCIe experts (~2.4 ms) - the swap cost as much as the misses it removed.  The ranks are still visited in order
-// (a swap changes the set already picked), but the scan is coalesced (lane j reads f = j, j + 32, ...) and reduced
-// within the warp.  The bits are unchanged: a strictly greater logit wins, the smallest expert index breaks ties,
-// and the softmax is the same expression.
 __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
                                  const int32_t* __restrict__ res, int n_tok, float margin, int lo, int hi,
                                  unsigned long long* __restrict__ stats) {
@@ -487,7 +461,7 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
         for (int r = 0; r < 10; ++r) before += res[my[r]] < 0;
     for (int r = lo; r <= hi && r < 10; ++r) {
         const int e = my[r];
-        if (res[e] >= 0) continue;                      // already resident: uniform across the warp
+        if (res[e] >= 0) continue;
         if (lane == 0) ++tail;
         float bv = -INFINITY;
         int bi = -1;
@@ -505,7 +479,7 @@ __global__ void route_resident_k(const float* __restrict__ logits, int32_t* __re
             if (ov > bv || (ov == bv && oi >= 0 && (bi < 0 || oi < bi))) { bv = ov; bi = oi; }
         }
         if (lane == 0 && bi >= 0 && l[e] - bv <= margin) { my[r] = bi; ++swaps; }
-        my[r] = __shfl_sync(0xffffffffu, my[r], 0);     // all lanes keep the same picked set
+        my[r] = __shfl_sync(0xffffffffu, my[r], 0);
     }
     int after = 0;
     if (lane == 0)

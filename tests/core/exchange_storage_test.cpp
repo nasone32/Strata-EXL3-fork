@@ -17,7 +17,6 @@ void exercise(size_t bytes, size_t rounds) {
     constexpr size_t n = 24, resident = 16, spare_count = 4, guard = 19;
     std::vector<uint8_t> arena(guard + resident * bytes + guard, 0xcd);
     std::vector<uint8_t> spare(guard + spare_count * bytes + guard, 0xef);
-    // Distinct alias arrays catch accidentally retaining the old CUDA address.
     std::vector<uint8_t> aliases(resident * bytes), spare_aliases(spare_count * bytes);
     std::vector<std::vector<uint8_t>> reference(n, std::vector<uint8_t>(bytes));
     std::mt19937 random(601);
@@ -34,8 +33,6 @@ void exercise(size_t bytes, size_t rounds) {
     std::set<uint8_t*> original;
     for (size_t i = 0; i < n; ++i) if (auto p = storage.resident(i).host) original.insert(p);
     for (size_t q = 0; q < spare_count; ++q) original.insert(storage.spare(q).host);
-    // A lookahead thread may inspect residency while ownership is committed.
-    // It only observes immutable address pairs, never reads mutable expert bytes.
     std::atomic<bool> stop{false}, reader_failed{false};
     std::atomic<uint64_t> observations{0};
     std::vector<ExchangeStorage::View> valid;
@@ -66,8 +63,6 @@ void exercise(size_t bytes, size_t rounds) {
         ExchangeStorage::View before[spare_count], staged[spare_count];
         for (size_t q = 0; q < spare_count; ++q) {
             before[q] = storage.resident(ins[q]); staged[q] = storage.spare(q);
-            // Simulated completed D2H eviction. The old RAM input stays readable
-            // until simulated H2D and all readers finish, before commit.
             std::memcpy(staged[q].host, reference[outs[q]].data(), bytes);
             require(!std::memcmp(before[q].host, reference[ins[q]].data(), bytes), "incoming expert overwritten early");
         }
@@ -83,7 +78,6 @@ void exercise(size_t bytes, size_t rounds) {
                     storage.resident(outs[q]).device == staged[q].device, "evicted buffer was not adopted with its alias");
             require(storage.spare(q).host == before[q].host && storage.spare(q).device == before[q].device,
                     "old RAM input was not recycled with its alias");
-            // Even the old incoming bytes have not changed: commit copies metadata only.
             require(!std::memcmp(storage.spare(q).host, reference[ins[q]].data(), bytes), "commit changed spare bytes");
             ++exchanges;
         }
@@ -127,7 +121,7 @@ int main() {
     try {
         invalid_geometry();
         for (size_t bytes : {1u, 33u, 4097u}) exercise(bytes, 1024);
-        exercise(5222400, 4); // actual Q8 expert size
+        exercise(5222400, 4);
         std::cout << "exchange_storage_test: PASS (byte/alias/ownership checks, 12304 exchanges)\n";
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
 }

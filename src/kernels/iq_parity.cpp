@@ -1,17 +1,3 @@
-// src/kernels/iq_parity.cpp - plan v0.3 P6: the i-quant kernels against gguf-py on generated rows.
-//
-//     python tools/iq_fixture.py --out <dir> && build/iq_parity <dir>
-//
-// The fixtures are GENERATED (deterministic; TODO 24) - tools/iq_fixture.py writes each type's raw block
-// bytes and the gguf-py dequantized reference (Q2_0, this repository's type 42, is dequantized by
-// tools/gguf_writer.py's codec instead - gguf-py has no such type).  Dependencies: python3 with numpy and
-// the vendored gguf-py that setup downloads (the pinned llama.cpp zip; third_party/ is gitignored).
-//
-// What is compared, and how: the dequant parity is a MEASURED relative error (sum|got-ref| / sum|ref|) -
-// bitwise equality is not claimed and not required; on the generated fixtures it measures 0.00e+00.  The
-// MMVQ dot (q8_1 activations) must match the float matrix-vector product over that reference within the
-// activation rounding (a few 1e-3 relative), for 1 to 8 columns, every column of a multi-column call bitwise
-// equal to a one-column call on it.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -66,8 +52,6 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < ref.size(); ++i) { num += std::fabs(got[i] - ref[i]); den += std::fabs(ref[i]); }
             dq_err = num / (den + 1e-30);
         }
-        // the dot, ncols 1..8: each column of an ncols call bitwise equal to a one-column call on it (the
-        // exact multi-column layout, the default), all of them within the activation rounding of the float product
         const int MC = 8;
         std::mt19937 rng(7);
         std::normal_distribution<float> nd(0.f, 1.f);
@@ -116,7 +100,6 @@ int main(int argc, char** argv) {
         cudaFree(dw); cudaFree(dq); cudaFree(dx); cudaFree(xq); cudaFree(dy);
     }
     std::printf("iq_parity: %d failures\n", failures);
-    // no fixture at all: the generator was skipped (no numpy / vendored gguf-py) - a skip (3), not a failure
     if (missing == (int) (sizeof names / sizeof names[0])) {
         std::printf("iq_parity: no fixtures in %s - skipped\n", dir.c_str());
         return 3;

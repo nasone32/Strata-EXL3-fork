@@ -1,21 +1,3 @@
-// src/kernels/cpu/expert_parity.cpp - P2.S3's test for the CPU expert path.
-//
-// WHAT IS BEING CHECKED, and the two tolerances are different questions:
-//
-//   1. VNNI vs the scalar oracle with `quant_acts = true`.  Both sides consume the SAME INT8 activation
-//      values, so the only difference is FP32 evaluation ORDER.  This is the check that proves the KERNEL -
-//      the VNNI unpack, the 32-element chunk split, the scalar correction term - and P2.S3 asks for 3e-3.
-//   2. VNNI vs the oracle with `quant_acts = false`.  Now the oracle uses exact FP32 activations, so the gap
-//      IS the activation contract (`docs/activation-contract.md`).  It is REPORTED, not asserted tightly,
-//      because it is a property of the model's quantisation and not of this code.
-//
-// The activation contract is asserted OBSERVABLE between the two: if rounding the activation to Q8_1 made no
-// difference, then one of the two paths is not doing what it claims and check 1 would be vacuous.
-//
-// A SELF-CONSISTENT TEST CANNOT CATCH A WRONG FILE OFFSET.  Both sides read the same blob, so pointing at the
-// wrong expert would still agree perfectly.  What is checked instead is structural: the blob must decode to
-// finite, non-zero scales, and the blob at a DIFFERENT layer must be different data - which is what a wrong
-// stride would break.
 #include "strata/kernels/cpu/expert.hpp"
 
 #include <cmath>
@@ -30,7 +12,6 @@ namespace cpu = strata::kernels::cpu;
 
 namespace {
 
-/// Normalised L1 difference, with the reference magnitude returned for reporting.
 double rel_l1(const float* a, const float* b, int n, double* mag_out = nullptr) {
     double d = 0, mag = 0;
     for (int i = 0; i < n; ++i) {
@@ -55,8 +36,6 @@ bool read_blob(const char* path, long long index, std::vector<uint8_t>& out) {
     return got == out.size();
 }
 
-/// The fp16 scale at a byte offset, decoded by the SAME rule the kernel uses.  Used only for the structural
-/// sanity check, so it is deliberately a second, independent transcription of the three lines in question.
 float f16_at(const std::vector<uint8_t>& b, size_t off) {
     uint16_t h;
     std::memcpy(&h, b.data() + off, 2);
@@ -76,7 +55,7 @@ float f16_at(const std::vector<uint8_t>& b, size_t off) {
     return o;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool selftest = false;
@@ -94,7 +73,6 @@ int main(int argc, char** argv) {
 
     int bad = 0;
 
-    // ---- the CPU must be able to run the kernel, and the report must say WHICH feature is missing
     const cpu::CpuFeatures feat = cpu::cpu_features();
     std::printf("  %-44s %s\n", "AVX512 F/BW/VL/VNNI/VBMI",
                 feat.usable() ? "all present" : feat.reason());
@@ -105,7 +83,6 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // ---- a real blob out of the pack: layer stride is 512 experts
     const long long idx = layer * 512 + expert;
     std::vector<uint8_t> blob;
     if (!read_blob(path, idx, blob)) {
@@ -113,9 +90,6 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // ---- structural sanity, because the agreement checks below are self-consistent and would pass on the
-    //      wrong blob.  A mis-strided read lands on a different expert's data, which is still plausible Q2_0,
-    //      so the check that has teeth is the DIFFERENCE between layers.
     {
         int nonzero = 0;
         float smin = 1e30f, smax = -1e30f;
@@ -143,7 +117,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- a realistic activation
     std::mt19937 rng(4242);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
     std::vector<float> x(cpu::H);
@@ -160,7 +133,6 @@ int main(int argc, char** argv) {
     const double rel_contract = rel_l1(scalar_fp.data(), vnni.data(), cpu::H);
     const double trap_contract = rel_l1(scalar_fp.data(), scalar_q.data(), cpu::H);
 
-    // ---- the activation contract must be OBSERVABLE, or check 1 is vacuous
     {
         const bool visible = trap_contract > 1e-4;
         std::printf("  %-44s %s (%.4f%% apart)\n", "the Q8_1 activation contract is observable",
@@ -168,12 +140,10 @@ int main(int argc, char** argv) {
         if (!visible) ++bad;
     }
 
-    // ---- 1. the kernel, against an oracle fed the SAME activations
     std::printf("  %-44s rel %.3e   (P2.S3 asks <= 3e-3, mean |ref| %.4f)\n", "VNNI vs scalar (INT8 acts)",
                 rel_kernel, mag);
     if (!(rel_kernel <= 3e-3)) { std::printf("    *** over P2.S3's 3e-3 ***\n"); ++bad; }
 
-    // ---- 2. the activation contract's own cost, reported rather than asserted
     std::printf("  %-44s rel %.3e   (the cost of the contract, REPORTED)\n",
                 "VNNI vs scalar (FP32 acts)", rel_contract);
 

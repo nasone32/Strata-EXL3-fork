@@ -12,9 +12,6 @@
 
 namespace strata::core {
 
-// Snapshot-owned host storage. Appending never relocates existing payloads;
-// only the small segment directory can move. No sharing or copy-on-write is
-// needed because a parked image and its retained active buffers have one owner.
 class ConversationBuffer {
 public:
     static constexpr size_t segment_bytes = 16 * 1024 * 1024;
@@ -44,8 +41,6 @@ public:
         for (const auto& segment : segments_) n += segment.capacity();
         return n;
     }
-    // Includes the old directory while reserve allocates its replacement.
-    // Saturation makes an overflowing estimate fail admission before resize.
     size_t allocation_peak(size_t n) const {
         size_t total = bytes();
         if (n <= size_) return total;
@@ -80,7 +75,7 @@ public:
                 segment.resize(count, value);
                 segments_.push_back(std::move(segment));
                 size_ += count;
-                progress_beat();   // #2049: zero-filling 16 MiB of fresh pages is slow when the host is paging
+                progress_beat();
             }
         } else {
             while (!segments_.empty() && size_ - segments_.back().size() >= n) {
@@ -93,7 +88,6 @@ public:
     }
     void pop_back() { resize(size_ - 1); }
 
-    // fn(pointer, count, absolute_offset); false aborts a transfer immediately.
     template<class Fn> bool visit(size_t offset, size_t count, Fn fn) {
         return visit_impl(*this, offset, count, fn);
     }
@@ -123,9 +117,6 @@ public:
 
 private:
     using Segment = std::vector<uint8_t>;
-    // A fresh capture allocates exactly its payload. Later appends reserve
-    // geometrically growing segments, bounded by 16 MiB. Small chat turns then
-    // extend the final allocation instead of adding one transfer per turn.
     static size_t segment_capacity(size_t count, size_t previous, bool growing) {
         if (!growing) return count;
         return std::max(count, std::min(segment_bytes, std::max<size_t>(65536, std::min(previous, segment_bytes/2)*2)));
@@ -154,4 +145,4 @@ private:
     size_t size_ = 0;
 };
 
-} // namespace strata::core
+}

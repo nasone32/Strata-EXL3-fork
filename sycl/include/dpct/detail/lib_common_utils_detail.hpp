@@ -61,37 +61,37 @@ inline constexpr std::uint64_t get_type_combination_id(FirstT FirstVal,
 }
 
 inline constexpr std::size_t library_data_size[] = {
-    8 * sizeof(float),                    // real_float
-    8 * sizeof(std::complex<float>),      // complex_float
-    8 * sizeof(double),                   // real_double
-    8 * sizeof(std::complex<double>),     // complex_double
-    8 * sizeof(sycl::half),               // real_half
-    8 * sizeof(std::complex<sycl::half>), // complex_half
-    16,                                   // real_bfloat16
-    16 * 2,                               // complex_bfloat16
-    4,                                    // real_int4
-    4 * 2,                                // complex_int4
-    4,                                    // real_uint4
-    4 * 2,                                // complex_uint4
-    8,                                    // real_int8
-    8 * 2,                                // complex_int8
-    8,                                    // real_uint8
-    8 * 2,                                // complex_uint8
-    16,                                   // real_int16
-    16 * 2,                               // complex_int16
-    16,                                   // real_uint16
-    16 * 2,                               // complex_uint16
-    32,                                   // real_int32
-    32 * 2,                               // complex_int32
-    32,                                   // real_uint32
-    32 * 2,                               // complex_uint32
-    64,                                   // real_int64
-    64 * 2,                               // complex_int64
-    64,                                   // real_uint64
-    64 * 2,                               // complex_uint64
-    8,                                    // real_int8_4
-    8,                                    // real_int8_32
-    8                                     // real_uint8_4
+    8 * sizeof(float),
+    8 * sizeof(std::complex<float>),
+    8 * sizeof(double),
+    8 * sizeof(std::complex<double>),
+    8 * sizeof(sycl::half),
+    8 * sizeof(std::complex<sycl::half>),
+    16,
+    16 * 2,
+    4,
+    4 * 2,
+    4,
+    4 * 2,
+    8,
+    8 * 2,
+    8,
+    8 * 2,
+    16,
+    16 * 2,
+    16,
+    16 * 2,
+    32,
+    32 * 2,
+    32,
+    32 * 2,
+    64,
+    64 * 2,
+    64,
+    64 * 2,
+    8,
+    8,
+    8
 };
 
 template <class func_t, typename... args_t>
@@ -144,6 +144,6 @@ ret_t catch_batch_error_f(int *has_execption, const std::string &api_names,
   return catch_batch_error(has_execption, api_names, exec_queue, info, dev_info,
                            batch_size, f, args...);
 }
-} // namespace dpct::detail
+}
 
-#endif // __DPCT_LIB_COMMON_UTILS_DETAIL_HPP__
+#endif

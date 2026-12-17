@@ -1,16 +1,3 @@
-// src/kernels/mimo_attn_parity.cpp - GPU MiMo v2 attention vs the CPU reference
-// (notes/MIMO-V2-PORT.md, include/strata/kernels/mimo_attn.hpp).
-//
-// Synthetic F16 tensors, no model.  The CPU reference below is deliberately independent of the
-// kernels: rope angles in fp64 (fmod + std::cos/std::sin), attention accumulated in fp64, so
-// the printed errors measure the GPU's fp32 path alone.  Cache rows past each row's seq_len are
-// filled with F16 NaNs - a kernel that reads past the mask disagrees with the reference (a NaN
-// score reaches the softmax denominator, whose guard writes a zero row).  Cases: full-attn
-// layer (kv 4, group 16, no window/sink, theta 1e7), SWA
-// layer (kv 8, group 8, window 128, sinks, theta 1e4), a 256-row prefill chunk crossing the
-// window edge from both sides, a verify-shaped decode batch with distinct seq_lens (including
-// a row whose window is entirely past its history and a row capped by seq_len), capacity >
-// seq_len, and rope at positions > 1e6.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -41,11 +28,6 @@ bool set_split_gate(const char* value) {
 using strata::kernels::f16_from_f32;
 using strata::kernels::f32_from_f16;
 
-// ---------------------------------------------------------------- CPU reference (fp64 oracle)
-
-// NEOX partial rope, the header's exact semantics: within each head row, pair (i, i + n_rot/2)
-// of the first n_rot channels rotates by pos * theta^(-2i/n_rot); fp64 angle (the whole reason
-// positions > 1e6 stay accurate), fp64 trig, F16 store.  Channels at or past n_rot untouched.
 void ref_rope(uint16_t* qk, const int64_t* positions, int rows, int n_heads, int head_dim_qk,
               int n_rot, double theta) {
     const int half = n_rot / 2;
@@ -63,10 +45,6 @@ void ref_rope(uint16_t* qk, const int64_t* positions, int rows, int n_heads, int
         }
 }
 
-// Attention for one batch of rows.  Row r sits at position pos[r] with pos_len[r] keys in the
-// cache; valid keys are [lo, hi] with lo = max(0, p - window + 1) (window <= 0: causal) and
-// hi = min(p, len - 1).  The sink logit joins the softmax denominator raw, as a zero-value
-// virtual key.  Scores and softmax in fp64; output F32.
 void ref_attn(const uint16_t* q, const uint16_t* k, const uint16_t* v, float* out,
               const int64_t* pos, const int* len, int rows, int n_q_head, int n_kv_head,
               int head_dim_qk, int head_dim_v, int window, const float* sinks, double sm_scale) {
@@ -114,18 +92,16 @@ void ref_attn(const uint16_t* q, const uint16_t* k, const uint16_t* v, float* ou
     }
 }
 
-// ------------------------------------------------------------------------ comparison helpers
-
 struct Compare {
     double max_abs = 0.0, max_rel = 0.0, norm_rel = 0.0;
-    size_t bad = 0;   // non-finite GPU outputs
+    size_t bad = 0;
 };
 
 Compare compare_f32(const std::vector<float>& gpu, const std::vector<float>& ref) {
     Compare c;
     double num = 0.0, den = 0.0, ref_max = 0.0;
     for (float v : ref) ref_max = std::max(ref_max, std::fabs((double) v));
-    const double floor_den = 0.05 * ref_max;   // outputs below 5% of the peak are F16-noise
+    const double floor_den = 0.05 * ref_max;
     for (size_t i = 0; i < ref.size(); ++i) {
         const double g = gpu[i], b = ref[i];
         if (!std::isfinite(g)) { ++c.bad; continue; }
@@ -138,8 +114,6 @@ Compare compare_f32(const std::vector<float>& gpu, const std::vector<float>& ref
     c.norm_rel = std::sqrt(num) / (std::sqrt(den) + 1e-30);
     return c;
 }
-
-// --------------------------------------------------------------------------- GPU case drivers
 
 uint16_t rand_f16(std::mt19937& rng) {
     std::uniform_real_distribution<float> u(-1.0f, 1.0f);
@@ -155,8 +129,6 @@ uint16_t rand_f16(std::mt19937& rng) {
         }                                                                                         \
     } while (0)
 
-// Rope-only parity: the GPU kernel vs ref_rope on the same F16 input.  Untouched channels
-// (>= n_rot) must stay bit-identical; rotated channels may differ only in F16 rounding.
 int run_rope(const char* name, int rows, int n_heads, int head_dim_qk, int n_rot, double theta,
              const std::vector<int64_t>& positions, uint32_t seed) {
     std::mt19937 rng(seed);
@@ -191,17 +163,13 @@ int run_rope(const char* name, int rows, int n_heads, int head_dim_qk, int n_rot
         if (host[i] != ref[i]) ++rotated_diff;
         max_abs = std::max(max_abs, std::fabs((double) a - b));
     }
-    const bool ok = untouched_mism == 0 && nonfinite == 0 && max_abs <= 2e-3;   // ~2 F16 ulps
+    const bool ok = untouched_mism == 0 && nonfinite == 0 && max_abs <= 2e-3;
     std::printf("%-34s max_abs=%.3e differing=%zu/%zu untouched_mismatch=%zu%s\n", name, max_abs,
                 rotated_diff, (size_t) rows * n_heads * n_rot, untouched_mism,
                 ok ? "" : "  (FAIL)");
     return ok ? 0 : 1;
 }
 
-// End-to-end attention parity: GPU rope on q and the whole K cache, then GPU attention, against
-// CPU-rope + fp64 attention.  Cache rows past the last real key are F16 NaN.  Decode cases pass
-// per-row positions/lengths; prefill cases pass none and this driver synthesizes pos0..pos0+rows
-// with key count pos0 + rows on both sides - exactly what the prefill kernel derives in-device.
 int run_attn(const char* name, bool prefill, int rows, std::vector<int64_t> pos, std::vector<int> len,
              int64_t pos0, int n_q_head, int n_kv_head, int head_dim_qk, int head_dim_v,
               int capacity, int window, bool has_sinks, double theta, uint32_t seed, int ring = 0) {
@@ -227,12 +195,11 @@ int run_attn(const char* name, bool prefill, int rows, std::vector<int64_t> pos,
     {
         std::uniform_real_distribution<float> u(-1.0f, 1.0f);
         for (int h = 0; h < n_q_head; ++h)
-            sinks[h] = (h % 2) == 0 ? u(rng) : 4.0f + 2.0f * u(rng);   // half dominate the max
+            sinks[h] = (h % 2) == 0 ? u(rng) : 4.0f + 2.0f * u(rng);
     }
     std::vector<int64_t> kpos((size_t) capacity);
     for (int64_t i = 0; i < capacity; ++i) kpos[i] = i;
 
-    // CPU side: rope q and the real K rows, then fp64 attention
     std::vector<uint16_t> q_ref = q, k_ref = k;
     ref_rope(q_ref.data(), pos.data(), rows, n_q_head, head_dim_qk, 64, theta);
     ref_rope(k_ref.data(), kpos.data(), (int) real_n, n_kv_head, head_dim_qk, 64, theta);
@@ -241,7 +208,6 @@ int run_attn(const char* name, bool prefill, int rows, std::vector<int64_t> pos,
              n_q_head, n_kv_head, head_dim_qk, head_dim_v, window, has_sinks ? sinks.data() : nullptr,
              sm_scale);
 
-    // GPU side
     uint16_t *d_q = nullptr, *d_k = nullptr, *d_v = nullptr;
     float *d_out = nullptr, *d_sinks = nullptr;
     int64_t *d_pos = nullptr, *d_kpos = nullptr;
@@ -276,9 +242,6 @@ int run_attn(const char* name, bool prefill, int rows, std::vector<int64_t> pos,
     CHK(cudaMemcpy(gpu.data(), d_out, gpu.size() * 4, cudaMemcpyDeviceToHost), "out back");
     bool ring_exact = true;
     if (ring > 0) {
-        // Repack already-rotated flat KV into an exactly sized physical ring. Compare against
-        // both the independent CPU oracle below and the FLAT GPU result byte-for-byte. The
-        // early chunk queries must still see history after the whole chunk has been appended.
         uint16_t *rk = nullptr, *rv = nullptr;
         const size_t kw = (size_t) n_kv_head * head_dim_qk, vw = (size_t) n_kv_head * head_dim_v;
         CHK(cudaMalloc(&rk, (size_t) ring * kw * 2), "ring k");
@@ -322,14 +285,6 @@ int run_attn(const char* name, bool prefill, int rows, std::vector<int64_t> pos,
     return ok ? 0 : 1;
 }
 
-// ------------------------------------------------------- split-sequence (opt-in) coverage
-//
-// The same inputs/oracle/bar as run_attn, but through the *_split entries with the gate ON
-// (main sets STRATA_MIMO_ATTN_SPLIT=1 after the gate-off byte-identity checks).  Extra checks
-// on top of the oracle comparison:
-//   - the K/V caches must come back byte-identical (the split path only ever reads them -
-//     "history unaltered", the rollback contract);
-//   - ring cases: split-flat vs split-ring outputs byte-identical (same logical key order).
 int run_attn_split(const char* name, bool prefill, int rows, std::vector<int64_t> pos,
                    std::vector<int> len, int64_t pos0, int n_q_head, int n_kv_head,
                    int head_dim_qk, int head_dim_v, int capacity, int window, bool has_sinks,
@@ -357,7 +312,7 @@ int run_attn_split(const char* name, bool prefill, int rows, std::vector<int64_t
     {
         std::uniform_real_distribution<float> u(-1.0f, 1.0f);
         for (int h = 0; h < n_q_head; ++h)
-            sinks[h] = (h % 2) == 0 ? u(rng) : 4.0f + 2.0f * u(rng);   // half dominate the max
+            sinks[h] = (h % 2) == 0 ? u(rng) : 4.0f + 2.0f * u(rng);
     }
     std::vector<int64_t> kpos((size_t) capacity);
     for (int64_t i = 0; i < capacity; ++i) kpos[i] = i;
@@ -393,7 +348,6 @@ int run_attn_split(const char* name, bool prefill, int rows, std::vector<int64_t
     strata::kernels::mimo_rope_f16(d_k, d_kpos, capacity, n_kv_head, head_dim_qk, 64, theta, nullptr);
     CHK(cudaGetLastError(), "sq rope");
 
-    // the pre-reserved workspace: no allocation may happen under the queued attention work
     const uint32_t max_splits = splits_hint > 0 ? (uint32_t) splits_hint : 128;
     strata::kernels::MimoAttnSplitWs ws;
     ws.max_rows = (uint32_t) rows;
@@ -405,7 +359,6 @@ int run_attn_split(const char* name, bool prefill, int rows, std::vector<int64_t
     CHK(cudaMalloc(&ws.mem, (size_t) ws.bytes), "sq ws");
     CHK(cudaMemset(ws.mem, 0xff, (size_t) ws.bytes), "sq ws poison");
 
-    // post-rope device cache snapshot: the split call must leave every cache byte untouched
     std::vector<uint16_t> k_before, v_before;
     if (check_caches) {
         k_before.resize(k.size());
@@ -429,8 +382,6 @@ int run_attn_split(const char* name, bool prefill, int rows, std::vector<int64_t
     std::vector<float> gpu((size_t) rows * n_q_head * head_dim_v);
     CHK(cudaMemcpy(gpu.data(), d_out, gpu.size() * 4, cudaMemcpyDeviceToHost), "sq out back");
 
-    // history unaltered: the caches (and only they) must be byte-identical to the post-rope
-    // snapshot; the workspace may change (it is scratch by contract)
     bool caches_same = true;
     if (check_caches) {
         std::vector<uint16_t> kd(k.size()), vd(v.size());
@@ -489,8 +440,6 @@ int run_attn_split(const char* name, bool prefill, int rows, std::vector<int64_t
     return ok ? 0 : 1;
 }
 
-// Gate OFF: the *_split entries must reproduce the plain entries' outputs byte for byte
-// (the documented fallback - same dispatch, same kernels).
 int run_split_fallback_exact(const char* name, bool prefill, int rows, int64_t pos0, int window,
                              bool has_sinks, int ring, uint32_t seed) {
     const int n_q_head = 64, n_kv_head = has_sinks ? 8 : 4, hd_qk = 192, hd_v = 128;
@@ -567,14 +516,6 @@ int run_split_fallback_exact(const char* name, bool prefill, int rows, int64_t p
     return exact ? 0 : 1;
 }
 
-// ------------------------------------------------- workspace-validation unit tests
-//
-// Pure host, no CUDA calls anywhere (they run before the device check): the negative space
-// of MimoAttnSplitWs - byte-short, null, misaligned, out-of-int-range and wrong-G
-// reservations - against mimo_attn_split_ws_bytes/ws_check directly.  The entries call the
-// same helper and exit(1) on its false; exercising the helper here covers the logic without
-// death-test forking, which this harness avoids on purpose (the process holds a live CUDA
-// context by the time cases run - forking it is unsupported).
 int run_ws_unit_tests() {
     namespace K = strata::kernels;
     int fails = 0;
@@ -584,28 +525,22 @@ int run_ws_unit_tests() {
             std::printf("ws unit %-42s expected OK, got FAIL\n", what);
         }
     };
-    // the engine's reservation shape: 8 rows, worst kv 8, 64 heads, hd_v 128, 64 splits
     const uint64_t engine_need = K::mimo_attn_split_ws_bytes(8, 8, 64, 128, 64);
     expect(engine_need == 8ull * 8 * 64 * 8 * 130 * 4, "bytes exact 8/8/64/128/64");
-    // exactly the compiled GQA set; anything else (3, 5, 32) is rejected, not just G > 16
     expect(K::mimo_attn_split_ws_bytes(4, 1, 4, 128, 4) > 0, "G4 admitted");
     expect(K::mimo_attn_split_ws_bytes(4, 1, 3, 128, 4) == 0, "G3 rejected");
     expect(K::mimo_attn_split_ws_bytes(4, 1, 5, 128, 4) == 0, "G5 rejected");
     expect(K::mimo_attn_split_ws_bytes(4, 1, 32, 128, 4) == 0, "G32 rejected");
     expect(K::mimo_attn_split_ws_bytes(4, 1, 33, 128, 4) == 0, "G33 rejected");
     expect(K::mimo_attn_split_ws_bytes(4, 16, 256, 128, 4) > 0, "G16 admitted (256/16)");
-    // 64-bit product overflow reports 0, never a wrapped size
     expect(K::mimo_attn_split_ws_bytes(3000000000u, 16, 256, 128, 4294967295u) == 0,
            "product overflow -> 0");
-    // a usable descriptor passes and yields the clamped plan
     K::MimoAttnSplitWs ws{};
-    ws.mem = (void*) (uintptr_t) 0x10000;   // never dereferenced by the pure-host checks
+    ws.mem = (void*) (uintptr_t) 0x10000;
     ws.bytes = engine_need;
     ws.max_rows = 8;
     ws.max_splits = 64;
     int n = 0;
-    // heuristic for 8 rows x 8 kv heads: ceil(8192/128)=64 by keys, but the ~512-block
-    // occupancy cap allows 512/(8*8)=8 - the plan is the min, clamped by max_splits anyway
     expect(K::mimo_attn_split_ws_check(&ws, 8, 8, 64, 128, 8192, 0, &n) && n == 8,
            "good ws -> heuristic plan 8 (occupancy-capped)");
     expect(K::mimo_attn_split_ws_check(&ws, 1, 4, 64, 128, 8192, 0, &n) && n == 64,
@@ -623,11 +558,9 @@ int run_ws_unit_tests() {
     ws3.bytes = K::mimo_attn_split_ws_bytes(1, 4, 64, 128, 4);
     expect(K::mimo_attn_split_ws_check(&ws3, 1, 4, 64, 128, 8192, 4, &n) && n == 4,
            "bytes-exact ws passes");
-    // one byte short of the requirement
     K::MimoAttnSplitWs shortb = ws3;
     shortb.bytes -= 1;
     expect(!K::mimo_attn_split_ws_check(&shortb, 1, 4, 64, 128, 8192, 4, &n), "bytes=need-1");
-    // null descriptor / null mem / misaligned base
     expect(!K::mimo_attn_split_ws_check(nullptr, 1, 4, 64, 128, 8192, 4, &n), "ws null");
     K::MimoAttnSplitWs nullmem = ws3;
     nullmem.mem = nullptr;
@@ -635,37 +568,34 @@ int run_ws_unit_tests() {
     K::MimoAttnSplitWs misalign = ws3;
     misalign.mem = (void*) (uintptr_t) 0x10008;
     expect(!K::mimo_attn_split_ws_check(&misalign, 1, 4, 64, 128, 8192, 4, &n), "misaligned base");
-    // bounds over the reservation, and uint32 values whose int cast would wrap
     expect(!K::mimo_attn_split_ws_check(&ws, 9, 8, 64, 128, 8192, 0, &n), "rows > max_rows");
     K::MimoAttnSplitWs bigrows = ws;
-    bigrows.max_rows = 4294967295u;   // > INT32_MAX
+    bigrows.max_rows = 4294967295u;
     bigrows.bytes = UINT64_MAX;
     expect(!K::mimo_attn_split_ws_check(&bigrows, 8, 8, 64, 128, 8192, 0, &n),
            "max_rows > INT32_MAX");
     K::MimoAttnSplitWs bigsplits = ws;
-    bigsplits.max_splits = 2147483648u;   // 2^31: int cast wraps negative
+    bigsplits.max_splits = 2147483648u;
     bigsplits.bytes = UINT64_MAX;
     expect(!K::mimo_attn_split_ws_check(&bigsplits, 8, 8, 64, 128, 8192, 0, &n),
            "max_splits > INT32_MAX");
-    // keys_bound < 1 clamps to a plan of 1 (the entry then falls back, documented)
     expect(K::mimo_attn_split_ws_check(&ws, 8, 8, 64, 128, 0, 0, &n) && n == 1,
            "nonsense bound -> plan 1 (fallback)");
     if (fails == 0) std::printf("ws unit tests: %s\n", "OK (21 checks)");
     return fails;
 }
 
-}  // namespace
+}
 
 int main() {
     int devices = 0;
-    int fails = run_ws_unit_tests();   // pure host: runs even on the GPU-less SKIP path below
+    int fails = run_ws_unit_tests();
     if (fails) { std::printf("FAIL (ws unit tests)\n"); return 1; }
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
         std::printf("SKIP: no CUDA/HIP device (ws unit tests above still ran)\n");
         return 77;
     }
 
-    // ---- rope, including positions > 1e6 (fp64 angle or the rotation is meaningless there)
     fails += run_rope("rope q full-layer theta 1e7", 8, 64, 192, 64, 1e7,
                       {0, 1, 63, 127, 128, 1 << 20, (1 << 20) + 1, 1500000}, 11);
     fails += run_rope("rope k swa-layer theta 1e4", 6, 8, 192, 64, 1e4,
@@ -673,24 +603,14 @@ int main() {
     fails += run_rope("rope dflash hd128 theta 1e4", 5, 64, 128, 64, 1e4,
                       {0, 1, 127, 1 << 21, (1 << 21) + 3}, 13);
 
-    // ---- decode: full-attention layer (kv 4, group 16), verify-shaped rows with distinct
-    //       seq_lens, capacity > seq_len.  The last row is capped by its own length (p=1008,
-    //       len=1007: keys end at 1006) while other rows keep those slots real, so a kernel
-    //       that ignores the per-row length produces a finite but wrong answer.
     fails += run_attn("decode full kv4 g16 nowin", false, 8, {999, 1000, 1001, 1002, 1003, 1004, 1010, 1008},
                       {1000, 1001, 1002, 1003, 1004, 1005, 1011, 1007}, 0, 64, 4, 192, 128, 1200, 0,
                       false, 1e7, 21);
 
-    // ---- decode: SWA layer (kv 8, group 8, window 128, sinks): window clamped at 0 (p=30),
-    //       first dropped key (p=128), a row capped by seq_len (p=1006, len=1007 ok; p=1000,
-    //       len=1001), and a row whose window lies entirely past its history (p=1007, len=3:
-    //       sink-only, output exactly 0)
     fails += run_attn("decode swa kv8 g8 w128 sinks", false, 8, {30, 127, 128, 129, 500, 1000, 1006, 1007},
                       {31, 128, 129, 130, 501, 1001, 1007, 3}, 0, 64, 8, 192, 128, 1100, 128, true,
                       1e4, 22);
 
-    // ---- prefill: 256-row chunk over 1000 history crossing the window edge from above
-    //      (every query at pos >= 1000 >> window 128) and from below (pos0 = 0, pos < window)
     fails += run_attn("prefill swa pos1000 w128 sinks", true, 256, {}, {}, 1000, 64, 8, 192, 128,
                       1300, 128, true, 1e4, 23);
     fails += run_attn("prefill swa pos0 w128 sinks", true, 256, {}, {}, 0, 64, 8, 192, 128, 300,
@@ -698,8 +618,6 @@ int main() {
     fails += run_attn("prefill full pos1000 nowin", true, 256, {}, {}, 1000, 64, 4, 192, 128, 1300,
                        0, false, 1e7, 25);
 
-    // Minimal safe ring: 127 historical rows + the entire chunk, including multiple wraps,
-    // chunk-start/end crossing the physical boundary, and an eight-row verify with length caps.
     fails += run_attn("ring prefill initial", true, 256, {}, {}, 0, 64, 8, 192, 128, 256,
                        128, true, 1e4, 31, 256);
     fails += run_attn("ring prefill wrap", true, 512, {}, {}, 1000, 64, 8, 192, 128, 1600,
@@ -711,8 +629,6 @@ int main() {
                        {1998, 1999, 2000, 2001, 2002, 2003, 2002, 2003},
                        0, 64, 8, 192, 128, 2200, 128, true, 1e4, 34, 135);
 
-    // ---- split-sequence (opt-in), part 1: gate OFF - the *_split entries must be
-    //       byte-identical to the plain ones (the documented fallback path)
     if (!set_split_gate("0")) {
         std::puts("setting split gate off failed");
         return 1;
@@ -720,73 +636,51 @@ int main() {
     fails += run_split_fallback_exact("split off full decode fallback", false, 1, 2047, 0, false, 0, 41);
     fails += run_split_fallback_exact("split off swa ring fallback", false, 1, 2047, 128, true, 639, 42);
 
-    // ---- split-sequence, part 2: gate ON.  Contexts 128/512/2048/8192 at rows 1/4/8 across
-    //       both API variants, both layer kinds (G16 no-sink full, G8 sink SWA), rings, and
-    //       the supported dim tails; the sink must join exactly once at the merge, all-masked
-    //       rows stay zero, and the K/V caches must come back untouched.
     if (!set_split_gate("1")) {
         std::puts("setting split gate on failed");
         return 1;
     }
-    // ctx 128 (forced splits: the heuristic correctly declines a 128-key range)
     fails += run_attn_split("split full dec p128 T1", false, 1, {127}, {128}, 0, 64, 4, 192, 128,
                             200, 0, false, 1e7, 51, 0, 0, 4);
-    // ctx 512, prefill T4 (heuristic splits: 512 keys -> 4)
     fails += run_attn_split("split full pre p512 T4", true, 4, {}, {}, 508, 64, 4, 192, 128, 600, 0,
                             false, 1e7, 52);
-    // ctx 2048, prefill T8 (heuristic splits: 16)
     fails += run_attn_split("split full pre p2048 T8", true, 8, {}, {}, 2040, 64, 4, 192, 128, 2200,
                             0, false, 1e7, 53);
-    // ctx 8192: decode T1 (heuristic splits: 64) and prefill T4 (32) - the audit's hot shapes
     fails += run_attn_split("split full dec p8192 T1", false, 1, {8191}, {8192}, 0, 64, 4, 192, 128,
                             8300, 0, false, 1e7, 54);
     fails += run_attn_split("split full pre p8192 T4", true, 4, {}, {}, 8188, 64, 4, 192, 128, 8300,
                             0, false, 1e7, 55);
-    // causal per-row lengths (verify shape): a row capped by seq_len leaves empty splits
     fails += run_attn_split("split full dec varlen T8", false, 8,
                             {999, 1000, 1001, 1002, 1003, 1004, 1010, 1008},
                             {1000, 1001, 1002, 1003, 1004, 1005, 1011, 1007}, 0, 64, 4, 192, 128,
                             1200, 0, false, 1e7, 56, 0, 0, 8);
-    // SWA flat: window + sinks + split merge, incl. the sink-only all-masked row (p=1007,
-    // len=3 -> output exactly 0) and window-edge rows (p=30 clamp, p=128 first drop)
     fails += run_attn_split("split swa dec w128 sinks", false, 8,
                             {30, 127, 128, 129, 500, 1000, 1006, 1007},
                             {31, 128, 129, 130, 501, 1001, 1007, 3}, 0, 64, 8, 192, 128, 1100, 128,
                             true, 1e4, 57, 0, 0, 2);
-    // SWA ring: decode T1 and a 512-row prefill chunk that wraps the 639 ring (forced splits
-    // - the heuristic declines a 128-key window; this exercises the ring+split+sink merge)
     fails += run_attn_split("split swa ring dec T1", false, 1, {2047}, {2048}, 0, 64, 8, 192, 128,
                             2200, 128, true, 1e4, 58, 639, 0, 2);
     fails += run_attn_split("split swa ring pre wrap", true, 512, {}, {}, 1000, 64, 8, 192, 128,
                             1600, 128, true, 1e4, 59, 639, 0, 2);
-    // dim tails the API admits beyond the model's 192/128: qk 128 and v 64
     fails += run_attn_split("split full hd128 T1", false, 1, {511}, {512}, 0, 64, 4, 128, 128, 600,
                             0, false, 1e7, 60, 0, 0, 4);
     fails += run_attn_split("split full hdv64 T1", false, 1, {511}, {512}, 0, 64, 4, 192, 64, 600,
                             0, false, 1e7, 61, 0, 0, 4);
-    // a second GQA geometry (G4) rides the same template set
     fails += run_attn_split("split full g4 T1", false, 1, {257}, {258}, 0, 64, 16, 192, 128, 400, 0,
                             false, 1e7, 62, 0, 0, 4);
-    // keys_hint UNDERESTIMATE: a quarter of the real keys - the last split must absorb the
-    // tail so no key is dropped (the hint is a perf knob, never a correctness one)
     fails += run_attn_split("split full hint low T1", false, 1, {2047}, {2048}, 0, 64, 4, 192, 128,
-                            2200, 0, false, 1e7, 63, /*ring=*/0, /*keys_hint=*/512,
-                            /*splits_hint=*/4);
-    // hd_v < 128 with the cache EXACTLY seq-sized (the V-tail guard: lanes >= hd_v must not
-    // read past the last (row, kv head); the oracle checks the numerics. No GPU memory
-    // sanitizer was available. Covers the tail row at hd_v 1, 31 and 64.
+                            2200, 0, false, 1e7, 63, 0, 512,
+                            4);
     fails += run_attn_split("split full hdv1 tail T1", false, 1, {255}, {256}, 0, 64, 4, 192, 1,
                             256, 0, false, 1e7, 64, 0, 0, 2);
     fails += run_attn_split("split full hdv31 tail T1", false, 1, {255}, {256}, 0, 64, 4, 192, 31,
                             256, 0, false, 1e7, 65, 0, 0, 2);
     fails += run_attn_split("split full hdv64 tail T1", false, 1, {255}, {256}, 0, 64, 4, 192, 64,
                             256, 0, false, 1e7, 66, 0, 0, 2);
-    // the single-scan kernels get the same guard: same shapes through the PLAIN entries
     fails += run_attn("scan full hdv1 tail T1", false, 1, {255}, {256}, 0, 64, 4, 192, 1, 256, 0,
                       false, 1e7, 67);
     fails += run_attn("scan full hdv31 tail T1", false, 1, {255}, {256}, 0, 64, 4, 192, 31, 256, 0,
                       false, 1e7, 68);
-    // ring wrap at hd_v 64: the guard holds through the ring modulo path too
     fails += run_attn_split("split swa ring hdv64 T1", false, 1, {899}, {900}, 0, 64, 8, 192, 64,
                             1100, 128, true, 1e4, 69, 256, 0, 2);
 

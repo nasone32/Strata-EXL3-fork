@@ -3,9 +3,6 @@
 #include <hipblas/hipblas-version.h>
 
 #if hipblasVersionMajor == 0
-// Ubuntu's hipBLAS 0.54 has no workspace API or compute-type enum. Use its
-// underlying rocBLAS API directly, including ownership of the real handle,
-// so the engine's explicit workspace contract is preserved.
 #include <rocblas/rocblas.h>
 #define CUBLAS_COMPUTE_32F rocblas_datatype_f32_r
 #define CUBLAS_DEFAULT_MATH 0
@@ -24,8 +21,6 @@
 #define cublasStatus_t rocblas_status
 
 inline rocblas_status cublasSetMathMode(rocblas_handle h, int mode) {
-    // This API has only its default arithmetic; GEMM below explicitly selects
-    // FP32 accumulation. Reject any request for a different math mode.
     if (!h) return rocblas_status_invalid_handle;
     return mode == CUBLAS_DEFAULT_MATH ? rocblas_status_success : rocblas_status_invalid_value;
 }
@@ -52,9 +47,9 @@ inline rocblas_status cublasGemmEx(rocblas_handle h, rocblas_operation trans_a,
 #define cublasCreate hipblasCreate
 #define cublasDestroy hipblasDestroy
 #define cublasGemmEx hipblasGemmEx
-#define cublasSgemm hipblasSgemm                              // the Qwen3.6 engine's FP32 prompt products
+#define cublasSgemm hipblasSgemm
 #define cublasSgemmStridedBatched hipblasSgemmStridedBatched
-#define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx    // (the Qwen3.6 prompt attention, FP16)
+#define cublasGemmStridedBatchedEx hipblasGemmStridedBatchedEx
 #define cublasHandle_t hipblasHandle_t
 #define cublasSetMathMode hipblasSetMathMode
 #define cublasSetStream hipblasSetStream

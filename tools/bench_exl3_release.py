@@ -38,7 +38,7 @@ def main():
     p.add_argument('--single-gpu-only', action='store_true',
                    help='candidate 4.05 bpw: GPU-only native vs CPU assistance + RAM repack')
     a = p.parse_args()
-    a.output.mkdir(parents=True, exist_ok=False)  # never clobber a result
+    a.output.mkdir(parents=True, exist_ok=False)
     tk = bench.load_tokenizer(a.tokenizer)
     short = lambda text: tk.encode('<|im_start|>user\n' + text +
         '<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n', parse_special=True)
@@ -59,12 +59,10 @@ def main():
             for arm, binary in arms:
                 out = a.output / (quant + '-' + arm)
                 out.mkdir()
-                # Discard inherited tuning, not the runtime library search path.
                 env = {k: v for k, v in os.environ.items() if not k.startswith('STRATA_')}
                 env.update(HIP_VISIBLE_DEVICES='0' if a.single_gpu_only else '0,1', STRATA_AUX_CPUS='off',
                            STRATA_EXL3_CPU_TIER='0', STRATA_EXL3_PEER_ADAPT='0',
                            STRATA_EXL3_RESIDENT='0' if arm == 'published' else 'all')
-                # Reproduce the November 12 profiles, not the later serial prefill defaults.
                 env.update(dict.fromkeys((
                     'STRATA_EXL3_PF_SMALL_WMMA_SILU', 'STRATA_EXL3_PEER_SMALL_BATCH',
                     'STRATA_EXL3_PEER_DOWN_ACCUMULATE', 'STRATA_EXL3_PREFILL_INDEXED_BATCH',
@@ -102,7 +100,6 @@ def main():
                 metadata = {'arm': arm, 'quant': quant, 'binary_sha256': sha(binary),
                             'command': command, 'started': time.strftime('%Y-%m-%dT%H:%M:%S%z')}
                 (out / 'manifest.json').write_text(json.dumps(metadata, indent=2))
-                # Engine merges env onto inherited env; keep it sanitized during construction.
                 inherited = os.environ.copy()
                 try:
                     os.environ.clear(); os.environ.update(env)

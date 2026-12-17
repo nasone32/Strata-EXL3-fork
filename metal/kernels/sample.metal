@@ -1,7 +1,3 @@
-// metal/kernels/sample.metal - greedy sampling over the LM head's logits: the largest logit, ties to the lowest
-// token id (NaN never wins).  Two stages: argmax_part (grid (parts, n_tok), 256 threads) writes one (value, id)
-// pair per threadgroup; argmax_final (grid (n_tok), 256 threads) reduces them in order.
-
 struct ArgArgs {
     uint n_vocab;
     uint parts;

@@ -21,7 +21,6 @@ import time
 HISTORY = 60
 
 
-# ------------------------------------------------------------------------------------------------ NVML
 class _Nvml:
     class Util(ctypes.Structure):
         _fields_ = [("gpu", ctypes.c_uint), ("memory", ctypes.c_uint)]
@@ -89,22 +88,21 @@ class _Nvml:
                 out["mem_used"], out["mem_total"] = m.used, m.total
         except (AttributeError, OSError):
             pass
-        out["temp"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))          # NVML_TEMPERATURE_GPU
+        out["temp"] = self._uint("nvmlDeviceGetTemperature", ctypes.c_uint(0))
         mw = self._uint("nvmlDeviceGetPowerUsage")
         out["power"] = mw / 1000.0 if mw is not None else None
         lim = self._uint("nvmlDeviceGetEnforcedPowerLimit")
         out["power_limit"] = lim / 1000.0 if lim is not None else None
-        out["pcie_gen"] = self._uint("nvmlDeviceGetCurrPcieLinkGeneration")        # drops at idle (power saving)
+        out["pcie_gen"] = self._uint("nvmlDeviceGetCurrPcieLinkGeneration")
         out["pcie_gen_max"] = self._uint("nvmlDeviceGetMaxPcieLinkGeneration")
         out["pcie_width"] = self._uint("nvmlDeviceGetCurrPcieLinkWidth")
-        rx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(1))                 # NVML_PCIE_UTIL_RX_BYTES, KB/s
+        rx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(1))
         tx = self._uint("nvmlDeviceGetPcieThroughput", ctypes.c_uint(0))
         out["pcie_rx_mb"] = rx / 1024.0 if rx is not None else None
         out["pcie_tx_mb"] = tx / 1024.0 if tx is not None else None
         return out
 
 
-# ------------------------------------------------------------------------------------------------ AMD (Linux sysfs)
 SYSFS = "/sys"
 
 
@@ -319,7 +317,6 @@ def free_vram_mib(index=0, amd=False):
     return int((r["mem_total"] - r["mem_used"]) >> 20)
 
 
-# ------------------------------------------------------------------------------------------------ CPU / RAM
 def _cpu_name():
     if os.name == "nt":
         try:
@@ -345,7 +342,7 @@ class _CpuRamFallback:
         if os.name == "nt":
             idle, kern, user = (ctypes.c_ulonglong() for _ in range(3))
             if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
-                return idle.value, kern.value + user.value           # kernel time includes idle
+                return idle.value, kern.value + user.value
             return None
         try:
             f = [int(x) for x in open("/proc/stat").readline().split()[1:]]
@@ -383,7 +380,6 @@ class _CpuRamFallback:
             return None, None
 
 
-# ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
@@ -400,7 +396,7 @@ class Telemetry:
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
         self.gpu = self.gpus[0][1]
         try:
-            import psutil  # noqa: F401
+            import psutil
             self.ps = sys.modules["psutil"]
         except ImportError:
             self.ps = None
@@ -408,8 +404,6 @@ class Telemetry:
         gpu_name = " + ".join(g.name() or "?" for _, g in self.gpus) if self.gpu.ok() else None
         win_amd = None
         if gpu_name is None and amd and os.name == "nt":
-            # #1587: no readings for an AMD card on Windows yet, but its name (and VRAM size) are in the registry, so the
-            # dashboard and strata_bench do not call the run "CPU only".  The class order is taken as HIP's order.
             cards = windows_amd_cards()
             win_amd = [cards[i] for i in idx if 0 <= i < len(cards)] or cards[:1]
             gpu_name = " + ".join(c["name"] for c in win_amd) if win_amd else None
@@ -418,8 +412,6 @@ class Telemetry:
             "gpu_vram_total_mib": (sum(c["vram_bytes"] for c in win_amd) >> 20
                                    if win_amd and all(c["vram_bytes"] for c in win_amd) else None),
             "gpu_count": len(self.gpus),
-            # #1380: the AMD readings are the amdgpu driver's Linux sysfs files; a Windows AMD card has none yet, and the
-            # dashboard said "not readable (NVML)" or showed empty tiles with no word why
             "gpu_note": ("no GPU load or VRAM readings for AMD cards on Windows yet (Linux reads them from the amdgpu "
                          "driver); the engine's own VRAM figures are in its log" if amd and not self.gpu.ok() else None),
             "cpu_name": _cpu_name(),
@@ -438,7 +430,7 @@ class Telemetry:
             c = self.ps.disk_io_counters()
         except (OSError, RuntimeError):
             return None, None
-        if c is None:   # psutil found no disk (a gVisor container, Windows with its disk counters off)
+        if c is None:
             return None, None
         t = time.time()
         prev, self._disk_prev = self._disk_prev, (t, c.read_bytes, c.write_bytes)
@@ -480,7 +472,7 @@ class Telemetry:
         if self.extra:
             try:
                 s.update(self.extra())
-            except Exception:  # noqa: BLE001 - telemetry must never take the server down
+            except Exception:
                 pass
         return s
 

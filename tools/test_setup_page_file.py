@@ -18,10 +18,10 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import setup  # noqa: E402
-from test_setup_golden import PROFILES, install  # noqa: E402
+import setup
+from test_setup_golden import PROFILES, install
 
-PAGE_FILE_GB, PAGE_FILE_SETTING = setup.page_file_gb, setup.page_file_setting   # the golden harness mocks the first
+PAGE_FILE_GB, PAGE_FILE_SETTING = setup.page_file_gb, setup.page_file_setting
 GROWS = "It is set to grow on demand"
 FIXED = f"Custom size with initial and maximum size {setup.PAGE_FILE_FIXED_MB} MB"
 
@@ -51,7 +51,7 @@ class Parse(unittest.TestCase):
         self.assertEqual(setup.parse_paging_file("D:\\pagefile.sys 1024 32768"), ("D", 1024, 32768))
         for managed in ("C:\\pagefile.sys 0 0", "C:\\pagefile.sys", "C:\\pagefile.sys x y"):
             self.assertEqual(setup.parse_paging_file(managed), ("C", -1, -1), managed)
-        self.assertEqual(setup.parse_paging_file("?:\\pagefile.sys"), ("?", -1, -1))      # every drive automatic
+        self.assertEqual(setup.parse_paging_file("?:\\pagefile.sys"), ("?", -1, -1))
         for junk in ("", "x", "pagefile.sys 1 2"):
             self.assertIsNone(setup.parse_paging_file(junk), junk)
 
@@ -64,35 +64,35 @@ class Reading(unittest.TestCase):
             files = on_windows(PAGE_FILE_SETTING)()
             return on_windows(PAGE_FILE_GB)(), files
 
-    def test_two_fixed_files(self):                   # this PR's author: 2 x 64000 MB on C: and D:
+    def test_two_fixed_files(self):
         gb, files = self.read(["c:\\pagefile.sys 64000 64000", "d:\\pagefile.sys 64000 64000"], ram=127.2,
                               now_mb=128000, drives={"C": (334983, 64000), "D": (178396, 64000)})
         self.assertEqual(gb, 125.0)
         self.assertFalse(setup.page_file_grows(files))
 
     def test_a_growing_file_counts_its_size_now(self):
-        for paging in (["?:\\pagefile.sys"], ["C:\\pagefile.sys 0 0"], ["C:\\pagefile.sys"]):   # system-managed
+        for paging in (["?:\\pagefile.sys"], ["C:\\pagefile.sys 0 0"], ["C:\\pagefile.sys"]):
             with self.subTest(paging):
                 gb, files = self.read(paging, now_mb=4083)
-                self.assertAlmostEqual(gb, 4083 / 1024)      # not 3 x RAM: it may not grow in time (#60)
+                self.assertAlmostEqual(gb, 4083 / 1024)
                 self.assertTrue(setup.page_file_grows(files))
         gb, files = self.read(["C:\\pagefile.sys 1024 32768"], now_mb=1024)
-        self.assertEqual(gb, 1.0)                            # its initial size, not its maximum
+        self.assertEqual(gb, 1.0)
         self.assertTrue(setup.page_file_grows(files))
         _, files = self.read(["?:\\pagefile.sys"], now_mb=4083, existing=("\\??\\D:\\pagefile.sys",),
                              drives={"D": (100000, 4083)})
-        self.assertEqual(files, [("D", -1, -1, 4083, 100000)])    # "?:" is where Windows keeps it
+        self.assertEqual(files, [("D", -1, -1, 4083, 100000)])
 
     def test_an_initial_size_larger_than_the_file_now_counts(self):
         self.assertEqual(self.read(["C:\\pagefile.sys 8192 8192"], now_mb=2048, drives={"C": (400000, 2048)})[0], 8.0)
-        gb, _ = self.read(["C:\\pagefile.sys 8192 8192"], now_mb=2048, drives={"C": (1000, 2048)})   # a full drive
+        gb, _ = self.read(["C:\\pagefile.sys 8192 8192"], now_mb=2048, drives={"C": (1000, 2048)})
         self.assertAlmostEqual(gb, 3048 / 1024)
 
     def test_off_and_unread(self):
         gb, files = self.read([])
         self.assertEqual((gb, files), (0.0, []))
         self.assertFalse(setup.page_file_grows(files))
-        gb, files = self.read(None, now_mb=4083)             # the setting cannot be read: the commit limit alone
+        gb, files = self.read(None, now_mb=4083)
         self.assertAlmostEqual(gb, 4083 / 1024)
         self.assertIsNone(files)
         self.assertFalse(setup.page_file_grows(files))
@@ -118,7 +118,7 @@ class Advice(unittest.TestCase):
                 self.assertIn("a fixed 64 GB worked", text)
                 self.assertIn(FIXED, text)
         self.assertNotIn(GROWS, setup.page_file_advice(0.0, []))
-        self.assertNotIn(GROWS, setup.page_file_advice(1.0, None))   # the setting unread
+        self.assertNotIn(GROWS, setup.page_file_advice(1.0, None))
 
 
 class StepOne(unittest.TestCase):
@@ -150,7 +150,7 @@ class StepOne(unittest.TestCase):
                 self.assertNotIn(GROWS, line)
 
     def test_the_threshold_is_unchanged(self):
-        self.assertIsNone(self.check(["?:\\pagefile.sys"], 8192))          # 8 GB now: not warned, as before
+        self.assertIsNone(self.check(["?:\\pagefile.sys"], 8192))
         self.assertIsNone(self.check(["C:\\pagefile.sys 64000 64000"], 64000))
 
 

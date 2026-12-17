@@ -1,9 +1,3 @@
-// route_window_parity - the verify window's batched routing against the per-token calls, bit for bit.
-//
-// `moe_route_window` replaces n per-token (projection + top-k) pairs by one multi-column BF16 projection and one
-// n-token top-k.  Speculative decoding is exact only if a token's route does not depend on how many tokens share
-// its window, so both batched kernels must equal their one-token forms exactly - this checks that on random data
-// shaped like the router (2560 -> 256, top-10) and like the shared-expert gate (2560 -> 1).
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -18,14 +12,9 @@
 
 namespace {
 void ck(dpct::err0 e, const char *what) {
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
 }
 uint16_t bf16(float f) { uint32_t i; std::memcpy(&i, &f, 4); return (uint16_t) ((i + ((i >> 16) & 1u) + 0x7FFFu) >> 16); }
-}  // namespace
+}
 
 int main() {
     const int N = 2560, E = 256, K = 10;
@@ -54,21 +43,9 @@ int main() {
                        dyn = (float *)sycl::malloc_device(
                            (size_t)T * n_out * 4, dpct::get_in_order_queue())),
                    "yn");
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                    dw, w.data(), w.size() * 2).wait()),
                "up w");
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                    dx, x.data(), x.size() * 4).wait()),
                "up x");

@@ -24,7 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import strata_mcp as M  # noqa: E402
+import strata_mcp as M
 
 FAKE_SETUP = r'''
 import json, sys, time
@@ -188,7 +188,7 @@ class FakeRoot(unittest.TestCase):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        for _ in range(20):                             # Windows: a log may still be closing
+        for _ in range(20):
             try:
                 self.tmp.cleanup()
                 break
@@ -211,7 +211,6 @@ class FakeRoot(unittest.TestCase):
         return cfg
 
 
-# ------------------------------------------------------------------------------------------------ the protocol
 class Protocol(FakeRoot):
     def run_lines(self, msgs):
         inp = io.BytesIO(("\n".join(m if isinstance(m, str) else json.dumps(m) for m in msgs) + "\n").encode())
@@ -244,7 +243,7 @@ class Protocol(FakeRoot):
         self.assertIn("families", call["structuredContent"])
         self.assertEqual(json.loads(call["content"][0]["text"])["recommendation"]["model"], "IQ3_XXS")
         self.assertEqual(r[4]["result"], {})
-        self.assertNotIn(None, r)                       # the notification got no answer
+        self.assertNotIn(None, r)
 
     def test_older_protocol_and_errors(self):
         r = self.run_lines([
@@ -259,7 +258,7 @@ class Protocol(FakeRoot):
         self.assertEqual(r[2]["error"]["code"], -32602)
         self.assertEqual(r[3]["error"]["code"], -32601)
         self.assertTrue(r[4]["result"]["isError"])
-        self.assertNotIn("structuredContent", r[4]["result"])   # 2024-11-05 has no structured results
+        self.assertNotIn("structuredContent", r[4]["result"])
 
     def test_real_stdio_process(self):
         """The script itself over a pipe: stdout carries only JSON-RPC lines."""
@@ -281,7 +280,6 @@ class Protocol(FakeRoot):
         self.assertEqual(p.returncode, 2)
 
 
-# ------------------------------------------------------------------------------------------------ validation
 class Validation(FakeRoot):
     def assertRejected(self, tool, args, text):
         res, err = self.call(tool, args)
@@ -301,10 +299,10 @@ class Validation(FakeRoot):
         self.assertRejected("strata_install", {"backend": "rocm"}, "backend must be one of")
         self.assertRejected("strata_install", {"command": "setup.py --build"}, "unknown argument")
         res, err = self.call("strata_install", {"family": "swift", "model": "IQ3_S"})
-        self.assertFalse(err, res)                      # Swift 1.5 got its IQ3_S (same shard layout as its IQ2_XS)
+        self.assertFalse(err, res)
         self.assertIn("--family swift --model IQ3_S", res["plan"]["setup_command"])
         res, err = self.call("strata_install", {"family": "unsloth", "model": "UD-Q4_K_XL", "vision": "yes"})
-        self.assertFalse(err, res)                      # #967: images are allowed with UD-Q4_K_XL (setup warns)
+        self.assertFalse(err, res)
         self.assertEqual(res["plan"]["images"], "yes")
         self.assertRejected("strata_install", {"vision": "yes\nrm"}, "control characters")
 
@@ -357,7 +355,6 @@ class Validation(FakeRoot):
         self.assertEqual(res["lines"], ["engine line 1", "engine line 2"])
 
 
-# ------------------------------------------------------------------------------------------------ install
 class Install(FakeRoot):
     def wait_job(self):
         self.assertTrue(wait_for(lambda: not self.strata.install_job()["running"], 60))
@@ -391,7 +388,7 @@ class Install(FakeRoot):
         res, err = self.call("strata_install", {"family": "coder", "confirm": True})
         self.assertFalse(err, res)
         self.assertTrue(wait_for(lambda: (self.strata.install_job() or {}).get("download") is not None, 30))
-        res, err = self.call("strata_install", {"model": "IQ3_S", "confirm": True})   # a second call: progress only
+        res, err = self.call("strata_install", {"model": "IQ3_S", "confirm": True})
         self.assertFalse(err)
         self.assertIn("an install is running", res["summary"])
         self.assertEqual(res["install"]["step"], "5/7: downloading Qwen3.8-Flash-Next Q2_0")
@@ -420,7 +417,6 @@ class Install(FakeRoot):
         self.assertIsNone(self.strata.install_job())
 
 
-# ------------------------------------------------------------------------------------------------ start / stop / status
 class StartStop(FakeRoot):
     def test_start_status_bench_stop(self):
         port = free_port()
@@ -437,7 +433,7 @@ class StartStop(FakeRoot):
         self.assertEqual(srv["gpu"]["total_mib"], 12227)
         self.assertIn("this MCP server", srv["started_by"])
 
-        res, err = self.call("strata_start", {})            # already running: nothing new
+        res, err = self.call("strata_start", {})
         self.assertIn("already running", res["summary"])
 
         b, err = self.call("strata_benchmark", {"max_tokens": 64})
@@ -506,12 +502,11 @@ class StartStop(FakeRoot):
         self.assertFalse(err, res)
         self.assertIn("only its model was unloaded", res["summary"])
         time.sleep(0.5)
-        self.assertIsNone(p.poll())                      # the server itself was not touched
+        self.assertIsNone(p.poll())
 
     def test_never_kills_an_unrelated_process(self):
         other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
         self.extra.append(other)
-        # a stale record: this process id, but another start time (a reused id)
         self.strata.save_state("server", {"pid": other.pid, "ident": "win:1" if M.WIN else "linux:1",
                                           "port": free_port(), "model": "q2_0"})
         res, _ = self.call("strata_stop", {})
@@ -544,7 +539,6 @@ class StartStop(FakeRoot):
             httpd.server_close()
 
 
-# ------------------------------------------------------------------------------------------------ helpers
 class Helpers(unittest.TestCase):
     def test_progress_from_setup_output(self):
         with tempfile.TemporaryDirectory() as d:
@@ -586,9 +580,9 @@ class Helpers(unittest.TestCase):
         self.assertTrue(fam["images"])
         by = {x["model"]: x for x in fam["sizes"]}
         self.assertEqual((by["UD-IQ4_XS"]["experimental"], by["UD-IQ4_XS"]["images"]), (False, True))
-        self.assertEqual((by["UD-Q4_K_XL"]["experimental"], by["UD-Q4_K_XL"]["images"]), (False, True))   # #967
+        self.assertEqual((by["UD-Q4_K_XL"]["experimental"], by["UD-Q4_K_XL"]["images"]), (False, True))
         self.assertFalse(by["UD-IQ4_XS"]["on_this_pc"].startswith("experimental"))
-        self.assertIn("read from the SSD", by["UD-Q4_K_XL"]["on_this_pc"])      # 64 GB: the RAM budget
+        self.assertIn("read from the SSD", by["UD-Q4_K_XL"]["on_this_pc"])
         fam = next(f for f in s.model_table({"ram_gb": 127.8, "gpus": []}) if f["family"] == "unsloth")
         by = {x["model"]: x for x in fam["sizes"]}
         self.assertEqual(by["UD-Q4_K_XL"]["on_this_pc"], "fits (all of its experts in RAM)")

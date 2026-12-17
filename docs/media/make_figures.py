@@ -14,7 +14,6 @@ OUT = ROOT / "docs" / "media"
 SPRITE = (ROOT / "serve" / "web" / "sprite.svg").read_text(encoding="utf-8")
 FONT = base64.b64encode((ROOT / "serve" / "web" / "fonts" / "outfit-latin-wght.woff2").read_bytes()).decode()
 
-# the app's tokens (light, then dark)
 CSS = """
 @font-face{font-family:"Outfit";src:url(data:font/woff2;base64,%s) format("woff2");font-weight:100 900}
 text{font-family:"Outfit",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;fill:#221e1f}
@@ -81,7 +80,6 @@ def arrow(x1, y1, x2, y2, cls="arrow"):
 def how_it_works():
     W, H = 960, 470
     b = []
-    # the headline strip: one word, 10 experts
     b.append(rect(24, 24, W - 48, 92))
     b.append(icon("i-chat", 48, 50, 36))
     b.append(text(100, 62, "The model is made of 24,576 small specialists - “experts”.", 19, 600))
@@ -90,7 +88,6 @@ def how_it_works():
     b.append(text(100, 106, "on your graphics card and the rest in RAM - so it runs on a normal PC.", 15, 400, "muted"))
     b.append(dots(W - 262, 46, 28, 4, 7.6, 10, seed=3))
     b.append(text(W - 262, 94, "10 at work for one word", 12, 500, "acc-t"))
-    # three cards
     cw, ch, cy = 288, 316, 136
     xs = [24, 24 + cw + 24, 24 + 2 * (cw + 24)]
     cards = [
@@ -115,7 +112,7 @@ def how_it_works():
         if rows:
             b.append(dots(x + 26, cy + 196, cols, rows, 9.4, lit, lit_cls, seed=len(title)))
             b.append(text(x + 20, cy + 196 + rows * 9.4 + 14, dlabel, 12, 500, "muted"))
-        else:                                       # the SSD: a table of rows, a few being read
+        else:
             for r in range(6):
                 yy = cy + 190 + r * 17
                 b.append(rect(x + 20, yy, cw - 40, 11, 4, "warn" if r in (1, 4) else "soft"))
@@ -133,9 +130,8 @@ def guess_and_check():
     b.append(text(92, 113, "and keeps the ones it agrees with. The big model decides every word - it just arrives 1.6-1.8x sooner.",
                   15, 400, "muted"))
     words = ["def", "reverse", "(items", "):"]
-    fixed = ", key):"                                  # the model's own word where the guess was wrong
+    fixed = ", key):"
     ok = [True, True, True, False]
-    # row 1: the helper's guesses (dashed chips)
     y1, y2 = 156, 238
     b.append(text(48, y1 + 24, "Helper guesses", 14, 600, "muted"))
     b.append(text(48, y2 + 24, "Big model checks", 14, 600, "muted"))
@@ -147,20 +143,18 @@ def guess_and_check():
         b.append(f'<rect x="{x}" y="{y1}" width="{wd}" height="38" rx="10" class="dash" stroke-width="1.4"/>')
         b.append(text(x + wd / 2, y1 + 25, w, 16, 500, "ink", "middle"))
         x += wd + 14
-    # row 2: the verdicts
     for i, ((x, wd), good) in enumerate(zip(xs, ok)):
         tone = "acc" if good else "dan"
         b.append(rect(x, y2, wd, 38, 10, tone + "-tint"))
         b.append(text(x + wd / 2 - 8, y2 + 25, words[i], 16, 600, tone + "-t", "middle"))
         b.append(icon("i-check" if good else "i-error", x + wd - 22, y2 + 11, 16, "icon-" + tone))
-        if not good:                                   # the model's own word beside the rejected guess
+        if not good:
             fx = x + wd + 10
             fw = 26 + len(fixed) * 9
             b.append(rect(fx, y2, fw, 38, 10, "acc-tint"))
             b.append(text(fx + fw / 2, y2 + 25, fixed, 16, 600, "acc-t", "middle"))
             xs[i] = (fx, fw)
         b.append(f'<line x1="{x + wd / 2}" y1="{y1 + 40}" x2="{x + wd / 2}" y2="{y2 - 4}" class="line" stroke-width="1.4"/>')
-    # the result
     rx = xs[-1][0] + xs[-1][1] + 40
     b.append(arrow(rx, y2 + 19, rx + 30, y2 + 19))
     b.append(rect(rx + 42, y2 - 6, W - 48 - (rx + 42), 50, 12, "acc"))

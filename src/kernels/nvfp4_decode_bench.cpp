@@ -1,12 +1,3 @@
-// src/kernels/nvfp4_decode_bench.cpp - the decode path's grouped GPU experts (native_expert_grouped) timed on random
-// blobs of a format pair, as weight bytes per second against the card's DRAM bandwidth, plus a hash of the output so
-// a kernel change can be checked bit for bit.
-//
-//     nvfp4_decode_bench [gu_type d_type] [groups] [tokens per group] [iters]
-//
-// Defaults: 40 40 (NVFP4), 64 groups (distinct ~2.7 MB blobs: far past L2), 2 tokens each, 50 iterations.  UD-IQ4_XS's
-// experts: 21 20 (IQ3_S gate/up, IQ4_NL down).  Random bytes: the values are meaningless, the timing is not (the
-// kernels have no data-dependent branches but the NVFP4 scale decode), and the hash is stable for a given build.
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -25,10 +16,10 @@ namespace {
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
-    {   // the UE4M3 decode built from bits (iq_kernels.cu) against the ldexpf form it replaced, all 256 bytes
+    {
         int bad = 0;
         for (int x = 0; x < 256; ++x) {
             const int e = (x >> 3) & 0xF, m = x & 7;
@@ -50,11 +41,11 @@ int main(int argc, char** argv) {
     constexpr int64_t N = 2560, FF = 640;
     if (!k::native_expert_supported(gu, dt, N, FF)) { std::fprintf(stderr, "types %d/%d not supported\n", gu, dt); return 2; }
     const k::NativeExpertLayout L = k::native_expert_layout(gu, dt, N, FF);
-    const int E = G * TPG, T = 8;                      // entries; tokens of the window (activations)
+    const int E = G * TPG, T = 8;
     std::mt19937 rng(20261012);
     std::vector<uint8_t> blobs((size_t) G * L.bytes);
     for (auto& b : blobs) b = (uint8_t) (rng() & 0xFF);
-    if (gu == 40 || dt == 40) {                        // NVFP4: UE4M3 scales in the checkpoint's range, sane tails
+    if (gu == 40 || dt == 40) {
         for (int g = 0; g < G; ++g) {
             uint8_t* b = blobs.data() + (size_t) g * L.bytes;
             auto fix = [&](size_t off, size_t bytes) {
@@ -68,11 +59,9 @@ int main(int argc, char** argv) {
                 std::memcpy(b + L.tail_off, t, sizeof t);
             }
         }
-    } else {                                           // the other formats: fp16 block scales kept finite (|d| < 2)
+    } else {
         for (size_t i = 1; i < blobs.size(); i += 2) blobs[i] &= 0x3B;
     }
-    // NVFP4_BENCH_FILE=<experts.bin or its head>: the blobs are read from it (the first G whole blobs, cycled when it
-    // holds fewer), real GPTQ / ModelOpt weights instead of random ones
     if (const char* fp = std::getenv("NVFP4_BENCH_FILE")) {
         FILE* f = std::fopen(fp, "rb");
         if (!f) { std::fprintf(stderr, "cannot open %s\n", fp); return 2; }
@@ -98,7 +87,7 @@ int main(int argc, char** argv) {
         for (int j = 0; j < TPG; ++j) { dst[g * TPG + j] = (g * TPG + j) % T + T * ((g * TPG + j) / T); tok[g * TPG + j] = (g + j) % T; }
     }
     start[G] = E;
-    for (int e = 0; e < E; ++e) dst[e] = e;            // one output row per entry (no summation races in the hash)
+    for (int e = 0; e < E; ++e) dst[e] = e;
     float *dx, *dout; void *dxq, *scr; unsigned long long* dptr; int32_t *dstart, *dng, *ddst, *dtok;
     ck(cudaMalloc(&dx, x.size() * 4), "x");
     ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
@@ -116,14 +105,13 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&dtok, 4 * E), "t");
     ck(cudaMemcpy(dtok, tok.data(), 4 * E, cudaMemcpyHostToDevice), "t");
     k::quantize_q8_1_rows(dx, T, N, dxq, nullptr);
-    // NVFP4_BENCH_PHASE=1: gate/up + SwiGLU + quantize only, 2: down only (native_expert_set_mode), 0/unset: all
     if (const char* ph = std::getenv("NVFP4_BENCH_PHASE")) k::native_expert_set_mode(-1, std::atoi(ph));
     auto run = [&] { k::native_expert_grouped(L, dptr, dstart, dng, ddst, dtok, G, E, dxq, scr, dout, nullptr); };
     run();
     ck(cudaDeviceSynchronize(), "warm");
     std::vector<float> out((size_t) E * N);
     ck(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost), "out");
-    uint64_t h = 1469598103934665603ull;               // FNV-1a over the output bytes
+    uint64_t h = 1469598103934665603ull;
     for (const float& v : out) {
         const auto* p = reinterpret_cast<const uint8_t*>(&v);
         for (int i = 0; i < 4; ++i) h = (h ^ p[i]) * 1099511628211ull;
@@ -146,8 +134,8 @@ int main(int argc, char** argv) {
     int dev = 0, bus = 0, clk = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&bus, cudaDevAttrGlobalMemoryBusWidth, dev);
-    cudaDeviceGetAttribute(&clk, cudaDevAttrMemoryClockRate, dev);   // kHz
-    const double peak = 2.0 * clk * 1e3 * (bus / 8) / 1e9;            // GB/s, DDR
+    cudaDeviceGetAttribute(&clk, cudaDevAttrMemoryClockRate, dev);
+    const double peak = 2.0 * clk * 1e3 * (bus / 8) / 1e9;
     const double bytes = (double) G * (double) L.bytes;
     std::printf("types %d/%d  blob %zu B  groups %d x %d tokens: best %.3f ms  mean %.3f ms  -> %.1f GB/s of weights "
                 "(%.0f%% of the %.0f GB/s DRAM peak)  out hash %016llx\n", gu, dt, L.bytes, G, TPG, best, sum / IT,

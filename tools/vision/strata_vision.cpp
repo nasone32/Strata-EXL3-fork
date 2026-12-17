@@ -1,18 +1,3 @@
-// tools/vision/strata_vision.cpp - the image half of Strata's multimodal path.
-//
-// Turns an image into the embeddings the text model reads in place of its <|image_pad|> tokens, with llama.cpp's
-// mtmd library and the model's mmproj file (vision encoder + projector).  The engine does the rest: it places the
-// rows at the image's pad tokens and gives them their 2-D M-RoPE positions (see --serve GENI in generate.cpp).
-//
-//   strata-vision --mmproj <mmproj.gguf> --model <text model .gguf, first split> [--gpu] [--threads N]
-//                 [--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto]
-// Flash attention defaults to auto, and to off on the CPU when ggml is built with AVX-512 (see main).
-//
-// Resident: prints "READY <n_embd>", then per stdin line
-//   ENC <image path> <output path>   ->  "OK <n_tokens> <nx> <ny> <ms>"  or  "ERR <message>"
-//   QUIT
-// The output file is  int32 {0x31455653 'SVE1', n_tokens, nx, ny, n_embd}  then float32 [n_tokens][n_embd],
-// row i at grid position (x = i % nx, y = i / nx).  The text model is opened vocab-only (no weights).
 #include "ggml-cpu.h"
 #include "gguf.h"
 #include "llama.h"
@@ -40,8 +25,6 @@ void quiet_log(ggml_log_level level, const char* text, void*) {
     if (level >= GGML_LOG_LEVEL_WARN) std::fputs(text, stderr);
 }
 
-// "ENC <image> <out>": paths may contain spaces, so the image path ends at the last " " before the output path;
-// the server always writes paths without spaces, but a user calling the tool by hand might not
 bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     if (line.rfind("ENC ", 0) != 0) return false;
     const std::string rest = line.substr(4);
@@ -52,7 +35,7 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     return !img.empty() && !out.empty();
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::string mmproj, model;
@@ -71,8 +54,8 @@ int main(int argc, char** argv) {
         else if (a == "--gpu") gpu = true;
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--max-tokens") max_tokens = std::atoi(next().c_str());
-        else if (a == "--min-tokens") min_tokens = std::atoi(next().c_str());   // mtmd image_min_tokens (#767)
-        else if (a == "--flash-attn") {   // FA keeps K and V in FP16; off = the attention in FP32
+        else if (a == "--min-tokens") min_tokens = std::atoi(next().c_str());
+        else if (a == "--flash-attn") {
             const std::string v = next();
             fa = v == "on" ? LLAMA_FLASH_ATTN_TYPE_ENABLED : v == "off" ? LLAMA_FLASH_ATTN_TYPE_DISABLED
                                                                         : LLAMA_FLASH_ATTN_TYPE_AUTO;
@@ -85,8 +68,6 @@ int main(int argc, char** argv) {
                              "[--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto]\n");
         return 2;
     }
-    // On the CPU the GPU stays unseen: a CUDA build otherwise opens a context there (measured: 0.4-0.7 GB of VRAM,
-    // 150-260 expert slots less for the engine beside it).  Before anything reaches the CUDA runtime.
     if (!gpu) {
 #ifdef _WIN32
         _putenv_s("CUDA_VISIBLE_DEVICES", "-1");
@@ -99,9 +80,7 @@ int main(int argc, char** argv) {
     llama_backend_init();
 
     const auto load_t0 = std::chrono::steady_clock::now();
-#if !defined(_WIN32) && !defined(__APPLE__)   // macOS has no posix_fadvise
-    // ask the OS for the projector file up front (128 KiB steps) so the loader's sequential reads find it cached;
-    // STRATA_READ_AHEAD=0 turns it off, as in the engine
+#if !defined(_WIN32) && !defined(__APPLE__)
     if (const char* ra = std::getenv("STRATA_READ_AHEAD"); ra == nullptr || std::atoi(ra) != 0) {
         const int fd = open(mmproj.c_str(), O_RDONLY);
         if (fd >= 0) {
@@ -121,14 +100,8 @@ int main(int argc, char** argv) {
     cp.use_gpu = gpu;
     cp.print_timings = false;
     cp.warmup = false;
-    // On the CPU "auto" turns flash attention on.  ggml's fast (tiled) CPU kernel for it needs the head size, 72 in this
-    // encoder, to be a multiple of the vector width: 8 floats with AVX2 (the release builds), 16 with AVX-512 (a build
-    // from source on a CPU that has it), where ggml falls back to a kernel that is several times slower and accumulates
-    // in FP16.  A 1024x1024 picture on a Ryzen 7 7700X, 8 threads: AVX2 8-10 s with it, 14-15 s without; AVX-512 44 s
-    // with it (26% off the FP32 attention's output), 13 s without.
     if (!gpu && !fa_given && ggml_cpu_has_avx512()) fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.flash_attn_type = fa;
-    // on the CPU without --threads: one per core (mtmd's own default is 4 threads)
     if (threads <= 0 && !gpu) threads = std::max(1u, std::thread::hardware_concurrency() / 2);
     if (threads > 0) cp.n_threads = threads;
     if (max_tokens > 0) cp.image_max_tokens = max_tokens;
@@ -141,7 +114,6 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "strata-vision: model files loaded in %.1f s\n",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count());
-    // a vocab-only model reports no hparams, so the width comes from the projector: its output is the model's input
     int n_embd = 0;
     {
         gguf_init_params gp{true, nullptr};
@@ -151,12 +123,6 @@ int main(int argc, char** argv) {
         if (gg) gguf_free(gg);
     }
     if (n_embd <= 0) { std::printf("ERR the vision encoder has no projection_dim\n"); std::fflush(stdout); return 1; }
-    // Warm up at the LARGEST picture before READY: the encoder's GPU work buffers are allocated now, not at the first
-    // real picture.  The server starts this process before the engine, so the engine sizes its expert cache from
-    // what is really left; allocating ~1 GB later, on a GPU the engine has filled, made Windows page GPU memory and
-    // the engine crawl to a standstill.  (A square image well above any cap; mtmd scales it to the token limit.)
-    // On the CPU there is no VRAM to reserve, and the warm-up would only delay the engine's start by one encode
-    // (~6 s at 1,024 tokens).
     if (!gpu) std::fprintf(stderr, "strata-vision: on the CPU, %d threads, no warm-up\n", threads);
     else {
         const auto warm_t0 = std::chrono::steady_clock::now();
@@ -209,7 +175,6 @@ int main(int argc, char** argv) {
         if (err.empty()) {
             const mtmd_image_tokens* it = mtmd_input_chunk_get_tokens_image(ichunk);
             const int n = (int) mtmd_input_chunk_get_n_tokens(ichunk);
-            // the grid from the decoder positions (nx/ny getters are deprecated): x and y of the last token
             const mtmd_decoder_pos last = mtmd_image_tokens_get_decoder_pos(it, 0, (size_t) n - 1);
             const int nx = (int) last.x + 1, ny = (int) last.y + 1;
             if (nx * ny != n) err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";

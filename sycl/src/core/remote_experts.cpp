@@ -18,8 +18,6 @@ constexpr int64_t H = strata::kernels::cpu::H;
 constexpr int64_t FF = strata::kernels::cpu::FF;
 constexpr int64_t CAP = strata::kernels::cpu::MAXT * 10;
 
-// Small enough to copy as one pinned buffer per layer. The kernels read the
-// individual arrays through pointers into the same device allocation.
 struct RemoteMeta {
     unsigned long long ptr[CAP];
     int32_t start[CAP + 1];
@@ -40,10 +38,6 @@ struct DeviceScope {
             failed_step = "cudaGetDevice";
             return;
         }
-        /*
-        DPCT1093: The "device" device may be not the one intended for use.
-        Adjust the selected device if needed.
-        */
         status = DPCT_CHECK_ERROR(dpct::select_device(device));
         if (status != 0) {
             failed_step = "cudaSetDevice";
@@ -51,19 +45,10 @@ struct DeviceScope {
         }
         ok = true;
     }
-    /*
-    DPCT1093: The "previous" device may be not the one intended for use.
-    Adjust the selected device if needed.
-    */
     ~DeviceScope() { if (previous >= 0) dpct::select_device(previous); }
     std::string error(int device) const {
         return std::string("CUDA") + std::to_string(device) +
                " experts: " + (failed_step ? failed_step : "device switch") +
-               /*
-               DPCT1009: SYCL reports errors using exceptions and does not
-               use error codes. Please replace the "get_error_string_dummy(...)"
-               with a real error-handling function.
-               */
                "(" +
                std::to_string(device) +
                ") failed: " + dpct::get_error_string_dummy(status) +
@@ -73,16 +58,11 @@ struct DeviceScope {
 
 bool check(dpct::err0 result, const char *what, std::string &err, int device) {
     if (result == 0) return true;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
     err = "CUDA" + std::to_string(device) + " experts: " + what + ": " +
           dpct::get_error_string_dummy(result);
     return false;
 }
-} // namespace
+}
 
 RemoteExperts::~RemoteExperts() { close(); }
 
@@ -95,26 +75,11 @@ bool RemoteExperts::preflight(int device, double &free_gib,
         err = "CUDA" + std::to_string(device) + " experts: CUDA device is not visible";
         return false;
     }
-    // The layer waits for this GPU on the CPU pool's critical path: spin instead of sleeping, whose wake-up
-    // costs more than a small expert batch takes (measured: ~0.3 ms per round trip on Windows).  Only possible
-    // before the device's context exists, so first thing; STRATA_REMOTE_SPIN=0 keeps the driver's default.
     const char* spin = std::getenv("STRATA_REMOTE_SPIN");
-    /*
-    DPCT1007: Migration of cudaInitDevice is not supported.
-    */
-    (void) spin;   // SYCL: no cudaInitDevice scheduling flags; the runtime picks its own wait policy
-    /*
-    DPCT1026: The call to cudaGetLastError was removed because this
-    functionality is redundant in SYCL.
-    */
+    (void) spin;
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
     size_t free_bytes = 0, total_bytes = 0;
-    /*
-    DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions for
-    device information which may not be supported by all compilers or runtimes.
-    You may need to adjust the code.
-    */
     if (!check(DPCT_CHECK_ERROR(dpct::get_current_device().get_memory_info(
                    free_bytes, total_bytes)),
                "preflight free memory", err, device)) return false;
@@ -160,7 +125,7 @@ void RemoteExperts::close() {
 bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                          const std::vector<std::pair<int32_t, int32_t>> &ranked,
                          const ExpertCache &primary, ExpertSource &source,
-                         std::vector<uint8_t> &claimed, std::string &err, bool /*auto_size*/) try {
+                         std::vector<uint8_t> &claimed, std::string &err, bool ) try {
     close();
     int count = 0;
     if (!check(DPCT_CHECK_ERROR(count = dpct::device_count()),
@@ -194,11 +159,6 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         for (const auto& pair : selected) sizes.push_back((int64_t) lay.blob_bytes(pair.first));
     }
     size_t free_bytes = 0, total_bytes = 0;
-    /*
-    DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions for
-    device information which may not be supported by all compilers or runtimes.
-    You may need to adjust the code.
-    */
     if (!check(DPCT_CHECK_ERROR(dpct::get_current_device().get_memory_info(
                    free_bytes, total_bytes)),
                "free memory", err, device)) {
@@ -207,7 +167,6 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     uint64_t needed = 0;
     for (const auto& pair : selected)
         needed += lay.native ? (lay.blob_bytes(pair.first) + 255) / 256 * 256 : lay.max_blob;
-    // Leave room for the CUDA context, staging and later driver allocations, especially under WDDM.
     if (needed + (512ull << 20) > free_bytes) {
         err = "CUDA" + std::to_string(device) + " experts: slots leave less than 512 MiB free; reduce --expert-cache-device" + std::to_string(device);
         close(); return false;
@@ -236,46 +195,17 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         (size_t) strata::kernels::moe_hit_grouped_scratch_bytes(CAP, H, FF),
         strata::kernels::native_expert_scratch_bytes(CAP, FF));
     const bool allocated =
-        /*
-        DPCT1025: The SYCL queue is created ignoring the flag and priority
-        options.
-        */
         check(DPCT_CHECK_ERROR(
                   stream_ = dpct::get_current_device().create_queue(true)),
               "stream", err, device) &&
-        /*
-        DPCT1048: The original value cudaHostAllocPortable is not meaningful
-        in the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
-        /*
-        DPCT1048: The original value cudaHostAllocMapped is not meaningful in
-        the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
         check(
             DPCT_CHECK_ERROR(h_x_ = sycl::malloc_host<float>(
                                  (size_t)CAP * H, dpct::get_in_order_queue())),
             "input staging", err, device) &&
-        /*
-        DPCT1048: The original value cudaHostAllocPortable is not meaningful
-        in the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
-        /*
-        DPCT1048: The original value cudaHostAllocMapped is not meaningful in
-        the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
         check(
             DPCT_CHECK_ERROR(h_out_ = sycl::malloc_host<float>(
                                  (size_t)CAP * H, dpct::get_in_order_queue())),
             "result staging", err, device) &&
-        /*
-        DPCT1048: The original value cudaHostAllocPortable is not meaningful
-        in the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
         check(DPCT_CHECK_ERROR(
                   h_meta_ = (void *)sycl::malloc_host(
                       sizeof(RemoteMeta), dpct::get_in_order_queue())),
@@ -304,16 +234,10 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
                       sizeof(RemoteMeta), dpct::get_in_order_queue())),
               "group metadata", err, device);
     if (!allocated) { close(); return false; }
-    // Zero-copy: the helper reads its input from, and writes its compact rows into, the pinned host buffers
-    // directly - two copies fewer per layer, each of which is a PCIe round trip.  STRATA_REMOTE_ZEROCOPY=0 copies.
     const char* zc = std::getenv("STRATA_REMOTE_ZEROCOPY");
     zero_copy_ = !(zc && zc[0] == '0') &&
                  DPCT_CHECK_ERROR(*(void **)&z_x_ = (float *)h_x_) == 0 &&
                  DPCT_CHECK_ERROR(*(void **)&z_out_ = (float *)h_out_) == 0;
-    /*
-    DPCT1026: The call to cudaGetLastError was removed because this
-    functionality is redundant in SYCL.
-    */
     auto *meta = (RemoteMeta *)d_meta_;
     d_ptr_ = meta->ptr;
     d_start_ = meta->start;
@@ -347,7 +271,6 @@ catch (sycl::exception const &exc) {
 bool RemoteExperts::begin(int64_t layer, const float *x, const int32_t *ids,
                           int64_t n_tok, int64_t k, const int32_t *kind,
                           const int32_t *primary_res, std::string &err) try {
-    // cumulative host time in here (staging and launches), reported per request by the driver
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
@@ -382,16 +305,12 @@ bool RemoteExperts::begin(int64_t layer, const float *x, const int32_t *ids,
     for (size_t g = 0; g < group_id_.size(); ++g) {
         start_.push_back((int32_t) dst_.size());
         for (int64_t i = 0; i < n; ++i) if (group_of_[(size_t) i] == (int32_t) g) {
-            // The grouped kernels read the activation from `tok`, so their
-            // output row can instead be packed densely for the USB4 return.
             original_row_.push_back((int32_t) i);
             dst_.push_back((int32_t) dst_.size());
             tok_.push_back((int32_t) (i / k));
         }
     }
     start_.push_back((int32_t) dst_.size());
-    // Private pinned buffers survive until this GPU has consumed them. The CPU
-    // pool can write other output rows without a cross-device race.
     std::memcpy(h_x_, x, (size_t) n_tok * H * sizeof(float));
     auto* meta = (RemoteMeta*) h_meta_;
     std::memcpy(meta->ptr, ptr_.data(), ptr_.size() * sizeof(ptr_[0]));
@@ -404,22 +323,10 @@ bool RemoteExperts::begin(int64_t layer, const float *x, const int32_t *ids,
     groups_ = (int32_t) group_id_.size();
     const dpct::queue_ptr s = stream_;
     const bool staged =
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         (zero_copy_ ||
          check(DPCT_CHECK_ERROR(
                    s->memcpy(d_x_, h_x_, (size_t)n_tok * H * sizeof(float))),
                "copy input", err, device_)) &&
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         check(DPCT_CHECK_ERROR(s->memcpy(d_meta_, h_meta_, sizeof(RemoteMeta))),
               "copy group metadata", err, device_);
     if (!staged) return false;
@@ -436,12 +343,6 @@ bool RemoteExperts::begin(int64_t layer, const float *x, const int32_t *ids,
                                         groups_, (int64_t) dst_.size(), d_q8_, d_scales_, d_scratch_, zero_copy_ ? z_out_ : d_out_, s);
     }
     const uint64_t compact_bytes = (uint64_t) dst_.size() * H * sizeof(float);
-    /*
-    DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While
-    the origin API might be synchronous, it depends on the type of operand
-    memory, so you may need to call wait() on event return by memcpy API to
-    ensure synchronization behavior.
-    */
     if (!zero_copy_ && !check(DPCT_CHECK_ERROR(s->memcpy(
                                   h_out_, d_out_, (size_t)compact_bytes)),
                               "copy results", err, device_)) return false;
@@ -474,4 +375,4 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-} // namespace strata::core
+}

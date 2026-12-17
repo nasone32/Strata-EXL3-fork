@@ -35,12 +35,11 @@ LLAMA = ENGINE / "third_party" / "llama.cpp"
 sys.path.insert(0, str(LLAMA / "gguf-py"))
 sys.path.insert(0, str(LLAMA))
 
-import gguf  # noqa: E402
-from conversion import qwen4exp as Q4  # noqa: E402
+import gguf
+from conversion import qwen4exp as Q4
 
 T = gguf.GGMLQuantizationType
 
-# Strata reads these as BF16 (tools/iq_pack.py BF16_PROJECTIONS + BF16_OUTPUT, and the routers).
 BF16_SUFFIXES = (
     "hc_attn_down.weight", "hc_attn_up.weight", "hc_attn_inject.weight",
     "hc_ffn_down.weight", "hc_ffn_up.weight", "hc_ffn_inject.weight",
@@ -69,8 +68,6 @@ def install_policy() -> None:
         return base_force(self, name, new_name, bid, n_dims)
 
     def place_ple_shard(self, data_torch, name):
-        # Record the shard so the parts check in prepare_tensors still holds, and the row width for the
-        # metadata; write nothing - the table comes from the IQ4_NL PLE GGUF at run time.
         idx = int(name.rsplit("shard_", 1)[1].split(".", 1)[0])
         self._ple_shards[idx] = name
         self._ple_row_dim = int(data_torch.shape[-1])
@@ -92,7 +89,7 @@ def main() -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
 
     install_policy()
-    import convert_hf_to_gguf as C  # noqa: E402  (after the policy is installed on the class)
+    import convert_hf_to_gguf as C
 
     argv = [str(model), "--outtype", "q8_0", "--outfile", str(out)]
     if a.dry_run:
@@ -102,7 +99,7 @@ def main() -> int:
     rc = C.main()
     took = time.time() - t0
 
-    try:   # a release bundle ships the converter's files without git: its COMMIT file names the commit
+    try:
         commit = subprocess.run(["git", "-C", str(LLAMA), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
     except OSError:
         commit = ""

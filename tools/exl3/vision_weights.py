@@ -49,15 +49,15 @@ from typing import Any
 
 import numpy as np
 
-try:                                                   # imported as a package (tools on sys.path) ...
+try:
     from .codebook import CB_3INST, CB_MCG, CB_MUL1
     from .reconstruct import weight_from_what, decode_weight_hat
-except ImportError:                                    # ... or run as a script from inside tools/exl3
+except ImportError:
     import os
     import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from exl3.codebook import CB_3INST, CB_MCG, CB_MUL1                 # noqa: E402
-    from exl3.reconstruct import weight_from_what, decode_weight_hat    # noqa: E402
+    from exl3.codebook import CB_3INST, CB_MCG, CB_MUL1
+    from exl3.reconstruct import weight_from_what, decode_weight_hat
 
 VISUAL_PREFIX = "model.visual."
 EXL3_PARTS = ("trellis", "suh", "svh", "mul1", "mcg")
@@ -70,8 +70,6 @@ _DENSE = ("F16", "BF16", "F32")
 class VisionWeightsError(RuntimeError):
     """The model directory does not hold a vision tower this module can read."""
 
-
-# ---------------------------------------------------------------------------- safetensors, read only, mmap
 
 class _Safetensors:
     """One safetensors file: the header is parsed once, tensors are memory-mapped on demand."""
@@ -115,8 +113,6 @@ class _Safetensors:
         a = np.asarray(self.raw(name))
         return (a.astype(np.uint32) << 16).view(np.float32) if dtype == "BF16" else a.astype(np.float32)
 
-
-# ---------------------------------------------------------------------------- discovery
 
 @dataclass(frozen=True)
 class VisionSource:
@@ -228,8 +224,6 @@ def vision_sources(model_dir: Path) -> VisionSource:
     return VisionSource(files, location, tuple(sorted(bases)), padded)
 
 
-# ---------------------------------------------------------------------------- reconstruction
-
 def _exl3_weight(source: VisionSource, base: str) -> np.ndarray:
     """One EXL3 linear as HF `(out, in)` float32."""
     _, trellis = source.tensor(base + ".trellis")
@@ -240,7 +234,7 @@ def _exl3_weight(source: VisionSource, base: str) -> np.ndarray:
     ki, nj, _ = trellis.shape
     if suh.shape != (ki * 16,) or svh.shape != (nj * 16,):
         raise VisionWeightsError("%s: suh %s / svh %s do not match trellis %s" % (base, suh.shape, svh.shape, trellis.shape))
-    w = weight_from_what(decode_weight_hat(trellis, source.codebook(base)), suh, svh)        # (in, out)
+    w = weight_from_what(decode_weight_hat(trellis, source.codebook(base)), suh, svh)
     return np.ascontiguousarray(w.T, dtype=np.float32)
 
 
@@ -273,9 +267,9 @@ def load_vision_weights(model_dir: Path, *, source: VisionSource | None = None,
     src = source if source is not None else vision_sources(model_dir)
     inter = int(vision_config(model_dir)["intermediate_size"])
     exl3 = set(src.exl3)
-    parts = {b + "." + p for b in exl3 for p in EXL3_PARTS}       # the biases beside an EXL3 linear are dense
+    parts = {b + "." + p for b in exl3 for p in EXL3_PARTS}
     out: dict[str, np.ndarray] = {}
-    for n in src.names:                                            # dense tensors
+    for n in src.names:
         if n in parts:
             continue
         fname, sname = src.location[n]
@@ -283,11 +277,11 @@ def load_vision_weights(model_dir: Path, *, source: VisionSource | None = None,
         if n in src.padded and not _pad_is_zero(n, a, src.padded[n], inter):
             raise VisionWeightsError("%s: its padding is not zero, refusing to crop it" % n)
         out[n] = _crop(a, src.padded[n], inter) if n in src.padded else a
-    for b in src.exl3:                                             # EXL3 linears
+    for b in src.exl3:
         w = _exl3_weight(src, b)
         if (b + ".weight") in src.padded:
             axis = src.padded[b + ".weight"]
-            if b.endswith(_FC1):                                   # what makes the fc2 crop exact
+            if b.endswith(_FC1):
                 if not _pad_is_zero(b + ".weight", w, axis, inter) or not _pad_is_zero(b + ".bias", out[b + ".bias"], 0, inter):
                     raise VisionWeightsError("%s: the padded neurons are not exactly zero, refusing to crop" % b)
             w = _crop(w, axis, inter)
@@ -301,7 +295,7 @@ def load_vision_weights(model_dir: Path, *, source: VisionSource | None = None,
         bs = [out.pop(a + p) for p in (".q_proj.bias", ".k_proj.bias", ".v_proj.bias") if (a + p) in out]
         if bs and (a + ".qkv.bias") in out:
             gap = np.abs(np.concatenate(bs) - out[a + ".qkv.bias"]).max()
-            if float(gap) > 1e-5:                   # measured 0 .. 3e-8 on the local checkpoints
+            if float(gap) > 1e-5:
                 raise VisionWeightsError("%sqkv.bias does not match the q/k/v biases beside it (max %g)" % (a, float(gap)))
         elif bs:
             out[a + ".qkv.bias"] = np.concatenate(bs)

@@ -10,25 +10,23 @@
 #define __DPCT_BINDLESS_IMAGE_HPP__
 
 #ifdef _WIN32
-// DirectX headers
 #include <d3d11.h>
 #include <dxgi.h>
 #include <dxgi1_2.h>
-#endif // _WIN32
+#endif
 
 namespace dpct {
 namespace experimental {
 
 #ifdef SYCL_EXT_ONEAPI_BINDLESS_IMAGES
 
-/// The wrapper structure for external memory resource handle desc
 class external_mem_handle_desc {
 #ifdef _WIN32
   void *handle;
   const void *name;
 #else
   int handle;
-#endif // _WIN32
+#endif
   sycl::ext::oneapi::experimental::external_mem_handle_type handle_type;
   size_t size_in_bytes;
   int flags;
@@ -40,7 +38,7 @@ public:
     name = nullptr;
 #else
     handle = -1;
-#endif // _WIN32
+#endif
     handle_type =
         sycl::ext::oneapi::experimental::external_mem_handle_type::opaque_fd;
     size_in_bytes = 0;
@@ -48,67 +46,39 @@ public:
   }
 
 #ifdef _WIN32
-  /// handle setter
-  /// \param [in] win32_handle The win32 NT handle of the external memory
-  /// resource
   void set_win32_handle(void *win32_handle) { handle = win32_handle; }
 
-  /// name setter
-  /// \param [in] win32_obj_name The object of the external memory resource
   void set_win32_obj_name(const void *win32_obj_name) { name = win32_obj_name; }
 #else
-  /// fd setter
-  /// \param [in] fd The file descriptor of the external memory resource
   void set_fd_handle(int fd) { handle = fd; }
-#endif // _WIN32
+#endif
 
-  /// handle_type setter
-  /// \param [in] type The type of the external memory resource handle
   void set_handle_type(
       sycl::ext::oneapi::experimental::external_mem_handle_type type) {
     handle_type = type;
   }
 
-  /// size setter
-  /// \param [in] size The size (in bytes) of the external memory resource
   void set_res_size(unsigned long long size) { size_in_bytes = size; }
 
-  /// flags setter
-  /// \param [in] flags The flags used to handle importing of external memory
-  /// resource
   void set_flags(int flags) { this->flags = flags; }
 
 #ifdef _WIN32
-  /// handle getter
-  /// \param [out] handle The win32 NT handle of the external memory resource
   void *get_win32_handle() { return handle; }
 
-  /// name getter
-  /// \param [out] name The object of the external memory resource
   const void *get_win32_obj_name() { return name; }
 #else
-  /// fd getter
-  /// \param [out] fd The file descriptor of the external memory resource
   int get_fd_handle() { return handle; }
-#endif // _WIN32
+#endif
 
-  /// handle_type getter
-  /// \param [out] handle_type The type of the external memory resource handle
   sycl::ext::oneapi::experimental::external_mem_handle_type get_handle_type() {
     return handle_type;
   }
 
-  /// size getter
-  /// \param [out] size The size (in bytes) of the external memory resource
   unsigned long long get_res_size() { return size_in_bytes; }
 
-  /// flags getter
-  /// \param [out] flags The flags used to handle importing of external memory
-  /// resource
   int get_flags() { return flags; }
 };
 
-/// The wrapper structure for external image memory desc
 class external_mem_img_desc {
   sycl::range<3> size;
   image_channel channel;
@@ -123,8 +93,6 @@ public:
     type = sycl::ext::oneapi::experimental::image_type::standard;
   }
 
-  /// size setter
-  /// \param [in] img_dims The dimensions of the imported image resource
   void set_size(sycl::range<3> img_dims) {
     size = img_dims;
 
@@ -135,12 +103,8 @@ public:
     }
   }
 
-  /// image_channel setter
-  /// \param [in] img_ch The channel info of the imported image resource
   void set_image_channel(image_channel img_ch) { channel = img_ch; }
 
-  /// num_levels setter
-  /// \param [in] numLevels The no. of levels in the imported image resource
   void set_num_levels(unsigned int num_levels) {
     this->num_levels = num_levels;
 
@@ -149,30 +113,19 @@ public:
     }
   }
 
-  /// type setter
-  /// \param [in] img_type The type of the imported image resource
   void set_image_type(sycl::ext::oneapi::experimental::image_type img_type) {
     type = img_type;
   }
 
-  /// size getter
-  /// \param [out] size The dimensions of the imported image resource
   sycl::range<3> get_size() { return size; }
 
-  /// image_channel getter
-  /// \param [out] image_channel The channel info of the imported image resource
   image_channel get_image_channel() { return channel; }
 
-  /// num_levels getter
-  /// \param [out] num_levels The no. of levels in the imported image resource
   unsigned int get_num_levels() { return num_levels; }
 
-  /// type getter
-  /// \param [out] type The image type of the imported image resource
   sycl::ext::oneapi::experimental::image_type get_image_type() { return type; }
 };
 
-/// The wrapper structure for external buffer memory desc
 class external_mem_buf_desc {
   uint64_t size_in_bytes;
   uint64_t offset;
@@ -185,39 +138,26 @@ public:
     flags = 0;
   }
 
-  /// size setter
-  /// \param [in] size The size (in bytes) of the external buffer resource
   void set_res_size(uint64_t size) { size_in_bytes = size; }
 
-  /// offset setter
-  /// \param [in] offset The memory offset of the external buffer resource
   void set_mem_offset(uint64_t offset) { this->offset = offset; }
 
-  /// flags setter
-  /// \param [in] flags The flags used to import external buffer resource
   void set_flags(unsigned int flags) { this->flags = flags; }
 
-  /// size getter
-  /// \param [out] size_in_bytes The size (in bytes) of the external buffer res
   uint64_t get_res_size() { return size_in_bytes; }
 
-  /// offset getter
-  /// \param [out] offset The memory offset of the external buffer resource
   uint64_t get_mem_offset() { return offset; }
 
-  /// flags getter
-  /// \param [out] flags The flags used to import external buffer resource
   unsigned int get_flags() { return flags; }
 };
 
-/// The wrapper class for external semaphore resource handle desc
 class external_sem_handle_desc {
 #ifdef _WIN32
   void *handle;
   const void *name;
 #else
   int handle;
-#endif // _WIN32
+#endif
   sycl::ext::oneapi::experimental::external_semaphore_handle_type handle_type;
   int flags;
 
@@ -228,94 +168,60 @@ public:
     name = nullptr;
 #else
     handle = -1;
-#endif // _WIN32
+#endif
     handle_type = sycl::ext::oneapi::experimental::
         external_semaphore_handle_type::opaque_fd;
     flags = 0;
   }
 
 #ifdef _WIN32
-  /// handle setter
-  /// \param [in] win32_handle The win32 NT handle of the external semaphore
-  /// resource
   void set_win32_handle(void *win32_handle) { handle = win32_handle; }
 
-  /// name setter
-  /// \param [in] win32_obj_name The object of the external semaphore resource
   void set_win32_obj_name(const void *win32_obj_name) { name = win32_obj_name; }
 #else
-  /// fd setter
-  /// \param [in] fd The file descriptor of the external semaphore resource
   void set_fd_handle(int fd) { handle = fd; }
-#endif // _WIN32
+#endif
 
-  /// handle_type setter
-  /// \param [in] type The type of the external semaphore resource handle
   void set_handle_type(
       sycl::ext::oneapi::experimental::external_semaphore_handle_type type) {
     handle_type = type;
   }
 
-  /// flags setter
-  /// \param [in] flags The flags used to handle importing of external semaphore
-  /// resource
   void set_flags(int flags) { this->flags = flags; }
 
 #ifdef _WIN32
-  /// handle getter
-  /// \param [out] handle The win32 NT handle of the external semaphore resource
   void *get_win32_handle() { return handle; }
 
-  /// name getter
-  /// \param [out] name The object of the external semaphore resource
   const void *get_win32_obj_name() { return name; }
 #else
-  /// fd getter
-  /// \param [out] fd The file descriptor of the external semaphore resource
   int get_fd_handle() { return handle; }
-#endif // _WIN32
+#endif
 
-  /// handle_type getter
-  /// \param [out] handle_type The type of the external semaphore resource
-  /// handle
   sycl::ext::oneapi::experimental::external_semaphore_handle_type
   get_handle_type() {
     return handle_type;
   }
 
-  /// flags getter
-  /// \param [out] flags The flags used to handle importing of external
-  /// semaphore
   int get_flags() { return flags; }
 };
 
-/// The wrapper structure for external semaphore signal/wait params
 class external_sem_params {
   uint64_t value;
 
 public:
   external_sem_params() { value = 0; }
 
-  /// value setter
-  /// \param [in] val The state value of the semaphore
   void set_value(unsigned long long val) { value = val; }
 
-  /// value getter
-  /// \param [out] value The state value of the semaphore
   unsigned long long get_value() { return value; }
 };
 
-/// The wrapper class of external semaphore
 class external_sem_wrapper {
   sycl::ext::oneapi::experimental::external_semaphore ext_sem;
   sycl::ext::oneapi::experimental::external_semaphore_handle_type
       ext_sem_handle_type;
 
 public:
-  /// Create external semaphore wrapper.
-  /// \param [in] ext_sem The external semaphore resource object
-  /// \param [in] ext_sem_handle_type The external semaphore resource handle
-  /// type
   external_sem_wrapper(
       sycl::ext::oneapi::experimental::external_semaphore ext_sem,
       sycl::ext::oneapi::experimental::external_semaphore_handle_type
@@ -324,33 +230,21 @@ public:
     this->ext_sem_handle_type = ext_sem_handle_type;
   }
 
-  /// destory external semaphore resource
   ~external_sem_wrapper() {
     sycl::ext::oneapi::experimental::release_external_semaphore(
         ext_sem, get_default_queue());
   }
 
-  /// ext_sem getter
-  /// \param [out] ext_sem The external semaphore resource object
   sycl::ext::oneapi::experimental::external_semaphore get() { return ext_sem; }
 
-  /// ext_sem_handle_type getter
-  /// \param [out] ext_sem_handle_type The external semaphore resource handle
-  /// type
   sycl::ext::oneapi::experimental::external_semaphore_handle_type
   get_handle_type() {
     return ext_sem_handle_type;
   }
 };
 
-/// The wrapper class of bindless image memory handle.
 class image_mem_wrapper {
 public:
-  /// Create bindless image memory wrapper.
-  /// \tparam dimensions The dimensions of image memory.
-  /// \param [in] channel The image channel used to create bindless image
-  /// \param [in] range The sizes of each dimension of bindless image memory.
-  /// memory.
   template <int dimensions = 3>
   image_mem_wrapper(image_channel channel, sycl::range<dimensions> range,
                     sycl::ext::oneapi::experimental::image_type type =
@@ -370,16 +264,9 @@ public:
     _handle = alloc_image_mem(_desc, q);
     init_mip_level_wrappers(q);
   }
-  /// Create bindless image memory wrapper.
-  /// \param [in] channel The image channel used to create bindless image
-  /// \param [in] width The width of bindless image memory.
-  /// \param [in] height The height of bindless image memory.
-  /// \param [in] depth The depth of bindless image memory.
   image_mem_wrapper(image_channel channel, size_t width, size_t height = 0,
                     size_t depth = 0)
       : image_mem_wrapper(channel, {width, height, depth}) {}
-  /// Create bindless image memory wrapper.
-  /// \param [in] desc The image descriptor used to create bindless image
   image_mem_wrapper(
       const sycl::ext::oneapi::experimental::image_descriptor *desc)
       : _desc(*desc) {
@@ -388,9 +275,6 @@ public:
     auto q = get_default_queue();
     _handle = alloc_image_mem(_desc, q);
   }
-  /// Create bindless image memory wrapper.
-  /// \param [in] desc The image descriptor of bindless image.
-  /// \param [in] img_mem_handle The memory handle of bindless image.
   image_mem_wrapper(
       sycl::ext::oneapi::experimental::image_descriptor desc,
       sycl::ext::oneapi::experimental::image_mem_handle img_mem_handle)
@@ -402,9 +286,6 @@ public:
     auto q = get_default_queue();
     init_mip_level_wrappers(q);
   }
-  /// Create bindless image memory wrapper.
-  /// \param [in] extMem SYCL external memory resource object.
-  /// \param [in] ext_img_mem_desc The img desc of the imported image resource.
   image_mem_wrapper(sycl::ext::oneapi::experimental::external_mem extMem,
                     external_mem_img_desc *ext_img_mem_desc) {
     auto q = get_default_queue();
@@ -420,9 +301,6 @@ public:
 
     init_mip_level_wrappers(q);
   }
-  /// Create bindless image memory wrapper.
-  /// \param [in] desc The image descriptor of bindless image.
-  /// \param [in] num_levels Number of mipmap levels to allocate
   image_mem_wrapper(sycl::ext::oneapi::experimental::image_descriptor desc,
                     unsigned int num_levels)
       : _desc(desc) {
@@ -435,7 +313,6 @@ public:
 
   image_mem_wrapper(const image_mem_wrapper &) = delete;
   image_mem_wrapper &operator=(const image_mem_wrapper &) = delete;
-  /// Destroy bindless image memory wrapper.
   ~image_mem_wrapper() {
     if (_sub_wrappers) {
       std::destroy_n(_sub_wrappers, _desc.num_levels);
@@ -443,28 +320,18 @@ public:
     }
     free_image_mem(_handle, _desc.type, get_default_queue());
   }
-  /// Get the image channel of the bindless image memory.
-  /// \returns The image channel of bindless image memory.
   image_channel get_channel() const noexcept { return _channel; }
-  /// Get the sizes of each dimension of the bindless image memory.
-  /// \returns The sizes of each dimension of bindless image memory.
   sycl::range<3> get_range() const {
     return {_desc.width, _desc.height, _desc.depth};
   }
-  /// Get the image descriptor of the bindless image memory.
-  /// \returns The image descriptor of bindless image memory.
   const sycl::ext::oneapi::experimental::image_descriptor &
   get_desc() const noexcept {
     return _desc;
   }
-  /// Get the image handle of the bindless image memory.
-  /// \returns The image handle of bindless image memory.
   sycl::ext::oneapi::experimental::image_mem_handle
   get_handle() const noexcept {
     return _handle;
   }
-  /// Get the image mip level of the bindless image memory.
-  /// \returns The image mip level of the bindless image memory.
   image_mem_wrapper *get_mip_level(unsigned int level) {
     if (_desc.type == sycl::ext::oneapi::experimental::image_type::standard) {
       assert(level == 0);
@@ -486,8 +353,6 @@ private:
       const sycl::ext::oneapi::experimental::image_mem_handle &handle)
       : _channel(channel), _desc(desc), _handle(handle) {}
 
-  /// Initialize image mem wrappers for all the levels of mipmap image
-  /// \param [in] q The Queue to be used to query the mip levels
   void init_mip_level_wrappers(sycl::queue q) {
     auto num_levels = _desc.num_levels;
     if (_desc.type == sycl::ext::oneapi::experimental::image_type::mipmap) {
@@ -508,11 +373,8 @@ private:
   image_mem_wrapper *_sub_wrappers{nullptr};
 };
 
-/// The base wrapper class of external memory resource handle.
 class external_mem_wrapper_base {
 public:
-  /// Cleans up the external mem wrapper by releasing the SYCL external
-  /// memory handle
   virtual ~external_mem_wrapper_base() {}
 
   external_mem_wrapper_base(const external_mem_wrapper_base &) = delete;
@@ -525,8 +387,6 @@ public:
     return _res_external_mem;
   }
 
-  /// Map the buf/texture resource memory and get its pointer/mem handle.
-  /// \param [in] q The queue used to map the resource with.
   void map_resource(sycl::queue q) {
     if (_res_is_buffer) {
       if (_res_buf_ptr) {
@@ -557,10 +417,6 @@ public:
     }
   }
 
-  /// Gets the pointer and size of the mapped resource
-  /// \param [out] ptr The pointer to the resource memory.
-  /// \param [out] size The size of the resource memory.
-  /// and resource size.
   void get_mapped_pointer(void **ptr, size_t *size) {
     if (!_res_is_buffer) {
       throw std::runtime_error(
@@ -577,7 +433,6 @@ public:
     *size = _res_size_bytes;
   }
 
-  /// Returns mapped memory as image_mem_wrapper*
   image_mem_wrapper *get_mapped_mipmapped_array() {
     if (_res_is_buffer) {
       throw std::runtime_error(
@@ -592,9 +447,6 @@ public:
     return _res_img_mem_wrapper_ptr;
   }
 
-  /// Returns mapped subresource memory as image_mem_wrapper*
-  /// \param [in] array_index The layer of the image array to be returned.
-  /// \param [in] mip_level The level of the mipmap image to be returned.
   image_mem_wrapper *get_sub_resource_mapped_array(unsigned int array_index,
                                                    unsigned int mip_level) {
     if (_res_is_buffer) {
@@ -624,8 +476,6 @@ public:
                : _res_img_mem_wrapper_ptr->get_mip_level(mip_level);
   }
 
-  /// Unmap the buf/texture resource memory and get its pointer/mem handle.
-  /// \param [in] q The queue used to unmap the resource with.
   void unmap_resource(sycl::queue q) {
     if (_res_is_buffer) {
       if (!_res_buf_ptr) {
@@ -649,7 +499,6 @@ public:
   }
 
 protected:
-  /// Init external mem handle for a given resource.
   external_mem_wrapper_base(
       sycl::ext::oneapi::experimental::external_mem external_mem,
       unsigned reg_flags)
@@ -670,26 +519,18 @@ private:
 #ifdef _WIN32
 class external_mem_wrapper : public external_mem_wrapper_base {
 public:
-  /// Creates external memory resource wrapper for a given DX11 resource.
-  /// \param [in] d3d11_res Pointer to the ID3D11Resource to be wrapped.
-  /// \param [in] reg_flags Registration flags used for resource registration.
   external_mem_wrapper(ID3D11Resource *d3d11_res, unsigned reg_flags)
       : _res_D3D11(d3d11_res),
         external_mem_wrapper_base(
             sycl::ext::oneapi::experimental::external_mem(), reg_flags) {
-    // Check if the resource is already registered to prevent double
-    // registration.
     if (_res_D3D11_set.find(_res_D3D11) != _res_D3D11_set.end()) {
       throw std::runtime_error("This D3D11 resource is already registered!");
     }
 
-    // Query the information from D3D11 resource object
     query_res_info(_res_D3D11);
 
-    // Create a shared handle for the DX11 resource to enable interoperability.
     _res_win_nt_handle = create_shared_handle(_res_D3D11);
 
-    // Prepare the external memory resource descriptor for SYCL interop.
     sycl::ext::oneapi::experimental::resource_win32_handle ext_mem_win_handle{
         _res_win_nt_handle};
 
@@ -700,33 +541,23 @@ public:
                          win32_nt_dx12_resource,
                      _res_size_bytes};
 
-    // Import resource's external memory into SYCL for use with SYCL APIs.
     _res_external_mem = sycl::ext::oneapi::experimental::external_mem(
         sycl::ext::oneapi::experimental::import_external_memory(
             ext_mem_desc, get_default_queue()));
 
-    // Register the resource to track its uniqueness.
     _res_D3D11_set.insert(_res_D3D11);
   }
 
-  /// Cleans up the external mem wrapper by releasing the SYCL external
-  /// memory handle and the shared handle created for the DX11 resource.
   virtual ~external_mem_wrapper() {
-    // Release the mutex when done
     _res_keyed_mutex->ReleaseSync(0);
 
-    // Release the keyed mutex interface
     _res_keyed_mutex->Release();
 
-    // Close the shared handle to the DX11 resource.
     CloseHandle(_res_win_nt_handle);
 
-    // Release the resource's external memory associated with the SYCL external
-    // mem handle.
     sycl::ext::oneapi::experimental::release_external_memory(
         get_external_mem(), get_default_queue());
 
-    // Remove the resource from the tracking set.
     if (_res_D3D11_set.find(_res_D3D11) != _res_D3D11_set.end()) {
       _res_D3D11_set.erase(_res_D3D11);
     }
@@ -739,7 +570,6 @@ private:
   IDXGIKeyedMutex *_res_keyed_mutex = nullptr;
   HANDLE _res_win_nt_handle = nullptr;
 
-  /// Helper function to query the properties of DX11 resource
   void query_res_info(ID3D11Resource *resource) {
     unsigned int res_width = 0;
     unsigned int res_height = 0;
@@ -749,7 +579,6 @@ private:
 
     image_channel channel;
 
-    // Get the dimension info of DX11 resource
     D3D11_RESOURCE_DIMENSION dimension;
     resource->GetType(&dimension);
 
@@ -813,8 +642,6 @@ private:
             "Only standard and mipmap images are supported!");
       }
 
-      // Calculate the size of a resource in bytes by multiplyting its dims
-      // with arr size, num levels & channel size
       _res_size_bytes *=
           res_arr_size * res_num_levels * channel.get_total_size();
 
@@ -833,7 +660,6 @@ private:
     }
   }
 
-  /// Helper function to create shared handle for DXD11 resource
   HANDLE create_shared_handle(ID3D11Resource *resource) {
     HANDLE win_nt_handle = nullptr;
 
@@ -851,18 +677,14 @@ private:
 
     pDXGIResource1->Release();
 
-    // Query for the keyed mutex interface
     resource->QueryInterface(__uuidof(IDXGIKeyedMutex),
                              reinterpret_cast<void **>(&_res_keyed_mutex));
 
-    // Use the keyed mutex to synchronize access to the shared resource
     _res_keyed_mutex->AcquireSync(0, INFINITE);
 
     return win_nt_handle;
   }
 
-  /// Helper function to get the texture channel info of DX11 resource using
-  /// DXGI format
   image_channel get_img_ch_info(DXGI_FORMAT format) {
     image_channel channel;
 
@@ -887,7 +709,7 @@ private:
     return channel;
   }
 };
-#endif // _WIN32
+#endif
 
 namespace detail {
 struct sampled_image_handle_compare {
@@ -1022,7 +844,6 @@ dpct_memcpy(const void *src,
   const auto dest_offset =
       sycl::range<3>(w_offset_dest / ele_size, h_offset_dest, 0);
   const auto copy_extend = sycl::range<3>(w / ele_size, h, 0);
-  // TODO: Remove const_cast after refining the signature of ext_oneapi_copy.
   return q.ext_oneapi_copy(const_cast<void *>(src), src_offset, src_extend,
                            dest, dest_offset, desc_dest, copy_extend);
 }
@@ -1043,7 +864,6 @@ static inline std::vector<sycl::event> dpct_memcpy_from_host(
         sycl::range<3>(w_offset_dest / ele_size, h_offset_dest, 0);
     const auto copy_extend =
         sycl::range<3>((w - w_offset_dest) / ele_size, 1, 0);
-    // TODO: Remove const_cast after refining the signature of ext_oneapi_copy.
     event_list.push_back(q.ext_oneapi_copy(
         const_cast<void *>(src_host_ptr), src_offset, src_extend, dest,
         dest_offset, desc_dest, copy_extend));
@@ -1057,7 +877,6 @@ static inline std::vector<sycl::event> dpct_memcpy_from_host(
     const auto dest_offset =
         sycl::range<3>(w_offset_dest / ele_size, h_offset_dest, 0);
     const auto copy_extend = sycl::range<3>((s - offset_src) / ele_size, 1, 0);
-    // TODO: Remove const_cast after refining the signature of ext_oneapi_copy.
     event_list.push_back(q.ext_oneapi_copy(
         const_cast<void *>(src_host_ptr), src_offset, src_extend, dest,
         dest_offset, desc_dest, copy_extend));
@@ -1136,7 +955,6 @@ dpct_memcpy(const image_mem_wrapper *src, const sycl::id<3> &src_id,
             const sycl::id<3> &dest_id, const size_t dest_x_offest_byte,
             const sycl::range<3> &size, const size_t copy_x_size_byte,
             sycl::queue q) {
-  // TODO: Need change logic when sycl support image_mem to image_mem copy.
   const auto from_ele_size = get_ele_size(src->get_desc());
   const auto to_ele_size = get_ele_size(dest->get_desc());
   const auto copy_extend = sycl::range<3>(
@@ -1169,11 +987,8 @@ inline bool check_duplicate_entries(int count, T **entries) {
 
   return false;
 }
-} // namespace detail
+}
 
-/// Get image_mem_wrapper according to sampled image handle.
-/// \param [in] handle The bindless image handle.
-/// \returns The image_mem_wrapper of sampled image.
 inline image_mem_wrapper *&get_img_mem(
     const sycl::ext::oneapi::experimental::sampled_image_handle handle) {
   static std::map<sycl::ext::oneapi::experimental::sampled_image_handle,
@@ -1182,9 +997,6 @@ inline image_mem_wrapper *&get_img_mem(
   return img_mem_map[handle];
 }
 
-/// Get image_mem_wrapper according to unsampled image handle.
-/// \param [in] handle The unsampled bindless image handle.
-/// \returns The image_mem_wrapper of unsampled image.
 inline image_mem_wrapper *&get_img_mem(
     const sycl::ext::oneapi::experimental::unsampled_image_handle handle) {
   static std::map<sycl::ext::oneapi::experimental::unsampled_image_handle,
@@ -1193,28 +1005,12 @@ inline image_mem_wrapper *&get_img_mem(
   return img_mem_map[handle];
 }
 
-/// Associate an image memory wrapper with a bindless unsampled image handle in
-/// the global registry.
-///
-/// Inserts or updates an entry in the internal image memory map, using the
-/// specified bindless unsampled image handle as the key and the provided image
-/// memory wrapper as the mapped value.
-/// \param [in] handle The unsampled bindless image handle.
-/// \param [in] img_mem The image_mem_wrapper associated with the unsampled handle.
 static inline void set_img_mem(
     const sycl::ext::oneapi::experimental::unsampled_image_handle handle,
     image_mem_wrapper *img_mem) {
   dpct::experimental::get_img_mem(handle) = img_mem;
 }
 
-/// Associate an image memory wrapper with a bindless sampled image handle in
-/// the global registry.
-///
-/// Inserts or updates an entry in the internal image memory map, using the
-/// specified bindless unsampled image handle as the key and the provided image
-/// memory wrapper as the mapped value.
-/// \param [in] handle The sampled bindless image handle.
-/// \param [in] img_mem The image_mem_wrapper associated with the sampled handle.
 static inline void set_img_mem(
     const sycl::ext::oneapi::experimental::sampled_image_handle handle,
     image_mem_wrapper *img_mem) {
@@ -1222,10 +1018,6 @@ static inline void set_img_mem(
 }
 
 #ifdef _WIN32
-/// Map the resource memories to mem handles
-/// \param [in] count The count of resources to map.
-/// \param [in] handles The external mem wrappers used to map the resources.
-/// \param [in] q The queue used to map the resource with.
 inline void map_resources(int count, external_mem_wrapper **handles,
                           queue_ptr q_ptr = &get_default_queue()) {
   if (detail::check_duplicate_entries(count, handles)) {
@@ -1238,10 +1030,6 @@ inline void map_resources(int count, external_mem_wrapper **handles,
   }
 }
 
-/// Unmap the resource memories to mem handles
-/// \param [in] count The count of resources to unmap.
-/// \param [in] handles The external mem wrappers used to unmap the resources.
-/// \param [in] q The queue used to unmap the resource with.
 inline void unmap_resources(int count, external_mem_wrapper **handles,
                             queue_ptr q_ptr = &get_default_queue()) {
   if (detail::check_duplicate_entries(count, handles)) {
@@ -1253,14 +1041,8 @@ inline void unmap_resources(int count, external_mem_wrapper **handles,
     handles[i]->unmap_resource(*q_ptr);
   }
 }
-#endif // _WIN32
+#endif
 
-/// Imports resource's external memory into a SYCL external memory object.
-/// \param [in] extMem SYCL external memory object ptr to be initialized.
-/// \param [in] memHandleDesc Pointer to the external memory resource handle
-/// descriptor.
-/// \throws std::runtime_error If no valid external memory resource handle is
-/// provided.
 inline void
 import_external_memory(sycl::ext::oneapi::experimental::external_mem *extMem,
                        external_mem_handle_desc *memHandleDesc) {
@@ -1289,19 +1071,13 @@ import_external_memory(sycl::ext::oneapi::experimental::external_mem *extMem,
             memHandleDesc->get_res_size()},
         get_default_queue());
   }
-#endif // _WIN32
+#endif
   else {
     throw std::runtime_error(
         "No external memory resource handle is set for importing!");
   }
 }
 
-/// Imports external semaphore resource into a SYCL external semaphore object.
-/// \param [in] extSem SYCL external semaphore object ptr to be initialized.
-/// \param [in] semHandleDesc Pointer to the external semaphore resource handle
-/// descriptor.
-/// \throws std::runtime_error If no valid external semaphore resource handle is
-/// provided.
 inline void import_external_semaphore(external_sem_wrapper **extSem,
                                       external_sem_handle_desc *semHandleDesc) {
   sycl::ext::oneapi::experimental::external_semaphore extSemObj;
@@ -1327,7 +1103,7 @@ inline void import_external_semaphore(external_sem_wrapper **extSem,
             {semHandleDesc->get_fd_handle()}, semHandleDesc->get_handle_type()},
         get_default_queue());
   }
-#endif // _WIN32
+#endif
   else {
     throw std::runtime_error(
         "No external semaphore resource handle is set for importing!");
@@ -1337,12 +1113,6 @@ inline void import_external_semaphore(external_sem_wrapper **extSem,
       new external_sem_wrapper(extSemObj, semHandleDesc->get_handle_type());
 }
 
-/// Signals the external semaphore resource.
-/// \param [in] extSem ptr to dpct external semaphore resource ptr
-/// \param [in] semSignalParams Pointer to the external semaphore signal
-/// parameters.
-/// \param [in] numExtSems Number of external semaphores to signal.
-/// \param [in] q_ptr The queue used to signal the external semaphore resource.
 inline void signal_external_semaphores(external_sem_wrapper **extSem,
                                        external_sem_params *semSignalParams,
                                        unsigned int numExtSems,
@@ -1362,7 +1132,7 @@ inline void signal_external_semaphores(external_sem_wrapper **extSem,
         win32_nt_handle:
       q_ptr->ext_oneapi_signal_external_semaphore(extSem[i]->get());
       break;
-#else  // _WIN32
+#else
     case sycl::ext::oneapi::experimental::external_semaphore_handle_type::
         timeline_fd:
       q_ptr->ext_oneapi_signal_external_semaphore(
@@ -1372,7 +1142,7 @@ inline void signal_external_semaphores(external_sem_wrapper **extSem,
         opaque_fd:
       q_ptr->ext_oneapi_signal_external_semaphore(extSem[i]->get());
       break;
-#endif // _WIN32
+#endif
     default:
       throw std::runtime_error(
           "Unsupported external semaphore resource handle type!");
@@ -1381,11 +1151,6 @@ inline void signal_external_semaphores(external_sem_wrapper **extSem,
   }
 }
 
-/// Wait for the external semaphore resource.
-/// \param [in] extSem ptr to dpct external semaphore resource ptr
-/// \param [in] semWaitParams Pointer to the external semaphore wait parameters.
-/// \param [in] numExtSems Number of external semaphores to wait.
-/// \param [in] q_ptr The queue used to wait on the external semaphore resource.
 inline void wait_external_semaphores(external_sem_wrapper **extSem,
                                      external_sem_params *semWaitParams,
                                      unsigned int numExtSems,
@@ -1405,7 +1170,7 @@ inline void wait_external_semaphores(external_sem_wrapper **extSem,
         win32_nt_handle:
       q_ptr->ext_oneapi_wait_external_semaphore(extSem[i]->get());
       break;
-#else  // _WIN32
+#else
     case sycl::ext::oneapi::experimental::external_semaphore_handle_type::
         timeline_fd:
       q_ptr->ext_oneapi_wait_external_semaphore(extSem[i]->get(),
@@ -1415,7 +1180,7 @@ inline void wait_external_semaphores(external_sem_wrapper **extSem,
         opaque_fd:
       q_ptr->ext_oneapi_wait_external_semaphore(extSem[i]->get());
       break;
-#endif // _WIN32
+#endif
     default:
       throw std::runtime_error(
           "Unsupported external semaphore resource handle type!");
@@ -1424,11 +1189,6 @@ inline void wait_external_semaphores(external_sem_wrapper **extSem,
   }
 }
 
-/// Create bindless image according to image data and sampling info.
-/// \param [in] data The image data used to create bindless image.
-/// \param [in] info The image sampling info used to create bindless image.
-/// \param [in] q The queue where the image creation be executed.
-/// \returns The sampled image handle of created bindless image.
 static inline sycl::ext::oneapi::experimental::sampled_image_handle
 create_bindless_image(image_data data, sampling_info info,
                       sycl::queue q = get_default_queue()) {
@@ -1440,9 +1200,7 @@ create_bindless_image(image_data data, sampling_info info,
 
   switch (data.get_data_type()) {
   case image_data_type::linear: {
-    // linear memory only use sycl::filtering_mode::nearest.
     samp.filtering = sycl::filtering_mode::nearest;
-    // TODO: Use pointer to create image when bindless image support.
     auto mem = new image_mem_wrapper(
         data.get_channel(), data.get_x() / data.get_channel().get_total_size());
     auto img = sycl::ext::oneapi::experimental::create_image(
@@ -1492,19 +1250,13 @@ create_bindless_image(image_data data, sampling_info info,
         "Unsupported image_data_type in create_bindless_image!");
     break;
   }
-  // Must not reach here.
   return sycl::ext::oneapi::experimental::sampled_image_handle();
 }
 
-/// Create bindless image according to image data.
-/// \param [in] data The image data used to create bindless image.
-/// \param [in] q The queue where the image creation be executed.
-/// \returns The sampled image handle of created bindless image.
 static inline sycl::ext::oneapi::experimental::unsampled_image_handle
 create_bindless_image(image_data data, sycl::queue q = get_default_queue()) {
   switch (data.get_data_type()) {
   case image_data_type::linear: {
-    // TODO: Use pointer to create image when bindless image support.
     auto mem = new image_mem_wrapper(
         data.get_channel(), data.get_x() / data.get_channel().get_total_size());
     auto img = sycl::ext::oneapi::experimental::create_image(
@@ -1549,13 +1301,9 @@ create_bindless_image(image_data data, sycl::queue q = get_default_queue()) {
         "Unsupported image_data_type in create_bindless_image!");
     break;
   }
-  // Must not reach here.
   return sycl::ext::oneapi::experimental::unsampled_image_handle();
 }
 
-/// Destroy bindless image.
-/// \param [in] handle The bindless image should be destroyed.
-/// \param [in] q The queue where the image destruction be executed.
 template <class T>
 static inline void destroy_bindless_image(T handle,
                                           sycl::queue q = get_default_queue()) {
@@ -1567,46 +1315,30 @@ static inline void destroy_bindless_image(T handle,
   sycl::ext::oneapi::experimental::destroy_image_handle(handle, q);
 }
 
-/// Get the image data according to sampled image handle.
-/// \param [in] handle The bindless image handle.
-/// \returns The image data of sampled image.
 template <class T> static inline image_data get_data(const T handle) {
   return detail::get_img_info_map(handle).first;
 }
 
-/// Get the sampling info according to sampled image handle.
-/// \param [in] handle The bindless image handle.
-/// \returns The sampling info of sampled image.
 static inline sampling_info get_sampling_info(
     const sycl::ext::oneapi::experimental::sampled_image_handle handle) {
   return detail::get_img_info_map(handle).second;
 }
 
-/// The base class of different template specialization bindless_image_wrapper
-/// class.
 class bindless_image_wrapper_base {
 public:
   bindless_image_wrapper_base() {
-    // Make sure that singleton class dev_mgr will destruct later than this.
     dev_mgr::instance();
   }
 
-  /// Destroy bindless image wrapper.
   ~bindless_image_wrapper_base() {
     destroy_bindless_image(_img, get_default_queue());
   }
 
-  /// Attach linear data to bindless image.
-  /// \param [in] data The linear data used to create bindless image.
-  /// \param [in] size The size of linear data used to create bindless image.
-  /// \param [in] channel The image channel used to create bindless image.
-  /// \param [in] q The queue where the image creation be executed.
   void attach(void *data, size_t size, const image_channel &channel,
               sycl::queue q = get_default_queue()) {
     detach(q);
     auto samp = sycl::ext::oneapi::experimental::bindless_image_sampler(
         _addressing_mode, _coordinate_normalization_mode, _filtering_mode);
-    // TODO: Use pointer to create image when bindless image support.
     auto mem = new image_mem_wrapper(channel, size);
     _img = sycl::ext::oneapi::experimental::create_image(
         mem->get_handle(), samp, mem->get_desc(), q);
@@ -1621,19 +1353,10 @@ public:
 #endif
   }
 
-  /// Attach linear data to bindless image.
-  /// \param [in] data The linear data used to create bindless image.
-  /// \param [in] size The size of linear data used to create bindless image.
-  /// \param [in] q The queue where the image creation be executed.
   void attach(void *data, size_t size, sycl::queue q = get_default_queue()) {
     attach(data, size, _channel, q);
   }
 
-  /// Attach device_ptr data to bindless image.
-  /// \param [in] desc The image_descriptor used to create bindless image.
-  /// \param [in] ptr The data pointer used to create bindless image.
-  /// \param [in] pitch The pitch of 2D data used to create bindless image.
-  /// \param [in] q The queue where the image creation be executed.
   void attach(const sycl::ext::oneapi::experimental::image_descriptor *desc,
               device_ptr ptr, size_t pitch,
               sycl::queue q = get_default_queue()) {
@@ -1654,13 +1377,6 @@ public:
 #endif
   }
 
-  /// Attach 2D data to bindless image.
-  /// \param [in] data The 2D data used to create bindless image.
-  /// \param [in] width The width of 2D data used to create bindless image.
-  /// \param [in] height The height of 2D data used to create bindless image.
-  /// \param [in] pitch The pitch of 2D data used to create bindless image.
-  /// \param [in] channel The image channel used to create bindless image.
-  /// \param [in] q The queue where the image creation be executed.
   void attach(void *data, size_t width, size_t height, size_t pitch,
               const image_channel &channel,
               sycl::queue q = get_default_queue()) {
@@ -1669,20 +1385,11 @@ public:
     attach(&desc, static_cast<device_ptr>(data), pitch, q);
   }
 
-  /// Attach 2D data to bindless image.
-  /// \param [in] data The 2D data used to create bindless image.
-  /// \param [in] width The width of 2D data used to create bindless image.
-  /// \param [in] height The height of 2D data used to create bindless image.
-  /// \param [in] pitch The pitch of 2D data used to create bindless image.
-  /// \param [in] q The queue where the image creation be executed.
   void attach(void *data, size_t width, size_t height, size_t pitch,
               sycl::queue q = get_default_queue()) {
     attach(data, width, height, pitch, _channel, q);
   }
 
-  /// Attach image memory to bindless image.
-  /// \param [in] mem The image memory used to create bindless image.
-  /// \param [in] q The queue where the image creation be executed.
   void attach(image_mem_wrapper *mem, const image_channel &channel,
               sycl::queue q = get_default_queue()) {
     detach(q);
@@ -1693,118 +1400,72 @@ public:
     set_img_mem(_img, mem);
   }
 
-  /// Attach image memory to bindless image.
-  /// \param [in] mem The image memory used to create bindless image.
-  /// \param [in] q The queue where the image creation be executed.
   void attach(image_mem_wrapper *mem, sycl::queue q = get_default_queue()) {
     attach(mem, _channel, q);
   }
 
-  /// Detach bindless image data.
-  /// \param [in] q The queue where the image destruction be executed.
   void detach(sycl::queue q = get_default_queue()) {
     destroy_bindless_image(_img, q);
   }
 
-  /// Set image channel of bindless image.
-  /// \param [in] channel The image channel used to set.
   void set_channel(image_channel channel) { _channel = channel; }
-  /// Get image channel of bindless image.
-  /// \returns The image channel of bindless image.
   image_channel get_channel() { return _channel; }
 
-  /// Set channel size of image channel.
-  /// \param [in] channel_num The channels number to set.
-  /// \param [in] channel_size The size for each channel in bits.
   void set_channel_size(unsigned channel_num, unsigned channel_size) {
     return _channel.set_channel_size(channel_num, channel_size);
   }
-  /// Get channel size of image channel.
-  /// \returns The size for each channel in bits.
   unsigned get_channel_size() { return _channel.get_channel_size(); }
 
-  /// Set image channel data type of image channel.
-  /// \param [in] type The image channel data type to set.
   void set_channel_data_type(image_channel_data_type type) {
     _channel.set_channel_data_type(type);
   }
-  /// Get image channel data type of image channel.
-  /// \returns The image channel data type of image channel.
   image_channel_data_type get_channel_data_type() {
     return _channel.get_channel_data_type();
   }
 
-  /// Set channel num of bindless image.
-  /// \param [in] filtering_mode The channel num used to set.
   void set_channel_num(unsigned num) { return _channel.set_channel_num(num); }
 
-  /// Set channel type of bindless image.
-  /// \param [in] filtering_mode The channel type used to set.
   void set_channel_type(sycl::image_channel_type type) {
     return _channel.set_channel_type(type);
   }
 
-  /// Set addressing mode of bindless image.
-  /// \param [in] addressing_mode The addressing mode used to set.
   void set(sycl::addressing_mode addressing_mode) {
     _addressing_mode = addressing_mode;
   }
-  /// Get addressing mode of bindless image.
-  /// \returns The addressing mode of bindless image.
   sycl::addressing_mode get_addressing_mode() { return _addressing_mode; }
 
-  /// Set coordinate normalization mode of bindless image.
-  /// \param [in] coordinate_normalization_mode The coordinate normalization
-  /// mode used to set.
   void set(sycl::coordinate_normalization_mode coordinate_normalization_mode) {
     _coordinate_normalization_mode = coordinate_normalization_mode;
   }
-  /// Set coordinate normalization mode of bindless image.
-  /// \param [in] is_normalized Determine whether the coordinate should be
-  /// normalized.
   void set_coordinate_normalization_mode(int is_normalized) {
     _coordinate_normalization_mode =
         is_normalized ? sycl::coordinate_normalization_mode::normalized
                       : sycl::coordinate_normalization_mode::unnormalized;
   }
-  /// Get coordinate normalization mode of bindless image.
-  /// \returns The coordinate normalization mode of bindless image.
   bool is_coordinate_normalized() {
     return _coordinate_normalization_mode ==
            sycl::coordinate_normalization_mode::normalized;
   }
 
-  /// Set filtering mode of bindless image.
-  /// \param [in] filtering_mode The filtering mode used to set.
   void set(sycl::filtering_mode filtering_mode) {
     _filtering_mode = filtering_mode;
   }
-  /// Get filtering mode of bindless image.
-  /// \returns The filtering mode of bindless image.
   sycl::filtering_mode get_filtering_mode() { return _filtering_mode; }
 
-  /// Get bindless image handle.
-  /// \returns The sampled image handle of created bindless image.
   inline sycl::ext::oneapi::experimental::sampled_image_handle get_handle() {
     return _img;
   }
 
-  /// Set mipmap sample filtering mode for bindless image handle
-  /// \param [in] filtering_mode The mipmap filtering mode
   inline void set_mip_filtering_mode(sycl::filtering_mode mode) {
     auto sampling_info = get_sampling_info(_img);
     sampling_info.set_mipmap_filtering(mode);
   }
 
-  /// Get mipmap sample filtering mode for bindless image handle
-  /// \return The mipmap filtering mode
   inline sycl::filtering_mode get_mip_filtering_mode(void) {
     auto sampling_info = get_sampling_info(_img);
     return sampling_info.get_mipmap_filtering();
   }
 
-  /// Get mipmap sample filtering mode for bindless image handle
-  /// \return The mipmap filtering mode
   inline void get_mip_level_clamp(float *min_level_clamp,
                                   float *max_level_clamp) {
     auto sampling_info = get_sampling_info(_img);
@@ -1812,8 +1473,6 @@ public:
     *max_level_clamp = sampling_info.get_max_mipmap_level_clamp();
   }
 
-  /// Get mipmap memory wrapper attached the bindless image
-  /// \return The mipmap memory wrapper
   inline image_mem_wrapper *get_attached_mipmap_data(void) {
     auto mem = get_img_mem(_img);
 
@@ -1833,25 +1492,12 @@ private:
   sycl::ext::oneapi::experimental::sampled_image_handle _img{0};
 };
 
-/// The wrapper class of bindless image.
 template <class T, int dimensions>
 class bindless_image_wrapper : public bindless_image_wrapper_base {
 public:
-  /// Create bindless image wrapper according to template argument \p T.
   bindless_image_wrapper() { set_channel(image_channel::create<T>()); }
 };
 
-/// Asynchronously copies from the image memory to memory specified by a
-/// pointer, The return of the function does NOT guarantee the copy is
-/// completed.
-/// \param [in] dest The destination memory address.
-/// \param [in] p The pitch of destination memory.
-/// \param [in] src The source image memory.
-/// \param [in] w_offset_src The x offset of source image memory.
-/// \param [in] h_offset_src The y offset of source image memory.
-/// \param [in] w The width of matrix to be copied.
-/// \param [in] h The height of matrix to be copied.
-/// \param [in] q The queue to execute the copy task.
 static inline void async_dpct_memcpy(void *dest, size_t p,
                                      const image_mem_wrapper *src,
                                      size_t w_offset_src, size_t h_offset_src,
@@ -1861,16 +1507,6 @@ static inline void async_dpct_memcpy(void *dest, size_t p,
                       h_offset_src, dest, p, w, h, q);
 }
 
-/// Synchronously copies from the image memory to memory specified by a
-/// pointer, The function will return after the copy is completed.
-/// \param [in] dest The destination memory address.
-/// \param [in] p The pitch of destination memory.
-/// \param [in] src The source image memory.
-/// \param [in] w_offset_src The x offset of source image memory.
-/// \param [in] h_offset_src The y offset of source image memory.
-/// \param [in] w The width of matrix to be copied.
-/// \param [in] h The height of matrix to be copied.
-/// \param [in] q The queue to execute the copy task.
 static inline void dpct_memcpy(void *dest, size_t p,
                                const image_mem_wrapper *src,
                                size_t w_offset_src, size_t h_offset_src,
@@ -1881,15 +1517,6 @@ static inline void dpct_memcpy(void *dest, size_t p,
       .wait();
 }
 
-/// Asynchronously copies from the image memory to memory specified by a
-/// pointer, The return of the function does NOT guarantee the copy is
-/// completed.
-/// \param [in] dest The destination memory address.
-/// \param [in] src The source image memory.
-/// \param [in] w_offset_src The x offset of source image memory.
-/// \param [in] h_offset_src The y offset of source image memory.
-/// \param [in] s The size to be copied.
-/// \param [in] q The queue to execute the copy task.
 static inline void async_dpct_memcpy(void *dest, const image_mem_wrapper *src,
                                      size_t w_offset_src, size_t h_offset_src,
                                      size_t s,
@@ -1898,14 +1525,6 @@ static inline void async_dpct_memcpy(void *dest, const image_mem_wrapper *src,
                       h_offset_src, dest, s, q);
 }
 
-/// Synchronously copies from the image memory to memory specified by a
-/// pointer, The function will return after the copy is completed.
-/// \param [in] dest The destination memory address.
-/// \param [in] src The source image memory.
-/// \param [in] w_offset_src The x offset of source image memory.
-/// \param [in] h_offset_src The y offset of source image memory.
-/// \param [in] s The size to be copied.
-/// \param [in] q The queue to execute the copy task.
 static inline void dpct_memcpy(void *dest, const image_mem_wrapper *src,
                                size_t w_offset_src, size_t h_offset_src,
                                size_t s, sycl::queue q = get_default_queue()) {
@@ -1914,16 +1533,6 @@ static inline void dpct_memcpy(void *dest, const image_mem_wrapper *src,
                                         q));
 }
 
-/// Asynchronously copies from memory specified by a pointer to the image
-/// memory, The return of the function does NOT guarantee the copy is completed.
-/// \param [in] dest The destination image memory.
-/// \param [in] w_offset_dest The x offset of destination image memory.
-/// \param [in] h_offset_dest The y offset of destination image memory.
-/// \param [in] src The source memory address.
-/// \param [in] p The pitch of source memory.
-/// \param [in] w The width of matrix to be copied.
-/// \param [in] h The height of matrix to be copied.
-/// \param [in] q The queue to execute the copy task.
 static inline void async_dpct_memcpy(image_mem_wrapper *dest,
                                      size_t w_offset_dest, size_t h_offset_dest,
                                      const void *src, size_t p, size_t w,
@@ -1933,16 +1542,6 @@ static inline void async_dpct_memcpy(image_mem_wrapper *dest,
                       h_offset_dest, p, w, h, q);
 }
 
-/// Synchronously copies from memory specified by a pointer to the image
-/// memory, The function will return after the copy is completed.
-/// \param [in] dest The destination image memory.
-/// \param [in] w_offset_dest The x offset of destination image memory.
-/// \param [in] h_offset_dest The y offset of destination image memory.
-/// \param [in] src The source memory address.
-/// \param [in] p The pitch of source memory.
-/// \param [in] w The width of matrix to be copied.
-/// \param [in] h The height of matrix to be copied.
-/// \param [in] q The queue to execute the copy task.
 static inline void dpct_memcpy(image_mem_wrapper *dest, size_t w_offset_dest,
                                size_t h_offset_dest, const void *src, size_t p,
                                size_t w, size_t h,
@@ -1952,14 +1551,6 @@ static inline void dpct_memcpy(image_mem_wrapper *dest, size_t w_offset_dest,
       .wait();
 }
 
-/// Asynchronously copies from memory specified by a pointer to the image
-/// memory, The return of the function does NOT guarantee the copy is completed.
-/// \param [in] dest The destination image memory.
-/// \param [in] w_offset_dest The x offset of destination image memory.
-/// \param [in] h_offset_dest The y offset of destination image memory.
-/// \param [in] src The source memory address.
-/// \param [in] s The size to be copied.
-/// \param [in] q The queue to execute the copy task.
 static inline void async_dpct_memcpy(image_mem_wrapper *dest,
                                      size_t w_offset_dest, size_t h_offset_dest,
                                      const void *src, size_t s,
@@ -1968,14 +1559,6 @@ static inline void async_dpct_memcpy(image_mem_wrapper *dest,
                       h_offset_dest, s, q);
 }
 
-/// Synchronously copies from memory specified by a pointer to the image
-/// memory, The function will return after the copy is completed.
-/// \param [in] dest The destination image memory.
-/// \param [in] w_offset_dest The x offset of destination image memory.
-/// \param [in] h_offset_dest The y offset of destination image memory.
-/// \param [in] src The source memory address.
-/// \param [in] s The size to be copied.
-/// \param [in] q The queue to execute the copy task.
 static inline void dpct_memcpy(image_mem_wrapper *dest, size_t w_offset_dest,
                                size_t h_offset_dest, const void *src, size_t s,
                                sycl::queue q = get_default_queue()) {
@@ -1984,17 +1567,6 @@ static inline void dpct_memcpy(image_mem_wrapper *dest, size_t w_offset_dest,
                                         h_offset_dest, s, q));
 }
 
-/// Synchronously copies from image memory to the image memory, The function
-/// will return after the copy is completed.
-/// \param [in] dest The destination image memory.
-/// \param [in] w_offset_dest The x offset of destination image memory.
-/// \param [in] h_offset_dest The y offset of destination image memory.
-/// \param [in] src The source image memory.
-/// \param [in] w_offset_src The x offset of source image memory.
-/// \param [in] h_offset_src The y offset of source image memory.
-/// \param [in] w The width of matrix to be copied.
-/// \param [in] h The height of matrix to be copied.
-/// \param [in] q The queue to execute the copy task.
 static inline void dpct_memcpy(image_mem_wrapper *dest, size_t w_offset_dest,
                                size_t h_offset_dest,
                                const image_mem_wrapper *src,
@@ -2002,34 +1574,21 @@ static inline void dpct_memcpy(image_mem_wrapper *dest, size_t w_offset_dest,
                                size_t w, size_t h,
                                sycl::queue q = get_default_queue()) {
   auto temp = (void *)sycl::malloc_device(w * h, q);
-  // TODO: Need change logic when sycl support image_mem to image_mem copy.
   dpct_memcpy(temp, w, src, w_offset_src, h_offset_src, w, h, q);
   dpct_memcpy(dest, w_offset_dest, h_offset_dest, temp, w, w, h, q);
   sycl::free(temp, q);
 }
 
-/// Synchronously copies from image memory to the image memory, The function
-/// will return after the copy is completed.
-/// \param [in] dest The destination image memory.
-/// \param [in] w_offset_dest The x offset of destination image memory.
-/// \param [in] h_offset_dest The y offset of destination image memory.
-/// \param [in] src The source image memory.
-/// \param [in] w_offset_src The x offset of source image memory.
-/// \param [in] h_offset_src The y offset of source image memory.
-/// \param [in] s The size to be copied.
-/// \param [in] q The queue to execute the copy task.
 static inline void dpct_memcpy(image_mem_wrapper *dest, size_t w_offset_dest,
                                size_t h_offset_dest,
                                const image_mem_wrapper *src,
                                size_t w_offset_src, size_t h_offset_src,
                                size_t s, sycl::queue q = get_default_queue()) {
   auto temp = (void *)sycl::malloc_device(s, q);
-  // TODO: Need change logic when sycl support image_mem to image_mem copy.
   dpct_memcpy(temp, src, w_offset_src, h_offset_src, s, q);
   dpct_memcpy(dest, w_offset_dest, h_offset_dest, temp, s, q);
   sycl::free(temp, q);
 }
-// A wrapper for sycl fetch_image function for the byte addressing image.
 template <typename DataT, typename HintT = DataT, typename CoordT>
 DataT fetch_image_by_byte(
     const sycl::ext::oneapi::experimental::unsampled_image_handle &imageHandle,
@@ -2049,13 +1608,13 @@ using image_mem_wrapper_ptr = image_mem_wrapper *;
 using external_mem_wrapper_ptr = external_mem_wrapper *;
 #else
 using external_mem_wrapper_ptr = external_mem_wrapper_base *;
-#endif // _WIN32
+#endif
 using external_sem_wrapper_ptr = external_sem_wrapper *;
 using bindless_image_wrapper_base_p = bindless_image_wrapper_base *;
 
 #endif
 
-} // namespace experimental
-} // namespace dpct
+}
+}
 
-#endif // !__DPCT_BINDLESS_IMAGE_HPP__
+#endif

@@ -32,20 +32,9 @@ namespace strata::kernels {
 namespace {
 
 void check(const char* what) {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const dpct::err0 e = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
 }
 
-// ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
 __dpct_inline__ int get_int_b2(const void *x, const int &i32) {
     const uint16_t* x16 = (const uint16_t*) x;
     int x32 = x16[2 * i32 + 0] << 0;
@@ -63,8 +52,6 @@ __dpct_inline__ uint32_t unpack_ksigns(const uint8_t v) {
 __dpct_inline__ sycl::int2 get_int_from_table_16(const int &q4,
                                                  const int8_t *table) {
 #if defined(STRATA_HIP_GFX906)
-    // AMD: llama.cpp's HIP lookup (vecdotq.cuh) - v_perm_b32 takes 3-bit byte indices, so the low and high halves
-    // of the table are looked up and the index MSB picks between them: 4 perms per 8 values.
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(table);
     const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
     const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
@@ -91,9 +78,8 @@ __dpct_inline__ sycl::int2 get_int_from_table_16(const int &q4,
                       dpct::byte_level_permute(tmp[0], tmp[1], 0x7531));
 #endif
 }
-#define ggml_cuda_dp4a(a, b, c) strata::dp4a((a), (b), (c))   // SYCL port: the one dp4a (strata/sycl_math.hpp)
+#define ggml_cuda_dp4a(a, b, c) strata::dp4a((a), (b), (c))
 
-// ---------------------------------------------------------------- the dot products (vecdotq.cuh)
 __dpct_inline__ float vec_dot_q2_0_q8_1(const void *__restrict__ vbq,
                                         const block_q8_1 *__restrict__ bq8_1,
                                         const int &kbx, const int &iqs) {
@@ -118,13 +104,8 @@ __dpct_inline__ float vec_dot_q2_0_q8_1(const void *__restrict__ vbq,
     return d2 * d8 * sumi;
 }
 
-// SYCL port: ggml's __vcmpne4 / __vsub4 came out of dpct as per-byte loops (extract, compare, insert, x4); on Xe the
-// expert dot kernels were ALU-bound with them (77% XVE active, metrics 2026-09-30). SWAR forms of the two uses:
-//   swar_ne4(x): 0xFF in every byte of x that is non-zero (the sign masks: at most one bit per byte)
-//   swar_sub4(a, s) with s from swar_ne4: per byte a - s, i.e. a + 1 where the sign byte is set (two's complement
-//   of the grid value after the xor: the same bits as __vsub4(a, s) for s in {0x00, 0xFF})
 #ifndef STRATA_SWAR
-#define STRATA_SWAR 1   // 1: the SWAR forms; 0: dpct's per-byte loops (A/B 2026-09-30: both correct)
+#define STRATA_SWAR 1
 #endif
 #if STRATA_SWAR
 __dpct_inline__ int swar_ne4(unsigned x) {
@@ -175,9 +156,6 @@ __dpct_inline__ float vec_dot_iq2_xs_q8_1(const void *__restrict__ vbq,
                                           const block_q8_1 *__restrict__ bq8_1,
                                           const int &kbx, const int &iqs) {
     const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
-    // SYCL port: the four 16-bit codes by shifts. ggml reads them through a uint16_t* to an int2, which is type
-    // punning the SYCL device compiler does not honour (non-char aliasing): IQ2_XS products came out garbage
-    // (iq_multi_parity, Swift 1.5 IQ2_XS) while the dequantizer, reading the codes directly, was exact.
     const uint32_t q2_lo = (uint32_t) get_int_b2(bq2->qs, iqs + 0), q2_hi = (uint32_t) get_int_b2(bq2->qs, iqs + 1);
     const uint16_t q2[4] = {(uint16_t) q2_lo, (uint16_t) (q2_lo >> 16), (uint16_t) q2_hi, (uint16_t) (q2_hi >> 16)};
     const int ls0 = bq2->scales[iqs / 2] & 0x0F;
@@ -348,11 +326,7 @@ __dpct_inline__ float vec_dot_iq1_m_q8_1(const void *__restrict__ vbq,
     return d * ((sumi[0] + sumf[0]) * sc0 + (sumi[1] + sumf[1]) * sc1);
 }
 
-// SYCL port: the IQ4_NL codebook in registers and its 2-byte-aligned weights as aligned loads. ggml reads 4 uint32 of
-// the codebook from global memory per lookup and each weight int as two 16-bit loads (block_iq4_nl is 18 bytes, its
-// qs 2-byte aligned); the expert down projection (IQ4_NL in 39 of 48 layers) was the largest expert kernel. Same ints
-// out, so the dots are bitwise unchanged.
-__dpct_inline__ uint32_t iq4nl_lut4(uint32_t q4) {   // four nibbles -> four kvalues_iq4nl bytes
+__dpct_inline__ uint32_t iq4nl_lut4(uint32_t q4) {
     constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
     uint32_t r = 0;
 #pragma unroll
@@ -363,32 +337,29 @@ __dpct_inline__ uint32_t iq4nl_lut4(uint32_t q4) {   // four nibbles -> four kva
     }
     return r;
 }
-__dpct_inline__ sycl::int2 iq4nl_pair(int aux) {   // = get_int_from_table_16(aux)
+__dpct_inline__ sycl::int2 iq4nl_pair(int aux) {
     return sycl::int2((int) iq4nl_lut4((uint32_t) aux & 0x0f0f0f0fu), (int) iq4nl_lut4(((uint32_t) aux >> 4) & 0x0f0f0f0fu));
 }
-__dpct_inline__ sycl::int2 load8_a2(const uint8_t* p) {   // 8 bytes at a 2-byte-aligned address, as two ints
+__dpct_inline__ sycl::int2 load8_a2(const uint8_t* p) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     const uint32_t* q = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3));
     const uint32_t w0 = q[0], w1 = q[1];
     if (!(a & 2)) return sycl::int2((int) w0, (int) w1);
-    const uint32_t w2 = q[2];   // only when unaligned: it then holds needed bytes, so it cannot cross a page
+    const uint32_t w2 = q[2];
     return sycl::int2((int) ((w0 >> 16) | (w1 << 16)), (int) ((w1 >> 16) | (w2 << 16)));
 }
-__dpct_inline__ int load4_a2(const uint8_t* p) {   // 4 bytes at a 2-byte-aligned address (= get_int_b2)
+__dpct_inline__ int load4_a2(const uint8_t* p) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     const uint32_t* q = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3));
     const uint32_t w0 = q[0];
     if (!(a & 2)) return (int) w0;
-    return (int) ((w0 >> 16) | (q[1] << 16));   // the second word holds needed bytes: page-safe
+    return (int) ((w0 >> 16) | (q[1] << 16));
 }
-// SYCL port: the gate/up kernels can stage their format's codebook grid in local memory (STRATA_GRID_SLM=1, compile
-// time). Measured slower and off: copying the grid into each of ~1,200 work-groups per call costs more than the
-// lookups save (IQ2_S 52.5 -> 62.7 us, IQ3_S 60.8 -> 70.0, IQ3_XXS 60.3 -> 62.1 per call; unitrace 2026-10-01).
 #ifndef STRATA_GRID_SLM
 #define STRATA_GRID_SLM 0
 #endif
 #ifndef STRATA_IQ4NL_FAST
-#define STRATA_IQ4NL_FAST 1   // compile-time: -DSTRATA_IQ4NL_FAST=0 for ggml's table/16-bit-load path
+#define STRATA_IQ4NL_FAST 1
 #endif
 
 __dpct_inline__ float vec_dot_iq4_nl_q8_1(const void *__restrict__ vbq,
@@ -417,9 +388,6 @@ __dpct_inline__ float vec_dot_iq4_nl_q8_1(const void *__restrict__ vbq,
     return d * sumi;
 }
 
-// IQ4_XS: 256 values as 8 sub-blocks of 32 (6-bit scale each); one call covers one sub-block (iqs = 4 * sub-block),
-// and `bq8_1` is the super-block's first q8_1 block, so the call's activation is bq8_1[iqs / 4].  The GSQ-RCO IQ3_S
-// file keeps one layer's routed gate/up experts in this format.
 __dpct_inline__ float vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
                                           const block_q8_1 *__restrict__ bq8_1,
                                           const int &kbx, const int &iqs) {
@@ -442,10 +410,6 @@ __dpct_inline__ float vec_dot_iq4_xs_q8_1(const void *__restrict__ vbq,
     return d * sumi;
 }
 
-// ---------------------------------------------------------------- Unsloth's UD-Q4_K_XL experts
-// Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down: llama.cpp's vec_dot_*_q8_1 (vecdotq.cuh, VDR 2 each), transcribed; the
-// Q5_1 min term is the one departure (below).  Via eddoursul/Strata 8029fa9 (iq_dot.cuh) and #255 (Q8_0,
-// gopinath87607), which agree with llama.cpp and with each other.
 constexpr int VDR_Q4_K = 2, VDR_Q5_K = 2, VDR_Q5_1 = 2, VDR_Q5_0 = 2, VDR_Q4_1 = 2, VDR_Q4_0 = 2, VDR_Q8_0 = 2, VDR_Q6_K = 1;
 
 __dpct_inline__ float vec_dot_q4_K_q8_1_impl_vmmq(
@@ -461,7 +425,7 @@ __dpct_inline__ float vec_dot_q4_K_q8_1_impl_vmmq(
         const int dot1 = ggml_cuda_dp4a(v1i, u[2 * i + 1], ggml_cuda_dp4a(v0i, u[2 * i + 0], 0));
         const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * i + 1], ggml_cuda_dp4a(0x01010101, u[2 * i + 0], 0));
         sumf_d += d8[i] * (dot1 * sc[i]);
-        sumf_m += d8[i] * (dot2 * m[i]);   // the min times the sum of the QUANTIZED activations
+        sumf_m += d8[i] * (dot2 * m[i]);
     }
     const sycl::float2 dm4f =
         dm4.template convert<float, sycl::rounding_mode::automatic>();
@@ -491,7 +455,6 @@ __dpct_inline__ float vec_dot_q5_K_q8_1_impl_vmmq(
         dm5.template convert<float, sycl::rounding_mode::automatic>();
     return dm5f.x() * sumf_d - dm5f.y() * sumf_m;
 }
-// the 6-bit scales and mins of the 32-value group pair bq8_offset / 2, branchless (llama.cpp; shared by Q4_K, Q5_K)
 __dpct_inline__ void k_scale_min(const uint8_t *scales8, int bq8_offset,
                                  uint16_t aux[2]) {
     const uint16_t* scales = (const uint16_t*) scales8;
@@ -558,14 +521,6 @@ __dpct_inline__ float vec_dot_q5_K_q8_1(const void *__restrict__ vbq,
     }
     return vec_dot_q5_K_q8_1_impl_vmmq(vl, vh, u, sc, m, bq5_K->dm, d8);
 }
-// Q5_1: llama.cpp's integer chain, but the min term multiplies the sum of the QUANTIZED activations (dp4a with
-// 0x01010101, times d8) instead of the q8_1 block's `ds.y`, which our quantizer (like llama.cpp's) fills with the sum
-// of the ORIGINAL activations.  That is ggml-cpu's convention (its q8_1 `s` is d * sum(q)) and the one the K-quant
-// mins above use; the scaled and the min term then see the same activation (eddoursul/Strata measured 1.1-1.2%
-// against 1.9% relative error per expert).  Result: sumi * (d5 * d8) + sumu * (m5 * d8).
-// Q5_0: llama.cpp's integer chain verbatim (vecdotq.cuh vec_dot_q5_0_q8_1_impl) -- symmetric (one delta, no
-// learned min), so unlike Q5_1 there is no min-term rounding choice to make: the constant -16 per-weight offset
-// is accounted for via the q8_1 block's `ds.y` (sum of the ORIGINAL activations), exactly as upstream.
 __dpct_inline__ float vec_dot_q5_0_q8_1(const void *__restrict__ vbq,
                                         const block_q8_1 *__restrict__ bq8_1,
                                         const int &kbx, const int &iqs) {
@@ -595,17 +550,9 @@ __dpct_inline__ float vec_dot_q5_0_q8_1(const void *__restrict__ vbq,
     const float s8 = bq8_1->ds[1];
     return d5 * (sumi * d8 - (16.0f * VDR_Q5_0 / QI5_0) * s8);
 }
-// Q4_0 (plain llama-quantize Q4_0 files, e.g. bartowski's: gate/up and most down projections): the codes are centred
-// (q - 8 as signed bytes) before the dot, the exact integer form ggml-cpu's q4_0 x q8_0 dot uses, rather than
-// llama.cpp's CUDA chain (uncentred codes minus 8 x the q8_1 block's float sum `ds.y`).  On a real Q4_0 expert
-// (2560 x 640) the CUDA chain measured 1.4e-2 relative error against the float product, the centred form 5.3e-3;
-// with the CUDA chain native_expert_parity failed its 3e-2 limit on two layers of a Q4_0 Flash-Next file.  The
-// centring is the same idea as the Q5_1 min term above: the offset is applied to the activations' own int8 codes.
 __dpct_inline__ int q4_0_centred(const int v) {
-    // Unsigned: (b & 0x08080808) * 0x1E reaches 0xF0F0F0F0, which overflows a signed int - undefined behaviour the
-    // sm_60 build (no __dp4a, strata_dp4a fallback) optimised into a wrong value (native_expert_parity gpu rel 1.7e4).
-    const uint32_t b = (uint32_t) v ^ 0x08080808u;   // per byte: 0..15 -> (q - 8) as a 4-bit two's complement value
-    return (int) (b | ((b & 0x08080808u) * 0x1Eu));  // sign-extend each nibble into its byte (0x08 * 0x1E = 0xF0)
+    const uint32_t b = (uint32_t) v ^ 0x08080808u;
+    return (int) (b | ((b & 0x08080808u) * 0x1Eu));
 }
 __dpct_inline__ float vec_dot_q4_0_q8_1(const void *__restrict__ vbq,
                                         const block_q8_1 *__restrict__ bq8_1,
@@ -622,8 +569,6 @@ __dpct_inline__ float vec_dot_q4_0_q8_1(const void *__restrict__ vbq,
                .convert<float, sycl::rounding_mode::automatic>()[0] *
            bq8_1->ds[0] * sumi;
 }
-// Q4_1 (llama-quantize puts it on a few down projections of its Q4_0 files): the Q5_1 chain above without the fifth
-// bit, the same min-term choice (the activations' own int8 codes): sumi * (d4 * d8) + sumu * (m4 * d8).
 __dpct_inline__ float vec_dot_q4_1_q8_1(const void *__restrict__ vbq,
                                         const block_q8_1 *__restrict__ bq8_1,
                                         const int &kbx, const int &iqs) {
@@ -671,9 +616,6 @@ __dpct_inline__ float vec_dot_q5_1_q8_1(const void *__restrict__ vbq,
     const float d8 = bq8_1->ds[0];
     return sumi * (dm5.x() * d8) + sumu * (dm5.y() * d8);
 }
-// Q6_K: llama.cpp's integer chain verbatim (vecdotq.cuh vec_dot_q6_K_q8_1_impl_mmvq / vec_dot_q6_K_q8_1) -- signed
-// per-16-element scales, the -32 offset folded into the per-byte value, the q8_1 block's ds.low for the scales,
-// upstream exactly as pulled (no min-term choice exists: Q6_K has no learned min).
 __dpct_inline__ float
 vec_dot_q6_K_q8_1_impl_mmvq(const int vl, const int vh,
                             const int *__restrict__ u,
@@ -686,7 +628,7 @@ vec_dot_q6_K_q8_1_impl_mmvq(const int vl, const int vh,
         const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
         const int vi = dpct::vectorized_binary<sycl::char4>(
-            vil | vih, 0x20202020, dpct::sub_sat()); // vi = (vil | vih) - 32
+            vil | vih, 0x20202020, dpct::sub_sat());
         sumf += d8[i] * (STRATA_DP4A(vi, u[i], 0) * sc);
     }
     return d * sumf;
@@ -728,8 +670,6 @@ __dpct_inline__ float vec_dot_q8_0_q8_1(const void *__restrict__ vbq,
     return d8_0 * d8_1 * ((float) sumi);
 }
 
-// ---------------------------------------------------------------- the formats
-// qk = values per block, ipb = dot calls per block (qi / vdr), step = the iqs stride between calls.
 template<int TY> 
 struct Fmt;
 template<> struct Fmt<16> { static constexpr int qk = 256, ipb = 8, step = 2;
@@ -767,9 +707,7 @@ template<> struct Fmt<6> { static constexpr int qk = 32, ipb = QI5_0 / VDR_Q5_0,
 template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0, step = VDR_Q8_0;
     static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
 
-// The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
-// entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#ifdef STRATA_Q6K_EXPERTS   // opt-in build (-DSTRATA_Q6K_EXPERTS=ON): one more instance per kernel, loaded at start
+#ifdef STRATA_Q6K_EXPERTS
 #define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8)
 #else
 #define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(6) X(2) X(3) X(8)
@@ -779,11 +717,6 @@ template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0,
 
 __dpct_inline__ float warp_sum(float v) {
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
     for (int o = 16; o > 0; o >>= 1) v +=
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), v,
@@ -791,9 +724,6 @@ __dpct_inline__ float warp_sum(float v) {
     return v;
 }
 
-// SYCL port: lanes per row for the grouped expert kernels. A 2560-wide row is 80 (block, part) calls; over 32
-// lanes that is 2.5 calls each and a 5-step reduction - the work per sub-group is too small for the fixed cost.
-// STRATA_EXPERT_LANES (compile time) lanes share a row; 256 / that many rows per work-group.
 #ifndef STRATA_EXPERT_LANES
 #define STRATA_EXPERT_LANES 8
 #endif
@@ -817,7 +747,6 @@ __dpct_inline__ float row_dot_lanes(const uint8_t *row, const block_q8_1 *x, int
     return lanes_sum<LANES>(s);
 }
 
-// One row against one q8_1 activation, the whole warp: call k = (block, part) is lane-strided.
 template <int TY>
 __dpct_inline__ float row_dot(const uint8_t *row, const block_q8_1 *x, int nb,
                               int lane) {
@@ -825,11 +754,6 @@ __dpct_inline__ float row_dot(const uint8_t *row, const block_q8_1 *x, int nb,
     float s = 0.0f;
     for (int k = lane; k < nb * F::ipb; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        /*
-        DPCT1084: The function call "Fmt::dot" has multiple migration
-        results in different template instantiations that could not be unified.
-        You may need to adjust the code.
-        */
         s += F::dot(row, x + kbx * (F::qk / 32), kbx, iqs);
     }
     return warp_sum(s);
@@ -853,23 +777,12 @@ mmvq_kernel(const uint8_t *__restrict__ w, size_t row_bytes,
     }
 }
 
-// ---------------------------------------------------------------- decode once, apply to every column
-// The kernels above call Fmt<TY>::dot once per (call, column): each column re-reads the weight words and redoes
-// the grid lookups and sign unpacking.  Here each dot is split, as native_mmvq.cu's multi-column traits are, into
-// `load` (everything that depends only on the weight: the signed grid words, the integer scales, the fp16 block
-// scale as a float) and `apply` (the activation loads, the dp4a chain in the same order, the same integer scale
-// step and the same float expression).  `apply(load(...))` does the dot's integer and float operations in the same
-// order on the same values, so a column of the kernels below is BITWISE equal to the same column of mmvq_kernel /
-// native_gu_kernel / native_down_kernel (iq_multi_parity checks it; STRATA_OLD_IQ_MMVQ=1 keeps the old kernels).
 template<int TY> struct Split;
-// Formats with a Split below take the decode-once kernels; the others (Q4_K, Q5_K, Q5_1, Q8_0: UD-Q4_K_XL) the
-// per-entry ones, which call Fmt<TY>::dot per column exactly as before #242 (the launchers test kSplit at compile
-// time, so the multi kernels are never instantiated for a type without a Split).
 template<int TY> inline constexpr bool kSplit = false;
 template<int TY> inline constexpr bool kStageIqGrid = (TY == 16 || TY == 17 || TY == 22 || TY == 29);
 
 template<> inline constexpr bool kSplit<16> = true;
-template<> struct Split<16> {   // IQ2_XXS
+template<> struct Split<16> {
     struct W { int g[8]; int ls; float dw; };
     template<bool STAGE_GRID = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
@@ -908,7 +821,6 @@ template<> struct Split<16> {   // IQ2_XXS
         return d * sumi;
     }
 };
-// IQ2_XS and IQ2_S share the apply: two half sums, two 4-bit scales
 struct SplitLs2 {
     struct W { int g[8]; int ls0, ls1; float dw; };
     static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
@@ -923,11 +835,10 @@ struct SplitLs2 {
     }
 };
 template<> inline constexpr bool kSplit<17> = true;
-template<> struct Split<17> : SplitLs2 {   // IQ2_XS
+template<> struct Split<17> : SplitLs2 {
     template<bool STAGE_GRID = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq2_xs* bq2 = (const block_iq2_xs*) vbq + kbx;
-        // SYCL port: the codes by shifts, not through a uint16_t* to an int2 (see vec_dot_iq2_xs_q8_1)
         const uint32_t q2_lo = (uint32_t) get_int_b2(bq2->qs, iqs + 0), q2_hi = (uint32_t) get_int_b2(bq2->qs, iqs + 1);
         const uint16_t q2[4] = {(uint16_t) q2_lo, (uint16_t) (q2_lo >> 16), (uint16_t) q2_hi, (uint16_t) (q2_hi >> 16)};
         const sycl::uint2 *grid_lut;
@@ -955,7 +866,7 @@ template<> struct Split<17> : SplitLs2 {   // IQ2_XS
     }
 };
 template<> inline constexpr bool kSplit<22> = true;
-template<> struct Split<22> : SplitLs2 {   // IQ2_S
+template<> struct Split<22> : SplitLs2 {
     template<bool STAGE_GRID = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
         const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
@@ -992,7 +903,7 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
     }
 };
 template<> inline constexpr bool kSplit<18> = true;
-template<> struct Split<18> {   // IQ3_XXS
+template<> struct Split<18> {
     struct W { int g[8]; int ls; float dw; };
     template<bool STAGE_GRID = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
@@ -1031,7 +942,7 @@ template<> struct Split<18> {   // IQ3_XXS
     }
 };
 template<> inline constexpr bool kSplit<21> = true;
-template<> struct Split<21> {   // IQ3_S
+template<> struct Split<21> {
     struct W { int g[8]; int ls; float dw; };
     template<bool STAGE_GRID = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
@@ -1076,7 +987,7 @@ template<> struct Split<21> {   // IQ3_S
     }
 };
 template<> inline constexpr bool kSplit<29> = true;
-template<> struct Split<29> {   // IQ1_M
+template<> struct Split<29> {
     struct W { int g[8]; float delta[4]; int sc0, sc1; float dw; };
     template<bool STAGE_GRID = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ s_grid = nullptr) {
@@ -1124,14 +1035,14 @@ template<> struct Split<29> {   // IQ1_M
     }
 };
 template<> inline constexpr bool kSplit<20> = true;
-template<> struct Split<20> {   // IQ4_NL
+template<> struct Split<20> {
     struct W { sycl::int2 v[2]; float dw; };
     template<bool STAGE_GRID = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int l = 0; l < 2; ++l) r.v[l] = iq4nl_pair(get_int_b2(bq4->qs, iqs + l));   // SYCL port: = get_int_from_table_16(q)
+        for (int l = 0; l < 2; ++l) r.v[l] = iq4nl_pair(get_int_b2(bq4->qs, iqs + l));
         r.dw = sycl::vec<sycl::half, 1>(bq4->d)
                    .convert<float, sycl::rounding_mode::automatic>()[0];
         return r;
@@ -1149,14 +1060,14 @@ template<> struct Split<20> {   // IQ4_NL
     }
 };
 template<> inline constexpr bool kSplit<23> = true;
-template<> struct Split<23> {   // IQ4_XS
+template<> struct Split<23> {
     struct W { sycl::int2 v[4]; int ls; float dw; };
     template<bool STAGE_GRID = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_iq4_xs* bq4 = (const block_iq4_xs*) vbq + kbx;
         W r;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) r.v[j] = iq4nl_pair(get_int_b4(bq4->qs, iqs + j));   // SYCL port: = get_int_from_table_16(q)
+        for (int j = 0; j < 4; ++j) r.v[j] = iq4nl_pair(get_int_b4(bq4->qs, iqs + j));
         r.ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
         r.dw = sycl::vec<sycl::half, 1>(bq4->d)
                    .convert<float, sycl::rounding_mode::automatic>()[0];
@@ -1177,7 +1088,7 @@ template<> struct Split<23> {   // IQ4_XS
     }
 };
 template<> inline constexpr bool kSplit<42> = true;
-template<> struct Split<42> {   // Q2_0
+template<> struct Split<42> {
     struct W { int qx[4], qy[4]; float d2; };
     template<bool STAGE_GRID = false>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
@@ -1212,9 +1123,6 @@ template<> struct Split<42> {   // Q2_0
     }
 };
 
-// One row against the n <= NC activations x + off[0..n) (n >= 1, warp-uniform; offsets in q8_1 blocks, 32-bit to
-// spare registers), the whole warp.  Per activation this is row_dot: the same calls k, lane-strided the same way,
-// summed in the same order, then the same warp_sum.  Only the weight side moves out of the per-activation loop.
 template <int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
 __dpct_inline__ void
 row_dot_multi(const uint8_t *row, const block_q8_1 *x, const int (&off)[NC],
@@ -1226,11 +1134,6 @@ row_dot_multi(const uint8_t *row, const block_q8_1 *x, const int (&off)[NC],
     for (int c = 0; c < NC; ++c) s[c] = 0.0f;
     for (int k = lane; k < nb * F::ipb; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        /*
-        DPCT1084: The function call "Split::load" has multiple migration
-        results in different template instantiations that could not be unified.
-        You may need to adjust the code.
-        */
         const typename S::W w =
             S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
@@ -1242,15 +1145,7 @@ row_dot_multi(const uint8_t *row, const block_q8_1 *x, const int (&off)[NC],
         if (EXACT_N || c < n) s[c] = warp_sum(s[c]);
 }
 
-// 8-lane sub-warp row dot for K = nb * ipb == 40 (TD == 20, IQ4_NL with n_ff == 640):
-// 4 rows per warp (32 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
 template <int TY, int NC, bool EXACT_N = false>
-/*
-DPCT1110: The total declared local variable size in device function
-row_dot_40_sub8 exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void row_dot_40_sub8(const uint8_t *row, const block_q8_1 *x,
                                      const int (&off)[NC], int n, int t,
                                      float (&s)[NC]) {
@@ -1273,12 +1168,6 @@ __dpct_inline__ void row_dot_40_sub8(const uint8_t *row, const block_q8_1 *x,
             if (EXACT_N || c < n) {
                 float s16 = 0.0f;
                 s16 += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
-                /*
-                DPCT1013: The rounding mode could not be specified and the
-                generated code may have different accuracy than the original
-                code. Verify the correctness. SYCL math built-in function
-                rounding mode is aligned with OpenCL C 1.2 standard.
-                */
                 s[c] = s[c] + s16;
             }
         }
@@ -1301,12 +1190,6 @@ __dpct_inline__ void row_dot_40_sub8(const uint8_t *row, const block_q8_1 *x,
             if (EXACT_N || c < n) {
                 float s24 = 0.0f;
                 s24 += S::apply(w, x + off[c] + kbx * (F::qk / 32), iqs);
-                /*
-                DPCT1013: The rounding mode could not be specified and the
-                generated code may have different accuracy than the original
-                code. Verify the correctness. SYCL math built-in function
-                rounding mode is aligned with OpenCL C 1.2 standard.
-                */
                 s[c] = s[c] + s8[c] + s24;
             }
         }
@@ -1315,11 +1198,6 @@ __dpct_inline__ void row_dot_40_sub8(const uint8_t *row, const block_q8_1 *x,
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
 #pragma unroll
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             for (int o = 4; o > 0; o >>= 1) s[c] +=
                 dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
@@ -1329,15 +1207,7 @@ __dpct_inline__ void row_dot_40_sub8(const uint8_t *row, const block_q8_1 *x,
     }
 }
 
-// 16-lane sub-warp row dot for K = nb * ipb == 20 (TD == 42, Q2_0 with n_ff == 640):
-// 2 rows per warp (16 rows per 256-thread block), bitwise identical addition tree to row_dot_multi.
 template <int TY, int NC, bool EXACT_N = false>
-/*
-DPCT1110: The total declared local variable size in device function
-row_dot_20_sub16 exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void row_dot_20_sub16(const uint8_t *row, const block_q8_1 *x,
                                       const int (&off)[NC], int n, int t,
                                       float (&s)[NC]) {
@@ -1365,19 +1235,8 @@ __dpct_inline__ void row_dot_20_sub16(const uint8_t *row, const block_q8_1 *x,
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
-            /*
-            DPCT1013: The rounding mode could not be specified and the
-            generated code may have different accuracy than the original code.
-            Verify the correctness. SYCL math built-in function rounding mode is
-            aligned with OpenCL C 1.2 standard.
-            */
             s[c] = s[c] + s16[c];
 #pragma unroll
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             for (int o = 8; o > 0; o >>= 1) s[c] +=
                 dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
@@ -1387,15 +1246,7 @@ __dpct_inline__ void row_dot_20_sub16(const uint8_t *row, const block_q8_1 *x,
     }
 }
 
-// 16-lane sub-warp row dot for K = nb * ipb == 80 (all kSplit gate/up formats with n_embd == 2560):
-// 2 rows per warp (16 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
 template <int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
-/*
-DPCT1110: The total declared local variable size in device function
-row_dot_80_sub16 exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void
 row_dot_80_sub16(const uint8_t *row, const block_q8_1 *x, const int (&off)[NC],
                  int n, int t, float (&s)[NC],
@@ -1406,11 +1257,6 @@ row_dot_80_sub16(const uint8_t *row, const block_q8_1 *x, const int (&off)[NC],
     for (int c = 0; c < NC; ++c) s[c] = 0.0f;
     for (int k = t; k < 80; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        /*
-        DPCT1084: The function call "Split::load" has multiple migration
-        results in different template instantiations that could not be unified.
-        You may need to adjust the code.
-        */
         const typename S::W w =
             S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
@@ -1422,11 +1268,6 @@ row_dot_80_sub16(const uint8_t *row, const block_q8_1 *x, const int (&off)[NC],
     for (int c = 0; c < NC; ++c) s16[c] = 0.0f;
     for (int k = t + 16; k < 64; k += 32) {
         const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-        /*
-        DPCT1084: The function call "Split::load" has multiple migration
-        results in different template instantiations that could not be unified.
-        You may need to adjust the code.
-        */
         const typename S::W w =
             S::template load<STAGE_GRID>(row, kbx, iqs, s_grid);
 #pragma unroll
@@ -1436,19 +1277,8 @@ row_dot_80_sub16(const uint8_t *row, const block_q8_1 *x, const int (&off)[NC],
 #pragma unroll
     for (int c = 0; c < NC; ++c) {
         if (EXACT_N || c < n) {
-            /*
-            DPCT1013: The rounding mode could not be specified and the
-            generated code may have different accuracy than the original code.
-            Verify the correctness. SYCL math built-in function rounding mode is
-            aligned with OpenCL C 1.2 standard.
-            */
             s[c] = s[c] + s16[c];
 #pragma unroll
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             for (int o = 8; o > 0; o >>= 1) s[c] +=
                 dpct::experimental::permute_sub_group_by_xor(
                     0xffffffffu,
@@ -1469,11 +1299,6 @@ stage_iq_grid(uint32_t *s_buf, int tid, int nthreads) {
         const sycl::uint2 *src = (const sycl::uint2 *)iq2xxs_grid;
 #pragma unroll
         for (int i = tid; i < 256; i += nthreads) dst[i] = src[i];
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         item_ct1.barrier();
         return s_buf;
     } else if constexpr (TY == 17) {
@@ -1481,11 +1306,6 @@ stage_iq_grid(uint32_t *s_buf, int tid, int nthreads) {
         const sycl::uint2 *src = (const sycl::uint2 *)iq2xs_grid;
 #pragma unroll
         for (int i = tid; i < 512; i += nthreads) dst[i] = src[i];
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         item_ct1.barrier();
         return s_buf;
     } else if constexpr (TY == 22) {
@@ -1493,11 +1313,6 @@ stage_iq_grid(uint32_t *s_buf, int tid, int nthreads) {
         const sycl::uint2 *src = (const sycl::uint2 *)iq2s_grid;
 #pragma unroll
         for (int i = tid; i < 1024; i += nthreads) dst[i] = src[i];
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         item_ct1.barrier();
         return s_buf;
     } else if constexpr (TY == 29) {
@@ -1505,11 +1320,6 @@ stage_iq_grid(uint32_t *s_buf, int tid, int nthreads) {
         const sycl::uint2 *src = (const sycl::uint2 *)iq1s_grid_gpu;
 #pragma unroll
         for (int i = tid; i < 1024; i += nthreads) dst[i] = src[i];
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         item_ct1.barrier();
         return s_buf;
     } else {
@@ -1522,10 +1332,6 @@ struct IqGridWords {
     static constexpr int value = !STAGE_GRID ? 4 : (TY == 22 || TY == 29) ? 2048 : (TY == 17) ? 1024 : (TY == 16) ? 512 : 4;
 };
 
-// mmvq_kernel with the columns taken NC at a time.  After warp_sum every lane holds the same sum, so lane c stores
-// column c.
-// #778: `__shared__ alignas(16)` does not compile for gfx1030 (HIP); the attribute after the declarator does, but nvcc
-// with MSVC as host does not take it.  Same layout either way.
 #if defined(__HIPCC__)
 #define STRATA_SHARED_ALIGN16_U32(name, ...) __shared__ uint32_t name[__VA_ARGS__] __attribute__((aligned(16)))
 #else
@@ -1574,19 +1380,11 @@ auto &s_grid_buf = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     }
 }
 
-// ---------------------------------------------------------------- grouped native experts
-
-// ---------------------------------------------------------------- SYCL port: multi-entry dots
-//
-// A window routes the same expert for several tokens (up to 6). The single-entry dot above recomputes the
-// dequantised weights - grid lookups, sign unpacking, the byte-wise compare/xor/subtract emulations - once per
-// token; only the dp4a against the activation and the scale differ. Multi<TY> splits each format into `prep`
-// (weights, once) and `acts` + `finish` (per token). NW packed int32s of weights per call.
 struct MultiW { int w[8]; int a = 0, b = 0; float d = 0.f; };
 
 template <int TY> struct Multi { static constexpr bool has = false; static constexpr int NW = 0; };
 
-template <> struct Multi<18> {   // iq3_xxs
+template <> struct Multi<18> {
     static constexpr bool has = true; static constexpr int NW = 8;
     __dpct_inline__ static void prep(const void* vbq, int kbx, int iqs, MultiW& m, const void* grid = nullptr) {
         const block_iq3_xxs* bq3 = (const block_iq3_xxs*) vbq + kbx;
@@ -1623,7 +1421,7 @@ template <> struct Multi<18> {   // iq3_xxs
     }
 };
 
-template <> struct Multi<22> {   // iq2_s
+template <> struct Multi<22> {
     static constexpr bool has = true; static constexpr int NW = 8;
     __dpct_inline__ static void prep(const void* vbq, int kbx, int iqs, MultiW& m, const void* grid = nullptr) {
         const block_iq2_s* bq2 = (const block_iq2_s*) vbq + kbx;
@@ -1661,7 +1459,7 @@ template <> struct Multi<22> {   // iq2_s
     }
 };
 
-template <> struct Multi<21> {   // iq3_s
+template <> struct Multi<21> {
     static constexpr bool has = true; static constexpr int NW = 8;
     __dpct_inline__ static void prep(const void* vbq, int kbx, int iqs, MultiW& m, const void* grid = nullptr) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
@@ -1698,7 +1496,7 @@ template <> struct Multi<21> {   // iq3_s
     }
 };
 
-template <> struct Multi<20> {   // iq4_nl (down)
+template <> struct Multi<20> {
     static constexpr bool has = true; static constexpr int NW = 4;
     __dpct_inline__ static void prep(const void* vbq, int kbx, int iqs, MultiW& m, const void* = nullptr) {
         const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
@@ -1727,7 +1525,7 @@ template <> struct Multi<20> {   // iq4_nl (down)
     __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds) { return m.d * ds * (float) (s0 + s1); }
 };
 
-template <> struct Multi<42> {   // q2_0 (down)
+template <> struct Multi<42> {
     static constexpr bool has = true; static constexpr int NW = 8;
     __dpct_inline__ static void prep(const void* vbq, int kbx, int iqs, MultiW& m, const void* = nullptr) {
         const block_q2_0* bq2_0 = (const block_q2_0*) vbq + kbx;
@@ -1751,14 +1549,8 @@ template <> struct Multi<42> {   // q2_0 (down)
     __dpct_inline__ static float finish(int s0, int s1, const MultiW& m, float ds) { return m.d * ds * (float) (s0 + s1); }
 };
 
-// MODEL-UPDATE (Intel): Unsloth's formats in the lane kernels' multi-entry path.  Each Fmt<TY>::dot of the K-quants,
-// Q5_1 and Q8_0 split into `load` (every read of the weight block and what is computed from it alone) and `apply`
-// (the activation reads and the rest of the dot), the same statements in the same order as vec_dot_*_q8_1 above, so
-// apply(load(...)) is the dot's value bit for bit; a group's 2-4 entries then read and decode each weight word once
-// instead of once per entry.  Every entry keeps its own lane-strided k order and lanes_sum: the outputs are bitwise
-// those of row_dot_lanes (native_grouped_parity --kq checks it).  STRATA_KQ_SPLIT=0: the per-entry kernels.
 template <int TY> struct KqSplit { static constexpr bool has = false; };
-template <> struct KqSplit<12> {   // Q4_K (vec_dot_q4_K_q8_1)
+template <> struct KqSplit<12> {
     static constexpr bool has = true;
     struct W { int v[2]; uint16_t aux[2]; sycl::half2 dm; };
     __dpct_inline__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
@@ -1789,7 +1581,7 @@ template <> struct KqSplit<12> {   // Q4_K (vec_dot_q4_K_q8_1)
         return vec_dot_q4_K_q8_1_impl_vmmq(r.v, u, sc, m, r.dm, d8);
     }
 };
-template <> struct KqSplit<13> {   // Q5_K (vec_dot_q5_K_q8_1)
+template <> struct KqSplit<13> {
     static constexpr bool has = true;
     struct W { int vl[2]; int vh[2]; uint16_t aux[2]; sycl::half2 dm; };
     __dpct_inline__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
@@ -1823,7 +1615,7 @@ template <> struct KqSplit<13> {   // Q5_K (vec_dot_q5_K_q8_1)
         return vec_dot_q5_K_q8_1_impl_vmmq(r.vl, r.vh, u, sc, m, r.dm, d8);
     }
 };
-template <> struct KqSplit<14> {   // Q6_K (vec_dot_q6_K_q8_1)
+template <> struct KqSplit<14> {
     static constexpr bool has = true;
     struct W { int vl, vh; int8_t sc[5]; float d; };
     __dpct_inline__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
@@ -1835,7 +1627,7 @@ template <> struct KqSplit<14> {   // Q6_K (vec_dot_q6_K_q8_1)
         r.vh = get_int_b2(bq6_K->qh, (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4)) >> vh_shift;
         const int8_t* scales = bq6_K->scales + scale_offset;
         r.sc[0] = scales[0];
-        r.sc[4] = scales[4];   // the impl reads scales[4 * i], i < QR6_K = 2
+        r.sc[4] = scales[4];
         r.d = sycl::vec<sycl::half, 1>(bq6_K->d).convert<float, sycl::rounding_mode::automatic>()[0];
         return r;
     }
@@ -1851,7 +1643,7 @@ template <> struct KqSplit<14> {   // Q6_K (vec_dot_q6_K_q8_1)
         return vec_dot_q6_K_q8_1_impl_mmvq(r.vl, r.vh, u, r.sc, r.d, d8);
     }
 };
-template <> struct KqSplit<7> {   // Q5_1 (vec_dot_q5_1_q8_1)
+template <> struct KqSplit<7> {
     static constexpr bool has = true;
     struct W { int vl[VDR_Q5_1]; int qh; sycl::half2 dm; };
     __dpct_inline__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
@@ -1889,7 +1681,7 @@ template <> struct KqSplit<7> {   // Q5_1 (vec_dot_q5_1_q8_1)
         return sumi * (dm5.x() * d8) + sumu * (dm5.y() * d8);
     }
 };
-template <> struct KqSplit<8> {   // Q8_0 (vec_dot_q8_0_q8_1)
+template <> struct KqSplit<8> {
     static constexpr bool has = true;
     struct W { int q[VDR_Q8_0]; float d; };
     __dpct_inline__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
@@ -1908,10 +1700,8 @@ template <> struct KqSplit<8> {   // Q8_0 (vec_dot_q8_0_q8_1)
         return r.d * d8_1 * ((float) sumi);
     }
 };
-// the lane kernels' multi-entry path: the IQ formats' Multi always, the K-quant splits unless KM is false
 template <int TY, bool KM> inline constexpr bool kEntryMulti = Multi<TY>::has || (KM && KqSplit<TY>::has);
 
-// One row against E activations at once, LANES lanes per row: the K-quant / Q5_1 / Q8_0 split (KqSplit).
 template <int TY, int LANES, int E>
 __dpct_inline__ void row_dot_ksplit(const uint8_t* row, const block_q8_1* const* xs, int nb, int sub, float* out) {
     using F = Fmt<TY>;
@@ -1929,7 +1719,6 @@ __dpct_inline__ void row_dot_ksplit(const uint8_t* row, const block_q8_1* const*
     for (int e = 0; e < E; ++e) out[e] = lanes_sum<LANES>(s[e]);
 }
 
-// One row against E activations at once, LANES lanes per row: the IQ formats' Multi.
 template <int TY, int LANES, int E>
 __dpct_inline__ void row_dot_multi_iq(const uint8_t* row, const block_q8_1* const* xs, int nb, int sub, float* out,
                                       const void* grid = nullptr) {
@@ -1966,7 +1755,6 @@ __dpct_inline__ void row_dot_multi(const uint8_t* row, const block_q8_1* const* 
     else row_dot_multi_iq<TY, LANES, E>(row, xs, nb, sub, out, grid);
 }
 
-// The entries e0..e1 of one row: chunks of 4 through the multi-entry dot, the rest one at a time.
 template <int TY, int LANES, bool KM = true>
 __dpct_inline__ void row_entries(const uint8_t* wr, const block_q8_1* x, int x_stride, const int32_t* ent_idx,
                                  int e0, int e1, int nb, int sub, float* dst, size_t dst_stride,
@@ -1996,7 +1784,7 @@ __dpct_inline__ void row_entries(const uint8_t* wr, const block_q8_1* x, int x_s
     }
 }
 
-constexpr int GU_ROWS = 8;     // rows per block (one warp each)
+constexpr int GU_ROWS = 8;
 
 template <int TG, int LN = kExpertLanes, bool KM = true>
 __dpct_inline__ void native_gu_kernel(
@@ -2005,8 +1793,6 @@ __dpct_inline__ void native_gu_kernel(
     const int32_t *__restrict__ ent_tok, const block_q8_1 *__restrict__ xq,
     NativeExpertLayout L, float *__restrict__ gate, float *__restrict__ up) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    // #363: group g is computed by block row g % gridDim.y (a launch sized for fewer rows than possible groups strides);
-    // a block row with no group returns before the barrier below (uniform over the work-group)
     const int ng = *n_groups;
     if ((int) item_ct1.get_group(1) >= ng) return;
     const void* grid = nullptr;
@@ -2026,7 +1812,7 @@ __dpct_inline__ void native_gu_kernel(
 #endif
     const int rib = item_ct1.get_local_id(2) / LN,
               sub = item_ct1.get_local_id(2) % LN;
-    const int row = item_ct1.get_group(2) * (256 / LN) + rib; // 0 .. 2*n_ff
+    const int row = item_ct1.get_group(2) * (256 / LN) + rib;
     if (row >= 2 * L.n_ff) return;
     const bool is_up = row >= L.n_ff;
     const int r = is_up ? row - (int) L.n_ff : row;
@@ -2039,18 +1825,9 @@ __dpct_inline__ void native_gu_kernel(
     }
 }
 
-// native_gu_kernel with the group's entries taken GRP_NC at a time, each weight part decoded once per pass.
-// A group has at most one entry per token of the window (kVerifyMaxT = 8; setup writes --spec 4, and a split window
-// has halves of <= 4), so 4 takes such windows in one pass; 8 would take ~64-80 registers against ~48 (ptxas -v).
 constexpr int GRP_NC = 4;
 
 template <int TG, bool STAGE_GRID = kStageIqGrid<TG>, bool SUB16 = true>
-/*
-DPCT1110: The total declared local variable size in device function
-native_gu_multi_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void native_gu_multi_kernel(
     const unsigned long long *__restrict__ grp_ptr,
     const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
@@ -2069,7 +1846,7 @@ __dpct_inline__ void native_gu_multi_kernel(
         if (xb == 80) {
             const int subwarp = item_ct1.get_local_id(2) >> 4,
                       t = item_ct1.get_local_id(2) & 15;
-            const int row = item_ct1.get_group(2) * 16 + subwarp; // 0 .. 2*n_ff
+            const int row = item_ct1.get_group(2) * 16 + subwarp;
             if (row >= 2 * L.n_ff) return;
             const bool is_up = row >= L.n_ff;
             const int r = is_up ? row - (int) L.n_ff : row;
@@ -2113,7 +1890,7 @@ __dpct_inline__ void native_gu_multi_kernel(
     }
     const int warp = item_ct1.get_local_id(2) >> 5,
               lane = item_ct1.get_local_id(2) & 31;
-    const int row = item_ct1.get_group(2) * GU_ROWS + warp; // 0 .. 2*n_ff
+    const int row = item_ct1.get_group(2) * GU_ROWS + warp;
     if (row >= 2 * L.n_ff) return;
     const bool is_up = row >= L.n_ff;
     const int r = is_up ? row - (int) L.n_ff : row;
@@ -2121,7 +1898,7 @@ __dpct_inline__ void native_gu_multi_kernel(
     float* dst = is_up ? up : gate;
     for (int g = item_ct1.get_group(1); g < ng;
          g +=
-         item_ct1.get_group_range(1)) { // the group stride, as native_gu_kernel
+         item_ct1.get_group_range(1)) {
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         for (int e = e0; e < e1; e += GRP_NC) {
@@ -2174,14 +1951,13 @@ __dpct_inline__ void native_down_kernel(
     const int32_t *__restrict__ ent_dst, const block_q8_1 *__restrict__ hq,
     NativeExpertLayout L, float *__restrict__ out) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    const int ng = *n_groups;   // #363: the group stride, as native_gu_kernel
+    const int ng = *n_groups;
     const int rib = item_ct1.get_local_id(2) / LN,
               sub = item_ct1.get_local_id(2) % LN;
     const int r = item_ct1.get_group(2) * (256 / LN) + rib;
     if (r >= L.n_embd) return;
     const size_t off = L.down_off + (size_t) r * L.d_row;
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
-    // down: entry e's activation is row e of hq (identity index), its output row is ent_dst[e]
     for (int g = (int) item_ct1.get_group(1); g < ng; g += (int) item_ct1.get_group_range(1)) {
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
@@ -2210,14 +1986,7 @@ __dpct_inline__ void native_down_kernel(
     }
 }
 
-// native_down_kernel with the entries taken GRP_NC at a time
 template <int TD, bool SUB_DOWN = true>
-/*
-DPCT1110: The total declared local variable size in device function
-native_down_multi_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void native_down_multi_kernel(
     const unsigned long long *__restrict__ grp_ptr,
     const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
@@ -2246,34 +2015,10 @@ __dpct_inline__ void native_down_multi_kernel(
                     const int n = sycl::min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    /*
-                    DPCT1118: SYCL group functions and algorithms must be
-                    encountered in converged control flow. You may need to
-                    adjust the code.
-                    */
-                    /*
-                    DPCT1065: Consider replacing sycl::nd_item::barrier()
-                    with
-                    sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                    for better performance if there is no access to global
-                    memory.
-                    */
                     item_ct1.barrier();
 #pragma unroll
                     for (int i = item_ct1.get_local_id(2); i < words; i += 256)
                         s_hq_buf[i] = src[i];
-                    /*
-                    DPCT1118: SYCL group functions and algorithms must be
-                    encountered in converged control flow. You may need to
-                    adjust the code.
-                    */
-                    /*
-                    DPCT1065: Consider replacing sycl::nd_item::barrier()
-                    with
-                    sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                    for better performance if there is no access to global
-                    memory.
-                    */
                     item_ct1.barrier();
                     if (valid_r) {
                         if (n == 1) {
@@ -2322,34 +2067,10 @@ __dpct_inline__ void native_down_multi_kernel(
                     const int n = sycl::min(GRP_NC, e1 - e);
                     const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                     const int words = n * (20 * 9);
-                    /*
-                    DPCT1118: SYCL group functions and algorithms must be
-                    encountered in converged control flow. You may need to
-                    adjust the code.
-                    */
-                    /*
-                    DPCT1065: Consider replacing sycl::nd_item::barrier()
-                    with
-                    sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                    for better performance if there is no access to global
-                    memory.
-                    */
                     item_ct1.barrier();
 #pragma unroll
                     for (int i = item_ct1.get_local_id(2); i < words; i += 256)
                         s_hq_buf[i] = src[i];
-                    /*
-                    DPCT1118: SYCL group functions and algorithms must be
-                    encountered in converged control flow. You may need to
-                    adjust the code.
-                    */
-                    /*
-                    DPCT1065: Consider replacing sycl::nd_item::barrier()
-                    with
-                    sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                    for better performance if there is no access to global
-                    memory.
-                    */
                     item_ct1.barrier();
                     if (valid_r) {
                         if (n == 1) {
@@ -2386,7 +2107,7 @@ __dpct_inline__ void native_down_multi_kernel(
     const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
     for (int g = item_ct1.get_group(1); g < ng;
          g +=
-         item_ct1.get_group_range(1)) { // the group stride, as native_gu_kernel
+         item_ct1.get_group_range(1)) {
         const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
         const int e0 = grp_start[g], e1 = grp_start[g + 1];
         if (hb == 20) {
@@ -2395,30 +2116,10 @@ __dpct_inline__ void native_down_multi_kernel(
                 const int n = sycl::min(GRP_NC, e1 - e);
                 const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 20);
                 const int words = n * (20 * 9);
-                /*
-                DPCT1118: SYCL group functions and algorithms must be
-                encountered in converged control flow. You may need to adjust
-                the code.
-                */
-                /*
-                DPCT1065: Consider replacing sycl::nd_item::barrier() with
-                sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                for better performance if there is no access to global memory.
-                */
                 item_ct1.barrier();
 #pragma unroll
                 for (int i = item_ct1.get_local_id(2); i < words; i += 256)
                     s_hq_buf[i] = src[i];
-                /*
-                DPCT1118: SYCL group functions and algorithms must be
-                encountered in converged control flow. You may need to adjust
-                the code.
-                */
-                /*
-                DPCT1065: Consider replacing sycl::nd_item::barrier() with
-                sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                for better performance if there is no access to global memory.
-                */
                 item_ct1.barrier();
                 if (valid_r) {
                     if (n == 1) {
@@ -2463,33 +2164,21 @@ __dpct_inline__ void native_down_multi_kernel(
     }
 }
 
-// ---------------------------------------------------------------- q8_1 (quantize.cu)
-// value i of a q8_1 row set (the warp holds block i / 32, lane = i % 32)
 __dpct_inline__ void q8_1_store(const float xi, block_q8_1 *__restrict__ y,
                                 const long long i) {
     float amax = sycl::fabs(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         amax = sycl::fmax(
             amax,
             dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 amax, o));
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         sum += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             sum, o);
     }
-    const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp - the same bits for every finite block
+    const float d = q8_1_finite(amax / 127.0f);
     const int8_t q = q8_1_quant(xi, d, amax);
     const long long ib = i / 32, iqs = i % 32;
     y[ib].qs[iqs] = q;
@@ -2507,19 +2196,10 @@ __dpct_inline__ void quantize_q8_1_kernel(const float *__restrict__ x,
     q8_1_store(x[i], y, i);
 }
 
-// swiglu_entries_kernel and quantize_q8_1_kernel in one pass, over the call's own entries only:
-// [grp_start[0], grp_start[*n_groups]) (a call's entries are contiguous; the verify window's PCIe call starts after
-// its VRAM call) instead of all cap_entries twice - nothing reads the others: the down kernel reads its groups'.
-// n_ff is a multiple of 32, so a warp is one q8_1 block and the bounds are warp-uniform.  The values are the two
-// kernels': the SwiGLU product is rounded on its own - it must not contract into the first add of q8_1_store's block
-// sum, as it could not when it went through memory (CUDA: __fmul_rn; HIP's __fmul_rn is a plain product, so there
-// the product is written here under contract(off)) - then q8_1_store unchanged: the same blocks, bit for bit.
 __dpct_inline__ void swiglu_q8_1_entries_kernel(
     const float *__restrict__ gate, const float *__restrict__ up,
     const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
     int n_ff, block_q8_1 *__restrict__ hq) {
-    // the product rounded on its own (no contraction into q8_1_store's block sum), as through memory in the v1 kernels
-    // - HIP's form; icpx is clang too (SYCL port)
 #pragma clang fp contract(off)
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const long long lo = (long long)grp_start[0] * n_ff,
@@ -2534,19 +2214,12 @@ __dpct_inline__ void swiglu_q8_1_entries_kernel(
 #if defined(__HIPCC__)
         const float h = (g / (1.0f + __expf(-g))) * up[i];
 #else
-        /*
-        DPCT1013: The rounding mode could not be specified and the generated
-        code may have different accuracy than the original code. Verify the
-        correctness. SYCL math built-in function rounding mode is aligned with
-        OpenCL C 1.2 standard.
-        */
         const float h = (g / (1.0f + sycl::native::exp(-g))) * up[i];
 #endif
         q8_1_store(h, hq, i);
     }
 }
 
-// ---------------------------------------------------------------- dequant (dequantize.cuh)
 template <typename dst_t> __dpct_inline__ dst_t cvt(float v);
 template <> __dpct_inline__ float cvt<float>(float v) { return v; }
 template <>
@@ -2555,9 +2228,6 @@ __dpct_inline__ sycl::half cvt<sycl::half>(float v) {
         .convert<sycl::half, sycl::rounding_mode::automatic>()[0];
 }
 
-// SYCL port: the dequant functions below wrote one 2-byte value at a time (dq_* = llama.cpp's per-thread loops); on Xe
-// the FP16 expert dequant ran at ~80 GB/s of writes, 40% of the prompt path. Each thread's run of values goes out as one
-// vector store instead (the offsets are multiples of the run length, so the stores are aligned).
 template <typename dst_t, int N>
 __dpct_inline__ void store_run(dst_t* y, const float* v) {
     if constexpr (std::is_same_v<dst_t, sycl::half> && (N == 4 || N == 8)) {
@@ -2573,7 +2243,7 @@ __dpct_inline__ void store_run(dst_t* y, const float* v) {
 template <typename dst_t>
 inline void dq_iq2_xxs(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_iq2_xxs* x = (const block_iq2_xxs*) vx;
-    const int64_t il = tid % 4, ib = tid / 4;   // consecutive lanes write consecutive 16-byte runs (coalesced stores)
+    const int64_t il = tid % 4, ib = tid / 4;
     dst_t* y = yy + 32 * ib + 8 * il;
     const uint16_t* q2 = x[ibs].qs + 4 * ib;
     const uint8_t* aux8 = (const uint8_t*) q2;
@@ -2589,7 +2259,7 @@ inline void dq_iq2_xxs(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 template <typename dst_t>
 inline void dq_iq2_xs(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_iq2_xs* x = (const block_iq2_xs*) vx;
-    const int64_t il = tid % 4, ib = tid / 4;   // consecutive lanes write consecutive 16-byte runs (coalesced stores)
+    const int64_t il = tid % 4, ib = tid / 4;
     dst_t* y = yy + 32 * ib + 8 * il;
     const uint16_t* q2 = x[ibs].qs + 4 * ib;
     const uint8_t* grid = (const uint8_t*) (iq2xs_grid + (q2[il] & 511));
@@ -2603,7 +2273,7 @@ inline void dq_iq2_xs(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 template <typename dst_t>
 inline void dq_iq2_s(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_iq2_s* x = (const block_iq2_s*) vx;
-    const int64_t il = tid % 4, ib = tid / 4;   // consecutive lanes write consecutive 16-byte runs (coalesced stores)
+    const int64_t il = tid % 4, ib = tid / 4;
     dst_t* y = yy + 32 * ib + 8 * il;
     const uint8_t* grid = (const uint8_t*) (iq2s_grid + (x[ibs].qs[4 * ib + il] | ((x[ibs].qh[ib] << (8 - 2 * il)) & 0x300)));
     const float d = (float) x[ibs].d * (0.5f + ((x[ibs].scales[ib] >> 4 * (il / 2)) & 0xf)) * 0.25f;
@@ -2616,7 +2286,7 @@ inline void dq_iq2_s(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 template <typename dst_t>
 inline void dq_iq3_xxs(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_iq3_xxs* x = (const block_iq3_xxs*) vx;
-    const int64_t il = tid % 4, ib = tid / 4;   // consecutive lanes write consecutive 16-byte runs (coalesced stores)
+    const int64_t il = tid % 4, ib = tid / 4;
     dst_t* y = yy + 32 * ib + 8 * il;
     const uint8_t* q3 = x[ibs].qs + 8 * ib;
     const uint16_t* gas = (const uint16_t*) (x[ibs].qs + QK_K / 4) + 2 * ib;
@@ -2636,7 +2306,7 @@ inline void dq_iq3_xxs(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 template <typename dst_t>
 inline void dq_iq3_s(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_iq3_s* x = (const block_iq3_s*) vx;
-    const int64_t il = tid % 4, ib = tid / 4;   // consecutive lanes write consecutive 16-byte runs (coalesced stores)
+    const int64_t il = tid % 4, ib = tid / 4;
     dst_t* y = yy + 32 * ib + 8 * il;
     const uint8_t* qs = x[ibs].qs + 8 * ib;
     const uint8_t* grid1 = (const uint8_t*) (iq3s_grid + (qs[2 * il + 0] | ((x[ibs].qh[ib] << (8 - 2 * il)) & 256)));
@@ -2654,7 +2324,7 @@ inline void dq_iq3_s(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 template <typename dst_t>
 inline void dq_iq1_m(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_iq1_m* x = (const block_iq1_m*) vx;
-    const int64_t il = tid % 4, ib = tid / 4;   // consecutive lanes write consecutive 16-byte runs (coalesced stores)
+    const int64_t il = tid % 4, ib = tid / 4;
     dst_t* y = yy + 32 * ib + 8 * il;
     const uint16_t* sc = (const uint16_t*) x[ibs].scales;
     iq1m_scale_t scale;
@@ -2673,9 +2343,7 @@ inline void dq_iq1_m(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 template <typename dst_t>
 inline void dq_iq4_nl(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_iq4_nl* x = (const block_iq4_nl*) vx + ibs * (QK_K / QK4_NL);
-    // SYCL port: thread (ib, il) writes the block's values [8 il, 8 il + 8) as one run: il < 2 the low nibbles of
-    // qs[8 il ..], il >= 2 the high nibbles of qs[8 (il - 2) ..] (the same values as llama.cpp's 4 + 4 split)
-    const int64_t il = tid % 4, ib = tid / 4;   // consecutive lanes write consecutive 16-byte runs (coalesced stores)
+    const int64_t il = tid % 4, ib = tid / 4;
     dst_t* y = yy + 32 * ib + 8 * il;
     const uint8_t* q4 = x[ib].qs + 8 * (il & 1);
     const float d = (float) x[ib].d;
@@ -2689,7 +2357,6 @@ inline void dq_iq4_nl(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     }
     store_run<dst_t, 8>(y, v);
 }
-// Q3_K (the Q2_0 file's token_embd): llama.cpp's dequantize_block_q3_K, its 64 threads folded onto 32
 template <typename dst_t>
 inline void dq_q3_k(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_q3_K* x = (const block_q3_K*) vx + ibs;
@@ -2731,9 +2398,8 @@ inline void dq_iq4_xs(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 }
 template <typename dst_t>
 inline void dq_q2_0(const void *vx, int64_t ibs, dst_t *yy, int tid) {
-    // one "superblock" = 256 values = 4 blocks of 64; thread tid writes 8 values
     const block_q2_0* x = (const block_q2_0*) vx + ibs * 4;
-    const int b = tid / 8, part = tid % 8;          // block 0..3, 8 values each
+    const int b = tid / 8, part = tid % 8;
     const float d = (float) x[b].d;
     float v[8];
 #pragma unroll
@@ -2745,9 +2411,6 @@ inline void dq_q2_0(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     store_run<dst_t, 8>(yy + b * 64 + part * 8, v);
 }
 
-// llama.cpp's dequantize_q4_K / dequantize_q5_K (dequantize.cuh; q5_K's 64 threads folded onto 32) and the 32-value
-// blocks of Q5_1 / Q8_0, 8 of them per 256-value "superblock" (thread tid writes 8 values of block tid / 4; it was block
-// tid % 8, which scattered a sub-group's 2-byte stores 64 bytes apart: B70 Q5_1 / Q8_0 at 88-93 GB/s of FP16 against 250+).
 __dpct_inline__ void get_scale_min_k4(int j, const uint8_t *q, uint8_t &d,
                                       uint8_t &m) {
     if (j < 4) {
@@ -2802,9 +2465,8 @@ inline void dq_q5_k(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 }
 template <typename dst_t>
 inline void dq_q5_0(const void *vx, int64_t ibs, dst_t *yy, int tid) {
-    // symmetric: one delta (no min), the high bit folded in then centered by the format's fixed -16 offset
     const block_q5_0* x = (const block_q5_0*) vx + ibs * (QK_K / QK5_0);
-    const int ib = tid / 4, il = tid % 4;   // lanes 4b..4b+3 write block b: neighbouring lanes, neighbouring values
+    const int ib = tid / 4, il = tid % 4;
     const float d = sycl::vec<sycl::half, 1>(x[ib].d)
                         .convert<float, sycl::rounding_mode::automatic>()[0];
     uint32_t qh;
@@ -2825,14 +2487,14 @@ inline void dq_q5_0(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 template <typename dst_t>
 inline void dq_q4_0(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_q4_0* x = (const block_q4_0*) vx + ibs * (QK_K / QK4_0);
-    const int ib = tid / 4, il = tid % 4;   // lanes 4b..4b+3 write block b: neighbouring lanes, neighbouring values
+    const int ib = tid / 4, il = tid % 4;
     const float d = sycl::vec<sycl::half, 1>(x[ib].d)
                         .convert<float, sycl::rounding_mode::automatic>()[0];
     dst_t* y = yy + 32 * ib;
     float v0[4], v1[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int iqs = 4 * il + j;                   // llama.cpp's dequantize_q4_0 for value pairs iqs, iqs + 16
+        const int iqs = 4 * il + j;
         v0[j] = ((float) (x[ib].qs[iqs] & 0xf) - 8.0f) * d;
         v1[j] = ((float) (x[ib].qs[iqs] >> 4) - 8.0f) * d;
     }
@@ -2842,14 +2504,14 @@ inline void dq_q4_0(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 template <typename dst_t>
 inline void dq_q4_1(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_q4_1* x = (const block_q4_1*) vx + ibs * (QK_K / QK4_1);
-    const int ib = tid / 4, il = tid % 4;   // lanes 4b..4b+3 write block b: neighbouring lanes, neighbouring values
+    const int ib = tid / 4, il = tid % 4;
     const sycl::float2 dm =
         (x[ib].dm).template convert<float, sycl::rounding_mode::automatic>();
     dst_t* y = yy + 32 * ib;
     float v0[4], v1[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int iqs = 4 * il + j;                   // llama.cpp's dequantize_q4_1 for value pairs iqs, iqs + 16
+        const int iqs = 4 * il + j;
         v0[j] = (float)(x[ib].qs[iqs] & 0xf) * dm.x() + dm.y();
         v1[j] = (float)(x[ib].qs[iqs] >> 4) * dm.x() + dm.y();
     }
@@ -2859,7 +2521,7 @@ inline void dq_q4_1(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 template <typename dst_t>
 inline void dq_q5_1(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_q5_1* x = (const block_q5_1*) vx + ibs * (QK_K / QK5_1);
-    const int ib = tid / 4, il = tid % 4;   // lanes 4b..4b+3 write block b: neighbouring lanes, neighbouring values
+    const int ib = tid / 4, il = tid % 4;
     const sycl::float2 dm =
         (x[ib].dm).template convert<float, sycl::rounding_mode::automatic>();
     uint32_t qh;
@@ -2868,7 +2530,7 @@ inline void dq_q5_1(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     float v0[4], v1[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const int iqs = 4 * il + j;                   // llama.cpp's dequantize_q5_1 for value pairs iqs, iqs + 16
+        const int iqs = 4 * il + j;
         const int xh_0 = ((qh >> (iqs + 0)) << 4) & 0x10;
         const int xh_1 = ((qh >> (iqs + 12))) & 0x10;
         v0[j] = (float)((x[ib].qs[iqs] & 0xf) | xh_0) * dm.x() + dm.y();
@@ -2879,12 +2541,10 @@ inline void dq_q5_1(const void *vx, int64_t ibs, dst_t *yy, int tid) {
 }
 template<typename dst_t>
 void dq_q6_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
-    // llama.cpp's dequantize_q6_K (dequantize.cuh, written for 64 threads) folded onto the kernel's 32: each of the
-    // 64 thread roles runs at tid and tid + 32.
     const block_q6_K* x = (const block_q6_K*) vx;
     for (int tt = tid; tt < 64; tt += 32) {
-        const int64_t ip = tt / 32;                 // 0 or 1
-        const int64_t il = tt - 32 * ip;            // 0...31
+        const int64_t ip = tt / 32;
+        const int64_t il = tt - 32 * ip;
         const int64_t is = 8 * ip + il / 16;
         dst_t* y = yy + 128 * ip + il;
         const float d =
@@ -2902,7 +2562,7 @@ void dq_q6_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
 template <typename dst_t>
 inline void dq_q8_0(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const block_q8_0* x = (const block_q8_0*) vx + ibs * (QK_K / QK8_0);
-    const int ib = tid / 4, il = tid % 4;   // lanes 4b..4b+3 write block b: neighbouring lanes, neighbouring values
+    const int ib = tid / 4, il = tid % 4;
     const float d = sycl::vec<sycl::half, 1>(x[ib].d)
                         .convert<float, sycl::rounding_mode::automatic>()[0];
     dst_t* y = yy + 32 * ib + 8 * il;
@@ -2912,7 +2572,6 @@ inline void dq_q8_0(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     store_run<dst_t, 8>(y, v);
 }
 
-// BF16 (the token embedding as the checkpoint ships it, tools/embd_bf16_pack.py): 8 values per thread.
 template <typename dst_t>
 inline void dq_bf16(const void *vx, int64_t ibs, dst_t *yy, int tid) {
     const uint16_t* x = (const uint16_t*) vx + ibs * 256 + tid * 8;
@@ -2921,8 +2580,6 @@ inline void dq_bf16(const void *vx, int64_t ibs, dst_t *yy, int tid) {
         cvt<dst_t>(sycl::bit_cast<float>((uint32_t)x[j] << 16));
 }
 
-// Every type below must also be in is_iq() (BF16: embed_type_supported): the host entry points refuse the others,
-// so the default is unreachable.
 template <typename dst_t>
 __dpct_inline__ void
 dq_dispatch(int ty, const void *vx, int64_t ibs, dst_t *y, int tid) {
@@ -2955,7 +2612,6 @@ dq_dispatch(int ty, const void *vx, int64_t ibs, dst_t *y, int tid) {
     }
 }
 
-// flat: superblock i -> y + 256 i
 template <typename dst_t>
 __dpct_inline__ void dequant_flat_kernel(
     int ty, const void *__restrict__ vx, dst_t *__restrict__ y) {
@@ -2963,7 +2619,6 @@ __dpct_inline__ void dequant_flat_kernel(
     const int64_t i = item_ct1.get_group(2);
     dq_dispatch<dst_t>(ty, vx, i, y + i * QK_K, item_ct1.get_local_id(2));
 }
-// gate/up: superblock i of a role matrix (n_embd/256 per row) -> interleaved row 2r + parity
 __dpct_inline__ void dequant_gu_kernel(
     int ty, const void *__restrict__ gate, const void *__restrict__ up,
     int64_t per_row, sycl::half *__restrict__ y) {
@@ -2976,7 +2631,6 @@ __dpct_inline__ void dequant_gu_kernel(
                             item_ct1.get_local_id(2));
 }
 
-// the types dq_dispatch dequantizes
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
 #ifdef STRATA_Q6K_EXPERTS
@@ -2985,7 +2639,6 @@ bool is_iq(int t) {
            t == 12 || t == 13 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8;
 #endif
 }
-// values per block of the types the grouped expert kernels take (0 = none)
 int gu_qk(int t) {
     switch (t) {
 #define STRATA_QK(T) case T: return Fmt<T>::qk;
@@ -3015,22 +2668,13 @@ bool env_on(const char* name) {
     const char* v = std::getenv(name);
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
-// STRATA_OLD_IQ_MMVQ=1 keeps the per-column kernels (bitwise equal to the new ones; kept for A/B timing)
 bool g_old_kernels = env_on("STRATA_OLD_IQ_MMVQ");
-// SYCL port (0.1.31 merge): upstream sends the split formats (the i-quants) to native_gu/down_multi_kernel, one warp
-// per row, 8 rows a group. On the B70 the port's grouped kernels (8 lanes a row, 32 rows a group, the multi-entry
-// dots with aligned loads and the IQ4 codebook in registers) are the measured ones, so they stay the default for
-// every format; STRATA_EXPERT_SPLIT=1 takes upstream's multi kernels, launched with their own grid (GU_ROWS rows).
 bool g_split_multi = env_on("STRATA_EXPERT_SPLIT");
 bool g_no_sub16_gu = env_on("STRATA_NO_SUB16_GU");
-// STRATA_IQ_STAGE_GRID=0 disables staging 64-bit i-quant codebook tables into shared memory
 bool g_stage_grid = [] {
     const char* v = std::getenv("STRATA_IQ_STAGE_GRID");
     return v == nullptr || v[0] == '\0' || v[0] != '0';
 }();
-// The single-matrix mmvq (128-thread blocks, one per 4 rows) pays the 2-8 KB staging per block: on the RTX 5070 its
-// IQ2_XS / IQ2_S / IQ1_M calls were 10-20% slower staged at 3-8 columns (iq_multi_parity --bench), while the grouped
-// expert kernels gain.  So mmvq stages only with STRATA_IQ_STAGE_GRID_MMVQ=1 (bitwise the same either way).
 bool g_stage_grid_mmvq = g_stage_grid && [] {
     const char* v = std::getenv("STRATA_IQ_STAGE_GRID_MMVQ");
     return v != nullptr && v[0] == '1';
@@ -3041,11 +2685,6 @@ void launch_mmvq_multi_nc(dpct::dim3 grid, dpct::dim3 block, dpct::queue_ptr s,
                           const uint8_t *W, size_t rb, const block_q8_1 *X,
                           float *y, int n_in, int n_out, int ncols) {
     switch (ncols) {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
     case 1: {
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3065,11 +2704,6 @@ void launch_mmvq_multi_nc(dpct::dim3 grid, dpct::dim3 block, dpct::queue_ptr s,
                     });
         });
     } break;
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
     case 2: {
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3089,11 +2723,6 @@ void launch_mmvq_multi_nc(dpct::dim3 grid, dpct::dim3 block, dpct::queue_ptr s,
                     });
         });
     } break;
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
     case 3: {
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3113,11 +2742,6 @@ void launch_mmvq_multi_nc(dpct::dim3 grid, dpct::dim3 block, dpct::queue_ptr s,
                     });
         });
     } break;
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
     case 4: {
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3137,11 +2761,6 @@ void launch_mmvq_multi_nc(dpct::dim3 grid, dpct::dim3 block, dpct::queue_ptr s,
                     });
         });
     } break;
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
     case 5: {
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3161,11 +2780,6 @@ void launch_mmvq_multi_nc(dpct::dim3 grid, dpct::dim3 block, dpct::queue_ptr s,
                     });
         });
     } break;
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
     case 6: {
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3186,12 +2800,6 @@ void launch_mmvq_multi_nc(dpct::dim3 grid, dpct::dim3 block, dpct::queue_ptr s,
         });
     } break;
         default:
-            /*
-            DPCT1049: The work-group size passed to the SYCL kernel may
-            exceed the limit. To get the device limit, query
-            info::device::max_work_group_size. Adjust the work-group size if
-            needed.
-            */
         if (ncols <= 1) {
 
             auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3211,12 +2819,6 @@ void launch_mmvq_multi_nc(dpct::dim3 grid, dpct::dim3 block, dpct::queue_ptr s,
                         });
             });
         }
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may
-        exceed the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if
-        needed.
-        */
         else {
 
             auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3244,11 +2846,6 @@ template <int TY>
 void launch_mmvq(const uint8_t *W, size_t rb, const block_q8_1 *X, float *y,
                  int n_in, int n_out, int ncols, dpct::queue_ptr s) {
     const dpct::dim3 grid((unsigned)((n_out + 3) / 4)), block(32, 4);
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     if constexpr (!kSplit<TY>) {
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3265,11 +2862,6 @@ void launch_mmvq(const uint8_t *W, size_t rb, const block_q8_1 *X, float *y,
                     });
         });
     }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     else if (g_old_kernels) {
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3297,17 +2889,10 @@ void launch_mmvq(const uint8_t *W, size_t rb, const block_q8_1 *X, float *y,
 }
 
 
-// SYCL port: upstream's opt-in AMD-tuned S26 (STRATA_EXPERT_V2) and S27 (STRATA_EXPERT_V2K) grouped-expert kernels are
-// not migrated: dpct cannot name their instantiations and they are tuned for gfx1151. The port's lane kernels below are
-// the measured ones for every format; the two switches only print a note.
 #if 0
-// ---------------------------------------------------------------- S26 STRATA_EXPERT_V2=1 (opt-in): IQ3_S gate/up + IQ4_NL down
-// Bitwise equal to native_gu_multi_kernel / native_down_multi_kernel (S26 harness, real UD-IQ4_XS expert blobs, T 1-3,
-// memcmp of every output): each row's lane sums and warp_sum are the same; a warp interleaves RPW rows (more loads in
-// flight) and reads the chunk's activation rows from LDS and, for IQ3_S, the grid table from LDS (the same values).
 #if defined(__HIPCC__)
 #define STRATA_NT_LOAD(p) __builtin_nontemporal_load(p)
-#else   // (opt-in S26 kernels, AMD-tuned: a CUDA build compiles them with plain loads)
+#else
 #define STRATA_NT_LOAD(p) (*(p))
 #endif
 template <bool NT> __dpct_inline__ int ld16i(const uint16_t *p) {
@@ -3330,7 +2915,7 @@ template <bool NT> __dpct_inline__ float ldhalf(const sycl::half *p) {
         .convert<float, sycl::rounding_mode::automatic>()[0];
 }
 template<int TY, bool NT> struct S26Split;
-template<bool NT> struct S26Split<21, NT> {   // IQ3_S: Split<21>::load with the loads made explicit
+template<bool NT> struct S26Split<21, NT> {
     using W = Split<21>::W;
     static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq3_s* bq3 = (const block_iq3_s*) vbq + kbx;
@@ -3365,7 +2950,7 @@ template<bool NT> struct S26Split<21, NT> {   // IQ3_S: Split<21>::load with the
     }
     static float apply(const W& r, const block_q8_1* __restrict__ b, int iqs) { return Split<21>::apply(r, b, iqs); }
 };
-template<bool NT> struct S26Split<20, NT> {   // IQ4_NL
+template<bool NT> struct S26Split<20, NT> {
     using W = Split<20>::W;
     static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_iq4_nl* bq4 = (const block_iq4_nl*) vbq + kbx;
@@ -3378,9 +2963,7 @@ template<bool NT> struct S26Split<20, NT> {   // IQ4_NL
     static float apply(const W& r, const block_q8_1* __restrict__ b, int iqs) { return Split<20>::apply(r, b, iqs); }
 };
 
-// S26 v13+: v6 (4 interleaved rows per warp) with the IQ3_S grid table (LT) and / or the chunk's activation rows (LX)
-// read from LDS: the same table values and the same q8_1 bytes, so the same arithmetic and bits.
-struct S26IQ3S {   // Split<21>::load with the grid from `grid` (LT) or iq3s_grid itself
+struct S26IQ3S {
     using W = Split<21>::W;
     template<bool LT = true>
     static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* grid) {
@@ -3418,9 +3001,8 @@ struct S26IQ3S {   // Split<21>::load with the grid from `grid` (LT) or iq3s_gri
     }
 };
 
-constexpr int S26_XMAX = 2560 / 32;   // q8_1 blocks of one activation row (n_embd 2560)
+constexpr int S26_XMAX = 2560 / 32;
 
-// S26 BAL: step I of a warp's RPW x NI items (item p = 32 I + lane): rows QA / QB (lanes >= THR take QB)
 template<int I, int NI, int RPW> struct S26Bal {
     static constexpr int P0 = 32 * I, QA = P0 / NI, QB0 = (P0 + 31) / NI, QB = QB0 < RPW ? QB0 : RPW - 1;
     static constexpr int THR = (QA + 1) * NI - P0;
@@ -3428,12 +3010,6 @@ template<int I, int NI, int RPW> struct S26Bal {
 };
 
 template <bool LT, bool LX, int RPW, bool SL = false, bool TS = false>
-/*
-DPCT1110: The total declared local variable size in device function
-s26_gu_l_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void s26_gu_l_kernel(
     const unsigned long long *__restrict__ grp_ptr,
     const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
@@ -3475,17 +3051,7 @@ auto &s_grid = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         const block_q8_1* xbase = xq;
         int off[GRP_NC];
         if constexpr (LX) {
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
-            item_ct1.barrier(); // the previous chunk is done with s_x
+            item_ct1.barrier();
             for (int i = item_ct1.get_local_id(2); i < n * xb; i += 256) {
                 const int c = i / xb, j = i - c * xb;
                 memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
@@ -3499,16 +3065,7 @@ auto &s_grid = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             for (int c = 0; c < GRP_NC; ++c)
                 off[c] = ent_tok[e + sycl::min(c, n - 1)] * xb;
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        if constexpr (LT || LX) item_ct1.barrier(); // s_grid / s_x ready
+        if constexpr (LT || LX) item_ct1.barrier();
         if (!live) continue;
         float s[RPW][GRP_NC];
 #pragma unroll
@@ -3530,7 +3087,7 @@ auto &s_grid = *sycl::ext::oneapi::group_local_memory_for_overwrite<
                 for (int c = 0; c < GRP_NC; ++c)
                     if (c < n) s[q][c] += Split<21>::apply(w[q], xbase + off[c] + kbx * 8, iqs);
         }
-        if constexpr (TS) {   // S26: all RPW x GRP_NC sums in one transposed butterfly (bitwise the same sums)
+        if constexpr (TS) {
             constexpr int P = s26ts::pow2_ceil(RPW * GRP_NC);
             float v[P];
 #pragma unroll
@@ -3558,15 +3115,9 @@ auto &s_grid = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     }
 }
 
-constexpr int S26_HMAX = 640 / 32;    // q8_1 blocks of one SwiGLU row (n_ff 640)
+constexpr int S26_HMAX = 640 / 32;
 
 template <bool LX, int RPW, bool SL = false, bool TS = false, int BAL = 0>
-/*
-DPCT1110: The total declared local variable size in device function
-s26_down_l_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void
 s26_down_l_kernel(const unsigned long long *__restrict__ grp_ptr,
                   const int32_t *__restrict__ grp_start,
@@ -3595,31 +3146,11 @@ auto &s_h = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         const block_q8_1* hbase = hq;
         int off[GRP_NC];
         if constexpr (LX) {
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
             item_ct1.barrier();
             for (int i = item_ct1.get_local_id(2); i < n * hb; i += 256) {
                 const int c = i / hb, j = i - c * hb;
                 memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
             }
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
             item_ct1.barrier();
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c)
@@ -3636,16 +3167,9 @@ auto &s_h = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         for (int q = 0; q < RPW; ++q)
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c) s[q][c] = 0.0f;
-        if constexpr (BAL > 0) {   // S26: 5 items per lane instead of 8 / 4, in BAL groups (loads first)
+        if constexpr (BAL > 0) {
             constexpr int NI = 2 * S26_HMAX, IT = RPW * NI / 32;
             static_assert(RPW * NI % 32 == 0, "whole steps");
-            /*
-            DPCT1110: The total declared local variable size in device
-            function operator() exceeds 128 bytes and may cause high register
-            pressure. Consult with your hardware vendor to find the total
-            register size available and adjust the code, or use smaller
-            sub-group size to avoid high register pressure.
-            */
             auto group = [&]<int G0, int... J>(std::integer_sequence<int, J...>) {
                 Split<20>::W w[sizeof...(J)];
                 int kk[sizeof...(J)];
@@ -3693,7 +3217,7 @@ auto &s_h = *sycl::ext::oneapi::group_local_memory_for_overwrite<
                 for (int c = 0; c < GRP_NC; ++c)
                     if (c < n) s[q][c] += Split<20>::apply(w[q], hbase + off[c] + kbx, iqs);
         }
-        if constexpr (TS) {   // S26: all RPW x GRP_NC sums in one transposed butterfly (bitwise the same sums)
+        if constexpr (TS) {
             constexpr int P = s26ts::pow2_ceil(RPW * GRP_NC);
             float v[P];
 #pragma unroll
@@ -3719,8 +3243,6 @@ auto &s_h = *sycl::ext::oneapi::group_local_memory_for_overwrite<
 }
 
 
-// S26: swiglu_entries_kernel + quantize_q8_1_kernel in one launch (the same h expression, then the same block quantizer,
-// contraction off so the product cannot fuse into the first sum); h is still written (it is the scratch the old pair used)
 __dpct_inline__ void s26_swiglu_q8_1_kernel(const float *__restrict__ gate,
                                             const float *__restrict__ up,
                                             float *__restrict__ h,
@@ -3731,28 +3253,18 @@ __dpct_inline__ void s26_swiglu_q8_1_kernel(const float *__restrict__ gate,
     const long long i =
         (long long)item_ct1.get_group(2) * item_ct1.get_local_range(2) +
         item_ct1.get_local_id(2);
-    if (i >= n) return;   // n is a multiple of 32: whole warps only
+    if (i >= n) return;
     const float g = gate[i];
     const float xi = (g / (1.0f + sycl::native::exp(-g))) * up[i];
     h[i] = xi;
     float amax = sycl::fabs(xi), sum = xi;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         amax = sycl::fmax(
             amax,
             dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 amax, o));
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         sum += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             sum, o);
@@ -3865,15 +3377,8 @@ void s26_launch_l(const NativeExpertLayout &L, int64_t cap_groups,
         });
     }
 }
-// ---------------------------------------------------------------- stream B: UD-Q4_K_XL grouped decode experts
-// STRATA_EXPERT_V2K=1: s26_gu_l_kernel / s26_down_l_kernel's structure (4 interleaved rows per warp, the chunk's q8_1
-// activation rows in LDS, SwiGLU + q8_1 fused, optionally STRATA_TSUM's transposed butterfly) for Q4_K / Q5_K gate/up
-// and Q5_1 / Q8_0 down, which otherwise run native_gu_kernel / native_down_kernel (one entry at a time, the weight
-// words re-read per column).  Each Fmt<TY>::dot is split into S27<TY>::load (everything that depends on the weight) and
-// apply (the activation words and the same integer / float expression), the same impl functions, so a row's lane-strided
-// k order, its terms and warp_sum are the old kernels': every output is bitwise the old one's (iq harness, memcmp).
 template<int TY> struct S27;
-template<> struct S27<12> {   // Q4_K
+template<> struct S27<12> {
     struct W { int v[2]; uint16_t aux[2]; sycl::half2 dm; };
     static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q4_K* b = (const block_q4_K*) vbq + kbx;
@@ -3903,7 +3408,7 @@ template<> struct S27<12> {   // Q4_K
         return vec_dot_q4_K_q8_1_impl_vmmq(r.v, u, sc, m, r.dm, d8);
     }
 };
-template<> struct S27<13> {   // Q5_K
+template<> struct S27<13> {
     struct W { int vl[2]; int vh[2]; uint16_t aux[2]; sycl::half2 dm; };
     static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q5_K* b = (const block_q5_K*) vbq + kbx;
@@ -3936,7 +3441,7 @@ template<> struct S27<13> {   // Q5_K
         return vec_dot_q5_K_q8_1_impl_vmmq(r.vl, r.vh, u, sc, m, r.dm, d8);
     }
 };
-template<> struct S27<7> {   // Q5_1
+template<> struct S27<7> {
     struct W { int vl[VDR_Q5_1]; int qh; sycl::half2 dm; };
     static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q5_1* b = (const block_q5_1*) vbq + kbx;
@@ -3974,7 +3479,7 @@ template<> struct S27<7> {   // Q5_1
         return sumi * (dm5.x() * d8) + sumu * (dm5.y() * d8);
     }
 };
-template<> struct S27<8> {   // Q8_0
+template<> struct S27<8> {
     struct W { int q[VDR_Q8_0]; float d; };
     static W load(const void* __restrict__ vbq, int kbx, int iqs) {
         const block_q8_0* b = (const block_q8_0*) vbq + kbx;
@@ -3995,12 +3500,6 @@ template<> struct S27<8> {   // Q8_0
 };
 
 template <int TG, bool LX, int RPW, bool TS>
-/*
-DPCT1110: The total declared local variable size in device function
-s27_gu_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void s27_gu_kernel(
     const unsigned long long *__restrict__ grp_ptr,
     const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
@@ -4036,17 +3535,7 @@ __dpct_inline__ void s27_gu_kernel(
         const block_q8_1* xbase = xq;
         int off[GRP_NC];
         if constexpr (LX) {
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
-            item_ct1.barrier(); // the previous chunk is done with s_x
+            item_ct1.barrier();
             for (int i = item_ct1.get_local_id(2); i < n * xb; i += 256) {
                 const int c = i / xb, j = i - c * xb;
                 memcpy(&s_x[c * S26_XMAX + j], &xq[(size_t) ent_tok[e + c] * xb + j], sizeof(s_x[0]));
@@ -4055,16 +3544,6 @@ __dpct_inline__ void s27_gu_kernel(
             for (int c = 0; c < GRP_NC; ++c)
                 off[c] = sycl::min(c, n - 1) * S26_XMAX;
             xbase = s_x;
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
             item_ct1.barrier();
         } else {
 #pragma unroll
@@ -4117,12 +3596,6 @@ __dpct_inline__ void s27_gu_kernel(
 }
 
 template <int TD, bool LX, int RPW, bool TS>
-/*
-DPCT1110: The total declared local variable size in device function
-s27_down_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void s27_down_kernel(
     const unsigned long long *__restrict__ grp_ptr,
     const int32_t *__restrict__ grp_start, const int32_t *__restrict__ n_groups,
@@ -4151,31 +3624,11 @@ __dpct_inline__ void s27_down_kernel(
         const block_q8_1* hbase = hq;
         int off[GRP_NC];
         if constexpr (LX) {
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
             item_ct1.barrier();
             for (int i = item_ct1.get_local_id(2); i < n * hb; i += 256) {
                 const int c = i / hb, j = i - c * hb;
                 memcpy(&s_h[c * S26_HMAX + j], &hq[(size_t) (e + c) * hb + j], sizeof(s_h[0]));
             }
-            /*
-            DPCT1118: SYCL group functions and algorithms must be
-            encountered in converged control flow. You may need to adjust the
-            code.
-            */
-            /*
-            DPCT1065: Consider replacing sycl::nd_item::barrier() with
-            sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-            better performance if there is no access to global memory.
-            */
             item_ct1.barrier();
 #pragma unroll
             for (int c = 0; c < GRP_NC; ++c)
@@ -4298,9 +3751,6 @@ void s27_launch_ts(bool ts, const NativeExpertLayout &L, int64_t cap_groups,
 
 #endif
 
-// SYCL port: lanes per row of the port's grouped expert kernels at run time (STRATA_GU_LANES / STRATA_DOWN_LANES:
-// 4, 8, 16 or 32; default STRATA_EXPERT_LANES), 256 / lanes rows per work-group. Gate/up rows are 80 dot calls
-// (2560 wide), the IQ4_NL down rows 40 (640 wide), so the best split can differ by role.
 inline int lanes_env(const char* name) {
     const char* v = std::getenv(name);
     const int n = v ? std::atoi(v) : kExpertLanes;
@@ -4308,9 +3758,6 @@ inline int lanes_env(const char* name) {
 }
 inline int gu_lanes() { static const int v = lanes_env("STRATA_GU_LANES"); return v; }
 inline int down_lanes() { static const int v = lanes_env("STRATA_DOWN_LANES"); return v; }
-// STRATA_KQ_GU_LANES (opt-in): the lane split of the K-quant / Q8_0 gate/up rows alone (Unsloth's files), default STRATA_GU_LANES.
-// B70, 4-token windows, split on: 16 lanes reads Q4_K/Q5_1 experts at 439 GB/s against 426 at 8; the reduction order differs
-// (other bits), so it stays opt-in.
 inline int kq_gu_lanes() { static const int v = std::getenv("STRATA_KQ_GU_LANES") ? lanes_env("STRATA_KQ_GU_LANES") : gu_lanes(); return v; }
 template <int TG, int LN, bool KM = true>
 void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
@@ -4325,8 +3772,6 @@ void launch_gu_port(unsigned groups, dpct::queue_ptr s, const unsigned long long
             native_gu_kernel<TG, LN, KM>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         });
 }
-// STRATA_KQ_SPLIT=0 (or native_expert_set_kq_split(false)): the K-quant / Q5_1 / Q8_0 lane kernels without the
-// multi-entry split (one weight read per entry, as before); the outputs are the same bits either way
 bool g_kq_split = [] { const char* v = std::getenv("STRATA_KQ_SPLIT"); return !(v && v[0] == '0'); }();
 template <int TG, int LN>
 void gu_port_km(unsigned groups, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
@@ -4382,9 +3827,6 @@ void launch_down_lanes(dpct::dim3 grid, dpct::queue_ptr s, const unsigned long l
     }
 }
 
-// STRATA_EXPERT_SPLIT=1 (opt-in): upstream's multi-entry kernels, one warp per row, GU_ROWS rows a group, launched with
-// their own grid.  The sub-warp variants (SUB16 / SUB_DOWN) are not launched here: they are bitwise equal to the
-// generic path and need their own row counts; the port's lane kernels are the default for every format.
 template <int TG, bool STAGE_GRID>
 void launch_gu_multi(dpct::dim3 grid, dpct::queue_ptr s, const unsigned long long *grp_ptr, const int32_t *grp_start,
                      const int32_t *n_groups, const int32_t *ent_tok, const block_q8_1 *X,
@@ -4448,7 +3890,7 @@ void launch_down(dpct::dim3 grid, dpct::queue_ptr s,
     }
 }
 
-}  // namespace
+}
 
 void iq_set_old_kernels(bool old) { g_old_kernels = old; }
 void native_expert_set_kq_split(bool on) { g_kq_split = on; }
@@ -4477,7 +3919,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
         case 3: return (size_t) (n / 32) * sizeof(block_q4_1);
         case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
-        case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
+        case 30: return (size_t) n * 2;
         default: return 0;
     }
 }
@@ -4519,7 +3961,6 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 }
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale) {
-    // scale: NVFP4's s_down (CUDA only; the SYCL port has no NVFP4 experts, so it is never given here)
     if (n % 256 != 0 || !is_iq(t) || scale != nullptr) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
     {
 
@@ -4557,7 +3998,7 @@ __dpct_inline__ void embed_rows_kernel(
     dq_dispatch<float>(ty, row, b, y + (size_t)t * n_embd + b * QK_K,
                        item_ct1.get_local_id(2));
 }
-}  // namespace
+}
 
 void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd,
                    float* out, void* stream) {
@@ -4619,8 +4060,6 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream,
                        const float* tail) {
-    // checked like the other entry points: an unknown type used to leave `dst` unwritten, a wrong prompt and no error
-    // (tail: NVFP4's per-expert scales, CUDA only - never given on SYCL)
     if (n_embd % 256 != 0 || !is_iq(t) || tail != nullptr) { std::fprintf(stderr, "iq_dequant_gu_f16: type %d / %lld\n", t, (long long) n_embd); std::exit(1); }
     const int64_t per_row = n_embd / 256;
     {
@@ -4649,8 +4088,6 @@ void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, in
     check("iq_dequant_gu_f16");
 }
 
-// 0.1.43: gate/up and down of one expert in one launch.  Work-group g of the first 2 * n_ff * per_row is the gu kernel's
-// (row-superblock g / 2, parity g % 2); the rest are the flat kernel's superblocks of the down matrix.
 namespace {
 __dpct_inline__ void dequant_expert_kernel(int gt, int dt, const void *__restrict__ gate, const void *__restrict__ up,
                                            const void *__restrict__ down, int64_t per_row, int64_t gu_wgs,
@@ -4668,7 +4105,7 @@ __dpct_inline__ void dequant_expert_kernel(int gt, int dt, const void *__restric
         dq_dispatch<sycl::half>(dt, down, j, yd + j * QK_K, item_ct1.get_local_id(2));
     }
 }
-}  // namespace
+}
 
 void iq_dequant_expert_f16(int gt, int dt, const void* gate, const void* up, const void* down, int64_t n_ff,
                            int64_t n_embd, uint16_t* dst_gu, uint16_t* dst_d, void* stream) {
@@ -4721,10 +4158,6 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
 
 
 #if defined(STRATA_HIP_GFX906)
-// ---- AMD layouts for the grouped native experts (STRATA_EXP_MODE; 0 = the CUDA one above).
-// 1 (W64): a row per 64-lane wavefront - 4x the wavefronts, ~1-2 calls per lane, a 64-lane butterfly.
-// 2 (R2):  a 32-lane logical warp computes TWO rows in one loop - two independent load chains in flight.
-// Either way a (row, entry) sum does not depend on the window size.
 template<int TY>
 __device__ __forceinline__ float row_dot64(const uint8_t* row, const block_q8_1* x, int nb, int lane) {
     using F = Fmt<TY>;
@@ -4880,20 +4313,12 @@ __global__ void __launch_bounds__(256) native_down_amd_kernel(const unsigned lon
         }
     }
 }
-// ---- 5 (LDS): gate/up of the grid formats (IQ2_S, IQ3_XXS, IQ3_S) with the codebook grid and the group's q8_1
-// activations in LDS.  The bench showed gate/up compute-bound, not bandwidth-bound (T = 2 costs ~1.8x T = 1 on the
-// same weights, 110-130 GB/s): each call issues its grid lookups and eight activation loads through the vector
-// memory path after the weight load.  Same calls, same lane-strided k, same R2 row pairs, same warp_sum: the
-// output is bitwise the mode-2 one.
 template<int TY> struct GridOf;
 template<> struct GridOf<22> { using T = uint64_t; static constexpr int N = 1024; __device__ static const T* src() { return iq2s_grid; } };
 template<> struct GridOf<18> { using T = uint32_t; static constexpr int N = 256; __device__ static const T* src() { return iq3xxs_grid; } };
 template<> struct GridOf<21> { using T = uint32_t; static constexpr int N = 512; __device__ static const T* src() { return iq3s_grid; } };
-template<> struct GridOf<23> { using T = uint32_t; static constexpr int N = 1; __device__ static const T* src() { return iq3s_grid; } };   // IQ4_XS: no grid
+template<> struct GridOf<23> { using T = uint32_t; static constexpr int N = 1; __device__ static const T* src() { return iq3s_grid; } };
 
-// SG = 1 (mode 6): the signs without byte-SIMD ops, which gfx906 lacks (strata_vcmpne4 / strata_vsub4 unpack to
-// ~12 word ops each).  m = the sign nibble as 0x00/0xff bytes; (g ^ m) is g or -g-1 per byte, so
-// dp4a(g ^ m, u) - dp4a(m, u) = sum(s g u) exactly - the same integers, the same floats.
 __device__ __forceinline__ int nib_mask(uint32_t n) {
     const uint32_t b = __umul24(n & 0xFu, 0x204081u) & 0x01010101u;
     return (int) ((b << 8) - b);
@@ -5003,8 +4428,8 @@ template<int SG> struct DotG<21, SG> { __device__ static __forceinline__ float f
 template<int SG> struct DotG<23, SG> { __device__ static __forceinline__ float f(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs,
                                                       const uint32_t*) { return vec_dot_iq4_xs_q8_1(vbq, bq8_1, kbx, iqs); } };
 
-constexpr int LDS_RB = 64;    // gate/up rows per block (4 R2 passes of 16)
-constexpr int LDS_NT = 4;     // entries whose activations sit in LDS at once
+constexpr int LDS_RB = 64;
+constexpr int LDS_NT = 4;
 
 template<int TG, int SG, bool TI = false>
 __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
@@ -5016,9 +4441,9 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     using GT = typename GridOf<TG>::T;
     using F = Fmt<TG>;
     __shared__ GT sgrid[GridOf<TG>::N];
-    extern __shared__ int sx_raw[];   // LDS_NT tokens x xb blocks of q8_1 (36 bytes = 9 ints each)
+    extern __shared__ int sx_raw[];
     const int g = blockIdx.y;
-    if (g >= *n_groups) return;       // uniform over the block
+    if (g >= *n_groups) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const GT* gsrc = GridOf<TG>::src();
     for (int i = tid; i < GridOf<TG>::N; i += 256) sgrid[i] = gsrc[i];
@@ -5049,7 +4474,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
             const bool two = row1 < nrow;
             const uint8_t* w0 = wrow(row0);
             const uint8_t* w1 = wrow(two ? row1 : row0);
-            if constexpr (TI) {   // mode 7: the tokens inside the k loop - one weight load per k for all of them
+            if constexpr (TI) {
                 auto pass = [&](auto ntc) {
                     constexpr int NTC = decltype(ntc)::value;
                     float s0[NTC], s1[NTC];
@@ -5099,8 +4524,6 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
     }
 }
 
-// ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
-// the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
 template<int TD>
 __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
@@ -5109,7 +4532,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
                                                               const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                               float* __restrict__ out) {
     using F = Fmt<TD>;
-    extern __shared__ int sh_raw[];   // LDS_NT entries x hb blocks of q8_1
+    extern __shared__ int sh_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -5122,7 +4545,7 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
         {
-            const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
+            const int* src = (const int*) (hq + (size_t) c0 * hb);
             for (int i = tid; i < cn * hb * 9; i += 256) sh_raw[i] = src[i];
         }
         __syncthreads();
@@ -5167,10 +4590,6 @@ __global__ void __launch_bounds__(256) native_down_lds_kernel(const unsigned lon
     }
 }
 
-// ---- 8: mode 7's gate/up with SwiGLU and the q8_1 quantization in the epilogue.  A block takes h rows
-// [r0, r0 + 32): gate rows r0.. and up rows r0.. (64 weight rows, the same per-(row, entry) sums as mode 7), so
-// one 32-lane warp per entry holds exactly one q8_1 block of h and runs quantize_q8_1_kernel's own code on it -
-// bitwise the separate kernels' hq, two launches fewer per call.
 template<int TG>
 __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                               const int32_t* __restrict__ grp_start,
@@ -5193,7 +4612,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     const int r0 = blockIdx.x * 32;
     const block_q8_1* sx = (const block_q8_1*) sx_raw;
-    auto wrow = [&](int i) -> const uint8_t* {   // i < 32: gate row r0 + i, else up row r0 + i - 32
+    auto wrow = [&](int i) -> const uint8_t* {
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
@@ -5238,7 +4657,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
             }
         }
         __syncthreads();
-        if (warp < cn) {   // swiglu_entries_kernel + quantize_q8_1_kernel, one block of 32 h values per entry
+        if (warp < cn) {
             const float gg = res[warp][lane], uu = res[warp][32 + lane];
             const float xi = (gg / (1.0f + __expf(-gg))) * uu;
             float amax = fabsf(xi), sum = xi;
@@ -5247,7 +4666,7 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
                 amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
                 sum += __shfl_xor_sync(0xffffffffu, sum, o);
             }
-            const float d = q8_1_finite(amax / 127.0f);   // #606, as q8_1_store: finite blocks bit for bit
+            const float d = q8_1_finite(amax / 127.0f);
             const int8_t q = q8_1_quant(xi, d, amax);
             block_q8_1* y = hq + (size_t) (c0 + warp) * hb + blockIdx.x;
             y->qs[lane] = q;
@@ -5256,13 +4675,13 @@ __global__ void __launch_bounds__(256) native_gu_fused_kernel(const unsigned lon
     }
 }
 
-int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, default 7
+int g_exp_mode = -1;
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : 7; }();
     return g_exp_mode >= 0 ? g_exp_mode : m;
 }
 #endif
-int g_exp_phase = 0;   // the bench: 0 all, 1 gate/up + swiglu + quantize only, 2 down only
+int g_exp_phase = 0;
 
 void native_expert_set_mode(int mode, int phase) {
 #if defined(STRATA_HIP_GFX906)
@@ -5275,7 +4694,7 @@ void native_expert_set_mode(int mode, int phase) {
 
 namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
-}  // namespace
+}
 
 void native_grouped_set_v1(bool v1) { g_grouped_v1 = v1; }
 
@@ -5292,7 +4711,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     float* h = (float*) ((uint8_t*) scratch + 2 * fa);
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
-    // SYCL port: STRATA_EXPERT_V2 / STRATA_EXPERT_V2K (upstream's AMD-tuned S26 / S27 kernels) are not built here
     static const bool v2_note = [] {
         const char* a = std::getenv("STRATA_EXPERT_V2");
         const char* b = std::getenv("STRATA_EXPERT_V2K");
@@ -5302,8 +4720,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }();
     (void) v2_note;
     const bool v1 = g_grouped_v1;
-    // #363: a verify window's PCIe call usually has no group: `grid_groups` block rows stride over the groups instead
-    // of one row per possible group (the results do not depend on it)
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     const dpct::dim3 ggu((unsigned)((2 * L.n_ff + kExpertRows - 1) / kExpertRows),
                          (unsigned)gy);
@@ -5346,7 +4762,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     case T: if (em == 1) native_gu_amd_kernel<T, 1><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
             else if (em == 4) native_gu_amd_kernel<T, 4><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); \
             else native_gu_amd_kernel<T, 2><<<ggu_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up); break;
-    // the AMD layouts cover the IQ packs' gate/up types; Unsloth's Q4_K / Q5_K take the CUDA layout below
     const bool amd_gu = L.gu_type == 16 || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 21 || L.gu_type == 22 ||
                         L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42;
     if ((em == 1 || em == 2 || em == 4) && amd_gu) {
@@ -5369,8 +4784,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/gu");
     const long long nh = (long long) cap_entries * L.n_ff;
 #if defined(STRATA_HIP_GFX906)
-    // gfx906: the separate SwiGLU and q8_1 passes stay the default (the A/B baseline); the RDNA one-pass
-    // kernel (bitwise the same) with STRATA_HIP_SWIGLU_FUSED=1
     static const bool sw_fused = env_on("STRATA_HIP_SWIGLU_FUSED");
     const bool sw_v1 = v1 || !sw_fused;
 #else
@@ -5447,8 +4860,6 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     case T: if (em == 1) native_down_amd_kernel<T, 1><<<gd_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
             else if (em == 4) native_down_amd_kernel<T, 4><<<gd_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
             else native_down_amd_kernel<T, 2><<<gd_amd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-    // the AMD layouts cover the IQ packs' down types; the others (Unsloth's Q4_K / Q5_K / Q5_1 / Q8_0) take the
-    // CUDA layout below
     if ((em == 1 || em == 2 || em == 4) && (L.d_type == 20 || L.d_type == 23 || L.d_type == 42)) {
         switch (L.d_type) {
             STRATA_D_AMD(20) STRATA_D_AMD(23) STRATA_D_AMD(42)
@@ -5466,12 +4877,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 }
 
 
-// A770 port (STRATA_PF_XMX=2): a group of experts' products in ONE launch, the weight tiles decoded straight from
-// the quantized blobs into local memory (no FP16 copy of the expert in global memory).  Sub-group 8, joint_matrix
-// 8x8x16 (DG2), 256 GRF.  Per expert i of the group: Y_i = X_i . W_i^T, rows back to back (cnt[i] each).
-// gate/up: up_i != nullptr, virtual row 2r = gate row r, 2r+1 = up row r (iq_dequant_gu_f16's interleave).
 namespace xmxg {
-// Sub-group width = the XMX tile N: 8 (DG2, 8x8x16) or 16 (Xe2, 8x16x16; CMake STRATA_XMX_SG16 for an AOT bmg / lnl build)
 #ifdef STRATA_XMX_SG16
 constexpr int kSgW = 16;
 #else
@@ -5528,17 +4934,13 @@ void launch(sycl::queue& q, int ty, bool gu, const sycl::half* X, float* Y, cons
                     if (r < rows) x = *reinterpret_cast<const sycl::vec<sycl::half, 8>*>(Xe + (size_t) r * K + k0 + c);
                     *reinterpret_cast<sycl::vec<sycl::half, 8>*>(pa + r * LDA + c) = x;
                 }
-                // B: row r of the tile, 32 values from k0 = 4 runs of 8, each one thread of the format's decoder
                 for (int v = lid; v < BN * 4; v += WG) {
                     const int r = v >> 2, sub = v & 3, nr = n0 + r;
                     const uint8_t* base = gu ? ((nr & 1) ? wb : wa) : wa;
                     const int64_t row = gu ? (nr >> 1) : nr;
-                    const int64_t flat = row * K + k0;            // a multiple of 32
+                    const int64_t flat = row * K + k0;
                     const int64_t ibs = flat >> 8;
                     const int o32 = (int) (flat & 255), o = o32 + 8 * sub;
-                    // the decoder thread that writes values [o, o + 8) of the superblock: the IQ2/IQ3/IQ4_NL/IQ1_M and
-                    // Q2_0 decoders write [8 tid, 8 tid + 8) (coalesced runs); IQ4_XS and the rest keep the
-                    // (sub-run, 32-block) split
                     const bool run8 = ty == 16 || ty == 17 || ty == 18 || ty == 20 || ty == 21 || ty == 22 ||
                                       ty == 29 || ty == 42;
                     const int tid = run8 ? (o >> 3) : (sub * 8 + (o32 >> 5));
@@ -5590,11 +4992,11 @@ void launch(sycl::queue& q, int ty, bool gu, const sycl::half* X, float* Y, cons
 }
 class k_xg_small; class k_xg_big;
 #ifdef STRATA_XMX_SG16
-using Small = Cfg<2, 4, 4, 2>;   // 64 x 128 (8 sub-groups of 16)
-using Big = Cfg<4, 2, 4, 4>;     // 128 x 128
+using Small = Cfg<2, 4, 4, 2>;
+using Big = Cfg<4, 2, 4, 4>;
 #else
-using Small = Cfg<2, 8, 4, 2>;   // 64 x 128
-using Big = Cfg<4, 4, 4, 4>;     // 128 x 128
+using Small = Cfg<2, 8, 4, 2>;
+using Big = Cfg<4, 4, 4, 4>;
 #endif
 template <class C>
 int fill(Grp& gp, const int32_t* cnt, int n) {
@@ -5603,7 +5005,7 @@ int fill(Grp& gp, const int32_t* cnt, int n) {
     gp.off[n] = o; gp.tstart[n] = t; gp.n = n;
     return t;
 }
-}  // namespace xmxg
+}
 
 void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, const int32_t* cnt, int n,
                     const uint16_t* X, float* Y, int N, int K, void* stream) {
@@ -5630,45 +5032,30 @@ void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, co
 }
 
 
-// ================================================================ SYCL port: XMX GEMM straight from the quantized rows
-//
-// The prompt path dequantizes every routed expert to FP16 (8 MB written, then read back by oneMKL) before its GEMMs:
-// 39-41% of the prompt time on the B70 (2026-09-30), the GEMMs themselves another 16%. This kernel dequantizes a
-// 16-feature strip of the weight matrix into local memory, packs it for the XMX B operand and multiplies it against
-// every activation row with joint_matrix (16x16x16, FP16 in, FP32 out; sub-group 16 as XMX wants). The FP16 weights
-// never touch global memory.
-//
-//   Y[M][n_out] = X[M][K] . W[n_out][K]^T      X FP16 row-major (lda K), Y FP32 (ldy), W quantized rows (a ggml IQ type)
-//
-// Gate/up: `up != nullptr`, virtual row 2r = gate row r, 2r+1 = up row r (the order iq_dequant_gu_f16 produces, which
-// swiglu_interleaved expects). K must be a multiple of 256 (a QK_K block per slab) or the whole row must fit a slab
-// (K = 640: 16 rows are 40 blocks, block-aligned since 16 * 640 / 256 = 40).
 namespace xmx {
 namespace jm = sycl::ext::oneapi::experimental::matrix;
-constexpr int SG = 16;                 // XMX sub-group size
-constexpr int NSG = 8;                 // sub-groups per work-group
+constexpr int SG = 16;
+constexpr int NSG = 8;
 constexpr int WG = SG * NSG;
-constexpr int NT = 16;                 // features per work-group: one B tile
-constexpr int MAXT = 4;                // C tiles per sub-group -> 512 rows per chunk
-constexpr int APAD = 8;                // halves of padding on the staged A tile rows
+constexpr int NT = 16;
+constexpr int MAXT = 4;
+constexpr int APAD = 8;
 struct Src { const uint8_t* gate; const uint8_t* up; int ty; int64_t per_row; };
 struct Smem { sycl::half* stage; sycl::half* packed; sycl::half* atile; float* ctile; };
 
-// the block index (x[ibs] in dq_dispatch) of virtual row v's k-range [k0, k0 + 256) - rows are per_row blocks long
 __dpct_inline__ const void* block_of(const Src& s, int v, int cblk, int64_t& ibs) {
     if (s.up != nullptr) { ibs = (int64_t) (v >> 1) * s.per_row + cblk; return (v & 1) ? s.up : s.gate; }
     ibs = (int64_t) v * s.per_row + cblk;
     return s.gate;
 }
 
-// one work-group: features [f0, f0 + 16) of the weight matrix against all M rows; slab_k halves of K per pass
 void gemm_kernel(Src src, const sycl::half* X, int K, int slab_k, float* Y, int64_t ldy, int M, int n_out, Smem sm) {
     auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     auto sg = it.get_sub_group();
     const int sgid = (int) sg.get_group_id()[0], lane = (int) sg.get_local_id()[0], t = (int) it.get_local_id(2);
     const int f0 = (int) it.get_group(2) * NT;
-    const int per_slab = slab_k / 256;                    // blocks of one row per slab (K % 256 == 0), or
-    const int whole = (slab_k == K) ? 1 : 0;              // the whole 16-row strip as NT * K / 256 flat blocks
+    const int per_slab = slab_k / 256;
+    const int whole = (slab_k == K) ? 1 : 0;
     const int nblk = whole ? NT * K / 256 : NT * per_slab;
     auto gptr = [](auto* p) { return sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(p); };
     auto lptr = [](auto* p) { return sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(p); };
@@ -5681,8 +5068,6 @@ void gemm_kernel(Src src, const sycl::half* X, int K, int slab_k, float* Y, int6
         const int tiles = std::min((M - m_base + 15) / 16, MAXT * NSG);
         for (int k0 = 0; k0 < K; k0 += slab_k) {
             it.barrier(sycl::access::fence_space::local_space);
-            // dequantize the strip's blocks of this slab into stage[NT][slab_k] (flat, row-major): 32 "threads" per
-            // block in dq_dispatch's terms, two calls per lane
             for (int b = sgid; b < nblk; b += NSG) {
                 int v, kk;
                 if (whole) { v = (b * 256) / K; kk = (b * 256) % K; }
@@ -5692,7 +5077,7 @@ void gemm_kernel(Src src, const sycl::half* X, int K, int slab_k, float* Y, int6
                 if (row < n_out) {
                     int64_t ibs;
                     const void* blk = src.gate;
-                    if (whole) ibs = ((int64_t) f0 * K) / 256 + b;   // flat blocks of the [n_out][K] matrix
+                    if (whole) ibs = ((int64_t) f0 * K) / 256 + b;
                     else blk = block_of(src, row, k0 / 256 + b % per_slab, ibs);
                     dq_dispatch<sycl::half>(src.ty, blk, ibs, dst, lane);
                     dq_dispatch<sycl::half>(src.ty, blk, ibs, dst, lane + 16);
@@ -5701,7 +5086,6 @@ void gemm_kernel(Src src, const sycl::half* X, int K, int slab_k, float* Y, int6
                 }
             }
             it.barrier(sycl::access::fence_space::local_space);
-            // pack for the XMX B operand: element (k, n) at packed[(k / 2) * (NT * 2) + n * 2 + (k & 1)]
             for (int i = t; i < NT * slab_k; i += WG) {
                 const int n = i / slab_k, k = i - n * slab_k;
                 sm.packed[(k >> 1) * (NT * 2) + n * 2 + (k & 1)] = sm.stage[i];
@@ -5718,7 +5102,7 @@ void gemm_kernel(Src src, const sycl::half* X, int K, int slab_k, float* Y, int6
                     jm::joint_matrix<sycl::sub_group, sycl::half, jm::use::a, 16, 16, jm::layout::row_major> A;
                     if (m0 + 16 <= M) {
                         jm::joint_matrix_load(sg, A, gptr(X + (size_t) m0 * K + k0 + ks), (size_t) K);
-                    } else {   // the tail tile: valid rows staged, the rest zero
+                    } else {
                         for (int i = lane; i < 16 * 16; i += SG) {
                             const int r = i >> 4, c = i & 15;
                             atile[r * (16 + APAD) + c] = (m0 + r < M) ? X[(size_t) (m0 + r) * K + k0 + ks + c] : sycl::half(0.0f);
@@ -5731,7 +5115,6 @@ void gemm_kernel(Src src, const sycl::half* X, int K, int slab_k, float* Y, int6
                 }
             }
         }
-        // the chunk's results
 #pragma unroll
         for (int tt = 0; tt < MAXT; ++tt) {
             const int tile = sgid + tt * NSG;
@@ -5751,19 +5134,19 @@ void gemm_kernel(Src src, const sycl::half* X, int K, int slab_k, float* Y, int6
         }
     }
 }
-}  // namespace xmx
+}
 
 bool xmx_gemm_iq(int ty, const void* gate, const void* up, int64_t K, int n_out, const uint16_t* X, int M, float* Y,
                  int64_t ldy, void* stream) {
-    if (!is_iq(ty) || ty == 16 || ty == 17 || ty == 29 || ty == 23 || ty == 11) return false;   // dq_dispatch covers these; the rest untested here
+    if (!is_iq(ty) || ty == 16 || ty == 17 || ty == 29 || ty == 23 || ty == 11) return false;
     if (M <= 0 || n_out <= 0 || n_out % xmx::NT != 0 || K <= 0) return false;
     const bool by_block = (K % 256) == 0;
     const bool whole = !by_block && ((int64_t) xmx::NT * K) % 256 == 0 && K % 16 == 0;
     if (!by_block && !whole) return false;
     const int slab_k = by_block ? 256 : (int) K;
-    if (up != nullptr && !by_block) return false;   // gate/up rows are per_row blocks each
+    if (up != nullptr && !by_block) return false;
     const size_t stage_halves = (size_t) xmx::NT * slab_k;
-    const size_t bytes = stage_halves * 2 /*stage*/ + stage_halves * 2 /*packed*/ + (size_t) xmx::NSG * 16 * (16 + xmx::APAD) * 2 +
+    const size_t bytes = stage_halves * 2  + stage_halves * 2  + (size_t) xmx::NSG * 16 * (16 + xmx::APAD) * 2 +
                          (size_t) xmx::NSG * 256 * 4;
     if (bytes > 96 * 1024) return false;
     dpct::queue_ptr q = strata::q_of(stream);
@@ -5785,4 +5168,4 @@ bool xmx_gemm_iq(int ty, const void* gate, const void* up, int64_t K, int n_out,
     });
     return true;
 }
-}  // namespace strata::kernels
+}

@@ -25,7 +25,7 @@ enum class order_t : std::uint8_t {
   col4_4r2_8c,
   col32_2r_4r4
 };
-} // namespace dpct::blas_gemm::experimental
+}
 
 #include "detail/blas_gemm_utils_detail.hpp"
 
@@ -234,47 +234,6 @@ private:
                             ::dpct::cs::queue_ptr q_ptr);
 };
 
-/// This function does the following operations:
-/// (1) D_temp = epilogue(alpha * scale_a * op_a(A) * scale_b * op_b(B) + beta * C)
-/// (2) Amax = absmax(D_temp) when matmul_desc_t::attribute::absmax_d_pointer is specified
-/// (3) D = scale_d * D_temp
-///   "op_a" is specified by the matmul_desc_t::attribute::trans_a
-///   (default is nontrans)
-///   "op_b" is specified by the matmul_desc_t::attribute::trans_b
-///   (default is nontrans)
-///   "scale_a" is specified by the matmul_desc_t::attribute::a_scale_pointer
-///   (default is nullptr, which behaves as 1.0)
-///   "scale_b" is specified by the matmul_desc_t::attribute::b_scale_pointer
-///   (default is nullptr, which behaves as 1.0)
-///   "scale_d" is specified by the matmul_desc_t::attribute::d_scale_pointer
-///   (default is nullptr, which behaves as 1.0)
-///   "alpha" can be a scalar value or a vector, which is specified by the
-///   matmul_desc_tattribute::::pointer_mode
-///   "epilogue" is specified by the matmul_desc_t::attribute::epilogue
-/// Currently, this function only supports the following type combinations:
-///   scale_type==int32 && a_type==int8 && b_type==int8 && c_type==int32;
-///   scale_type==float && a_type==int8 && b_type==int8 && c_type==int8;
-///   scale_type==float && a_type==int8 && b_type==int8 && c_type==int32;
-///   scale_type==float && a_type==float && b_type==float && c_type==float.
-/// Currently, this function only supports beta==0 or beta==1.
-/// Currently, this function only supports the relu, bias, gelu, gelu_bias,
-/// gelu_aux, gelu_aux_bias, dgelu and bgradb epilogue.
-/// NOTE: Non-col-major matrix will be converted to col-major matrix before.
-/// TODO: Impl row-major matmul without layout conversion.
-/// multiplication and converted back after multiplication.
-/// \param [in] handle A handle containing context info.
-/// \param [in] compute_desc Describe the computation.
-/// \param [in] alpha Scaling factor alpha.
-/// \param [in] a Input matrix A.
-/// \param [in] a_desc Describe the matrix A.
-/// \param [in] b Input matrix B.
-/// \param [in] b_desc Describe the matrix B.
-/// \param [in] beta Scaling factor beta.
-/// \param [in] c Input matrix C.
-/// \param [in] c_desc Describe the matrix C.
-/// \param [out] d Output matrix D.
-/// \param [in] d_desc Describe the matrix D.
-/// \param [in] q_ptr The queue where the routine should be executed.
 inline sycl::event matmul(descriptor_ptr handle, matmul_desc_ptr compute_desc,
                           const void *alpha, const void *a,
                           matrix_layout_ptr a_desc, const void *b,
@@ -405,7 +364,6 @@ inline sycl::event matmul(descriptor_ptr handle, matmul_desc_ptr compute_desc,
          bool vector_alpha, bool device_alpha, bool beta_is_zero,
          size_t a_elm_size, size_t b_elm_size, size_t c_elm_size,
          size_t d_elm_size) -> sycl::event {
-    // For non-col_major matrix, convert it to col_major.
     const void *new_a = a;
     const void *new_b = b;
     const void *new_c = c;
@@ -431,7 +389,6 @@ inline sycl::event matmul(descriptor_ptr handle, matmul_desc_ptr compute_desc,
           *q_ptr, (void *)new_a, a, a_elm_size * a_desc->_cols * new_lda,
           ::dpct::cs::memcpy_direction::device_to_device);
 
-    // alpha = alpha * scale_a * scale_b
     sycl::event e_scale_new_a = detail::scale_new_a(
         q_ptr, m, k, (void *)new_a, a_type, alpha, scale_type, vector_alpha,
         device_alpha, compute_desc->_a_scale_pointer,
@@ -467,8 +424,6 @@ inline sycl::event matmul(descriptor_ptr handle, matmul_desc_ptr compute_desc,
       new_d_allocated = true;
     }
 
-    // start to call oneDNN matmul primitive
-    // a,d are col_major, b is row_major
     const ::dnnl::memory::dim M = m;
     const ::dnnl::memory::dim N = n;
     const ::dnnl::memory::dim K = k;
@@ -633,7 +588,6 @@ inline sycl::event matmul(descriptor_ptr handle, matmul_desc_ptr compute_desc,
         ::dnnl::sycl_interop::execute(matmul_prim, handle->get_engine_stream(),
                                       matmul_args, transform_events);
 
-    // post-op implemented by separate primitives
     sycl::event post_op_prim_event;
     if (compute_desc->_epilogue == epilogue_t::gelu_aux ||
         compute_desc->_epilogue == epilogue_t::gelu_aux_bias) {
@@ -698,13 +652,11 @@ inline sycl::event matmul(descriptor_ptr handle, matmul_desc_ptr compute_desc,
     }
 
 #ifndef DPCT_USM_LEVEL_NONE
-    // WA to avoid incorrect result on CPU with USM
     if (q_ptr->get_device().is_cpu()) {
       matmul_prim_event.wait();
       post_op_prim_event.wait();
     }
 #endif
-    // end of calling oneDNN
 
     sycl::event absmax_d_event;
     if (auto absmax_ptr = compute_desc->_absmax_d_pointer) {
@@ -823,20 +775,6 @@ private:
                    matrix_layout_ptr c_desc, ::dpct::cs::queue_ptr q_ptr);
 };
 
-/// This function does operation:
-/// C = alpha*transformation(A) + beta*transformation(B).
-/// The "transformation" includes matrix transpose and layout conversion.
-/// Currently it only supports alpha==1 && beta==0.
-/// \param [in] transform_desc Describe the transformation.
-/// \param [in] alpha Scaling factor alpha.
-/// \param [in] a Input matrix A.
-/// \param [in] a_desc Describe the matrix A.
-/// \param [in] beta Scaling factor beta.
-/// \param [in] b Input matrix B.
-/// \param [in] b_desc Describe the matrix B.
-/// \param [out] c Output matrix C.
-/// \param [in] c_desc Describe the matrix C.
-/// \param [in] q_ptr The queue where the routine should be executed.
 inline sycl::event matrix_transform(transform_desc_ptr transform_desc,
                                     const void *alpha, const void *a,
                                     matrix_layout_ptr a_desc, const void *beta,
@@ -892,5 +830,5 @@ inline sycl::event matrix_transform(transform_desc_ptr transform_desc,
       a_desc->_order, a, c_desc->_ld, c_desc->_order, c,
       std::vector<sycl::event>{});
 }
-} // namespace dpct::blas_gemm::experimental
-#endif // __DPCT_BLAS_GEMM_UTILS_HPP__
+}
+#endif

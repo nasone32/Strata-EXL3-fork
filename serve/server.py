@@ -56,18 +56,18 @@ from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,  # noqa: E402
+sys.path.insert(0, str(ROOT))
+from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             tool_choice_of, unmark_think_literals)
-from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
-from serve import runconfig  # noqa: E402
-from serve import logit_bias as bias_api  # noqa: E402
-from serve.winjob import contain  # noqa: E402
-from serve.structured import StructuredOutputError, prepare_format, validated_json  # noqa: E402
-from serve import responses as responses_api  # noqa: E402
-from serve.responses import ResponsesError, error_body as responses_error_body  # noqa: E402
-from serve import images as images_api  # noqa: E402
+from serve.mcp import McpCancelled, hub_from_config
+from serve import runconfig
+from serve import logit_bias as bias_api
+from serve.winjob import contain
+from serve.structured import StructuredOutputError, prepare_format, validated_json
+from serve import responses as responses_api
+from serve.responses import ResponsesError, error_body as responses_error_body
+from serve import images as images_api
 
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
@@ -131,38 +131,26 @@ def write_temporary(path: Path, parts: list) -> None:
     with os.fdopen(os.open(path, flags, 0o600), "wb") as f:
         for part in parts:
             f.write(Path(part).read_bytes())
-# #458: the trailing effort turn ("effort_position": "end"); low is the template's own sentence, medium (which the
-# template says nothing for: no xhigh sentence is medium there) says it, since the xhigh one stays at the top
 EFFORT_TURN = "<|im_start|>system\n{}<|im_end|>\n"
 EFFORT_TEXT = {"low": "Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the "
                       "conclusion without unnecessary elaboration.",
                "medium": "Reasoning effort is set to medium. Think as much as the task needs, without unnecessary "
                          "elaboration.",
-               # the template's own xhigh sentence (chat_template.jinja), which #728's recovery swaps for the low one
                "xhigh": "Reasoning effort is set to xhigh. Please think carefully through the task, validate key "
                         "assumptions, consider plausible alternatives, and prioritize correctness, consistency, and "
                         "clarity in the final answer."}
 VISION_START = "<|vision_start|>"
-# #606: a reply that repeats one token this many times in a row is ended there ("length"): a model in a loop, or a
-# broken state that answers one token forever (an issue saw 36,689 tokens of "!"). The config's "repeat_stop_tokens"
-# sets it; 0 turns it off.
 REPEAT_STOP_TOKENS = 256
-ANSWER_RESERVE_MIN = 512      # #984: the tokens kept for the answer when a thinking budget is cut down to fit max_tokens
-# #123: what closes the thinking when it reaches reasoning_budget_tokens (the model's own end-of-thinking tag after it)
-# #1053 (opt-in "reasoning_close_retry": true): a reply that ends on its stop token still inside <think>, with no answer
-# and no call, is continued once with the thinking closed (the same way the budget's wrap-up closes it)
+ANSWER_RESERVE_MIN = 512
 REASONING_CLOSE = "\n</think>\n\n"
 REASONING_WRAP_UP = "\n\nI have thought about this long enough; time to give my answer.\n</think>\n\n"
-# #728: opt-in handling of reasoning that repeats whole passages (which the single-token guard above cannot see).
-# "reasoning_loop_recovery": "stop" ends the reply there; "recover" (or true) goes on from the same output with the
-# low-effort instruction in place of the xhigh one.  Both off by default.
 HIGH_EFFORT = EFFORT_TEXT["xhigh"]
 LOW_EFFORT = EFFORT_TEXT["low"]
-LOOP_CHECK_EVERY = 512           # output tokens between two looks at the reasoning (at a clean parser boundary)
-LOOP_COVERAGE = 0.25             # the share of the last 2,000 words inside 12-word passages seen three times
-LOOP_HISTORY_WORDS = 30000       # how far back the passages are counted (bounds the cost of a look)
-LOOP_TAIL_CHARS = 2048           # chars at the end of the reasoning also checked for a short period (#1753)
-LOOP_TAIL_PERIOD = 64            # a period at most this long in that tail reads as a fully repeated window
+LOOP_CHECK_EVERY = 512
+LOOP_COVERAGE = 0.25
+LOOP_HISTORY_WORDS = 30000
+LOOP_TAIL_CHARS = 2048
+LOOP_TAIL_PERIOD = 64
 
 
 def reasoning_repeat_coverage(text):
@@ -211,33 +199,16 @@ def focused_recovery_prompt(tok, ids, generated):
 
 
 LOOPBACK_NAMES = ("localhost", "127.0.0.1", "::1")
-QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often (#1619)
-KEEPALIVE_S = 10.0          # a held-back tool argument leaves the stream quiet: ping at least this often
-CTX_SLACK = 8               # `strata --serve` rejects prompt + max_new + 8 > context: keep the same margin here
-# The live tok/s is a rate over a window, not a mean since the first token: a mean reads ~1/elapsed at the first
-# token (the Monitor showed five-digit numbers) and then undershoots for the first second of every answer.
+QUEUE_BEAT_S = 10.0
+KEEPALIVE_S = 10.0
+CTX_SLACK = 8
 RATE_WINDOW_S = 2.0
-RATE_MIN_SPAN_S = 0.25      # younger than this there is no rate yet: the mean so far, with the span floored here
-# #481: a running request whose engine prints nothing (no T, PP or any other line) for this long has lost step with the
-# server (the engine's main thread waits, untimed, for its next command): the engine is ended and the request fails;
-# the next request starts it again.  The config's "engine_silence_s" sets it (0: wait forever, as before).
+RATE_MIN_SPAN_S = 0.25
 ENGINE_SILENCE_S = 300.0
-# Disk sessions: the longest allowance an engine may announce (`SWAIT <phase> <s>`) for one step that blocks in a
-# single call (a file flush, the host->device transfer); the engine's own bound is the same (session_phase_limit_s).
 SESSION_WAIT_MAX_S = 3600
-# ... except while a prompt is read: a PP line comes once per chunk (up to 32768 tokens with --prefill auto, issue
-# #282), and the slowest PCs read ~100 tok/s, so a first chunk can take minutes before the first line.  Until the first
-# PP the wait adds the chunk's tokens at PP_FLOOR_TOK_S; after one, a chunk may take PP_SLACK x the last one's time.
 PP_CHUNK_MAX = 32768
 PP_FLOOR_TOK_S = 50.0
 PP_SLACK = 3.0
-# Reads that had no timeout (#1317).  A blocking read of the image encoder's pipe or of the engine's READY line that
-# never returned held the request turn for good: the engine then sat idle in its command loop, so no watchdog could
-# fire and every later request queued behind it (the "lost step" class of #481).  Generous on purpose: a cold model
-# load, a slow disk or a slow CPU encode is not a hang.  Only a process that says nothing at all for this long is
-# ended; the next request starts it again.
-# STRATA_ENGINE_READY_S / STRATA_VISION_READY_S / STRATA_VISION_ENCODE_S override them (0 = wait for ever, as before).
-
 
 def _timeout_env(name: str, default: float) -> float | None:
     try:
@@ -247,15 +218,9 @@ def _timeout_env(name: str, default: float) -> float | None:
     return None if v <= 0 else v
 
 
-# #1317 part 2: the quick watchdog for a FROZEN engine.  engine_silence_s (above) is generous on purpose: a slow PC reads a
-# prompt chunk for minutes without a line.  But an engine that prints nothing for ENGINE_STALL_S and also uses no CPU time and
-# moves no bytes of I/O in that time is not slow, it is idle or frozen (a deadlock in a CUDA call, a driver stall, a lost
-# step), and waiting longer cannot help: it is ended, and the next request starts it again.  An engine that is silent but
-# still working is never ended by this, only reported once (the recommendation: engine_silence_s, or this variable).
-# STRATA_ENGINE_STALL_S overrides it (0 = off).  Needs psutil (setup installs it); without it nothing is ended.
 ENGINE_STALL_S = _timeout_env("STRATA_ENGINE_STALL_S", 90.0)
-STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
-STALL_IO_EPS_B = 1 << 20    # bytes read or written in that window
+STALL_CPU_EPS_S = 0.5
+STALL_IO_EPS_B = 1 << 20
 
 
 def engine_frozen(base: tuple[float, int], now: tuple[float, int]) -> bool:
@@ -268,7 +233,6 @@ VISION_ENCODE_S = _timeout_env("STRATA_VISION_ENCODE_S", 300.0)
 ENGINE_READY_S = _timeout_env("STRATA_ENGINE_READY_S", 900.0)
 
 
-# ------------------------------------------------------------------------------------------------ engines
 class Engine(Protocol):
     max_context: int
     def generate(self, ids: list[int], max_new: int, sampling: dict, cancel: threading.Event) -> Iterator[int]: ...
@@ -392,13 +356,12 @@ def unload_wait(value, default: float) -> float:
 
 
 ENGINE_REQUEST = re.compile(
-    # "+ 12288 of 98179 read": a request cancelled while its prompt was read (#471)
     r"prompt (?P<prompt>\d+) tokens = (?P<reused>\d+) reused \+ \d+(?: of \d+)? read in (?P<read>[\d.]+) ms "
     r"\((?P<pp>[\d.]+) tok/s\), "
     r"(?P<gen>\d+) generated in (?P<gen_ms>[\d.]+) ms \((?P<tg>[\d.]+) tok/s\)")
 
 
-_echoing: set[str] = set()      # the logs echo_requests already follows (restart() runs StrataEngine.__init__ again)
+_echoing: set[str] = set()
 
 DRAFT_HEAD_FAIL = "the draft head does not fit"
 DRAFT_HEAD_HINT = ("a smaller draft vocabulary needs less VRAM: --draft-vocab cyrillic (English, code and the Cyrillic "
@@ -435,19 +398,18 @@ def start_log_tail(log: str | None, offset: int, n: int = 20) -> str:
     try:
         with open(log, "rb") as f:
             f.seek(0, 2)
-            start = max(offset, f.tell() - 64 * 1024)   # enough for 20 lines, never an earlier start's
+            start = max(offset, f.tell() - 64 * 1024)
             f.seek(start)
             text = f.read().decode("utf-8", "replace")
     except (OSError, ValueError):
         return ""
-    lines = text.splitlines()[1 if start > offset else 0:]   # not a line cut in half
+    lines = text.splitlines()[1 if start > offset else 0:]
     lines = [x.rstrip() for x in lines if x.strip()][-n:]
     if not lines:
         return ""
     return "\nthe engine log's last lines:\n" + "\n".join("  " + x for x in lines)
 
 
-# Windows NTSTATUS exit codes of a process the system ended (a crash, not an error the engine reported)
 _WIN_CRASH = {0xC000001D: "illegal instruction (the CPU lacks an instruction the program uses)",
               0xC0000005: "access violation", 0xC0000409: "stack buffer overrun / fast-fail",
               0xC0000135: "a DLL the program needs was not found", 0xC0000139: "entry point not found in a DLL",
@@ -482,7 +444,7 @@ def engine_crashed(rc: int | None) -> bool:
     if rc < 0 and os.name != "nt":
         return -rc in {int(getattr(signal, n)) for n in ("SIGILL", "SIGSEGV", "SIGBUS", "SIGFPE", "SIGKILL")
                        if hasattr(signal, n)}
-    return 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000      # an NTSTATUS error code
+    return 0xC0000000 <= (rc & 0xFFFFFFFF) < 0xD0000000
 
 
 def cpu_isa_words() -> tuple:
@@ -532,10 +494,6 @@ def start_log_marks(log: str | None, offset: int) -> list:
     return [m for m in TRANSIENT_START_MARKS if m in text]
 
 
-# A start that ends at once with the GPU runtime's own failure and none of the engine's lines: on ROCm, a start right
-# after the previous engine exited can fail inside the runtime's device/queue set-up while the old process's queues are
-# still being torn down ("terminate called after throwing an instance of 'rocr::AMD::hsa_exception'", or an exit with
-# nothing in the log).  Such a start is tried again after a short wait (STRATA_START_RETRIES, default 3; 0: never).
 TRANSIENT_START_MARKS = ("hsa_exception", "HSA_STATUS_ERROR", "hsaKmt")
 START_RETRIES = max(0, int(os.environ.get("STRATA_START_RETRIES", "3") or 0))
 
@@ -557,10 +515,6 @@ def transient_start_failure(log: str | None, offset: int, elapsed_s: float, rc: 
     if any(m in text for m in TRANSIENT_START_MARKS):
         return all(x.startswith("terminate called") or x.startswith("what()") or
                    any(m in x for m in TRANSIENT_START_MARKS) for x in engine_lines)
-    # it exited without writing a single line of its own - but not when the system ended it (an illegal instruction, a
-    # bad memory access, the OOM killer, a missing DLL): that is a crash a second try repeats, and the retry notice
-    # must not call it a GPU runtime start (#2324: an old CPU's illegal instruction was retried 3 times as "GPU
-    # runtime" and the real reason never shown)
     return not engine_lines and rc != 1 and not engine_crashed(rc)
 
 
@@ -605,6 +559,9 @@ def experts_loading_words(args: list, size: str) -> str:
     if "--mmap-experts" in args:
         return (f"mapping the experts from the model files ({size}, --mmap-experts): they are not loaded into RAM - "
                 "the OS file cache reads them as the GPU's expert cache fills and as requests need them.")
+    if "--exl3" in args:
+        return ("loading the EXL3 routed experts (fast if all experts fit in VRAM with no RAM arena; "
+                "if experts spill to RAM, loading and pinning may take a moment).")
     return f"loading the experts into RAM ({size}) and locking part of them for the GPU."
 
 
@@ -613,7 +570,7 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
     into RAM and locks part of it for the GPU, and on many PCs everything is slow or frozen for a minute or more -
     people closed the window thinking it had hung.  The warning comes at that step, not after it."""
     gb = 0.0
-    if "--native" in args:                              # about the size of the experts it will read
+    if "--native" in args:
         try:
             gb = os.path.getsize(args[args.index("--native") + 1]) / 1e9
         except (OSError, IndexError):
@@ -643,10 +600,15 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             cut = chunk.rfind(b"\n") + 1
             pos += cut
             for line in chunk[:cut].decode("utf-8", "replace").splitlines():
-                if "PLE on" in line or "expert arena:" in line or "experts via mmap" in line:   # #505: mapped
-                    say("arena", f"[strata] {loading}\n"
-                                 "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
-                                 "         Please wait and don't close this window; the browser opens when it is ready.")
+                if "PLE on" in line or "expert arena:" in line or "experts via mmap" in line:
+                    if "--exl3" in args:
+                        say("arena", f"[strata] {loading}\n"
+                                     "         If experts overflow VRAM into a pinned RAM arena, the PC may briefly slow down; "
+                                     "if all experts fit in VRAM, startup finishes quickly.")
+                    else:
+                        say("arena", f"[strata] {loading}\n"
+                                     "         YOUR PC CAN BE SLOW OR STOP RESPONDING FOR 1-3 MINUTES NOW - this is normal.\n"
+                                     "         Please wait and don't close this window; the browser opens when it is ready.")
                 elif " loaded " in line and "GiB at" in line:
                     say("loaded", "[strata] experts loaded: " + line.split(" loaded ", 1)[1].strip() +
                         f" ({time.time() - t0:.0f} s so far)")
@@ -667,7 +629,7 @@ class ConvCacheLog:
     EVENT = re.compile(r"conversation cache: (parked|skipped|restored) (\d+) tokens.*?parked=(\d+) bytes=(\d+)"
                        r"(?: evictions=(\d+))?")
     DROPPED = re.compile(r"conversation cache: dropped \d+ superseded .*?parked=(\d+)")
-    READ_MAX = 1 << 20                                  # at most the last MiB of new lines per read
+    READ_MAX = 1 << 20
 
     def __init__(self):
         self.key, self.pos = None, 0
@@ -681,12 +643,12 @@ class ConvCacheLog:
         """The state after the log's new lines; `start` is where the engine's current run began in it."""
         if not path or start is None:
             return dict(self.state)
-        if self.key != (path, start):                   # another start of the engine: its cache starts empty
+        if self.key != (path, start):
             self.key, self.pos = (path, start), start
             self.reset()
         try:
             size = os.path.getsize(path)
-            if size < self.pos:                         # the log was emptied or replaced
+            if size < self.pos:
                 self.pos = 0
             if size - self.pos > self.READ_MAX:
                 self.pos = size - self.READ_MAX
@@ -695,7 +657,7 @@ class ConvCacheLog:
                 data = f.read(size - self.pos)
         except OSError:
             return dict(self.state)
-        end = data.rfind(b"\n") + 1                     # whole lines only: the rest is read next time
+        end = data.rfind(b"\n") + 1
         self.pos += end
         now = time.time()
         for line in data[:end].decode("utf-8", "replace").splitlines():
@@ -738,12 +700,8 @@ def btrace(*a):
         print("[batch-trace]", threading.get_ident() % 10000, *a, file=sys.stderr, flush=True)
 
 
-EOS_IDS = {248044, 248046}   # <|endoftext|>, <|im_end|>: the engine's default --eos-ids (Flash-Next's ids;
-                             # main() rebinds this to the model family's own - FAMILY_EOS_IDS, MiMo: {151645})
+EOS_IDS = {248044, 248046}
 
-
-# The engine's own words for a verifier that cannot go on (its GPU waits were released, or an earlier window never
-# finished, #267): the process may stay alive and even print DONE, but it must not take another request.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 
@@ -756,14 +714,12 @@ class StrataEngine:
     (`temperature=F top_p=F top_k=N seed=N`, the engine's own spelling).  An absent temperature keeps the
     engine's default, which is greedy; `temperature=0` means the same thing, so it is not forwarded.
     """
-    silence_s = ENGINE_SILENCE_S         # #481: main() sets the config's engine_silence_s (survives restart())
-    silent_note = None                   # #481: why the server ended a silent engine (death_note says it)
-    gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
-    last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
-    batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    silence_s = ENGINE_SILENCE_S
+    silent_note = None
+    gpu_busy = None
+    last_err = None
+    batch = 0
 
-    # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
-    # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
     @property
     def last(self):
         if self.batch:
@@ -782,7 +738,7 @@ class StrataEngine:
 
     def __init__(self, exe: str, args: list[str], cwd: str | None = None, log: str | None = None,
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0):
-        self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
+        self.spawn = (exe, list(args), cwd, log, env, False, cpus)
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
@@ -790,50 +746,47 @@ class StrataEngine:
         self.proc, self.pump, self.log = None, None, None
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
-        self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
+        self.can_stop = False
         self.last = {}
-        self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+        self.info = {}
         self.prefill_tok_s_mean = None
-        self.progress = None             # (read, total) prompt tokens while a prompt is read, from PP lines
-        self.progress_ms = 0             # PP's own milliseconds since the prompt started (its third field)
-        self.reused = 0                  # RESUME: prompt tokens not read again (a client takes them out of the work)
+        self.progress = None
+        self.progress_ms = 0
+        self.reused = 0
         self.silent_note = None
         self.last_err = None
-        try:                            # a ready-made engine's BUILD.json says its version
+        try:
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
         if lazy:
             return
-        self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
+        self.unloaded = False
         self.log = open(log, "a", encoding="utf-8") if log else subprocess.DEVNULL
-        loading = threading.Event()                     # set once READY: the narrator below stops
-        log_start = os.path.getsize(log) if log else 0  # where this start's lines begin (start_failure_hint)
-        self.log_start = log_start                      # #596: the Monitor's conversation cache reads from here
+        loading = threading.Event()
+        log_start = os.path.getsize(log) if log else 0
+        self.log_start = log_start
         if log:
             threading.Thread(target=narrate_start, args=(log, os.path.getsize(log), args, loading),
                              daemon=True).start()
-            # once per log: the follower keeps reading the same (appended) log across restarts and reloads
             if os.environ.get("STRATA_REQUEST_LINES") and os.path.abspath(log) not in _echoing:
                 _echoing.add(os.path.abspath(log))
                 threading.Thread(target=echo_requests, args=(log, os.path.getsize(log)), daemon=True).start()
-        if log:                                          # #779: when an engine started (a crash report has the time)
+        if log:
             try:
                 self.log.write(f"[strata] {time.strftime('%Y-%m-%d %H:%M:%S')} engine started: {exe} --serve "
                                f"{' '.join(args)}\n")
                 self.log.flush()
             except OSError:
                 pass
-        self.max_context = 0                             # before the new process is visible: never its predecessor's
+        self.max_context = 0
         pin = {}
-        if cpus and hasattr(os, "sched_setaffinity"):    # replicas: this engine's own physical cores (serve/replicas.py)
+        if cpus and hasattr(os, "sched_setaffinity"):
             pin["preexec_fn"] = lambda: os.sched_setaffinity(0, cpus)
         spawned_at = time.monotonic()
         self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env, **pin)
-        contain(self.proc)                               # ends with the server, however it ends (Windows)
-        # the READY read has a timeout (#1317): the lines come from a thread, up to READY, so the rest of the stream
-        # stays for _pump (one reader at a time)
+        contain(self.proc)
         ready_q: queue.Queue = queue.Queue()
         threading.Thread(target=self._ready_pump, args=(self.proc, ready_q), daemon=True).start()
         ready_deadline = None if ENGINE_READY_S is None else time.monotonic() + ENGINE_READY_S
@@ -860,12 +813,12 @@ class StrataEngine:
                 break
         loading.set()
         if self.max_context <= 0:
-            if timed_out:                               # still loading, or hung: end it, so the turn is not held for good
+            if timed_out:
                 try:
                     self.proc.kill()
                 except OSError:
                     pass
-            try:                                        # its pipes and our handle on its log (the log stays)
+            try:
                 self.proc.wait(timeout=5)
                 self.proc.stdin.close()
                 self.proc.stdout.close()
@@ -875,14 +828,14 @@ class StrataEngine:
                 pass
             if not timed_out and _attempt < START_RETRIES and \
                     transient_start_failure(log, log_start, time.monotonic() - spawned_at, self.proc.returncode):
-                wait_s = 2.0 * (2 ** _attempt)              # 2, 4, 8 s: the previous process's GPU queues go away
+                wait_s = 2.0 * (2 ** _attempt)
                 exit_words = engine_exit_words(self.proc.returncode)
-                if start_log_marks(log, log_start):         # the runtime said so itself (hsa_exception ...)
+                if start_log_marks(log, log_start):
                     print(f"[strata] the engine stopped while the GPU runtime was starting (most often right after "
                           f"another engine exited, whose GPU queues were still being released"
                           f"{'; ' + exit_words if exit_words else ''}): starting it again in {wait_s:.0f} s "
                           f"(try {_attempt + 2} of {START_RETRIES + 1})", flush=True)
-                else:                                       # an exit with nothing in the log: say only what is known
+                else:
                     print(f"[strata] the engine exited before it wrote anything to its log"
                           f"{' (' + exit_words + ')' if exit_words else ''}; it may be a GPU runtime that was not "
                           f"ready yet: starting it again in {wait_s:.0f} s (try {_attempt + 2} of {START_RETRIES + 1})",
@@ -892,8 +845,6 @@ class StrataEngine:
                 return
             why = (f"the engine did not report READY within {ENGINE_READY_S:.0f} s" if timed_out else
                    "the engine exited before it was ready")
-            # EngineDied, not bare RuntimeError: a request waiting on this load must end with a 503
-            # through the request path's handler - a RuntimeError there left the turn with no answer (#1527)
             note = "" if timed_out else start_exit_note(self.proc.returncode)
             tail = start_log_tail(log, log_start)
             lines = [x for x in tail.split("\n")[2:] if x.strip()]
@@ -901,91 +852,62 @@ class StrataEngine:
                 tail += "\n  (those are the launcher's own lines: the engine itself wrote nothing)"
             raise EngineDied(why + (f" (see {log})" if log else "") + note +
                              start_failure_hint(log, log_start) + tail)
-        self.known_ctx = self.max_context   # survives a failed restart: requests keep their limit and restart it
-        # (from PR #41, midhatn) a locally built engine can sit next to another release's BUILD.json: engines that
-        # report their own version (INFO engine=, 0.1.8+) win, the manifest stays the fallback for older ones
+        self.known_ctx = self.max_context
         if self.info.get("engine"):
             self.info["version"] = str(self.info["engine"])
-        self.ended = False                              # READY: alive from here (restart() set it True, #344)
-        # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
+        self.ended = False
         self.lines: queue.Queue = queue.Queue()
-        # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
-        # it runs (INFO batch_slots=N: it may have fewer than asked, or none, when they do not fit)
         asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots") if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
                   "(its log says why)", flush=True)
         _bg = args[args.index("--batch-groups") + 1] if "--batch-groups" in args else "default"
-        # no `--batch-groups` (the default on a layer split) or `auto`: the engine picks the groups and says so
-        # (INFO batch_groups=G); a number is the group count asked for (1 = off)
         groups = int(self.info.get("batch_groups") or 1) if _bg in ("auto", "default") else int(_bg)
         groups = groups if self.batch and groups > 0 and self.batch % groups == 0 else 1
         gs = self.batch // groups if self.batch else 0
-        # slots in the order that spreads requests over the pipeline's groups first: 0, gs, 2gs, .., 1, gs+1, ..
         self.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
-        self.slot_group = [b // gs if gs else 0 for b in range(self.batch)]   # each slot's pipeline group
+        self.slot_group = [b // gs if gs else 0 for b in range(self.batch)]
         self.slot_groups = groups
-        # pipelined groups (the engine says how many it runs: INFO batch_groups; older engines: the args).  A pipelined
-        # group's window spans its slots up to its last busy one, and the engine keeps no pipelined slot as a
-        # conversation cache - see pick_slot
         groups_run = int(self.info.get("batch_groups") or groups)
         self.slot_gs = gs if groups > 1 and groups_run > 1 else 0
         self.slot_q = [queue.Queue() for _ in range(self.batch)]
         self.slot_busy = [False] * self.batch
-        # #1603: who owns a busy flag.  slot_claims: slots a request of this server picked or reserved and has not
-        # given back; slot_releasing: slots handed to the background BDONE wait.  A busy slot in neither has no owner
-        # (its flag leaked) and would keep every later request waiting for a slot that nothing will free.
         self.slot_claims: set[int] = set()
         self.slot_releasing: set[int] = set()
         self._orphan_seen: dict[int, float] = {}
-        # what each slot's sessions hold (prompt + every token a window fed), so a conversation's next turn goes to
-        # the slot that has its start (the engine checks it again); when the slot was last used
         self.slot_held: list[list[int]] = [[] for _ in range(self.batch)]
         self.slot_used = [0.0] * self.batch
-        self.slot_live: list[dict | None] = [None] * self.batch   # /metrics: the request in each slot
-        # what the main session holds since a request ran there alone: its prompt and every token fed (all but the
-        # last), the prompt's length and the last token.  Only the slots keep a conversation otherwise, so one more
-        # prompt read in the main session lost it and the conversation's next turn read its whole prompt again -
-        # see _park_main
+        self.slot_live: list[dict | None] = [None] * self.batch
         self.main_held: list[int] = []
         self.main_len = 0
-        self.main_fed = False      # ... and whether its reply fed the sessions at least one token (None: pictures)
+        self.main_fed = False
         self.park_main_on = os.environ.get("STRATA_PARALLEL_PARK", "1") != "0"
-        # With BGENI (the engine's per-slot image-position tables) a picture is admitted into a free slot beside
-        # the running text.  STRATA_PARALLEL_VISION=0: the drain gate of an engine without BGENI instead.
         self.batch_vision = bool(self.batch and "--exl3" in args and "--vision" in args
                                  and os.environ.get("STRATA_PARALLEL_VISION", "1") == "0")
-        # #1012: the admission state belongs to the server, not to one engine process.  restart() runs this again
-        # while requests still wait on it (they hold these very objects), so it is made once and kept: new ones
-        # would leave the waiters on a lock and a condition nobody notifies, with their counts missing from the
-        # new lists.
         if "slot_cv" not in self.__dict__:
             self.slot_cv = threading.Condition()
-            self.waiting = 0                            # requests waiting for the control lines (ctl)
-            self.admitting = 0                          # #1603: ... and those that gave the lines back to wait for a slot
-            self.wait_lens: list[list[int]] = []        # ... their prompt lengths (a long read gives way to short ones)
-            self.ctl_epoch = 0                          # how often the control lines were taken
-            self.ctl = threading.Lock()                 # one admission or solo request on the control lines at a time
+            self.waiting = 0
+            self.admitting = 0
+            self.wait_lens: list[list[int]] = []
+            self.ctl_epoch = 0
+            self.ctl = threading.Lock()
             self.batch_text_running = 0
             self.batch_images_waiting = 0
             self.batch_image_running = False
-        self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is (a request notes its own)
-        self._ctl_erred = False                         # #1059: the control lines ended on an ERR
-        self._yielded = None                            # (slot, tokens read): the last request on them gave way
-        self.wlock = threading.Lock()                   # stdin writes from several request threads
+        self.gen = self.__dict__.get("gen", 0) + 1
+        self._ctl_erred = False
+        self._yielded = None
+        self.wlock = threading.Lock()
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
 
     def _pump(self):
-        proc, lines = self.proc, self.lines             # this process's: a restart replaces both (#344)
+        proc, lines = self.proc, self.lines
         slot_q = self.slot_q
         line = None
         for line in proc.stdout:
-            # checked before batch routing: a fatal line is never a slot's own
             if line.startswith(FATAL_PREFIXES):
-                # release_gpu_waits invalidates the verifier, even if the native
-                # process stays alive and prints DONE afterwards.
                 if self.proc is proc:
                     self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
                     self.ended = True
@@ -993,25 +915,25 @@ class StrataEngine:
                     proc.terminate()
                 except OSError:
                     pass
-                break                           # publish EOF, never the trailing DONE
-            if line.startswith(("BT ", "BDONE ", "BLP ")) and slot_q:   # --batch: a batch slot's own lines
+                break
+            if line.startswith(("BT ", "BDONE ", "BLP ")) and slot_q:
                 try:
                     slot_q[int(line.split()[1])].put(line)
                     continue
                 except (IndexError, ValueError):
                     pass
             lines.put(line)
-        if self.proc is proc:                           # a killed engine's pump must not mark its successor dead
-            self.ended = True                           # its output closed: it is gone, even before the OS says so
-            if line and line.startswith("ERR"):         # #997 #890: why it exited, though no request may read it
-                self.last_err = line[4:].strip()        # (a failed batch window: every request reads its slot)
+        if self.proc is proc:
+            self.ended = True
+            if line and line.startswith("ERR"):
+                self.last_err = line[4:].strip()
         lines.put(None)
         for q in slot_q:
             q.put(None)
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), else RAM."""
-        if getattr(self, "silent_note", None):          # #481: the server ended it, not the OS or the engine itself
+        if getattr(self, "silent_note", None):
             return self.silent_note
         tail = wide = ""
         try:
@@ -1022,18 +944,17 @@ class StrataEngine:
             tail = wide[-4096:]
         except (OSError, TypeError):
             pass
-        # #1705: STRATA_VERIFY_TRACE dumps are ~30 KB and push the watchdog's line out of a 4 KB tail
         for line in reversed(wide.splitlines()):
             if "issue #29" in line:
                 return ("The engine stopped itself because it had stopped making progress - a hang it caught. Its log "
                         "line: " + line.strip() + " - please report it at github.com/Niko1221/Strata/issues.")
-        proc = self.proc                                 # None while a restart has not started the next one yet
+        proc = self.proc
         rc = proc.poll() if proc is not None else None
-        if rc is not None and rc >= 0 and self.last_err:  # its own last words on stdout: they say why
+        if rc is not None and rc >= 0 and self.last_err:
             return (f"The engine exited (code {rc}) after it reported: {self.last_err} - please report it at "
                     "github.com/Niko1221/Strata/issues with the log.")
         last = next((x.strip() for x in reversed(tail.splitlines()) if x.strip().startswith(("strata", "ERR"))), "")
-        if rc is not None and rc >= 0 and last:          # it ended by itself: its own last words say why (#215)
+        if rc is not None and rc >= 0 and last:
             return (f"The engine exited (code {rc}). Its last log line: {last} - if that does not explain it, please "
                     "report it at github.com/Niko1221/Strata/issues with the log.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
@@ -1041,7 +962,7 @@ class StrataEngine:
                 "smaller model (Q2_0 / IQ2_XS).")
 
     def alive(self) -> bool:
-        proc = self.proc                                 # read once: restart() / close() may set it to None meanwhile
+        proc = self.proc
         return proc is not None and not getattr(self, "ended", False) and proc.poll() is None
 
     def exit_code(self):
@@ -1057,7 +978,7 @@ class StrataEngine:
         self.close()
         self.unloaded = True
 
-    RESTART_RETRY_S = 15.0   # between the tries of restart(): a dying engine's VRAM may take a while to come back
+    RESTART_RETRY_S = 15.0
 
     @staticmethod
     def _ready_pump(proc, out: queue.Queue) -> None:
@@ -1069,7 +990,7 @@ class StrataEngine:
                 if line.startswith("READY"):
                     done = True
                     return
-        except (OSError, ValueError):                   # the pipe closed under us (the engine was killed)
+        except (OSError, ValueError):
             pass
         finally:
             if not done:
@@ -1080,16 +1001,12 @@ class StrataEngine:
         close() ends and waits for the old process first (EngineStuck when it cannot be ended).  A start that still
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
         (PR #637)."""
-        # Honor the configured retry opt-out for lazy starts too, not just Popen.
         tries = max(1, min(tries, START_RETRIES + 1))
         info = dict(self.info)
-        self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
+        self.starting = True
         try:
             self.close()
             for i in range(tries):
-                # #344: not alive until READY - __init__ sets max_context to 0 and blocks until the engine says
-                # READY, and a request that saw alive() in that window skipped load() and failed with "context
-                # (0)".  __init__ clears `ended` itself once READY (before its pump thread can set it again).
                 self.ended = True
                 try:
                     self.__init__(*self.spawn)
@@ -1106,25 +1023,24 @@ class StrataEngine:
                     time.sleep(self.RESTART_RETRY_S)
         finally:
             self.starting = False
-            # a lazy first start never reached the post-READY __init__ where slot_cv is made (#1527)
             if "slot_cv" in self.__dict__:
-                with self.slot_cv:               # #1012: wake the requests that waited through it: they go on with the
-                    self.slot_cv.notify_all()    # new engine, or (it did not start) end with a clean EngineDied
+                with self.slot_cv:
+                    self.slot_cv.notify_all()
         self.info = {**info, **self.info}
 
     def _parse_done(self, line):
         f = line.split()
         self.last = {"generated": int(f[1]), "prompt_tokens": int(f[2]), "prompt_ms": float(f[3]),
                      "decode_ms": float(f[4]), "finish": f[5]}
-        if len(f) >= 9:                                   # the conversation cache's fields (engine 0.1.3+)
+        if len(f) >= 9:
             self.last.update(drafts_accepted=int(f[6]), drafts_offered=int(f[7]), reused=int(f[8]))
-        if len(f) >= 11:                                  # decode hit rate fields
+        if len(f) >= 11:
             self.last.update(hits=int(f[9]), lookups=int(f[10]))
-        if len(f) >= 14:                                  # the expert tiers (engine 0.1.31+): RAM / file blobs, file MB
+        if len(f) >= 14:
             self.last.update(ram_blobs=int(f[11]), file_blobs=int(f[12]), file_mb=float(f[13]))
-        if len(f) >= 15:                                  # #471 (engine 0.1.36+): the prompt tokens actually read
+        if len(f) >= 15:
             self.last.update(prompt_read=int(f[14]))
-        if len(f) >= 16:                                  # #588 (engine 0.1.39+): routed experts read over PCIe
+        if len(f) >= 16:
             self.last.update(offloaded=int(f[15]))
         for tok in f[16:]:
             if tok.startswith("vram="):
@@ -1186,7 +1102,6 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            # the engine's sampled path keeps at most 64 candidates: 0 ("off") and wider lists get all 64
             keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
@@ -1204,7 +1119,6 @@ class StrataEngine:
         if pp_on:
             keys += f" penalty_present={float(pp)!r}"
         if rp_on or pf_on or pp_on:
-            # a penalty without a window counts over nothing: the engine's default is the last 64 tokens
             pln = sampling.get("penalty_last_n")
             if isinstance(pln, int) and not isinstance(pln, bool) and pln > 0:
                 keys += f" penalty_last_n={pln}"
@@ -1213,30 +1127,21 @@ class StrataEngine:
         seed = sampling.get("seed")
         if isinstance(seed, int) and seed > 0:
             keys += f" seed={seed}"
-        # setup's calibration (tools/calibrate.py): engine settings for this request only, measured without a restart
         tune = sampling.get("strata_tune")
         if isinstance(tune, dict):
             for k in ("pcie_frac", "spec_min_p"):
                 v = tune.get(k)
                 if isinstance(v, (int, float)) and not isinstance(v, bool) and 0.0 <= float(v) <= 1.0:
                     keys += f" {k}={float(v)!r}"
-            # --aux-cpus for this request: 1 puts the engine's threads that are neither pool workers nor the host on the
-            # spare CPUs, 0 leaves them where they were created (true/false or 1/0; the engine started without a spare CPU
-            # ignores a 1).  Anything else is not sent.
             ac = tune.get("aux_cpus")
             if isinstance(ac, bool) or (isinstance(ac, (int, float)) and ac in (0, 1)):
                 keys += f" aux_cpus={int(ac)}"
-        # "strata_checkpoint": false - a one-shot call (a classification, a probe) whose turn no later request
-        # extends: no conversation checkpoint for it (#830).  It still reuses a cached prefix.  Absent = as before.
         if sampling.get("strata_checkpoint") is False:
             keys += " ckpt=0"
-        # #2228: the pictures' keys (hex, in prompt order): the engine matches a picture by them, not by its embeddings
         ik = sampling.get("strata_img_keys")
         if isinstance(ik, list) and ik and all(isinstance(k, str) and k and all(c in "0123456789abcdef" for c in k)
                                                for k in ik):
             keys += " img_keys=" + ",".join(ik)
-        # "strata_prefix" (resolved by Service.resolve_prefix to {"tokens": N}): the first N prompt tokens are a shared
-        # prefix - the engine pins the checkpoint there.  Absent or unresolved = as before.
         prefix = sampling.get("strata_prefix")
         if isinstance(prefix, dict):
             pn = prefix.get("tokens")
@@ -1257,7 +1162,7 @@ class StrataEngine:
             with self.wlock:
                 self.proc.stdin.write(text + "\n")
                 self.proc.stdin.flush()
-        except (OSError, AttributeError):                # the pipe is gone (or a restart's close() took the process):
+        except (OSError, AttributeError):
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
     def _control(self, cancel, on_token, stop_when=None, on_quiet=None, on_lp=None):
@@ -1269,8 +1174,6 @@ class StrataEngine:
         beat = time.monotonic()
         while True:
             try:
-                # A client can leave before the first PP/token.  Poll its Event as often as _take_control does;
-                # the ten-second HTTP heartbeat is independent of how promptly STOP reaches the engine.
                 line = self.lines.get(timeout=0.5)
             except queue.Empty:
                 if cancel.is_set() and not stopped:
@@ -1296,7 +1199,7 @@ class StrataEngine:
                 if not stopped and (cancel.is_set() or (stop_when is not None and stop_when())):
                     self._send("STOP")
                     stopped = True
-                yield False                              # a token is pending (not a heartbeat)
+                yield False
             elif line.startswith("PP "):
                 f = line.split()
                 if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
@@ -1304,8 +1207,6 @@ class StrataEngine:
                     self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                     self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                 if not stopped and cancel.is_set():
-                    # #879: a Stop during the prompt read went out only after the first token (or after 10 s of
-                    # silence, which a stream of PP lines never allows): the engine read the whole prompt first
                     self._send("STOP")
                     stopped = True
                 yield None
@@ -1316,12 +1217,12 @@ class StrataEngine:
                 f = line.split()
                 self._ctl_result = ("badm", len(f) >= 3 and f[2] == "1")
                 return
-            elif line.startswith("YIELDED "):            # the read gave way (BYIELD): <slot> <tokens read>
+            elif line.startswith("YIELDED "):
                 f = line.split()
                 if len(f) >= 3 and f[1].lstrip("-").isdigit() and f[2].isdigit():
                     self._yielded = (int(f[1]), int(f[2]))
             elif line.startswith("ERR"):
-                self._ctl_erred = True                   # #1059: the engine refused it and is idle: no DONE follows
+                self._ctl_erred = True
                 raise ValueError(line[4:].strip())
             if line.startswith("DONE") and self._ctl_mode == "solo":
                 self._ctl_result = ("done", None)
@@ -1383,13 +1284,13 @@ class StrataEngine:
         """A slot whose consumer left (a stop token, a stop string, a disconnect): BSTOP it and free it once the engine
         says BDONE (in the background).  `stream`: the prompt and every token of it so far - with the tokens still to
         come before BDONE, all but the last are what the slot holds then (the next turn of its conversation)."""
-        if slot >= len(self.slot_q):                    # the engine restarted with fewer slots: this one is gone
+        if slot >= len(self.slot_q):
             return
         try:
             self._send(f"BSTOP {slot}")
         except EngineDied:
             pass
-        q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held   # this process's: restart() replaces them
+        q, busy, held = self.slot_q[slot], self.slot_busy, self.slot_held
         releasing = self.slot_releasing
         releasing.add(slot)
 
@@ -1410,7 +1311,7 @@ class StrataEngine:
                     except (IndexError, ValueError):
                         tail = []
                 if line.startswith("BDONE "):
-                    if line.split()[3:4] == ["nonfinite"]:   # #879: the engine dropped the slot's state
+                    if line.split()[3:4] == ["nonfinite"]:
                         tail = []
                     break
             held[slot] = tail[:-1] if stream and tail else []
@@ -1420,8 +1321,8 @@ class StrataEngine:
                 self.slot_cv.notify_all()
         threading.Thread(target=wait, daemon=True).start()
 
-    BGEN_REFUSALS_MAX = 6    # #1994: how often one request tries another slot after the engine refused a BGEN
-    SLOT_PARK_S = 2.0        # ... and how long a refused slot stays out of the picks
+    BGEN_REFUSALS_MAX = 6
+    SLOT_PARK_S = 2.0
 
     def _park_slot(self, slot: int) -> None:
         """#1994: the engine refused a BGEN for `slot`.  Keep it busy here for SLOT_PARK_S (no request owns it), then
@@ -1440,7 +1341,7 @@ class StrataEngine:
         t.daemon = True
         t.start()
 
-    ORPHAN_SLOT_S = 3.0   # #1603: a busy flag nobody owns this long is a leak and is given back
+    ORPHAN_SLOT_S = 3.0
 
     def _reap_orphan_slots(self) -> list[int]:
         """#1603: free the slots whose busy flag has no owner (no request holds or reserves them and no BDONE wait is
@@ -1465,7 +1366,7 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return freed
 
-    YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
+    YIELDS_MAX = 2
 
     def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
@@ -1478,23 +1379,20 @@ class StrataEngine:
         try:
             while True:
                 if not self.alive() and not getattr(self, "starting", False):
-                    # #1012: the engine is gone and nobody is starting it again: this request was not sent, so it
-                    # ends now (a clean 503) instead of waiting for control lines nothing will answer on.  While a
-                    # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
                 if turn and self.ctl.acquire(timeout=0.5):
                     if self.alive():
                         break
-                    self.ctl.release()                  # it died (or is being restarted) while this one was getting
-                    turn = False                        # the lines: not the engine this request was meant for
+                    self.ctl.release()
+                    turn = False
                 if not turn:
                     with self.slot_cv:
                         self.slot_cv.wait(timeout=0.5)
                 if cancel.is_set():
                     return False
-                if time.monotonic() - beat >= 10.0:     # a heartbeat every 10 s, as the engine's own wait
+                if time.monotonic() - beat >= 10.0:
                     beat = time.monotonic()
                     yield None
         finally:
@@ -1507,8 +1405,8 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return True
 
-    SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
-    SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
+    SOLO_AGAIN_MAX = 2
+    SOLO_AGAIN_MIN_LEFT = 32
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
         """A request decoding in a slot that is alone now (no other slot busy, nobody waiting) goes back to the solo
@@ -1525,9 +1423,9 @@ class StrataEngine:
         with self.slot_cv:
             return any(e[0] * 2 <= plen for e in self.wait_lens)
 
-    PARK_MIN_TOKENS = 512    # a conversation that ran alone is moved to a slot only from this many tokens on
-    PARK_SLACK = 64          # ... unless the request agrees with it but for this many tokens at the end of its prompt
-    PARK_WAIT_S = 5.0        # ... and the parked copy's own end is waited for this long before a thread takes over
+    PARK_MIN_TOKENS = 512
+    PARK_SLACK = 64
+    PARK_WAIT_S = 5.0
 
     def _main_keeps(self, prompt: list[int], out: list[int]) -> None:
         """A request ended on the solo path with these tokens: the main session holds its prompt and every token fed
@@ -1543,7 +1441,7 @@ class StrataEngine:
                 line = q.get(timeout=max(0.05, min(1.0, end - time.monotonic())))
             except queue.Empty:
                 continue
-            if line is None:                       # the engine is gone: its slots hold nothing
+            if line is None:
                 return None
             if line.startswith("BDONE "):
                 if line.split()[3:4] == ["nonfinite"]:
@@ -1560,7 +1458,6 @@ class StrataEngine:
         something short where the reply was is taken for this one: nothing is moved for it then."""
         n = min(len(prompt), len(held))
         shared = _first_difference(prompt, held, n)
-        # A shorter history must be a prefix. Template slack only applies near the end of the held prompt.
         return shared == n or (plen > self.PARK_SLACK and shared >= plen - self.PARK_SLACK)
 
     def _park_main(self, prompt: list[int], cancel, keys: str) -> None:
@@ -1574,22 +1471,19 @@ class StrataEngine:
         refused: the conversation is then read again in full, as before.  The caller holds the control lines.
         STRATA_PARALLEL_PARK=0 turns it off."""
         held, plen, fed = self.main_held, self.main_len, self.main_fed
-        self.main_held, self.main_len, self.main_fed = [], 0, None   # this request's read replaces it
+        self.main_held, self.main_len, self.main_fed = [], 0, None
         if (cancel.is_set() or not self.park_main_on or len(held) < self.PARK_MIN_TOKENS or self.batch < 2 or
                 getattr(self, "slot_gs", 0) or not fed):
             return
         if self._same_conversation(prompt, held, plen):
             return
         with self.slot_cv:
-            # a free slot holds it already (a request that went back to the solo path left it an older state)
             if any(self.slot_held[b] and self._same_conversation(self.slot_held[b], held, plen)
                    for b in range(self.batch) if not self.slot_busy[b]):
                 return
             free = [b for b in self.slot_order if not self.slot_busy[b] and b not in self.slot_releasing]
             if not free:
                 return
-            # an older copy of the same conversation, else an empty slot, else the one used longest ago: the
-            # conversations the other slots hold stay
             slot = min(free, key=lambda b: (not (self.slot_held[b] and self._same_conversation(self.slot_held[b], held, plen)),
                                             bool(self.slot_held[b]), self.slot_used[b]))
             self.slot_busy[slot] = True
@@ -1609,25 +1503,19 @@ class StrataEngine:
 
         born = self.gen
         self._last_done = None
-        self.slot_held[slot] = []                  # the admission overwrites what the slot held
-        # all it holds but the last token it was fed: the engine reads that one and the admission produces the
-        # token after - the conversation's own last token when the model agrees with what it generated before
+        self.slot_held[slot] = []
         self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
         self._ctl_erred = False
         out: list[int] = []
         try:
             self._send(f"BGEN {slot} 2{keys} {','.join(str(int(t)) for t in held[:-1])}")
-            # Finish the internal admission before returning control to the response generator.
             for _ in self._control(cancel, out.append):
                 pass
-        except ValueError:                         # the engine refused: nothing was read, nothing is parked
+        except ValueError:
             self._ctl_erred = False
         except EngineDied:
             free(None)
             raise
-        # the slot holds, when it has ended, what the main session held and the token its admission fed it (the
-        # one after, its last, is never fed).  It is the conversation itself only if the admission produced the
-        # conversation's own last fed token; anything else is kept by nobody and matched by nothing
         parked = held if out[:1] == held[-1:] else None
         if self._ctl_result and self._ctl_result[1] and self.gen == born and self.alive():
             q = self.slot_q[slot]
@@ -1636,7 +1524,7 @@ class StrataEngine:
                 free(parked if ended else None)
                 return
             releasing = self.slot_releasing
-            releasing.add(slot)                    # the rest of its lines free it (a restart replaces the engine's)
+            releasing.add(slot)
 
             def wait():
                 ended = self._slot_end(q, 600.0)
@@ -1670,41 +1558,39 @@ class StrataEngine:
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
-        born = self.gen                                 # the engine process this request is sent to
+        born = self.gen
         keys = self.sampling_keys(sampling or {})
         on_lp = lp_sink(sampling)
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
-        reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
-        carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
+        reused0 = None
+        carry = {}
         ok = yield from self._take_control(cancel, len(prompt))
         if not ok:
             return
-        holding, born = True, self.gen                  # (the engine it now has the control lines of)
+        holding, born = True, self.gen
         btrace("ctl acquired")
         slot, gen0, reserved = None, None, None
-        phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
+        phase = "none"
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
-        admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
+        admit_wait, admit_since, admit_said = False, 0.0, False
         try:
             self._park_main(prompt, cancel, keys)
             if cancel.is_set():
                 return
-            while True:   # a request in a slot that is left alone goes back to the solo path
+            while True:
                 if not holding:
                     ok = yield from self._take_control(cancel, len(prompt))
                     if not ok:
                         return
-                    holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                    holding, born = True, self.gen
                 with self.slot_cv:
                     alone = not any(self.slot_busy) and self.waiting == 0
-                # A picture never runs alone first: it goes straight to a slot (BGENI).  Stopped on the solo path and
-                # admitted again, it would continue as a text request whose picture cells have no embeddings.
                 if alone and left > 1 and not embeddings:
                     head = f"GEN {left}{keys}"
-                    self._last_done = None                  # (#879: this request's DONE decides below)
+                    self._last_done = None
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
                     phase = "solo"
                     self._ctl_mode, self._ctl_result, self._yielded = "solo", None, None
@@ -1713,11 +1599,11 @@ class StrataEngine:
                         with self.slot_cv:
                             return self.waiting > 0
 
-                    def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
+                    def give_way():
                         nonlocal reserved
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
-                            with self.slot_cv:          # the slot the part read will wait in
+                            with self.slot_cv:
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
                                     self.slot_busy[reserved] = True
@@ -1729,19 +1615,19 @@ class StrataEngine:
                             t = pending.pop(0)
                             out.append(t)
                             yield t
-                        if x is None:                       # a heartbeat (False: a token, flushed above)
+                        if x is None:
                             give_way()
                             yield None
-                    phase = "none"                          # its DONE is read
+                    phase = "none"
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
                         yield t
-                    if self._done_finish() == "nonfinite":    # #879 (never promoted to a slot)
+                    if self._done_finish() == "nonfinite":
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if self._yielded is not None and reserved is not None and self._yielded[0] == reserved:
-                        slot, reserved = reserved, None     # gave way: the read goes on in that slot (below)
-                    elif reserved is not None:              # it did not give way: the slot is free again
+                        slot, reserved = reserved, None
+                    elif reserved is not None:
                         with self.slot_cv:
                             self.slot_busy[reserved] = False
                             self.slot_claims.discard(reserved)
@@ -1751,23 +1637,15 @@ class StrataEngine:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
                         if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
-                            # ended here alone: the main session holds the prompt and every token fed (all but the
-                            # last) until another conversation's read replaces it (_park_main moves it to a slot)
                             if not embeddings and not cancel.is_set() and finish in ("stop", "length") and out:
                                 self._main_keeps(prompt, out)
                             return
                         if reused0 is None:
                             reused0 = (self.last or {}).get("reused")
-                        carry_leg(carry, self.last)         # #1869: the solo leg's figures; the slot's admission (a copy of
-                                                            # the held prefix: prompt_read 1) and BDONE replace them
-                        prompt = list(ids) + out            # promoted: it continues in a batch slot from here
+                        carry_leg(carry, self.last)
+                        prompt = list(ids) + out
                 while True:
                     if slot is None:
-                        # a free slot (they free themselves at BDONE, which needs no control lines): the one that holds
-                        # the start of this prompt (its conversation's last turn), else the one used longest ago.
-                        # With none free the control lines are given back while waiting: a slot can be held by a read
-                        # that gave way (BYIELD) and needs them to go on, so waiting with them is a deadlock - long,
-                        # long, short at 0.25 s steps under parallel: 2 (ENGINE_REVIEW finding 1, reproduced in 0.1.41).
                         while True:
                             with self.slot_cv:
                                 slot = self.pick_slot(prompt)
@@ -1778,8 +1656,8 @@ class StrataEngine:
                                         admit_wait = False
                                         self.admitting = max(0, self.admitting - 1)
                                     break
-                                if not admit_wait:          # #1603: counted while it waits for a slot (it holds no
-                                    admit_wait, admit_since = True, time.monotonic()   # control lines then)
+                                if not admit_wait:
+                                    admit_wait, admit_since = True, time.monotonic()
                                     self.admitting += 1
                             if holding:
                                 self.ctl.release()
@@ -1787,8 +1665,6 @@ class StrataEngine:
                             with self.slot_cv:
                                 if self.pick_slot(prompt) is None:
                                     if (ENGINE_STALL_S or 0) > 0 and time.monotonic() - admit_since >= ENGINE_STALL_S:
-                                        # the stall check of #1317 only watches a request on the control lines; one
-                                        # waiting here is covered by looking for a slot nobody owns, and by saying so
                                         if not admit_said:
                                             admit_said = True
                                             busy = [b for b, v in enumerate(self.slot_busy) if v]
@@ -1805,7 +1681,7 @@ class StrataEngine:
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
-                    if self._yielded is not None:           # it gave way: the others waiting then go first
+                    if self._yielded is not None:
                         self.slot_held[slot] = list(prompt[:self._yielded[1]])
                         self._yielded = None
                         yields += 1
@@ -1816,22 +1692,22 @@ class StrataEngine:
                         ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
                         if not ok:
                             return
-                        holding, born = True, self.gen                  # (the engine it now has the control lines of)
+                        holding, born = True, self.gen
                     while not self.slot_q[slot].empty():
                         self.slot_q[slot].get_nowait()
                     head = f"BGENI {slot} {left}{keys} {embeddings}" if embeddings else f"BGEN {slot} {left}{keys}"
                     live = {"slot": slot, "state": "reading", "prompt_tokens": len(prompt), "generated": 0,
                             "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
-                    self._last_done = None                  # (#879: this admission's DONE decides below)
+                    self._last_done = None
                     self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
-                    self.slot_held[slot] = []               # the admission overwrites what the slot held
+                    self.slot_held[slot] = []
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
                     self._ctl_erred = False
                     asked = False
 
-                    def ask():        # as give_way above, for the slot this admission reads into
+                    def ask():
                         nonlocal asked
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
                                 self._shorter_waiting(len(prompt))):
@@ -1847,9 +1723,6 @@ class StrataEngine:
                                 ask()
                                 yield None
                     except ValueError as e:
-                        # #1994: the engine says this slot is not free (its view and ours differ for a moment, or a
-                        # slot it still holds).  That is not the request's fault and nothing was read: park the slot
-                        # for a moment (busy here too), and wait for another one - never a 400 for the conversation.
                         if not (self._ctl_erred and str(e).startswith("BGEN:") and left >= 1 and not cancel.is_set()):
                             raise
                         refused += 1
@@ -1868,22 +1741,22 @@ class StrataEngine:
                     cont = bool(self._ctl_result and self._ctl_result[1])
                     phase = "slot" if cont else "none"
                     if cont:
-                        self.main_held, self.main_len, self.main_fed = [], 0, None   # it lives in its slot from here
+                        self.main_held, self.main_len, self.main_fed = [], 0, None
                     while pending:
                         t = pending.pop(0)
                         out.append(t)
                         yield t
-                    if not cont and self._done_finish() == "nonfinite":   # #879
+                    if not cont and self._done_finish() == "nonfinite":
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     if not cont and self._yielded is not None and self._yielded[0] == slot and not cancel.is_set():
-                        continue                            # gave way: again once the shorter request is in
+                        continue
                     break
                 self.ctl.release()
                 holding = False
                 if not cont:
                     return
                 live.update(state="decoding", first_token=time.time(), generated=len(out))
-                gen0 = len(out) - 1                         # the admission's own token: the slot feeds it first
+                gen0 = len(out) - 1
                 going_solo = False
                 while True:
                     try:
@@ -1899,7 +1772,7 @@ class StrataEngine:
                         raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
                     if line.startswith("BLP "):
                         if on_lp is not None:
-                            on_lp("LP " + line.split(" ", 2)[2])   # "BLP <slot> <id> ..." -> "LP <id> ..."
+                            on_lp("LP " + line.split(" ", 2)[2])
                         continue
                     if line.startswith("BT "):
                         t = int(line.split()[2])
@@ -1913,22 +1786,19 @@ class StrataEngine:
                         yield t
                         if not going_solo and not stop_sent and self._may_go_solo(int(max_new) - len(out), solo_again,
                                                                                   embeddings):
-                            self._send(f"BSTOP {slot}")         # alone now: on with the drafts (below)
+                            self._send(f"BSTOP {slot}")
                             going_solo = True
                     elif line.startswith("BDONE "):
                         phase = "none"
                         f = line.split()
                         self._apply_bdone(f)
-                        # what the slot's sessions hold now: the prompt and every token fed (all but the last one)
                         self.slot_held[slot] = list(prompt) + out[gen0:-1] if len(out) > gen0 else []
-                        if f[3:4] == ["nonfinite"]:              # #879: the engine dropped the slot's state
+                        if f[3:4] == ["nonfinite"]:
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
                                 and not (out and out[-1] in EOS_IDS)):
-                            # the solo path continues it: the engine copies the slot's sessions back (all but the
-                            # last token are in them) and decodes with MTP drafts again
-                            carry_leg(carry, self.last)         # #1869: the solo path's DONE replaces these figures
+                            carry_leg(carry, self.last)
                             self.slot_live[slot] = None
                             self.slot_used[slot] = time.time()
                             with self.slot_cv:
@@ -1944,18 +1814,15 @@ class StrataEngine:
                             break
                         return
         finally:
-            # a consumer that left early (or an error): keep the engine and this server in step
             btrace("finally phase", phase, "slot", slot, "holding", holding)
             try:
                 if phase in ("solo", "admit") and (self.gen != born or not self.alive()):
-                    phase = "none"                      # #1012: its engine is gone: nothing to stop or drain
+                    phase = "none"
                 if phase in ("solo", "admit") and self._ctl_erred:
-                    phase = "none"                      # #1059: it ended on the engine's ERR: no DONE to wait 300 s for
+                    phase = "none"
                 if phase == "solo":
                     self._send("STOP")
                     line = self._drain_control("DONE", born=born)
-                    # ended here (as at its stop token): the main session holds the prompt and every token fed (all
-                    # but the last) until another conversation's read replaces it (_park_main moves it to a slot)
                     f = line.split() if line else []
                     if (len(f) > 5 and f[5] in ("stop", "length") and out and not embeddings and
                             not cancel.is_set() and self.gen == born):
@@ -1968,7 +1835,7 @@ class StrataEngine:
                 pass
             bdone_in = False
             if phase == "slot" and slot is not None and out and out[-1] in EOS_IDS and self.gen == born:
-                bd = self._bdone_after_eos(slot)            # (#1869) the slot's figures, not the admission's
+                bd = self._bdone_after_eos(slot)
                 if bd is not None:
                     self._apply_bdone(bd.split())
                     bdone_in = True
@@ -1991,7 +1858,7 @@ class StrataEngine:
                 self.slot_used[slot] = time.time()
                 if phase == "slot" and bdone_in:
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    self.slot_held[slot] = stream[:-1] if stream else []     # as the BDONE wait leaves it
+                    self.slot_held[slot] = stream[:-1] if stream else []
                     with self.slot_cv:
                         self.slot_busy[slot] = False
                         self.slot_claims.discard(slot)
@@ -1999,16 +1866,16 @@ class StrataEngine:
                 elif phase == "slot":
                     self.slot_held[slot] = []
                     stream = list(prompt) + out[gen0:] if gen0 is not None and len(out) > gen0 else None
-                    self._release_slot_when_done(slot, stream)    # freed at its BDONE
-                    self.slot_claims.discard(slot)                # (the BDONE wait owns it now)
+                    self._release_slot_when_done(slot, stream)
+                    self.slot_claims.discard(slot)
                 else:
                     with self.slot_cv:
                         self.slot_busy[slot] = False
                         self.slot_claims.discard(slot)
                         self.slot_cv.notify_all()
 
-    slot_groups = 1         # --batch-groups (set when the engine starts)
-    SLOT_PREFIX_MIN = 512   # a held prefix shorter than this is not worth unbalancing the pipeline's groups
+    slot_groups = 1
+    SLOT_PREFIX_MIN = 512
 
     def pick_slot(self, prompt: list[int]) -> int | None:
         """A free slot for `prompt` (the caller holds slot_cv): the one whose held tokens are the longest start of the
@@ -2019,10 +1886,6 @@ class StrataEngine:
             return None
         gs = getattr(self, "slot_gs", 0)
         if gs:
-            # pipelined groups: the engine keeps no pipelined slot as a conversation cache, so nothing is worth keeping
-            # free for a next turn.  A group's window spans its slots up to its last busy one, so first fill a hole
-            # below a busy slot of the same group (it costs no extra row), then follow the spreading order
-            # (reported on #793: least-recently-used picks left leading holes, [_ B], that cost a whole row each)
             def fills_hole(b):
                 g0 = b - b % gs
                 return any(self.slot_busy[x] for x in range(b + 1, g0 + gs))
@@ -2031,11 +1894,8 @@ class StrataEngine:
             h = self.slot_held[b]
             return len(h) if h and len(h) < len(prompt) and prompt[:len(h)] == h else 0
         best = max(free, key=held_prefix)
-        # without --batch-groups a held prefix of any length is taken, as before
         if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
             return best
-        # with --batch-groups: the group with the fewest busy slots first, so the requests spread over the
-        # pipeline's stages (two requests in one group leave the other stage idle); then empty, then least recent
         busy_in = {}
         for b in range(self.batch):
             if self.slot_busy[b]:
@@ -2065,7 +1925,7 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
         if getattr(self, "batch", 0):
-            if self.batch_vision:   # an engine without BGENI (STRATA_PARALLEL_VISION=0)
+            if self.batch_vision:
                 yield from self._generate_batch_vision(ids, max_new, sampling, cancel, embeddings)
             else:
                 yield from self.generate_batched(ids, max_new, sampling, cancel, embeddings)
@@ -2112,7 +1972,6 @@ class StrataEngine:
             elif (yield from self._take_control(cancel, len(ids))):
                 try:
                     if not cancel.is_set():
-                        # The solo session will hold image rows, so it cannot be parked as text.
                         self.main_held, self.main_len, self.main_fed = [], 0, False
                         yield from self._generate_solo(ids, max_new, sampling, cancel, embeddings)
                 finally:
@@ -2131,18 +1990,15 @@ class StrataEngine:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
-        # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
         on_lp = lp_sink(sampling)
         try:
             proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             proc.stdin.flush()
-        except OSError:                                  # the pipe is gone: the engine died (not the client)
+        except OSError:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
         done = False
-        # #481: how long the engine may stay silent from here.  Until the first line: the request's first prompt
-        # chunk at the slowest prompt reading on top of silence_s; a PP line resets it to its own chunk's time.
         silence = float(self.silence_s or 0)
         allow = silence + min(len(ids), PP_CHUNK_MAX) / PP_FLOOR_TOK_S if silence > 0 else 0.0
         heard, read_to = time.monotonic(), 0
@@ -2157,7 +2013,7 @@ class StrataEngine:
                 if allow > 0:
                     wait = min(wait, allow - (time.monotonic() - heard))
                     if wait <= 0:
-                        done = True                       # no STOP and no drain: nothing is listening
+                        done = True
                         raise self._silent(f"the engine said nothing for {time.monotonic() - heard:.0f} s during "
                                            "the request")
                 try:
@@ -2171,18 +2027,18 @@ class StrataEngine:
                         try:
                             self._stall_check(heard, stall_state, stall_s)
                         except EngineSilent:
-                            done = True                   # as above: nothing is listening
+                            done = True
                             raise
                     if allow > 0 and time.monotonic() - heard >= allow:
-                        continue                          # enforce the expired deadline before another heartbeat
+                        continue
                     if time.monotonic() - beat >= 10.0:
                         beat = time.monotonic()
-                        yield None                        # polling cancellation does not add HTTP heartbeats
+                        yield None
                     continue
                 if line is None:
                     done = True
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
-                heard = time.monotonic()                  # any line is output: T, PP, RESUME, INFO ...
+                heard = time.monotonic()
                 beat = heard
                 if stall_state:
                     stall_state.clear()
@@ -2198,17 +2054,17 @@ class StrataEngine:
                 elif line.startswith("PP "):
                     f = line.split()
                     if len(f) >= 3 and f[1].isdigit() and f[2].isdigit():
-                        self.progress = (int(f[1]), int(f[2]))             # prompt progress, one per chunk: also a heartbeat (the
+                        self.progress = (int(f[1]), int(f[2]))
                         self.progress_ms = float(f[3]) if len(f) >= 4 else 0.0
                         self.prefill_tok_s_mean = float(f[4]) if len(f) >= 5 else None
                         rate, chunk = self.prefill_tok_s_mean or 0.0, int(f[1]) - read_to
                         read_to = int(f[1])
-                        if silence > 0 and rate > 0 and chunk > 0:   # #481: the next chunk, as long as this one
+                        if silence > 0 and rate > 0 and chunk > 0:
                             allow = max(silence, PP_SLACK * chunk / rate)
-                    if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
-                        return                            # would send no keep-alives at all)
+                    if cancel.is_set():
+                        return
                     yield None
-                elif line.startswith("RESUME "):          # the reused tokens: the first chunk starts after them
+                elif line.startswith("RESUME "):
                     try:
                         read_to = self.reused = int(line.split()[1])
                     except (IndexError, ValueError):
@@ -2216,23 +2072,20 @@ class StrataEngine:
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True
-                    if self.last.get("finish") == "nonfinite":   # #879
+                    if self.last.get("finish") == "nonfinite":
                         raise EngineNonFinite("the engine's logits became non-finite (#879)")
                     return
                 elif line.startswith("ERR"):
                     done = True
                     raise ValueError(line[4:].strip())
         finally:
-            if not done and self.proc is proc:             # the consumer stopped early: stop this engine, drain to DONE
+            if not done and self.proc is proc:
                 if can_stop:
                     try:
                         proc.stdin.write("STOP\n")
                         proc.stdin.flush()
                     except OSError:
                         pass
-                # #481: never an untimed wait here - it holds the request FIFO, and an engine that lost step never
-                # answers.  An engine that honours STOP gets the current allowance in all (a STOP during a prompt
-                # chunk is seen after it); an older one runs on to max_new, so each line only has to come in time.
                 heard = time.monotonic()
                 while self.proc is proc:
                     left = allow - (time.monotonic() - heard) if allow > 0 else None
@@ -2261,7 +2114,7 @@ class StrataEngine:
             t = pr.cpu_times()
             io = pr.io_counters()
             return (t.user + t.system, io.read_bytes + io.write_bytes)
-        except Exception:  # noqa: BLE001 - psutil missing, the process gone, no permission: no reading
+        except Exception:
             return None
 
     def _stall_check(self, heard: float, state: dict, stall_s: float) -> None:
@@ -2276,19 +2129,19 @@ class StrataEngine:
         now = self._activity()
         try:
             gpu_working = bool(self.gpu_busy()) if self.gpu_busy is not None else False
-        except Exception:  # noqa: BLE001 - a telemetry hiccup must not decide anything
+        except Exception:
             gpu_working = False
         if now is not None and not gpu_working and engine_frozen(state["base"], now):
             raise self._silent(f"the engine said nothing for {age:.0f} s and used no CPU or disk in that time (frozen; "
                                "STRATA_ENGINE_STALL_S sets this, 0 = off)")
-        if now is not None:   # working: look again after another window from here, and say so once
+        if now is not None:
             state["base"], state["next"] = now, age + stall_s
             if not state.get("warned"):
                 state["warned"] = True
                 print(f"[strata] the engine has said nothing for {age:.0f} s but is still working; it is not ended (the "
                       "limit is engine_silence_s). If it is stuck, \"engine_silence_s\" can be set lower.", flush=True)
         else:
-            state["next"] = float("inf")   # no reading (psutil missing): nothing to decide on
+            state["next"] = float("inf")
 
     def _silent(self, what: str) -> EngineSilent:
         """#481: end an engine that lost step with the server (its main thread waits for a command the server never
@@ -2296,11 +2149,11 @@ class StrataEngine:
         self.silent_note = ("The engine and the server lost step (issue #481; a very slow PC can raise "
                             "\"engine_silence_s\" in the config, 0 = wait forever). If it happens again, please add "
                             "the end of the engine log to github.com/Niko1221/Strata/issues/481.")
-        self.ended = True                               # not alive from now: the next request restarts it
+        self.ended = True
         proc = self.proc
         try:
             proc.kill()
-            proc.wait(timeout=20)                       # restart() -> close() handles one that is still exiting
+            proc.wait(timeout=20)
         except (OSError, AttributeError, subprocess.TimeoutExpired):
             pass
         return EngineSilent(f"{what}; the server ended the engine")
@@ -2329,7 +2182,7 @@ class StrataEngine:
         want = "SAVED" if action == "save" else "RESTORED"
 
         def out_of_step(line: str) -> EngineDied:
-            self.ended = True                               # not alive from now: the next request restarts it
+            self.ended = True
             try:
                 self.proc.kill()
                 self.proc.wait(timeout=20)
@@ -2339,12 +2192,12 @@ class StrataEngine:
                               "the server ended the engine")
 
         def count(s: str) -> int:
-            if not s.isdigit():                             # no sign, no blank, no fraction
+            if not s.isdigit():
                 raise ValueError
             return int(s)
 
         last_done = -1
-        allow = 0.0                                         # the announced blocking step's allowance, seconds
+        allow = 0.0
         while True:
             limit = max(silence, allow)
             left = limit - (time.monotonic() - heard) if silence > 0 else None
@@ -2359,7 +2212,7 @@ class StrataEngine:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
             f = line.split()
             head = f[0] if f else ""
-            if head == "SESSION":                          # a large file moving: progress, and a heartbeat
+            if head == "SESSION":
                 try:
                     if len(f) != 3:
                         raise ValueError
@@ -2371,7 +2224,7 @@ class StrataEngine:
                 last_done = done
                 heard, allow = time.monotonic(), 0.0
                 continue
-            if head == "SWAIT":                            # a blocking step starts: its bounded allowance
+            if head == "SWAIT":
                 try:
                     if len(f) != 3 or not f[1].isalpha() or not f[1].isascii():
                         raise ValueError
@@ -2399,7 +2252,7 @@ class StrataEngine:
                 except ValueError:
                     raise out_of_step(line) from None
                 return {"tokens": tokens, "bytes": size, "ms": ms}
-            if head == "INFO" or head == "WARN":          # engine log lines may interleave; they are not answers
+            if head == "INFO" or head == "WARN":
                 heard = time.monotonic()
                 continue
             raise out_of_step(line)
@@ -2414,7 +2267,7 @@ class StrataEngine:
                 try:
                     self.proc.stdin.write("QUIT\n")
                     self.proc.stdin.flush()
-                    self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
+                    self.proc.stdin.close()
                     self.proc.wait(timeout=20)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()
@@ -2429,10 +2282,10 @@ class StrataEngine:
             pass
         finally:
             if self.proc.poll() is not None:
-                if self.pump is not None and self.pump.ident is not None:   # a restart can stop before starting it
+                if self.pump is not None and self.pump.ident is not None:
                     self.pump.join(timeout=2)
                 try:
-                    self.proc.stdin.close()             # buffered data may flush again after the engine has exited
+                    self.proc.stdin.close()
                 except OSError:
                     pass
                 self.proc.stdout.close()
@@ -2444,7 +2297,7 @@ class StrataEngine:
                 self.progress_ms, self.reused = 0, 0
 
 
-IMAGE_URL_MAX = 32 << 20        # an image URL is read up to this (the web app attaches pictures of up to 20 MB)
+IMAGE_URL_MAX = 32 << 20
 
 
 def network_path(path: str) -> bool:
@@ -2498,17 +2351,17 @@ class Vision:
             try:
                 d = Path(tempfile.mkdtemp(prefix="strata-vision-", dir=parent))
             except OSError:
-                continue                                       # not writable, or no such drive
+                continue
             if " " not in str(d):
                 return d
             try:
-                d.rmdir()                                      # just created, so still empty
+                d.rmdir()
             except OSError:
                 pass
         return Path(tempfile.mkdtemp(prefix="strata-vision-"))
 
     def __init__(self, cfg: dict, log=None, env: dict | None = None, lazy: bool = False):
-        absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p   # the encoder runs in its own dir (#480)  # noqa: E731
+        absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p
         args = [absolute(cfg["exe"])]
         if cfg.get("script"):
             args.append(absolute(cfg["script"]))
@@ -2521,18 +2374,15 @@ class Vision:
             args += ["--threads", str(cfg["threads"])]
         if cfg.get("max_tokens"):
             args += ["--max-tokens", str(cfg["max_tokens"])]
-        if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
+        if cfg.get("min_tokens"):
             args += ["--min-tokens", str(cfg["min_tokens"])]
         self.dir = self.work_dir()
-        self.spawn = (args, log, env)                   # to start it again after an unload
+        self.spawn = (args, log, env)
         self.report_format = bool(cfg.get("script"))
         self.proc = None
         self.stopped = True
         self.lock = threading.Lock()
         self.cache: dict[str, tuple[Path, int]] = {}
-        # opt-in (the vision section's "elastic": true, with the config's "vram_elastic"): the encoder starts with the
-        # first picture and stops after elastic_idle_s without one; while it runs, the engine's expert cache keeps
-        # elastic_mib of VRAM free for it (Service._vision_up / _vision_idle_down)
         self.elastic = cfg.get("elastic") is True
         self.elastic_mib = int(cfg.get("elastic_mib") or 2048)
         self.elastic_idle_s = float(cfg.get("elastic_idle_s") or 120)
@@ -2541,14 +2391,13 @@ class Vision:
 
     def _start(self):
         args, log, env = self.spawn
-        # cwd is the encoder's directory: the ENC lines name the files relative to it (#480: no space in the line)
         self.proc = popen("the image encoder", args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=log or subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1, env=env,
                           cwd=self.dir)
         contain(self.proc)
         try:
             line = self._readline(VISION_READY_S, "the vision encoder did not start")
-        except RuntimeError as e:                       # silent for VISION_READY_S: it was ended, and it is not left half-started
+        except RuntimeError as e:
             self.proc, self.stopped = None, True
             raise RuntimeError(str(e)) from None
         if not line.startswith("READY"):
@@ -2575,7 +2424,7 @@ class Vision:
         def read():
             try:
                 got.put(proc.stdout.readline())
-            except (OSError, ValueError):               # killed under the read
+            except (OSError, ValueError):
                 got.put("")
 
         threading.Thread(target=read, daemon=True).start()
@@ -2612,13 +2461,11 @@ class Vision:
         if source.startswith("data:"):
             try:
                 return base64.b64decode(source.split(",", 1)[1])
-            except (IndexError, ValueError) as e:                # no comma, or not base64
+            except (IndexError, ValueError) as e:
                 raise ValueError(f"the image's data: URL could not be read ({e})") from None
         if source.startswith(("http://", "https://")):
             return Vision.download(source)
         path = source[7:] if source.startswith("file://") else source
-        # refused before anything looks at the path: file://host/share/x.png is \\host\share\x.png ("file://C:/x.png",
-        # a drive, is a client's spelling of file:///C:/x.png)
         host = re.split(r"[/\\]", path, maxsplit=1)[0] if source.startswith("file://") else ""
         if network_path(path) or host and not re.fullmatch(r"[A-Za-z]:|localhost", host, re.IGNORECASE):
             raise ValueError("an image file must be on this computer: network paths (\\\\host\\share, //host/share, "
@@ -2656,7 +2503,7 @@ class Vision:
             from PIL import Image
             with Image.open(io.BytesIO(data)) as im:
                 return im.getexif().get(0x0112, 1) not in (None, 0, 1)
-        except Exception:  # noqa: BLE001 - any failure leaves the image as it was sent
+        except Exception:
             return False
 
     @staticmethod
@@ -2677,12 +2524,12 @@ class Vision:
             im = Image.open(io.BytesIO(data))
             im.load()
             from PIL import ImageOps
-            im = ImageOps.exif_transpose(im)             # the camera's orientation tag, applied (#1229)
+            im = ImageOps.exif_transpose(im)
         except Exception as e:
             raise ValueError(f"the image could not be read ({e})") from None
         if im.mode in ("RGBA", "LA", "P") and "transparency" in im.info or im.mode in ("RGBA", "LA"):
             im = im.convert("RGBA")
-            bg = Image.new("RGB", im.size, (255, 255, 255))   # transparent areas become white, not black
+            bg = Image.new("RGB", im.size, (255, 255, 255))
             bg.paste(im, mask=im.split()[-1])
             im = bg
         elif im.mode != "RGB":
@@ -2709,26 +2556,26 @@ class Vision:
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if key in self.cache:
-                self.cache[key] = self.cache.pop(key)                  # most recently used last
+                self.cache[key] = self.cache.pop(key)
                 return self.cache[key]
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
             img.write_bytes(data)
             try:
-                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")      # relative to the encoder's cwd (#480)
+                self.proc.stdin.write(f"ENC {img.name} {out.name}\n")
                 self.proc.stdin.flush()
                 try:
                     line = self._readline(VISION_ENCODE_S, "the image could not be read").strip()
-                except RuntimeError as e:                 # silent for VISION_ENCODE_S: the encoder was ended (#1317)
-                    self.stopped = True                   # alive() is False, so the next request starts it again
+                except RuntimeError as e:
+                    self.stopped = True
                     raise ValueError(str(e)) from None
-            finally:                                                   # #352: also when the encoder's pipe is gone
+            finally:
                 img.unlink(missing_ok=True)
             if not line.startswith("OK"):
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
             held = {str(p) for p in keep} | {str(out)}
-            for old in list(self.cache):                               # oldest first, but never one still in use
+            for old in list(self.cache):
                 if len(self.cache) <= 64:
                     break
                 if str(self.cache[old][0]) not in held:
@@ -2866,10 +2713,6 @@ def engine_args(cfg: dict) -> list[str]:
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value)."""
     args = list(cfg["args"])
-    # #1322: a config with a "vision" section but without --vision in its args (written by an older setup run, or edited by
-    # hand) advertised images and then refused every picture ("this engine was started without --vision").  The section
-    # says images are wanted: start the engine with them, and keep the encoder's VRAM free as setup does for a GPU encoder
-    # (only when the config has no reserve of its own).
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
@@ -2880,11 +2723,8 @@ def engine_args(cfg: dict) -> list[str]:
               "--vision to write them)", flush=True)
     if layer_split_of(cfg) and "--layer-split" not in args:
         args += ["--layer-split", layer_split_value(cfg)]
-    # opt-in: an auto split runs on the first card alone when it holds every profiled expert and the KV
     if layer_split_of(cfg) and cfg.get("split_skip_if_fits") and "--split-skip-if-fits" not in args:
         args.append("--split-skip-if-fits")
-    # #533 (opt-in): "vram_elastic": true - the expert cache in segments, so POST /v1/vram can give VRAM back to other
-    # programs and take it back; "vram_segment_mib" sets the segment size (the engine's default: 512)
     if cfg.get("vram_elastic") is True and "--vram-elastic" not in args:
         args.append("--vram-elastic")
         seg = cfg.get("vram_segment_mib")
@@ -2894,7 +2734,7 @@ def engine_args(cfg: dict) -> list[str]:
     return learned_profile_args(cfg, args)
 
 
-PARALLEL_MAX = 8      # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
+PARALLEL_MAX = 8
 
 
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
@@ -3062,7 +2902,7 @@ def ordered_gpus(cfg: dict, scores=None, vrams=None) -> list[int]:
     if not sc or any(i not in sc for i in gl):
         return gl
     if max(sc[i] for i in gl) < 1.05 * min(sc[i] for i in gl):
-        return gl     # #1760: cards within 5% of each other are the same card (two 5070 Ti read 1.2% apart on the clock): keep the order
+        return gl
     out = sorted(gl, key=lambda i: sc[i])
     if out != gl:
         vram = vrams if vrams is not None else (None if scores is not None else gpu_vram_mib(gl, hip))
@@ -3080,12 +2920,12 @@ def child_env(cfg: dict) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
     compiled it) first on the library search path."""
     env = dict(os.environ)
-    if hip_visible(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (hip_visible)
+    if hip_visible(cfg) and cfg.get("backend") == "hip":
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in hip_visible(cfg))
-    elif gpu_list(cfg):                              # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
-        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
+    elif gpu_list(cfg):
+        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
         env["CUDA_VISIBLE_DEVICES"] = ",".join(str(i) for i in ordered_gpus(cfg))
-    for k, v in (cfg.get("env") or {}).items():      # engine settings the config carries (AMD: the GEMM tuning table)
+    for k, v in (cfg.get("env") or {}).items():
         env[str(k)] = str(v)
     dirs = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     if dirs:
@@ -3157,7 +2997,7 @@ class ByteTokenizer:
     """Tiny stand-in tokenizer for tests without the pack: one id per UTF-8 byte, specials as ids >= 256."""
     SPECIALS = ["<|im_start|>", "<|im_end|>", "<|endoftext|>", "<|vision_start|>", "<|image_pad|>", "<|vision_end|>"]
 
-    ALWAYS = ()                                     # specials matched without parse_special (type 4, as <think>)
+    ALWAYS = ()
 
     @property
     def control_tokens(self):
@@ -3184,7 +3024,6 @@ class ByteTokenizer:
         return raw.decode("utf-8", errors=errors)
 
 
-# ------------------------------------------------------------------------------------------------ core
 class Detokenizer:
     """Incremental decode: each token's bytes go through an incremental UTF-8 decoder, which emits the complete
     characters and holds a multi-byte character split across tokens until it is complete (invalid bytes become
@@ -3213,7 +3052,7 @@ class Detokenizer:
         return delta
 
 
-OPENAI_MAX_STOP = 4                                  # OpenAI's limit on `stop`
+OPENAI_MAX_STOP = 4
 
 
 def stop_strings(req: dict) -> list[str]:
@@ -3256,7 +3095,7 @@ class StopMatcher:
         if first is not None:
             self.held, self.hit = "", first[1]
             return buf[:first[0]]
-        keep = 0                                      # the longest end of buf that a stop string starts with
+        keep = 0
         for s in self.stops:
             for k in range(min(len(s) - 1, len(buf)), keep, -1):
                 if buf.endswith(s[:k]):
@@ -3269,9 +3108,6 @@ class StopMatcher:
         held, self.held = self.held, ""
         return held
 
-
-
-# Windows names that open a device whatever their extension or folder (Microsoft, "Naming Files, Paths, and Namespaces")
 _WIN_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$", *(f"com{i}" for i in "123456789\u00b9\u00b2\u00b3"),
                 *(f"lpt{i}" for i in "123456789\u00b9\u00b2\u00b3")}
 
@@ -3319,81 +3155,65 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
-        self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))   # texts that stay text inside a message
-        self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
-        self.aliases: list[str] = []                  # #297: other names of the model (the config's `aliases`)
-        self.reasoning_close_retry = False            # #1053 (opt-in): close the thinking once when a reply ends inside it
-        self.codex_compaction_cache = False           # #924 (opt-in): a Codex compaction is rendered with its conversation's tools
-        self.codex_thread_titles = False              # #923 (opt-in): answer Codex's thread-title turns without the engine
-        self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
-        self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
-        self.shared_path = None                       # where they are kept between starts (next to the config)
-        self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
-        self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
+        self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
+        self.fit_max_tokens = fit_max_tokens
+        self.aliases: list[str] = []
+        self.reasoning_close_retry = False
+        self.codex_compaction_cache = False
+        self.codex_thread_titles = False
+        self.sampling_defaults = dict(sampling_defaults or {})
+        self.shared = {}
+        self.shared_path = None
+        self.config_effort = None
+        self.keep_awake = None
         self.fifo = threading.Lock()
-        self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
-        self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
-        self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
-        # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
-        # turn before the answer instead of the top of the prompt, so switching it keeps the cached conversation
+        self.slot_save_path = None
+        self.embeddings = threading.local()
+        self.api_key = ""
         self.effort_end = False
-        self.conv_log = ConvCacheLog()                  # #596: the parked conversations, from the engine's log
-        self.config_path = None                         # #564: the run config the web page's Settings view edits
+        self.conv_log = ConvCacheLog()
+        self.config_path = None
         self.config_lock = threading.Lock()
-        # #321: browser pages of these origins may call /v1/* (CORS; "*" = any page - only with an api_key that
-        # matters); empty = no CORS headers at all, as before
         self.cors_origins: list[str] = []
-        # #321: origins that count as Strata's own page for /settings and MCP tools, e.g. the web app reached through a
-        # reverse proxy or tunnel whose Host differs ("https://strata.example.com"); never a wildcard
         self.trusted_origins: list[str] = []
-        # DNS rebinding: extra Host names this server answers to (the config's allowed_hosts, $STRATA_ALLOWED_HOSTS;
-        # "*" = any), and every name it answers to, which serve() works out from the address it listens on
         self.allowed_hosts: list[str] = []
         self.host_names: set[str] = set(LOOPBACK_NAMES)
-        self.status = {"busy": False, "queued": 0}      # GET /status: what the model is doing right now
-        self.rate = collections.deque(maxlen=32)        # (time, generated) samples for the live tok/s window
-        # "parallel" (the engine's batch slots): every running request's own status and rate window; self.status
-        # then says busy while any runs and shows the newest one
+        self.status = {"busy": False, "queued": 0}
+        self.rate = collections.deque(maxlen=32)
         self.live_reqs: dict[int, tuple[dict, collections.deque]] = {}
-        # #332: the API request monitor (/api-monitor) keeps the last 100 requests' prompts and answers in memory,
-        # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
-        self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
+        self.api_requests = collections.deque(maxlen=100)
         self.request_trace = threading.local()
-        self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
-        # since the server started (the Monitor's totals, issue #35)
+        self.history = collections.deque(maxlen=500)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
-                       "drafts_offered": 0, "drafts_accepted": 0}   # #457: the MTP drafts, summed where reported
-        self.last_timings = None                         # the last finished request's, llama.cpp's names (/v1/status)
+                       "drafts_offered": 0, "drafts_accepted": 0}
+        self.last_timings = None
         from serve.prometheus import Latencies
-        self.latencies = Latencies()                     # GET /metrics in Prometheus text: the latency histograms
-        self.last_request_at = None                      # when a request last started or finished
+        self.latencies = Latencies()
+        self.last_request_at = None
         self.started_at = time.time()
         self.status_lock = threading.Lock()
-        self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
-        # sharing the GPU with other programs (all off by default): unload the engine after this many idle seconds,
-        # only start it again when this much VRAM is free, and run this command first (e.g. to unload another
-        # server's model); the next request after an unload starts the engine again
+        self.mcp = None
         self.idle_unload_s = 0
         self.min_free_vram_mib = 0
         self.before_load = None
-        self.before_load_timeout_s = 120.0               # #1997: how long the before_load command may run
-        self.before_load_ignore_failure = False          # #1997: load even when it fails, without a VRAM check
-        self.vram_free_wait_s = 15.0                     # how long a full card is waited on (memory given back)
-        self.before_load_strict = False                  # #1997: refuse (503) whenever it fails
-        self.vram_reserve = None                         # #533: the last POST /v1/vram reserve (None: the start's)
-        self.vram_reserve_asked = False                  # a POST /v1/vram was made (vram_reserve None is then asked)
-        self.vision_held = False                         # an elastic encoder holds VRAM the expert cache gave it
-        self.last_image_at = 0.0                         # when an image turn last ended (the elastic encoder's idle)
+        self.before_load_timeout_s = 120.0
+        self.before_load_ignore_failure = False
+        self.vram_free_wait_s = 15.0
+        self.before_load_strict = False
+        self.vram_reserve = None
+        self.vram_reserve_asked = False
+        self.vision_held = False
+        self.last_image_at = 0.0
         self.reasoning_loop_recovery = False
-        self.reasoning_budget_tokens = 0                 # #123: the config's default thinking budget (0: none)
-        self.repeat_stop_tokens = REPEAT_STOP_TOKENS     # #606: one token this many times in a row ends a reply (0: off)
-        self.anthropic_think_unasked = True               # #278: "anthropic_thinking": "on_request" -> False
-        self.tool_call_recovery = False                   # opt-in: tool calls in forms next to the template's
-        self.hy4_tools = False                          # the Hy4 launcher's native tool-call format
-        self.images = None                                # serve/images.py's ImageGen when the config has "images"
-        self.restore_after_load = None                    # a session file an image job saved before it unloaded
+        self.reasoning_budget_tokens = 0
+        self.repeat_stop_tokens = REPEAT_STOP_TOKENS
+        self.anthropic_think_unasked = True
+        self.tool_call_recovery = False
+        self.hy4_tools = False
+        self.images = None
+        self.restore_after_load = None
         self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
                             tokenizer.encode("<|endoftext|>", parse_special=True))
 
@@ -3409,8 +3229,6 @@ class Service:
         if not self.slot_save_path or not hasattr(self.engine, "session_file"):
             return error(501, "slot save/restore is disabled (start the server with --slot-save-path DIR)")
         if getattr(self.engine, "batch", 0):
-            # #465 parallel requests do not hold the FIFO and share the engine's control lines: a session file
-            # could interleave with a request being admitted, so the two are not combined (the engine refuses too)
             return error(501, "slot save/restore is not available with parallel requests (\"parallel\" / --batch)")
         if slot != "0":
             return error(400, "this server has one slot: 0")
@@ -3422,10 +3240,10 @@ class Service:
         path = os.path.join(self.slot_save_path, filename)
         if action == "restore":
             try:
-                os.lstat(path)                              # the engine opens it without following a link
+                os.lstat(path)
             except OSError:
                 return error(404, f"no saved session named {filename}")
-        self.last_request_at = time.time()                  # the idle unload counts this as activity
+        self.last_request_at = time.time()
         with self.status_lock:
             self.status["queued"] += 1
         waiting = True
@@ -3452,14 +3270,14 @@ class Service:
                     if e.published:
                         body[1]["error"]["published"] = True
                     return body
-                except ValueError as e:                     # the request itself (an invalid command)
+                except ValueError as e:
                     return error(400, str(e))
                 finally:
                     with self.status_lock:
                         self.status["busy"] = False
                     self.last_request_at = time.time()
         finally:
-            if waiting:                                     # never reached the FIFO (an exception while waiting)
+            if waiting:
                 with self.status_lock:
                     self.status["queued"] -= 1
         if action == "save":
@@ -3541,7 +3359,7 @@ class Service:
                 print(f"[strata] images: the expert cache did not make room for the image encoder ({e}); starting "
                       "it anyway", flush=True)
         if self.vision_held:
-            time.sleep(0.2)          # the driver's free-VRAM counter shows the cache's release a moment later
+            time.sleep(0.2)
         free0, t0 = self.free_vram_mib(), time.time()
         v.restart()
         free1 = self.free_vram_mib()
@@ -3583,7 +3401,7 @@ class Service:
                 time.sleep(max(1.0, min(30.0, v.elastic_idle_s / 4)))
                 try:
                     self._vision_idle_down()
-                except Exception as e:                 # tried again at the next turn; the thread keeps running
+                except Exception as e:
                     print(f"[strata] images: stopping the idle image encoder: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
@@ -3625,10 +3443,6 @@ class Service:
             except (OSError, subprocess.SubprocessError) as e:
                 why = f"it could not run ({e})"
             if why is not None:
-                # #1997: a failing hook (e.g. the other server's /unload that is still busy) may mean the GPU was not
-                # given back.  A peer that is simply not running also makes `curl` fail (exit 7), so the exit code alone
-                # does not refuse: the card's free VRAM decides (min_free_vram_mib, checked just below); "strict" always
-                # refuses, "ignore" always loads.
                 if self.before_load_strict and not self.before_load_ignore_failure:
                     print(f"[strata] the before_load command failed ({why}); the model stays unloaded and this "
                           "request is answered 503 - try again (before_load_strict)", flush=True)
@@ -3644,7 +3458,7 @@ class Service:
                     print(f"[strata] the before_load command failed ({why}); checking the free VRAM", flush=True)
         if self.min_free_vram_mib and not (hook_failed and self.before_load_ignore_failure):
             free = self.free_vram_mib()
-            deadline = time.time() + self.vram_free_wait_s   # memory another process just gave back can take a moment
+            deadline = time.time() + self.vram_free_wait_s
             while free is not None and free < self.min_free_vram_mib and time.time() < deadline:
                 time.sleep(0.5)
                 free = self.free_vram_mib()
@@ -3660,8 +3474,8 @@ class Service:
                 print(f"[strata] the before_load command failed ({hook_failed}), but {free} MiB of VRAM is free: "
                       "loading", flush=True)
         vision_started = False
-        if self._vision_down():                         # first, as at a start: a GPU encoder takes its VRAM before
-            print("[strata] starting the vision encoder ...", flush=True)   # the engine sizes its cache
+        if self._vision_down():
+            print("[strata] starting the vision encoder ...", flush=True)
             try:
                 self.vision.restart()
             except Exception as e:
@@ -3682,15 +3496,15 @@ class Service:
                 self.vision.unload()
             raise
         print("[strata] the engine is running again", flush=True)
-        if self.restore_after_load:                      # an image job unloaded it: its conversation comes back
+        if self.restore_after_load:
             images_api.restore_session(self)
-        if self.vram_reserve is not None and hasattr(self.engine, "vram"):   # #533: the reserve asked for last
+        if self.vram_reserve is not None and hasattr(self.engine, "vram"):
             try:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
                 print(f"[strata] the VRAM reserve ({self.vram_reserve} MiB) was not applied: {e}", flush=True)
 
-    vram_wait_s = 300.0                                  # #533: how long POST /v1/vram waits for a running request
+    vram_wait_s = 300.0
 
     def vram(self, reserve_mib: int | None) -> dict:
         """#533, POST /v1/vram: keep `reserve_mib` of VRAM free for other programs (None: the reserve the engine
@@ -3701,8 +3515,6 @@ class Service:
             raise ValueError("this engine cannot resize its VRAM use")
         if not self.fifo.acquire(timeout=self.vram_wait_s):
             raise ModelBusy("a request is still running; try again when it has finished")
-        # parallel requests do not hold the fifo: the engine's control lines (a prompt being admitted) are taken too,
-        # and the engine refuses a resize while a slot decodes
         ctl = getattr(self.engine, "ctl", None) if getattr(self.engine, "batch", 0) else None
         if ctl is not None and not ctl.acquire(timeout=self.vram_wait_s):
             self.fifo.release()
@@ -3712,7 +3524,6 @@ class Service:
                 self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
                 return {"status": "not loaded", "reserve_mib": reserve_mib,
                         "note": "applied when the model loads"}
-            # an elastic encoder that runs keeps its VRAM on top of the asked reserve
             out = self.engine.vram((reserve_mib or 0) + self.vision.elastic_mib if self.vision_held else reserve_mib)
             self.vram_reserve, self.vram_reserve_asked = reserve_mib, True
             print(f"[strata] VRAM: {out.get('vram_free_mib')} MiB free, expert cache {out.get('expert_cache_mib')} of "
@@ -3732,13 +3543,12 @@ class Service:
 
     def load(self):
         """POST /load and every generation request: start the engine now if it is unloaded (raises GpuBusy)."""
-        # a request is on its way: the idle thread must not unload between this and the request's own start
         self.last_request_at = time.time()
         if self.loaded() and not self._vision_down():
             return
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
-        with self.status_lock:                          # #1603: waiting for the fifo to start the engine is queued, not nothing
+        with self.status_lock:
             self.status["queued"] += 1
         counted = True
         try:
@@ -3763,7 +3573,7 @@ class Service:
                 with self.status_lock:
                     self.status["queued"] -= 1
 
-    UNLOAD_WAIT_S = 300.0       # #1997: POST /unload?wait=1 waits this long for the running turn (wait=<s> to choose)
+    UNLOAD_WAIT_S = 300.0
 
     def unload_waiting(self, wait_s: float) -> str:
         """#1997: unload(), but a running or queued request is waited for (up to wait_s) instead of answering "busy":
@@ -3810,7 +3620,7 @@ class Service:
                 time.sleep(max(1.0, min(30.0, self.idle_unload_s / 4)))
                 try:
                     self.unload(idle_for=self.idle_unload_s)
-                except EngineStuck as e:                # tried again at the next turn; the thread keeps running
+                except EngineStuck as e:
                     print(f"[strata] idle unload: {e}", flush=True)
         threading.Thread(target=loop, daemon=True).start()
 
@@ -3864,8 +3674,6 @@ class Service:
                                        gpu_indices=getattr(self, "gpu_indices", None),
                                        amd=getattr(self, "backend", None) == "hip")
             if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
-                # #1317: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt chunk on a
-                # slow card keeps the GPU at work while the host thread sleeps)
                 self.engine.gpu_busy = lambda: (self.telemetry.snapshot()["now"].get("gpu_util") or 0) >= 10
 
     def _tok_s(self):
@@ -3940,7 +3748,7 @@ class Service:
         the hardware (with a minute of history per series)."""
         with self.status_lock:
             s = dict(self.status)
-            if self.live_reqs:                          # parallel requests: the newest one's status
+            if self.live_reqs:
                 s = {**s, **dict(list(self.live_reqs.values())[-1][0]), "queued": s.get("queued", 0)}
             hist = list(self.history)
             totals = dict(self.totals)
@@ -3966,18 +3774,17 @@ class Service:
         if state == "reading" and progress:
             live["prompt_read"], live["prompt_total"] = progress
         par = int(getattr(self.engine, "batch", 0) or 0)
-        if par:                                         # #465: the requests running together, slot by slot
+        if par:
             with self.status_lock:
                 running = len(self.live_reqs)
             slots = self.engine.slots_view() if hasattr(self.engine, "slots_view") else []
-            # the requests in flight that are not in a slot: the one alone on the solo path, or waiting their turn
             in_slots = sum(1 for x in slots if x["state"] != "idle")
             live.update(parallel=par, running=running, slots=slots, outside_slots=max(0, running - in_slots),
                         waiting=int(getattr(self.engine, "waiting", 0) or 0),
                         admitting=int(getattr(self.engine, "admitting", 0) or 0))
             if running and state == "idle":
                 live["state"] = "generating"
-        if hasattr(self.engine, "replica_view"):        # opt-in replicas: each one's state and requests routed to it
+        if hasattr(self.engine, "replica_view"):
             live["replicas"] = self.engine.replica_view()
         engine = {"model": self.model, "max_context": self.reported_ctx(), "images": self.vision is not None,
                   **dict(getattr(self.engine, "info", {}) or {})}
@@ -3995,7 +3802,7 @@ class Service:
         with self.status_lock:
             s, t = dict(self.status), dict(self.totals)
             running = len(self.live_reqs) or int(bool(s.get("busy")))
-        prompt_n = t["prompt_tokens"] - t["reused"]               # what was read, as llama.cpp counts it
+        prompt_n = t["prompt_tokens"] - t["reused"]
         prompt_s, decode_s = t["prompt_ms"] / 1000, t["decode_ms"] / 1000
         rows = [
             ("llamacpp:prompt_tokens_total", "counter", "Prompt tokens read", prompt_n),
@@ -4042,7 +3849,6 @@ class Service:
             "started": int(self.started_at), "uptime_s": int(time.time() - self.started_at),
             "cache_max_tokens": ctx,
             "context": {"native": ctx, "max_positions": ctx},
-            # one request at a time (more wait their turn), or "parallel": N batch slots (#465)
             "concurrency": {"serving": max(1, int(getattr(self.engine, "batch", 0) or 0)),
                             "requested": max(1, int(getattr(self.engine, "batch", 0) or 0))},
             "dialects": ["/v1/chat/completions", "/v1/messages", "/v1/responses"],
@@ -4074,7 +3880,7 @@ class Service:
         history = self.template.render(messages, tools=tools, add_generation_prompt=False, **base)
         full = self.template.render(messages, tools=tools, add_generation_prompt=True, **kwargs)
         mine = self.template.render(messages, tools=tools, add_generation_prompt=False, **kwargs)
-        if not full.startswith(mine):                  # a template this cannot take apart: rendered as asked
+        if not full.startswith(mine):
             return full
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
@@ -4112,7 +3918,7 @@ class Service:
         Clients resend the whole history every turn, so one unreadable tool picture would fail every later request of
         the conversation; a picture the user sends keeps the 400.  A picture that encodes stays in the cache, so the
         prompt's own encode below finds it."""
-        fetched = {}                     # a URL's bytes, so prepare() does not download the same picture again
+        fetched = {}
         for m in messages:
             content = m.get("content")
             if m.get("role") != "tool" or not isinstance(content, list):
@@ -4127,8 +3933,8 @@ class Service:
                         if cancel is not None and cancel.is_set():
                             raise ClientGone()
                         if src.startswith(("http://", "https://")):
-                            src = fetched[item["source"]] = Vision.download(src)   # outside the FIFO, as in prepare()
-                        with self._turn(cancel):  # the encoder takes its turn with the requests (see below)
+                            src = fetched[item["source"]] = Vision.download(src)
+                        with self._turn(cancel):
                             self.vision.encode(src)
                     except (ValueError, OSError) as e:
                         why = str(e)
@@ -4141,8 +3947,6 @@ class Service:
         """-> (ids, thinking, max_new). An unset or non-positive max_new (some clients send -1) means "unlimited":
         the rest of the context.  `force` (forced_call): without thinking the reply starts with it, so it ends the
         prompt; with thinking, Service.run writes it once the thinking is over."""
-        # `cancel` (#1999): set when the client hangs up; the downloads, the wait for the turn and the encodes stop
-        # between pictures and raise ClientGone
         fetched = self._note_unreadable_tool_images(messages, cancel)
         ids = self.encode_prompt(messages, tools, kwargs)
         if force and kwargs.get("enable_thinking", True) is False:
@@ -4156,18 +3960,12 @@ class Service:
                                  "'vision'), so it cannot read images")
             pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
             start = self.tok.encode(VISION_START, parse_special=True)[0]
-            # An image URL is downloaded first, outside the FIFO: under it, a slow server held every other request
-            # for as long as urlopen waited.
             def fetch(src):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
                 return fetched[src] if src in fetched else Vision.download(src) \
                     if src.startswith(("http://", "https://")) else src
             images = [fetch(src) for src in images]
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
             with self._turn(cancel):
                 self._vision_up()
                 try:
@@ -4175,14 +3973,10 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
-            # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
-            # (right after <|vision_start|>) are images: the same text inside a message (an agent reading these docs,
-            # #150) is kept as plain text, or it took an image's place and the counts no longer matched.
             literal = self.tok.encode(IMAGE_PAD, parse_special=False)
             out, k = [], 0
             for j, t in enumerate(ids):
                 if t == pad and j > 0 and ids[j - 1] == start:
-                    # more pairs than images: text parts that cut both markers apart (the literal marks keep whole ones text)
                     if k == len(encoded):
                         raise ValueError("the prompt and its images do not match")
                     out += [pad] * encoded[k][1]
@@ -4196,10 +3990,8 @@ class Service:
             ids = out
         ctx = self.engine.max_context
         if ctx <= 0:
-            if getattr(self.engine, "starting", False):   # #344: (re)starting, not a prompt that is too long
+            if getattr(self.engine, "starting", False):
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
-            # a failed restart leaves max_context 0: check against the last known context, so the request reaches
-            # run() - which starts the engine again - instead of failing with "exceeds the context (0)" forever
             ctx = getattr(self.engine, "known_ctx", 0)
             if ctx <= 0:
                 raise EngineStarting("the engine is starting (a minute or two); try again shortly")
@@ -4217,23 +4009,17 @@ class Service:
                                  f"({ctx}); requests are never truncated. Send a smaller "
                                  f"max_tokens (at most {max(0, room)} here), or add \"fit_max_tokens\": true to the "
                                  "model's strata-<model>.json to shorten it to the room left (#545)")
-            max_new = max(1, room)          # --fit-max-tokens: a shorter completion beats a 400
+            max_new = max(1, room)
         if images:
-            # The request's images in one file for GENI (~10 MB a picture), written once nothing above refuses the
-            # request: one refused after it (the engine starting, no room) left it in the vision directory for good,
-            # one more for every retry of a 503.  run() deletes it; drop_embeddings() if run() never starts.
             combined = combined_embeddings_path(self.vision.dir, sum(Path(p).stat().st_size for p, _ in encoded))
-            self.embeddings.path = combined             # first, so a half-written one is found as well
-            # #2228: each picture's key is its normalized bytes' hash (the encoder's file name), so the engine's
-            # conversation cache matches a picture by what it is, not by its embedding floats: a picture encoded again
-            # (an encoder restart, the cache's eviction) with other bits still matches its checkpoints
+            self.embeddings.path = combined
             self.embeddings.keys = [Path(p).stem[:16] for p, _ in encoded]
             write_temporary(combined, [p for p, _ in encoded])
         if req is not None and req.get("strata_prefix") is not None:
             req["strata_prefix"] = self.resolve_prefix(req["strata_prefix"], messages, tools, kwargs, ids, bool(images))
         return ids, kwargs.get("enable_thinking", True) is not False, max_new
 
-    PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
+    PREFIX_END = "\u0001strata-prefix-end\u0001"
 
     def resolve_prefix(self, spec, messages, tools, kwargs, ids, has_images=False) -> dict:
         """R1: `"strata_prefix"` marks the start of the prompt as a shared read-only prefix: a long document that many
@@ -4269,7 +4055,7 @@ class Service:
             """The ids the rendered `msgs` start with (a message's trailing marker cut at PREFIX_END when it is there)."""
             marked, marked_tools, changed = mark_think_literals(msgs, tools, self.literals)
             effort = kwargs.get("reasoning_effort")
-            off = kwargs.get("enable_thinking") is False        # render_prompt's rule for #458's effort_end
+            off = kwargs.get("enable_thinking") is False
             kw = ({k: v for k, v in kwargs.items() if k not in ("reasoning_effort", "enable_thinking")}
                   if self.effort_end and (off or effort not in (None, "", "xhigh", "high")) else dict(kwargs))
             kw["add_generation_prompt"] = False
@@ -4321,7 +4107,7 @@ class Service:
             s["generated"] = n
             if s.get("first_token") is None:
                 s["first_token"] = time.time()
-            (self.rate if rate is None else rate).append((time.time(), n))   # the live rate's window (RATE_WINDOW_S)
+            (self.rate if rate is None else rate).append((time.time(), n))
             for ev in evs:
                 if ev.kind == "reasoning":
                     s["phase"] = "thinking"
@@ -4342,12 +4128,11 @@ class Service:
             s = dict(self.status if st is None else st)
         el = now - s.get("started", now)
         if s.get("first_token") is None:
-            pr = getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused prefix counts
-            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"   # as read (#29)
+            pr = getattr(self.engine, "progress", None)
+            done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{s.get('prompt_tokens', 0):,}"
             print(f"[strata] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
         else:
             rate = s["generated"] / max(1e-6, now - s["first_token"])
-            # #984: while a thinking budget applies, the thinking line shows it, not the request's max_tokens
             limit = (f"budget {s['thinking_budget']} (max {s.get('max_tokens')})"
                      if s["phase"] == "thinking" and s.get("thinking_budget") else f"max {s.get('max_tokens')}")
             print(f"[strata] {s['phase']}: {s['generated']} of {limit} tokens, {rate:.1f} tok/s, "
@@ -4368,15 +4153,12 @@ class Service:
     def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
-        defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
-        if defaults:                   # the request's own fields win (explicit 0 stays greedy)
+        defaults = {**self.sampling_defaults, **self.shared}
+        if defaults:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
-        # #123: read after the merge, so a budget shared through POST /settings is seen like the other keys
         budget = self.reasoning_budget(sampling) if thinking else None
         if budget and max_new and max_new > 0:
-            # #984: a budget at or near max_tokens never fires before the reply is cut off while still thinking, so
-            # it has no answer.  Close the thinking early enough to leave room for one.
             reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
             if budget > max_new - reserve:
                 print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
@@ -4385,8 +4167,8 @@ class Service:
         parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
                               hy4_tools=self.hy4_tools)
         detok, n, finish = Detokenizer(self.tok), 0, "length"
-        run_tok, run_len, repeated = None, 0, False     # #606: the current run of one repeated token
-        thinking_n = 0                                  # tokens written while thinking (Responses' reasoning_tokens)
+        run_tok, run_len, repeated = None, 0, False
+        thinking_n = 0
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
@@ -4397,52 +4179,42 @@ class Service:
             out = []
             for ev in evs:
                 if stops.hit is not None:
-                    break                               # nothing after the stop string is sent
+                    break
                 if ev.kind == "content":
                     text = stops.push(ev.text or "")
                     if text:
                         out.append(Event("content", text))
                     continue
-                held = stops.flush()                    # a stop string does not run across a tool call or thinking
+                held = stops.flush()
                 if held:
                     out.append(Event("content", held))
                 out.append(ev)
             return out
-        opening = []                                    # without thinking the prompt ends with the forced opening:
-        if force and not thinking:                      # the parser reads it as if the model had written it
+        opening = []
+        if force and not thinking:
             opening, force = parser.feed(force), None
-        tail = ""                                       # the last characters written (the newlines before a call)
-        answered, close_retried = False, False          # #1053: content or a call came out; the thinking was closed
-        nf_retried = False                              # #879: the request was sent again after non-finite logits
-        timings, before = None, None                    # this request's timings; the engine's `last` before it
+        tail = ""
+        answered, close_retried = False, False
+        nf_retried = False
+        timings, before = None, None
         recovery_count, reasoning_text, repeat_coverage = 0, "", 0.0
-        looped, next_loop_check = False, LOOP_CHECK_EVERY       # #728: reasoning that repeats whole passages
-        raw_ids = []                                    # every generated id (STRATA_DEBUG: dump raw model text)
-        emb, self.embeddings.path = getattr(self.embeddings, "path", None), None   # this run's to delete now
+        looped, next_loop_check = False, LOOP_CHECK_EVERY
+        raw_ids = []
+        emb, self.embeddings.path = getattr(self.embeddings, "path", None), None
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
         if emb and img_keys:
-            sampling = {**(sampling or {}), "strata_img_keys": img_keys}   # #2228: sent beside the embeddings file
-        # Only a DONE line replaces engine.last, so a request that died, errored or was disconnected must not have
-        # the PREVIOUS request's decode figures recorded as its own: each pass keeps its own DONE (a segment) if
-        # one arrived.  A reasoning-budget continuation is another native generation, not another API request,
-        # so the generated reasoning must not become this request's cached input (#615).
+            sampling = {**(sampling or {}), "strata_img_keys": img_keys}
         segments = []
         trace = getattr(self.request_trace, "record", None)
         waiting = time.perf_counter()
-        # #465: with "parallel" (the engine's batch slots) requests run at once: each keeps its own status and rate
-        # window (self.status says busy while any runs); one at a time they are self.status / self.rate, as before
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
         rate = collections.deque(maxlen=32) if par else self.rate
         with self.status_lock:
             self.status["queued"] += 1
         try:
-            # --batch: the engine runs several requests at once (StrataEngine.generate_batched orders them)
             turn = contextlib.ExitStack()
             if not getattr(self.engine, "batch", 0):
-                # #1619: a request waiting for the single turn sends a keep-alive every QUEUE_BEAT_S, so a client with
-                # a stream idle timeout does not abort a healthy queued request (and its retry read the prompt again);
-                # a client that left while queued gives its place up instead of taking the turn only to cancel there
                 got = False
                 try:
                     while not got:
@@ -4453,11 +4225,11 @@ class Service:
                             break
                         else:
                             yield "ping", None
-                except BaseException:                    # the consumer closed us at a ping: no longer queued
+                except BaseException:
                     with self.status_lock:
                         self.status["queued"] -= 1
                     raise
-                if not got:                              # cancelled while queued
+                if not got:
                     with self.status_lock:
                         self.status["queued"] -= 1
                     yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
@@ -4471,11 +4243,6 @@ class Service:
                             trace["state"] = "generating"
                         if not par:
                             self.status["queued"] -= 1
-                    # issue #27: it died in an earlier request (or was unloaded) - start it again instead of failing
-                    # (parallel requests do not hold the fifo: one of them starts it, the others wait for that).
-                    # #1603: a parallel request stays counted as queued until it is registered as running below -
-                    # waiting here for the fifo (an image encode, a /v1/vram resize) left it neither - and one on a
-                    # loaded engine has nothing to start, so it does not wait for the fifo at all
                     try:
                         if not par:
                             self.ensure_loaded()
@@ -4497,29 +4264,25 @@ class Service:
                             self.live_reqs[id(st)] = (st, rate)
                             self.status.update(st)
                         self.last_request_at = time.time()
-                        rate.clear()                    # the previous request's samples must not leak into this one
+                        rate.clear()
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
-                    prompt, thought = ids, 0            # thought: the reasoning tokens so far (the budget's count)
+                    prompt, thought = ids, 0
                     for ev in opening:
                         yield "event", ev
                     while True:
                         segment_before = getattr(self.engine, "last", None)
-                        segments_before = len(segments)     # (#879: a pass sent again leaves no segment)
+                        segments_before = len(segments)
                         gen = self.engine.generate(prompt, max_new - n, sampling, cancel, embeddings=emb) if emb \
                             else self.engine.generate(prompt, max_new - n, sampling, cancel)
                         recover_prompt = None
-                        seg, wrap, leaving = [], False, False   # this pass's tokens; the budget is reached; closed
-                        nonfinite = False               # #879: the engine ended this pass on non-finite logits
-                        opens = False                   # the thinking is over: write the forced call's opening
+                        seg, wrap, leaving = [], False, False
+                        nonfinite = False
+                        opens = False
                         try:
-                            # A value the frontend holds back (a tool call's array or object argument is sent
-                            # whole, once complete) can keep the stream silent for minutes while tokens are
-                            # generated; a client's idle timeout then ends the request.  Send the same keep-alive
-                            # the engine's heartbeat sends when nothing has gone out for KEEPALIVE_S.
                             last_out = time.perf_counter()
                             for t in gen:
-                                if t is None:               # heartbeat while the engine is quiet
+                                if t is None:
                                     last_print = self._progress(last_print, st=st)
                                     last_out = time.perf_counter()
                                     yield "ping", None
@@ -4530,7 +4293,7 @@ class Service:
                                         trace["first_token_s"] = round(time.perf_counter() - trace["_clock"], 3)
                                 if t in self.stop_ids:
                                     if force and parser.state == "reasoning" and parser.buf == THINK_END:
-                                        opens = True    # #537: the held </think> was the end: the call opens there
+                                        opens = True
                                         break
                                     finish = "stop"
                                     raw_ids.append(t)
@@ -4541,7 +4304,7 @@ class Service:
                                 run_len = run_len + 1 if t == run_tok else 1
                                 run_tok = t
                                 if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
-                                    repeated = True     # #606: a degenerate output, not an answer: end it here
+                                    repeated = True
                                     break
                                 piece = detok.push(t)
                                 tail = (tail + piece)[-2:]
@@ -4560,7 +4323,7 @@ class Service:
                                     last_out = time.perf_counter()
                                     yield "ping", None
                                 if stops is not None and stops.hit is not None:
-                                    finish = "stop"         # gen.close() below STOPs the engine, as for a stop token
+                                    finish = "stop"
                                     break
                                 if (self.reasoning_loop_recovery and not recovery_count and parser.state == "reasoning"
                                         and n >= next_loop_check and not parser.buf and not parser.pending
@@ -4569,21 +4332,20 @@ class Service:
                                     repeat_coverage = reasoning_repeat_coverage(reasoning_text)
                                     if repeat_coverage >= LOOP_COVERAGE:
                                         if self.reasoning_loop_recovery == "stop":
-                                            looped = True        # #728: end the reply here, as for a repeated token
+                                            looped = True
                                             break
-                                        if not emb:              # "recover": not for a request with pictures
+                                        if not emb:
                                             recover_prompt = focused_recovery_prompt(self.tok, ids, raw_ids)
                                             if recover_prompt is not None:
                                                 break
                                 if budget and parser.state == "reasoning":
                                     thought += 1
-                                    # at a clean point: no tag held back, no character split across tokens
                                     if thought >= budget and not parser.buf and not detok.pending():
                                         wrap = True
                                         break
                                 if force:
                                     if any(ev.kind in ("tool_start", "tool_call") for ev in evs):
-                                        force = None    # the model is writing a call of its own
+                                        force = None
                                     elif parser.state == "content" and not parser.buf and not detok.pending():
                                         opens = True
                                         break
@@ -4593,19 +4355,17 @@ class Service:
                             finish = "error"
                             self._say_died(e)
                             raise
-                        except ValueError as e:             # the engine's ERR line (it may have ended after it)
+                        except ValueError as e:
                             finish = "error"
                             print(f"[strata] the engine reported an error: {e}", flush=True)
                             raise
-                        except GeneratorExit:               # the client went away: an engine that never acknowledges
-                            leaving = True                  # the STOP below is ended, but no error replaces this
+                        except GeneratorExit:
+                            leaving = True
                             raise
                         finally:
                             try:
-                                gen.close()             # STOP+drain to THIS request's DONE while still holding the
-                                #                         fifo, so a stop-token break can't leave the shared engine
-                                #                         queue mid-drain for the next request to read as its own DONE
-                            except EngineSilent as e:   # #481: the STOP was never acknowledged: the engine is ended
+                                gen.close()
+                            except EngineSilent as e:
                                 finish = "error"
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
@@ -4614,11 +4374,8 @@ class Service:
                             if segment_done is not None and segment_done is not segment_before:
                                 segments.append(dict(segment_done))
                         if nonfinite and not cancel.is_set():
-                            # #879: the engine emitted none of the poisoned window's tokens and reads its next prompt
-                            # from token 0.  Nothing sent yet: the same request once more, unseen by the client
                             if n == 0 and not nf_retried:
                                 nf_retried = True
-                                # the retry reads from token 0: its DONE, not this one's, says what was reused
                                 del segments[segments_before:]
                                 print("[strata] the engine's logits became non-finite before the first token (#879); it "
                                       "dropped its cached state: sending the request again once", flush=True)
@@ -4637,9 +4394,6 @@ class Service:
                             break
                         if recover_prompt is not None and not cancel.is_set() and n < max_new:
                             recovery_count += 1
-                            # Only the two settings that keep the same words coming are raised (temperature to at
-                            # least 1.0, presence penalty to at least 1.5): a client's top_p and top_k are never
-                            # touched, and its own request dict is copied, not changed.
                             want = (max(1.0, float((sampling or {}).get("temperature") or 0)),
                                     max(1.5, float((sampling or {}).get("presence_penalty") or 0)))
                             if want != tuple(float((sampling or {}).get(k) or 0)
@@ -4657,10 +4411,8 @@ class Service:
                             continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
                                 and not answered and not wrap and not opens and parser.state == "reasoning"
-                                and parser.buf != THINK_END         # #537: not after a held </think>, the end
+                                and parser.buf != THINK_END
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
-                            # #1053: the model wrote its reasoning and stopped before </think>: the client would get
-                            # an empty answer.  Close the thinking once and let it answer.
                             close_retried = True
                             close_str = "</think>" if "\n</think>\n\n" not in self.template.source else REASONING_CLOSE
                             extra = self.tok.encode(close_str, parse_special=True)
@@ -4680,11 +4432,6 @@ class Service:
                                 continue
                         if not (wrap or opens) or cancel.is_set():
                             break
-                        # #123: the thinking reached reasoning_budget_tokens.  Close it the way the model would (a
-                        # short wrap-up and </think>) and let it answer: the next pass's prompt is this one plus what
-                        # was generated plus the wrap-up, so the engine continues from the prefix it already holds.
-                        # A forced call (tool_choice) is opened the same way: after the wrap-up, or where the
-                        # thinking ended, after the blank line the template puts before a call.
                         if wrap:
                             budget = st["thinking_budget"] = None
                             text = REASONING_WRAP_UP + (force or "")
@@ -4693,7 +4440,7 @@ class Service:
                         force = None
                         extra = self.tok.encode(text, parse_special=True)
                         if max_new - n - len(extra) < 1:
-                            break                       # no room left to answer: "length", as without a budget
+                            break
                         if wrap:
                             print(f"[strata] thinking budget reached ({thought} tokens): wrapping up the thinking",
                                   flush=True)
@@ -4720,31 +4467,26 @@ class Service:
                               f"{run_len} times in a row: ended as \"length\" (repeat_stop_tokens in "
                               "strata-<model>.json; 0 turns this off). If a new request with a short prompt does the "
                               "same, restart the server and report it (#606)", flush=True)
-                except GeneratorExit:                   # the client disconnected mid-stream
+                except GeneratorExit:
                     finish = "disconnect"
                     raise
                 finally:
-                    # #266: settle this request's status, history and totals while still holding the fifo: once
-                    # it is released the next request sets its own status, which this must not record or clear
                     with self.status_lock:
                         if st.get("busy"):
-                            last = request_stats(segments)          # only this request's own DONEs count
+                            last = request_stats(segments)
                             started = st.get("started", time.time())
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
                             loaded = str(cvec) not in ("0", "", "None")
                             hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
-                            # #588: the share the GPU read over PCIe (--pcie-frac) or another GPU computed - not in
-                            # the hit rate's lookups, which is the VRAM share of the rest (None: an older engine)
                             routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
                             pcie_share = round(last["offloaded"] / routed, 3) \
                                 if last.get("offloaded") is not None and routed else None
-                            seen = prompt_tokens_seen(len(ids), last)   # #471: < len(ids) when cancelled mid-read
+                            seen = prompt_tokens_seen(len(ids), last)
                             self.history.append({
                                 "projection": (sampling or {}).get("experimental_speed_projection") is not False
                                 if loaded else None,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
-                                # the request's whole prompt, and the tokens read of it (None: an older engine)
                                 "prompt_total": len(ids), "prompt_read": last.get("prompt_read"),
                                 "reasoning_recoveries": recovery_count,
                                 "reasoning_repeat_coverage": round(repeat_coverage, 3),
@@ -4754,7 +4496,6 @@ class Service:
                                 if n and last.get("generated") and last.get("decode_ms") else None,
                                 "hit_rate": hit_rate, "pcie_share": pcie_share, "ram_blobs": last.get("ram_blobs"),
                                 "file_blobs": last.get("file_blobs"), "file_mb": last.get("file_mb"),
-                                # #457: the speculative drafts from the DONE line (None: the engine did not say)
                                 "drafts_offered": last.get("drafts_offered"),
                                 "drafts_accepted": last.get("drafts_accepted")})
                             t = self.totals
@@ -4766,11 +4507,11 @@ class Service:
                             t["decode_ms"] += last.get("decode_ms") or 0.0
                             t["drafts_offered"] += last.get("drafts_offered") or 0
                             t["drafts_accepted"] += last.get("drafts_accepted") or 0
-                            ft0 = st.get("first_token")             # this request's own (#465: one per request)
+                            ft0 = st.get("first_token")
                             self.latencies.observe(ft0 - started if ft0 else None, n,
                                                    (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
                             fresh = getattr(self.engine, "last", None)
-                            if fresh is not None and fresh is not before:      # the engine's clock for THIS request
+                            if fresh is not None and fresh is not before:
                                 timings = request_timings(seen, n, last)
                                 self.last_timings = dict(timings, at=int(time.time())) if timings else None
                             self.last_request_at = time.time()
@@ -4793,18 +4534,18 @@ class Service:
                                     hit_msg += f" (+{pcie_share*100:.1f}% of the routed experts over PCIe)"
                             print(f"[strata] done: {n} tokens in {el:.0f} s ({rate:.1f} tok/s) "
                                   f"({finish}, cancel={cancel.is_set()}){hit_msg}", flush=True)
-                            if finish == "length" and parser.state in ("reasoning", "rcall"):   # #530
+                            if finish == "length" and parser.state in ("reasoning", "rcall"):
                                 print("[strata] the reply reached max tokens while still thinking, so it has no "
                                       "answer: a thinking budget (reasoning_budget_tokens, in the request or in "
                                       "strata-<model>.json for every request) leaves room to answer", flush=True)
                             if os.environ.get("STRATA_DEBUG") and raw_ids:
                                 print(f"[strata] raw: {self.tok.decode(raw_ids)!r}", flush=True)
                         st["busy"] = False
-                        st.pop("tail", None)                     # #212: the answer's end is not kept once it is done
+                        st.pop("tail", None)
                         st.pop("tool", None)
                         if par:
                             self.live_reqs.pop(id(st), None)
-                            if self.live_reqs:              # the newest request still running
+                            if self.live_reqs:
                                 self.status.update(list(self.live_reqs.values())[-1][0])
                             else:
                                 self.status.update(busy=False)
@@ -4820,7 +4561,7 @@ class Service:
             print(f"[strata] tool calls inside the thinking: {parser.rescued} read as calls, {parser.refused} kept as "
                   f"reasoning (quoted, or the turn did not end on a stop)", flush=True)
         if stops is not None and stops.hit is None and stops.held:
-            yield "event", Event("content", stops.flush())     # the held tail was not a stop string after all
+            yield "event", Event("content", stops.flush())
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n,
                 "reasoning_recoveries": recovery_count}
@@ -4869,18 +4610,15 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
         return None
     cache_n = int(last.get("reused") or 0)
     if last.get("prompt_read") is not None and last.get("finish") != "cancel":
-        # #1870: the engine says how many prompt tokens it read: the slot's own session may have held the rest
-        # (not the conversation cache), so the rate is not made of tokens it never read
         cache_n = max(cache_n, max(0, prompt_tokens - int(last["prompt_read"])))
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), float(last.get("decode_ms") or 0)
-    decoded = int(last.get("generated") or generated)          # the engine's count gives its rate, as /metrics does
+    decoded = int(last.get("generated") or generated)
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),
             "prompt_per_token_ms": round(prompt_ms / prompt_n, 3) if prompt_n else None,
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
             "predicted_n": generated, "predicted_ms": round(decode_ms, 1),
             "predicted_per_token_ms": round(decode_ms / decoded, 3) if decoded else None,
             "predicted_per_second": round(decoded / (decode_ms / 1000), 1) if decoded and decode_ms > 0 else None,
-            # the speculative drafts, as llama.cpp names them (from PR #83, @mikicvi): only when the engine reported them
             **({"draft_n": int(last["drafts_offered"]), "draft_n_accepted": int(last["drafts_accepted"])}
                if last.get("drafts_offered") is not None else {})}
 
@@ -4917,7 +4655,6 @@ def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
           f"prompt_tokens={prompt_tokens} last={last.get('role')!r}:{preview!r}", flush=True)
 
 
-# ------------------------------------------------------------------------------------------------ MCP tool loop
 def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new, max_req, sampling, cancel,
                  mcp_names):
     """Service.run with the MCP tools executed here: the model writes a call to an MCP tool, the server runs it, adds
@@ -4940,11 +4677,11 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             if kind == "event":
                 ev: Event = x
                 if ev.call is not None and ev.call.name in mcp_names:
-                    if ev.kind == "tool_start":          # the model has started writing a call: say so at once
+                    if ev.kind == "tool_start":
                         yield "mcp", {"event": "start", "id": ev.call.id, "name": ev.call.name}
                     elif ev.kind == "tool_call":
                         calls.append(ev.call)
-                    continue                             # its argument pieces are not streamed to the client
+                    continue
                 if ev.kind == "tool_call":
                     own_calls += 1
                 elif ev.kind == "content":
@@ -4958,7 +4695,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             yield "mcp", {"event": "limit", "max_rounds": max_rounds}
             run_them = False
         if not run_them:
-            for c in calls:                              # announced, never run: close them in the client's view
+            for c in calls:
                 yield "mcp", {"event": "result", "id": c.id, "ok": False, "skipped": True, "text": "not run",
                               "chars": 0, "truncated": False, "ms": 0}
             break
@@ -4968,8 +4705,6 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
             s, tool = hub.routes().get(c.name, (None, c.name))
             yield "mcp", {"event": "call", "id": c.id, "name": c.name, "server": s.name if s else None,
                           "tool": tool, "arguments": c.arguments, "round": rounds}
-            # The call runs on a thread while this generator keeps yielding heartbeats: they reach the client as
-            # keep-alives, which is how a client that went away (the web app's Stop) is noticed during a slow tool.
             box = {}
 
             def work(c=c, box=box):
@@ -4985,7 +4720,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
                     if worker.is_alive():
                         yield "ping", None
             except GeneratorExit:
-                cancel.set()                             # the client is gone: stop the tool too
+                cancel.set()
                 raise
             if "r" not in box:
                 break
@@ -4997,28 +4732,18 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         if cancel.is_set() or len(results) < len(calls):
             done = {**done, "finish": "cancel"}
             break
-        # the reasoning and the text as the model wrote them: a template that renders reasoning_content and
-        # content untrimmed (MiMo's does) must re-render the turn into the tokens the engine already holds, and
-        # a stripped copy would move the next round's prompt off its prefix.  A template that trims itself
-        # (Qwen's: reasoning_content|trim, render_content|trim) renders exactly what it did before.
         messages.append({"role": "assistant", "content": "".join(text),
                          **({"reasoning_content": "".join(reasoning)} if reasoning else {}),
                          "tool_calls": [{"function": {"name": c.name, "arguments": c.arguments}} for c in calls]})
         messages += [{"role": "tool", "content": r} for r in results]
         try:
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_req, cancel=cancel)
-        except ClientGone:                                      # #1999: the client left while a picture was prepared
+        except ClientGone:
             done = {**done, "finish": "cancel"}
             break
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
 
 
-# ------------------------------------------------------------------------------------------------ OpenAI
-# The engine's last PP line stops short of the prompt: up to `--short-read` tokens (generate.cpp's `short_read`, 64 by
-# default) are read through the verify windows instead of the batched path, so the batched path never reports the whole
-# prompt.  A PP that close to the end says the prompt is read.  It matters because a prompt shorter than one `--prefill`
-# chunk sends exactly one PP, that one: a client would see a bar that appears already full.  Such a line is dropped, and
-# the answer's first token ends the progress for the client anyway.
 PP_DONE_TAIL = 64
 
 
@@ -5029,7 +4754,7 @@ def prompt_progress(svc: Service):
     `(processed-cache)/(total-cache)`).  None when there is nothing to say: no PP yet, or the line that says the prompt
     is read.  An engine too old to print RESUME gives `cache` 0, which only makes a reused prefix count as work."""
     engine = svc.engine
-    if getattr(engine, "batch", 0):      # --batch: the engine's progress is one global line, not this request's
+    if getattr(engine, "batch", 0):
         return None
     progress = getattr(engine, "progress", None)
     if not progress:
@@ -5080,11 +4805,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model_for(req)
-    # llama.cpp's flag, and its default: a client that wants prompt progress asks for it, and nothing changes for one
-    # that does not.  Strata already sends a keep-alive comment on every PP line, so this only fills that line in.
     want_progress = bool(req.get("return_progress"))
-    # logprobs: the engine generators put the request's LP lines in this list (lp_sink), and each text chunk takes the
-    # ones that arrived before it - the tokens it was decoded from, give or take a token the parser still holds
     lps = None
     if top_logprobs(req) is not None and run is None:
         lps = req["strata_logprobs"] = []
@@ -5098,7 +4819,7 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
         while lp_at < len(lps):
             e = logprob_entry(svc.tok, lps[lp_at])
             lp_at += 1
-            if e is not None and int(lps[lp_at - 1].split()[1]) not in svc.stop_ids:   # OpenAI lists no stop token
+            if e is not None and int(lps[lp_at - 1].split()[1]) not in svc.stop_ids:
                 got.append(e)
         if got:
             c["choices"][0]["logprobs"] = {key: got}
@@ -5110,12 +4831,10 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
 
     yield chunk({"role": "assistant", "content": ""})
     calls = 0
-    streamed = {}                                  # tool call id -> index, for calls sent piece by piece
-    finished = set()                               # ... and the ones whose final tool_call came (#211)
+    streamed = {}
+    finished = set()
     for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel, force=force):
         if kind == "ping":
-            # a PP line: the prompt is being read and there is nothing to say yet.  It used to be only the SSE comment;
-            # now it carries the progress when the client asked, and stays the comment when there is nothing to report.
             pp = prompt_progress(svc) if want_progress else None
             yield None if pp is None else {**chunk({}), "prompt_progress": pp}
         elif kind == "mcp":
@@ -5143,17 +4862,15 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                                                           "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
                 calls += 1
         else:
-            # a streamed call without its final tool_call is one the output ended inside: not "tool_calls" (#211)
             whole = calls and streamed.keys() <= finished
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
-            last = with_lp(chunk({}, finish), "content")   # what no text chunk took (a tool call's tokens, a held tail)
-            pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
+            last = with_lp(chunk({}, finish), "content")
+            pt = x.get("prompt_tokens", len(ids))
             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
                              "total_tokens": pt + x["completion_tokens"],
-                             # the part of the prompt the conversation cache already held (OpenAI's field)
                              "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
             if x.get("timings"):
-                last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
+                last["timings"] = x["timings"]
             yield last
 
 
@@ -5167,9 +4884,9 @@ def _is_json(text: str) -> bool:
 
 def openai_collect(chunks) -> dict:
     content, reasoning, by_index, last, mcp = [], [], {}, None, []
-    lp = None                                      # logprobs, when the chunks carry them
+    lp = None
     for c in chunks:
-        if c is None:                              # a heartbeat
+        if c is None:
             continue
         for k, v in (c["choices"][0].get("logprobs") or {}).items():
             lp = lp or {"content": [], "reasoning_content": []}
@@ -5179,7 +4896,7 @@ def openai_collect(chunks) -> dict:
         d = c["choices"][0]["delta"]
         content.append(d.get("content") or "")
         reasoning.append(d.get("reasoning_content") or "")
-        for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
+        for tc in d.get("tool_calls") or []:
             cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
                                                                         "function": {"name": "", "arguments": ""}})
             cur["id"] = tc.get("id") or cur["id"]
@@ -5189,7 +4906,7 @@ def openai_collect(chunks) -> dict:
         last = c
     calls = [by_index[i] for i in sorted(by_index)]
     if last["choices"][0]["finish_reason"] != "tool_calls":
-        calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside (#211)
+        calls = [c for c in calls if _is_json(c["function"]["arguments"])]
     msg = {"role": "assistant", "content": "".join(content) or None}
     if "".join(reasoning):
         msg["reasoning_content"] = "".join(reasoning)
@@ -5216,7 +4933,7 @@ def structured_chunks(chunks, validator):
         for chunk in chunks:
             progress = chunk is not None and "prompt_progress" in chunk
             if chunk is not None and not progress:
-                buffered.append(chunk)      # a progress chunk carries no content: there is nothing in it to validate
+                buffered.append(chunk)
             if chunk is None or progress or time.monotonic() - heartbeat >= 1:
                 heartbeat = time.monotonic()
                 yield chunk if progress else None
@@ -5229,14 +4946,13 @@ def structured_chunks(chunks, validator):
             delta["reasoning_content"] = choice["message"]["reasoning_content"]
         one = {"index": 0, "delta": delta, "finish_reason": None}
         if choice.get("logprobs"):
-            one["logprobs"] = choice["logprobs"]   # logprobs: the buffered chunks' own, merged
+            one["logprobs"] = choice["logprobs"]
         yield {**buffered[0], "choices": [one]}
         yield {**buffered[-1], "choices": [{k: v for k, v in buffered[-1]["choices"][0].items() if k != "logprobs"}]}
     finally:
         chunks.close()
 
 
-# ------------------------------------------------------------------------------------------------ Anthropic
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
@@ -5247,7 +4963,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     def close():
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
-    streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came (#211)
+    streamed, finished = set(), set()
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force):
         if kind == "ping":
             yield None
@@ -5284,7 +5000,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                 yield "content_block_delta", {"type": "content_block_delta", "index": index,
                                               "delta": {"type": "text_delta", "text": ev.text}}
             elif ev.kind == "tool_start":
-                pass                                # its input follows as tool_args pieces
+                pass
             else:
                 used_tool = True
                 yield "content_block_delta", {"type": "content_block_delta", "index": index, "delta": {
@@ -5295,10 +5011,6 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
                 "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
                 {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
-            # the final counts, Anthropic's way: input_tokens leaves out what the conversation cache already held,
-            # which is cache_read_input_tokens (message_start could only say the whole prompt).  At least the last
-            # prompt token is always read, and Claude Code takes an input_tokens of 0 as "not given" and keeps
-            # message_start's whole prompt beside cache_read_input_tokens: the prompt counted twice (#1013)
             reused = max(0, min(x.get("reused") or 0, len(ids) - 1))
             yield "message_delta", {"type": "message_delta", "delta": {"stop_reason": stop,
                                                                        "stop_sequence": x.get("stop_sequence")},
@@ -5310,7 +5022,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
 def anthropic_collect(events) -> dict:
     msg, blocks = None, []
     for item in events:
-        if item is None:                           # a heartbeat
+        if item is None:
             continue
         name, e = item
         if name == "message_start":
@@ -5323,13 +5035,13 @@ def anthropic_collect(events) -> dict:
                 b["text"] += d["text"]
             elif d["type"] == "thinking_delta":
                 b["thinking"] += d["thinking"]
-            else:                                  # input_json_delta pieces: parsed when complete
+            else:
                 b["_json"] = b.get("_json", "") + d["partial_json"]
         elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
             b = blocks[-1]
             try:
                 b["input"] = json.loads(b.pop("_json") or "{}")
-            except ValueError:                     # a call the output ended inside (#211): it has no input to give
+            except ValueError:
                 blocks.pop()
         elif name == "message_delta":
             msg["stop_reason"] = e["delta"]["stop_reason"]
@@ -5339,8 +5051,7 @@ def anthropic_collect(events) -> dict:
     return msg
 
 
-# ------------------------------------------------------------------------------------------------ HTTP
-CHUNKED_BODY_MAX = 256 << 20                # #893: the most a Transfer-Encoding: chunked body may hold (read into memory)
+CHUNKED_BODY_MAX = 256 << 20
 
 
 def body_limit() -> int:
@@ -5364,12 +5075,12 @@ class BadBody(Exception):
 
 def make_handler(svc: Service):
     class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.0"                       # SSE ends by closing the connection
+        protocol_version = "HTTP/1.0"
 
-        record = None                                       # #332: this request's monitor record, if kept
-        watch_done = None                                   # #430 #431: stops this request's disconnect watcher
-        body_read = False                                   # whether a handler took this request's body
-        DRAIN_SECONDS = 5                                   # the longest an unread body is read and dropped
+        record = None
+        watch_done = None
+        body_read = False
+        DRAIN_SECONDS = 5
 
         def log_message(self, fmt, *args):
             pass
@@ -5380,7 +5091,7 @@ def make_handler(svc: Service):
             self._drain_body()
 
         def send_response(self, code, message=None):
-            self.answer_started = True                 # a malformed-request answer can only replace one not yet begun
+            self.answer_started = True
             super().send_response(code, message)
 
         def _chunked(self) -> bool:
@@ -5410,7 +5121,7 @@ def make_handler(svc: Service):
                 if size < 0:
                     raise BadBody(400, "malformed chunk size in the request body")
                 if size == 0:
-                    for _ in range(64):                       # the trailers, including the final blank line
+                    for _ in range(64):
                         trailer = self.rfile.readline(8193)
                         if trailer == b"\r\n":
                             return b"".join(parts)
@@ -5444,7 +5155,7 @@ def make_handler(svc: Service):
             if length < 0:
                 raise BadBody(400, "invalid Content-Length")
             if length > limit:
-                self.close_connection = True               # the body is not read: the connection ends with the answer
+                self.close_connection = True
                 raise BadBody(413, f"the request body is larger than {limit >> 20} MiB "
                                    "(STRATA_MAX_BODY_MIB raises the limit)")
             return self.rfile.read(length)
@@ -5474,8 +5185,8 @@ def make_handler(svc: Service):
             deadline = time.monotonic() + self.DRAIN_SECONDS
             try:
                 while left > 0 and (wait := deadline - time.monotonic()) > 0:
-                    self.connection.settimeout(wait)         # a client that never sends what it announced
-                    piece = self.rfile.read1(min(left, 1 << 20))   # one socket read: read() would wait for it all
+                    self.connection.settimeout(wait)
+                    piece = self.rfile.read1(min(left, 1 << 20))
                     if not piece:
                         break
                     left -= len(piece)
@@ -5523,10 +5234,6 @@ def make_handler(svc: Service):
             return False
 
         def end_headers(self):
-            # HTTP/1.0 without keep-alive: the server closes the connection after every response.  Say so, or a
-            # client that pools connections (.NET's SocketsHttpHandler) can put its next request on this socket
-            # before the close reaches it, and that request fails with "response ended prematurely" without the
-            # server ever reading it (a .NET agent app, 2026-10-03: 25 of ~1000 requests, 1-24 ms after the previous answer).
             self.send_header("Connection", "close")
             super().end_headers()
 
@@ -5546,7 +5253,7 @@ def make_handler(svc: Service):
                         gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
                     except (ConnectionError, TimeoutError):
                         gone = True
-                    except (OSError, ValueError):            # the socket was closed here: the request has ended
+                    except (OSError, ValueError):
                         return
                     if gone:
                         self._note(outcome="disconnected")
@@ -5576,14 +5283,12 @@ def make_handler(svc: Service):
                 return
             self.send_header("Access-Control-Allow-Origin", allow)
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            # the headers the preflight asks for (SDKs add their own; "*" does not cover Authorization)
             asked = self.headers.get("Access-Control-Request-Headers")
             self.send_header("Access-Control-Allow-Headers",
                              asked or "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta")
             self.send_header("Access-Control-Max-Age", "600")
 
         def do_OPTIONS(self):
-            # a CORS preflight: no credentials come with it, so no API key; the headers only for cors_origins
             self.send_response(204)
             self._cors()
             self.send_header("Content-Length", "0")
@@ -5621,7 +5326,6 @@ def make_handler(svc: Service):
         def do_GET(self):
             path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/fonts/"):
-                # the web app's font (Outfit, OFL: serve/web/fonts); the page falls back to the system font
                 name = path[len("/fonts/"):]
                 f = ROOT / "serve" / "web" / "fonts" / name
                 if "/" in name or "\\" in name or not name.endswith(".woff2") or not f.is_file():
@@ -5636,7 +5340,6 @@ def make_handler(svc: Service):
                 self.wfile.write(body)
                 return
             if path.startswith("/web/"):
-                # the web app's own files (serve/web): styles, script, icon sprite - same origin, no CDN
                 name = path[len("/web/"):]
                 types = {".css": "text/css; charset=utf-8", ".js": "text/javascript; charset=utf-8",
                          ".svg": "image/svg+xml"}
@@ -5665,7 +5368,7 @@ def make_handler(svc: Service):
             if path == "/metrics":
                 from serve import prometheus
                 if prometheus.wants_prometheus(self.headers.get("Accept", ""), urlsplit(self.path).query):
-                    if self._authorized():   # a scraper: the text format, vLLM's names (serve/prometheus.py)
+                    if self._authorized():
                         body = prometheus.render(svc.metrics(), svc.latencies.snapshot()).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", prometheus.CONTENT_TYPE)
@@ -5674,7 +5377,6 @@ def make_handler(svc: Service):
                         self.wfile.write(body)
                     return
                 if self._authorized():
-                    # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
                     self._json(200, svc.metrics(all_requests="requests=all" in self.path))
                 return
             if path == "/api/requests" and svc.api_monitor:
@@ -5690,12 +5392,11 @@ def make_handler(svc: Service):
                 if self._authorized():
                     self._json(200, {"shared": bool(svc.shared), "defaults": svc.shared})
                 return
-            if path == "/config":                            # #564: the Settings view's keys of the run config
+            if path == "/config":
                 if self._authorized():
                     self._config_get()
                 return
             if path == "/mcp":
-                # the MCP servers, their state and tools (the web app's switch and Monitor card)
                 if self._authorized():
                     self._json(200, svc.mcp.status() if svc.mcp else {"servers": [], "tools": 0})
                 return
@@ -5712,7 +5413,6 @@ def make_handler(svc: Service):
                                  "image_generation": svc.images is not None,
                                  "loaded": svc.loaded(), "service": "strata"})
             elif path.startswith("/v1/images/files/"):
-                # response_format url: the name (32 random hex digits) is the access, as an OpenAI image URL is
                 f = svc.images.file(path[len("/v1/images/files/"):]) if svc.images is not None else None
                 if f is None:
                     self._json(404, {"error": {"message": "not found (the server keeps the newest images only)"}})
@@ -5725,7 +5425,7 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
             elif path == "/status":
-                if not self._authorized():                  # #212: it shows the end of the last answer
+                if not self._authorized():
                     return
                 with svc.status_lock:
                     s = dict(svc.status)
@@ -5746,13 +5446,13 @@ def make_handler(svc: Service):
                              "architecture": {"input_modalities": ["text", "image"] if svc.vision is not None else ["text"],
                                               "output_modalities": ["text"]}}
                     if not loaded and (svc.idle_unload_s or getattr(svc.engine, "unloaded", False)):
-                        model["status"] = {"value": "unloaded"}   # like llama-server's router: listed, loads on use
+                        model["status"] = {"value": "unloaded"}
                         loaded = True
-                    if svc.aliases:                       # #297: the aliases, and each one listed under its own id
+                    if svc.aliases:
                         model["aliases"] = list(svc.aliases)
                     data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
                     data = data if loaded else []
-                    if svc.images is not None:            # the image model: POST /v1/images/generations
+                    if svc.images is not None:
                         data.append({"id": svc.images.model, "object": "model", "status": {"value": "loaded"},
                                      "architecture": {"input_modalities": ["text"], "output_modalities": ["image"]}})
                     self._json(200, {"object": "list", "data": data})
@@ -5764,12 +5464,8 @@ def make_handler(svc: Service):
                     loaded = not hasattr(svc.engine, "alive") or svc.engine.alive()
                     with svc.status_lock:
                         busy = bool(svc.status.get("busy"))
-                        # llama.cpp's name for what the slot's context holds: the running request's prompt size,
-                        # kept after it ends (the conversation cache carries it on).  A front-end's context meter
-                        # divides it by n_ctx; without the key it reads 0 % against Strata forever (#562).
                         in_use = int(svc.status.get("prompt_tokens") or 0)
                     if getattr(svc.engine, "batch", 0) and hasattr(svc.engine, "slots_view"):
-                        # --batch: one entry per slot (the same view /metrics has), not one for the whole engine
                         n_ctx = svc.reported_ctx()
                         slots = [{"id": s["slot"], "n_ctx": n_ctx, "is_processing": s["state"] != "idle",
                                   "n_prompt_tokens": int(s.get("prompt_tokens") or s.get("held_tokens") or 0)}
@@ -5787,13 +5483,13 @@ def make_handler(svc: Service):
         def do_POST(self):
             try:
                 self._post()
-            except BadBody as e:                              # #893: a malformed or oversized chunked body
+            except BadBody as e:
                 self._json(e.status, {"error": {"type": "invalid_request_error", "message": str(e)}})
 
         def _post(self):
             if not self._authorized():
                 return
-            path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
+            path = self.path.split("?")[0].rstrip("/")
             if path.startswith("/v1/") and self._foreign_page():
                 return
             if path == "/settings":
@@ -5804,13 +5500,11 @@ def make_handler(svc: Service):
                 return
             if path in ("/unload", "/load") and not self._control_body():
                 return
-            # JSON from Strata's own page only, as /settings: else a plain form POST from any site unloads the model
             if path in ("/unload", "/load") and not self._own_page("the model can be loaded or unloaded"):
                 return
-            # the same for the slot files: else any site could overwrite a saved conversation or replace the live one
             if path.startswith("/slots/") and not self._own_page("conversations can be saved or restored"):
                 return
-            if path == "/unload":                            # give the GPU back now (between requests)
+            if path == "/unload":
                 try:
                     wait_s = unload_wait(parse_qs(urlsplit(self.path).query).get("wait", [None])[0],
                                          svc.UNLOAD_WAIT_S)
@@ -5820,7 +5514,7 @@ def make_handler(svc: Service):
                     return
                 self._json(409 if r == "busy" else 200, {"status": r})
                 return
-            if path == "/load":                              # load now, e.g. ahead of a request
+            if path == "/load":
                 try:
                     svc.load()
                     self._json(200, {"status": "loaded"})
@@ -5833,7 +5527,7 @@ def make_handler(svc: Service):
                 req = json.loads(self._body() or b"{}")
                 if not isinstance(req, dict):
                     raise ValueError("send a JSON object")
-                if path.startswith("/v1/responses/"):        # retrieve/delete/cancel/compact: nothing is stored
+                if path.startswith("/v1/responses/"):
                     self._json(404, responses_error_body("this server keeps no responses (stateless); send the "
                                                          "whole conversation to POST /v1/responses", code="not_found"))
                     return
@@ -5863,7 +5557,7 @@ def make_handler(svc: Service):
                         result = "loaded"
                     self._json(200, {"status": result, **svc.v1_status()})
                     return
-                if path == "/v1/vram":                       # #533: give VRAM back to other programs, or take it
+                if path == "/v1/vram":
                     if not self._own_page("the VRAM reserve can be changed"):
                         return
                     r = req.get("reserve_mib")
@@ -5883,7 +5577,7 @@ def make_handler(svc: Service):
                     try:
                         code, body = svc.slot_action(path[len("/slots/"):], (query.get("action") or [""])[0],
                                                      req.get("filename"))
-                    except EngineDied as e:                  # EngineSilent included: the engine was ended
+                    except EngineDied as e:
                         code, body = 500, {"error": {"code": 500, "message": str(e) + "; the next request starts "
                                                      "the engine again", "type": "server_error"}}
                     self._json(code, body)
@@ -5897,7 +5591,7 @@ def make_handler(svc: Service):
                     self._images(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
-            except EngineNonFinite as e:                    # #879, twice: not the request's fault
+            except EngineNonFinite as e:
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"
                            else {"error": {"type": "server_error", "message": str(e)}})
@@ -5913,12 +5607,10 @@ def make_handler(svc: Service):
                 self._json(502, {"error": {"type": "structured_output_failed", "code": "structured_output_failed",
                                           "message": str(e)}})
             except (GpuBusy, EngineStarting) as e:
-                ra = getattr(e, "retry_after", None)       # #1997 / #1994: a refusal that is worth retrying
+                ra = getattr(e, "retry_after", None)
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}},
                            headers={"Retry-After": int(ra)} if ra else None)
             except (TypeError, KeyError, AttributeError, IndexError, UnicodeError) as e:
-                # a body that is JSON but the wrong shape ("messages": 5, a content part that is a number): a 400 that
-                # says so, with the traceback in the log, instead of a dropped connection - unless the answer began
                 if getattr(self, "answer_started", False):
                     raise
                 import traceback
@@ -5927,18 +5619,18 @@ def make_handler(svc: Service):
                 body = {"error": {"type": "invalid_request_error",
                                   "message": f"the request is malformed ({type(e).__name__}: {e})"}}
                 self._json(400, responses_error_body(body["error"]["message"]) if path == "/v1/responses" else body)
-            except EngineDied as e:                          # before the answer started (not streamed)
+            except EngineDied as e:
                 self._json(503, {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}})
-            except EngineStuck as e:                         # an unload or restart that could not end the engine
+            except EngineStuck as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
 
-            except ClientGone:                               # #1999: the client left while the request was prepared
+            except ClientGone:
                 self._note(outcome="disconnected")
             except OSError:
                 self._note(outcome="disconnected")
-                raise                                        # as before #332: the server's own handling
+                raise
             finally:
-                svc.drop_embeddings()                        # the images' file of a request that never got to run()
+                svc.drop_embeddings()
                 if self.watch_done is not None:
                     self.watch_done.set()
                 record = self.record
@@ -5957,7 +5649,7 @@ def make_handler(svc: Service):
                                            "message": "image generation is not set up on this server (run setup "
                                                       "with --images qwen-image)"}})
                 return
-            job = images_api.parse_request(req, gen.cfg)        # ImageRequestError (a ValueError): 400
+            job = images_api.parse_request(req, gen.cfg)
             svc.last_request_at = time.time()
             cancel = threading.Event()
             self._watch_client(cancel)
@@ -5991,7 +5683,7 @@ def make_handler(svc: Service):
                                "presence_penalty", "frequency_penalty", "penalty_last_n")}
             params["n_predict"] = svc.shared.get("max_tokens", -1)
             props = {"default_generation_settings": {"n_ctx": svc.reported_ctx(), "params": params},
-                     "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),   # #1004: the batch slots
+                     "total_slots": max(1, int(getattr(svc.engine, "batch", 0) or 0)),
                      "model_alias": svc.model, "chat_template": svc.template.source,
                      "chat_template_caps": svc.template.caps,
                      "modalities": {"vision": svc.vision is not None}, "models_autoload": hasattr(svc.engine, "restart"),
@@ -6033,7 +5725,7 @@ def make_handler(svc: Service):
                 complete = False
             finally:
                 self.connection.settimeout(timeout)
-                self.body_read = True                    # nothing left for the drain to wait for (#594)
+                self.body_read = True
             if not complete:
                 self._json(400, {"error": {"message": "incomplete control request body"}})
             return complete
@@ -6109,7 +5801,6 @@ def make_handler(svc: Service):
                                  "trusted_origins)")
 
         def _settings(self):
-            # They change what every client gets, so only the app's own page may set them
             body = self._body()
             if not self._own_page("settings can be changed"):
                 return
@@ -6133,7 +5824,7 @@ def make_handler(svc: Service):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Accel-Buffering", "no")   # nginx and similar proxies pass each event at once
+            self.send_header("X-Accel-Buffering", "no")
             self._cors()
             self.end_headers()
 
@@ -6181,31 +5872,31 @@ def make_handler(svc: Service):
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req, keep_tool_ids=svc.hy4_tools)
             self._no_local_images(messages)
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # as the Responses route: no tools are offered
+            if tool_choice_of(req.get("tool_choice"))[0] == "none":
                 tools = None
             force = forced_call(req.get("tool_choice"), tools, hy4_tools=svc.hy4_tools)
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and (tools or req.get("strata_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
             svc.load()
-            max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
+            max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
-            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None      # the web app's opt-in (serve/mcp.py)
-            own = {t.get("name") for t in tools or [] if isinstance(t, dict)}   # #592: a second line of defence
+            use_mcp = req.get("strata_mcp") is True and svc.mcp is not None
+            own = {t.get("name") for t in tools or [] if isinstance(t, dict)}
             if use_mcp:
-                if not self._own_page("MCP tools can be used"):   # tools run with the user's rights on this PC
+                if not self._own_page("MCP tools can be used"):
                     return
-                svc.mcp.wait(10)                                  # servers still starting (only right after start)
-                extra = svc.mcp.template_tools(exclude=own)       # the request's own tools win a name clash
+                svc.mcp.wait(10)
+                extra = svc.mcp.template_tools(exclude=own)
                 use_mcp = bool(extra)
                 tools = (tools or []) + extra or None
             if force and use_mcp:
                 raise ValueError("a forced tool_choice with MCP tools is not supported")
-            svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
-            stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-            check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            svc.reasoning_budget(req)
+            stop_strings(req)
+            check_request_sampling(req)
             cancel = threading.Event()
-            self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            self._watch_client(cancel)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
@@ -6220,16 +5911,16 @@ def make_handler(svc: Service):
             try:
                 for c in chunks:
                     if c is None:
-                        self.wfile.write(b": keep-alive\n\n")      # an SSE comment: clients ignore it
+                        self.wfile.write(b": keep-alive\n\n")
                     else:
                         self.wfile.write(b"data: " + json.dumps(c, ensure_ascii=False).encode() + b"\n\n")
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
             except OSError:
                 self._note(outcome="disconnected")
-                cancel.set()                                 # client went away: stop the engine
+                cancel.set()
                 chunks.close()
-            except EngineDied as e:                          # mid-stream: say so, then end the stream properly
+            except EngineDied as e:
                 err = {"error": {"type": "server_error", "message": f"{e}; the next request restarts it"}}
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
@@ -6237,8 +5928,8 @@ def make_handler(svc: Service):
                 err = {"error": {"type": "structured_output_failed", "code": "structured_output_failed", "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
-            except ValueError as e:                          # the engine's ERR after the stream started: the
-                err = {"error": {"type": "server_error", "message": str(e)}}   # headers are sent, so no 400 now
+            except ValueError as e:
+                err = {"error": {"type": "server_error", "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
 
@@ -6266,7 +5957,7 @@ def make_handler(svc: Service):
             if title is not None:
                 return self._responses_ready(req, title)
             cancel = threading.Event()
-            self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            self._watch_client(cancel)
             try:
                 ids, thinking, tools, max_new, asm, validator, req = self._responses_prepare(req, cancel)
             except ClientGone:
@@ -6304,9 +5995,9 @@ def make_handler(svc: Service):
                 except EngineDied as e:
                     return self._json(503, responses_error_body(f"{e}; the next request restarts it", "server_error",
                                                                 code="server_error"))
-                except EngineNonFinite as e:                 # #879, twice: not the request's fault
+                except EngineNonFinite as e:
                     return self._json(503, responses_error_body(str(e), "server_error", code="server_error"))
-                except ValueError as e:                      # the engine's ERR line
+                except ValueError as e:
                     return self._json(500, responses_error_body(str(e), "server_error", code="server_error"))
                 return self._json(200, result)
             self._sse()
@@ -6319,8 +6010,6 @@ def make_handler(svc: Service):
             try:
                 for e in items:
                     if e is None:
-                        # Codex's idle timeout (5 minutes by default) counts events, not SSE comments: while a long
-                        # prompt is read, a response.in_progress every 15 s tells it the server is still working
                         if time.monotonic() - last >= 15:
                             send(asm.in_progress())
                             last = time.monotonic()
@@ -6332,13 +6021,13 @@ def make_handler(svc: Service):
                     self.wfile.flush()
             except OSError:
                 self._note(outcome="disconnected")
-                cancel.set()                                 # client went away: stop the engine
+                cancel.set()
                 items.close()
-            except EngineDied as e:                          # mid-stream: response.failed, then the stream ends
+            except EngineDied as e:
                 self._responses_failed(asm, f"{e}; the next request restarts it", "server_error", send)
             except StructuredOutputError as e:
                 self._responses_failed(asm, str(e), "structured_output_failed", send)
-            except ValueError as e:                          # the engine's ERR after the stream started
+            except ValueError as e:
                 self._responses_failed(asm, str(e), "server_error", send)
 
         def _responses_failed(self, asm, message, code, send):
@@ -6356,22 +6045,22 @@ def make_handler(svc: Service):
             tools, names, skipped = responses_api.request_tools(req)
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
             try:
-                self._no_local_images(messages)              # as on the chat route: no file read for a foreign page
+                self._no_local_images(messages)
             except ValueError as e:
                 raise ResponsesError(str(e), "input") from None
             try:
                 messages, validator = prepare_format(responses_api.text_format(req), messages, with_tools=bool(tools))
             except ValueError as e:
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
-            noted = svc.__dict__.setdefault("hosted_tools_noted", set())   # said once per tool, not per request
+            noted = svc.__dict__.setdefault("hosted_tools_noted", set())
             if set(skipped) - noted:
                 print(f"[strata] /v1/responses: left out the hosted tools {', '.join(sorted(set(skipped) - noted))} "
                       f"(this server cannot run them)", flush=True)
                 noted.update(skipped)
-            if req.get("max_output_tokens") is None and "max_tokens" in svc.shared:   # the shared Chat settings
+            if req.get("max_output_tokens") is None and "max_tokens" in svc.shared:
                 req = {**req, "max_output_tokens": svc.shared["max_tokens"]}
             try:
-                svc.reasoning_budget(req)                    # a bad value is a 400 before anything is sent
+                svc.reasoning_budget(req)
             except ValueError as e:
                 raise ResponsesError(str(e), "reasoning_budget_tokens") from None
             try:
@@ -6379,12 +6068,10 @@ def make_handler(svc: Service):
             except ValueError as e:
                 raise ResponsesError(str(e), "stop") from None
             try:
-                check_request_sampling(req)                   # the request is also the sampling dict (see below)
-            except ValueError as e:                           # its message starts with the field's name: the param
+                check_request_sampling(req)
+            except ValueError as e:
                 raise ResponsesError(str(e), str(e).partition(":")[0]) from None
             svc.load()
-            # #924 (opt-in): a Codex compaction request is rendered with its conversation's tools, so its prompt
-            # starts as the cached one did; the parser and the response keep the request's own tools
             shown = responses_api.prompt_tools(req, tools) if svc.codex_compaction_cache else tools
             try:
                 try:
@@ -6393,12 +6080,12 @@ def make_handler(svc: Service):
                 except ValueError:
                     if shown is tools:
                         raise
-                    shown = tools                            # too long with the kept tools: the request as sent
+                    shown = tools
                     ids, thinking, max_new = svc.prepare(messages, shown, kw, req.get("max_output_tokens") or 0, req=req,
                                                           cancel=cancel)
             except ResponsesError:
                 raise
-            except ValueError as e:                          # too long for the context, an image without vision
+            except ValueError as e:
                 raise ResponsesError(str(e), "input", "context_length_exceeded" if "context" in str(e) else None) \
                     from None
             if svc.codex_compaction_cache:
@@ -6407,7 +6094,6 @@ def make_handler(svc: Service):
             include = req.get("include") if isinstance(req.get("include"), list) else []
             asm = responses_api.Assembler(req, svc.model_for(req), len(ids), names,
                                           "reasoning.encrypted_content" in include, validator is not None)
-            # the request is also the sampling dict, as on the chat path (temperature, top_p, top_k, seed, ...)
             return ids, thinking, tools, max_new, asm, validator, req
 
         def _count_tokens(self, req):
@@ -6415,8 +6101,8 @@ def make_handler(svc: Service):
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, keep_tool_ids=svc.hy4_tools)
-            stop_strings(req)                                 # the same 400 as the request itself would get
-            check_request_sampling(req)                       # ... likewise a sampling field of the wrong type
+            stop_strings(req)
+            check_request_sampling(req)
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw))})
 
         def _anthropic(self, req):
@@ -6424,15 +6110,15 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, keep_tool_ids=svc.hy4_tools)
             self._no_local_images(messages)
-            if tool_choice_of(req.get("tool_choice"))[0] == "none":   # Anthropic's {"type": "none"}: no tools offered
+            if tool_choice_of(req.get("tool_choice"))[0] == "none":
                 tools = None
             force = forced_call(req.get("tool_choice"), tools, hy4_tools=svc.hy4_tools)
-            max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
-            svc.reasoning_budget(req)                         # a bad value is a 400 before anything is sent
-            stop_strings(req)                                 # ... and so is a bad stop / stop_sequences
-            check_request_sampling(req)                       # ... and a sampling field of the wrong type
+            max_new = int(req.get("max_tokens") or 0)
+            svc.reasoning_budget(req)
+            stop_strings(req)
+            check_request_sampling(req)
             cancel = threading.Event()
-            self._watch_client(cancel)                       # #430 #431 (#1999: before prepare, which can take long)
+            self._watch_client(cancel)
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, force=force, req=req, cancel=cancel)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, force=force)
@@ -6453,11 +6139,11 @@ def make_handler(svc: Service):
                 self._note(outcome="disconnected")
                 cancel.set()
                 events.close()
-            except EngineDied as e:                          # mid-stream: Anthropic's error event
+            except EngineDied as e:
                 err = {"type": "error", "error": {"type": "api_error", "message": f"{e}; the next request restarts it"}}
                 self._note(error=err["error"])
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
-            except ValueError as e:                          # the engine's ERR after the stream started
+            except ValueError as e:
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self._note(error=err["error"])
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
@@ -6466,21 +6152,14 @@ def make_handler(svc: Service):
 
 
 class Server(ThreadingHTTPServer):
-    # On Windows SO_REUSEADDR lets a second server bind a port that is already serving, and requests then land on
-    # either one (a forgotten second start of run-<model>.bat).  Without it the second start fails loudly instead.
     allow_reuse_address = os.name != "nt"
-    # socketserver listens with a backlog of 5: a burst of 30-40 clients at once got "connection reset by peer" on the
-    # first ones (measured on 4 x R9700, also with one request at a time); the requests wait in the server, not the kernel
-    # (STRATA_HTTP_BACKLOG overrides it)
     request_queue_size = max(5, int(os.environ.get("STRATA_HTTP_BACKLOG") or 256))
 
     def handle_error(self, request, client_address):
-        if not isinstance(sys.exc_info()[1], ConnectionError):   # a client that hangs up needs no stack trace
+        if not isinstance(sys.exc_info()[1], ConnectionError):
             super().handle_error(request, client_address)
 
     def server_close(self):
-        # the hardware sampler serve() started for this server stops with it (test isolation: every Service a test
-        # started used to leave its sampler running, 21 of them after test_responses, which slowed test_parallel's timing)
         tel = getattr(getattr(self, "svc", None), "telemetry", None)
         if tel is not None and hasattr(tel, "close"):
             tel.close()
@@ -6496,7 +6175,7 @@ def warn_tight_ram(arena_mib) -> None:
     try:
         import psutil
         total = psutil.virtual_memory().total
-    except Exception:  # noqa: BLE001 - psutil is optional here
+    except Exception:
         return
     left = total / 2**30 - arena_mib / 1024
     if left < 6:
@@ -6519,7 +6198,7 @@ def warn_budget_over_ram(args) -> str | None:
         import psutil
         vm = psutil.virtual_memory()
         total, free = vm.total / 2**30, vm.available / 2**30
-    except Exception:  # noqa: BLE001 - psutil is optional here
+    except Exception:
         return None
     if budget <= free and budget <= total - 6:
         return None
@@ -6530,8 +6209,8 @@ def warn_budget_over_ram(args) -> str | None:
     return msg
 
 
-DESKTOP_FREE_MIB = 2048          # #560 #516: below this, an AMD card that also drives a Linux desktop can run out
-DESKTOP_RESERVE_MIB = 3072       # what kept KDE/Wayland alive beside a full expert cache in both reports
+DESKTOP_FREE_MIB = 2048
+DESKTOP_RESERVE_MIB = 3072
 
 
 def linux_desktop(env=None) -> bool:
@@ -6564,7 +6243,7 @@ def lan_addresses() -> list[str]:
     """This PC's IPv4 addresses on its networks (what another device types in), without loopback/link-local."""
     import socket
     first, ips = None, set()
-    try:                                                # the address of the default route; sends nothing (UDP)
+    try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("10.255.255.255", 1))
             first = s.getsockname()[0]
@@ -6590,7 +6269,7 @@ def host_name(value) -> str:
         v, port = v.split(":")
         if not port.isdigit():
             return ""
-    elif ":" in v:                                       # a bare IPv6 address (a config entry)
+    elif ":" in v:
         return v
     v = v.rstrip(".")
     return v if v and all(c.isalnum() or c in "-._" for c in v) else ""
@@ -6716,7 +6395,7 @@ def origin_allowed(origin: str, host, names, origins=()) -> bool:
     another site.  "null" (a sandboxed frame, a file:// page) does not pass: any site can send it.  An origin of another
     scheme (chrome-extension://, moz-extension://, an Electron app's app://) does: no web site can send one."""
     origin = (origin or "").strip().rstrip("/")
-    if origin in origins or "*" in origins:             # cors_origins ["*"]: the config lets every page in
+    if origin in origins or "*" in origins:
         return True
     scheme, sep, rest = origin.lower().partition("://")
     if not sep or not scheme:
@@ -6794,7 +6473,7 @@ def clean_shared_defaults(d) -> dict:
             if not number or value != int(value) or value <= 0:
                 raise ValueError(f"{key}: a positive integer")
             value = int(value)
-        elif key == "reasoning_budget_tokens":                 # #123: 0 means no budget, so 0 is allowed here
+        elif key == "reasoning_budget_tokens":
             if not number or value != int(value) or value < 0:
                 raise ValueError("reasoning_budget_tokens: a whole number of tokens (0: no budget)")
             value = int(value)
@@ -6835,8 +6514,6 @@ def lift_reasoning_effort_arg(cfg: dict) -> None:
           f"{cfg['reasoning_effort']!r}", flush=True)
 
 
-# #1819: llama.cpp clients call the repetition penalty and its window repeat_penalty / repeat_last_n; they are the
-# same settings as repetition_penalty / penalty_last_n (the /props answer already reports them under those names)
 SAMPLING_ALIASES = {"repeat_penalty": "repetition_penalty", "repeat_last_n": "penalty_last_n"}
 
 
@@ -6850,7 +6527,7 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
     are named at startup and ignored."""
     out = {}
     block = dict(cfg.get("sampling") or {})
-    for alias, canon in SAMPLING_ALIASES.items():      # #1819: llama.cpp's names for the same two fields
+    for alias, canon in SAMPLING_ALIASES.items():
         if block.get(alias) is not None:
             if block.get(canon) is not None:
                 raise SystemExit(f"[strata] config sampling: both {alias!r} and {canon!r} are set; they are the same "
@@ -6923,7 +6600,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
         try:
             engines[i] = StrataEngine(exe, engine_args(rc) + effort_end, cwd=rc.get("cwd"), log=rc.get("log"),
                                       env=child_env(rc), lazy=lazy, cpus=cpus[i] if cpus else None)
-        except BaseException as e:        # noqa: BLE001
+        except BaseException as e:
             errors.append((i, e))
     rc0 = rp.replica_cfg(cfg, 0, groups[0])
     warn_budget_over_ram(engine_args(rc0) if "args" in rc0 else [])
@@ -6941,7 +6618,7 @@ def start_replicas(cfg: dict, groups: list[list[int]], exe: str, effort_end: lis
             if e is not None:
                 try:
                     e.close()
-                except Exception:        # noqa: BLE001
+                except Exception:
                     pass
         i, e = errors[0]
         raise SystemExit(f"[strata] replica {i} did not start: {e}")
@@ -6956,19 +6633,19 @@ def check_request_sampling(req) -> None:
     types are checked: a number (int or float, never bool) for temperature, top_p, min_p and the three penalties; an
     integer (never bool or float) for top_k, penalty_last_n and seed.  Ranges behave as before (a temperature <= 0 is
     greedy, top_k 0 or above 64 is clamped, a seed <= 0 is unset), and an absent or null field is not checked."""
-    if isinstance(req, dict):      # #1819: llama.cpp's names; the OpenAI-style field wins when both are sent
+    if isinstance(req, dict):
         if req.get("repeat_penalty") is not None and req.get("repetition_penalty") is None:
             req["repetition_penalty"] = req["repeat_penalty"]
         rl = req.get("repeat_last_n")
         if req.get("penalty_last_n") is None and isinstance(rl, int) and not isinstance(rl, bool) and rl > 0:
-            req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
+            req["penalty_last_n"] = rl
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
                          ("penalty_last_n", True), ("seed", True)):
         value = (req or {}).get(key)
         if value is None:
             continue
-        if isinstance(value, str) and value.strip():      # some clients send numbers as strings: read and used
+        if isinstance(value, str) and value.strip():
             try:
                 num = float(value)
                 num = int(num) if integer and num == int(num) else (num if not integer else None)
@@ -6985,20 +6662,12 @@ def check_request_sampling(req) -> None:
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
 
 
-# the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
 FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b",
                       "mimo_v2": "mimo-v2.6-flash"}
 
-# what else a family numbers differently, from the same "arch": the stop-token ids of the engine's default
-# --eos-ids (EOS_IDS below) and the advice when the MTP draft head does not fit (DRAFT_HEAD_HINT above).
-# MiMo v2 (notes/MIMO-V2-PORT.md) is a Qwen2-style vocabulary: <|im_end|> is 151645 and <|endoftext|> 151643
-# (Flash-Next: 248046 / 248044), and its MTP heads share the model's own vocabulary, so the qwen
-# --draft-vocab advice does not apply.  Families the tables do not name keep the module defaults.
 FAMILY_EOS_IDS = {"mimo_v2": {151645}}
 FAMILY_DRAFT_HINT = {"mimo_v2": "the draft heads share the model's own vocabulary (there is no --draft-vocab on "
                                 "this family): start again with a smaller --context in setup"}
-# the shipped defaults, taken once: the tables fall back to these, never to a value apply_model_family
-# (below) has already rebound EOS_IDS / DRAFT_HEAD_HINT to
 DEFAULT_EOS_IDS, DEFAULT_DRAFT_HINT = set(EOS_IDS), DRAFT_HEAD_HINT
 
 
@@ -7079,20 +6748,20 @@ def main() -> int:
                          "each, requests spread over them (also \"replicas\" in the config: a number, or "
                          "[{\"gpus\": [0, 1]}, {\"gpus\": [2, 3]}])")
     a = ap.parse_args()
-    cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}   # Notepad adds a BOM
+    cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig")) if a.config else {}
     lift_reasoning_effort_arg(cfg)
     if a.replicas is not None:
         cfg["replicas"] = a.replicas
     if a.gpu is not None:
         cfg["gpu"] = int(a.gpu) if a.gpu.strip().isdigit() else a.gpu
-    a.host = a.host or cfg.get("host") or "127.0.0.1"   # issue #26: the run scripts pass no --host, the config can
-    try:                                                # before the minutes of loading: is the port free?
+    a.host = a.host or cfg.get("host") or "127.0.0.1"
+    try:
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
     except OSError as e:
         ap.error(listen_problem(a.host, a.port, e))
     if cfg.get("tokenizer"):
         a.tokenizer = cfg["tokenizer"]
-    apply_model_family(cfg)                # the family's stop ids / draft advice, before anything reads them
+    apply_model_family(cfg)
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
     if a.engine == "strata" and not (tpath / "vocab.json").exists():
@@ -7105,13 +6774,11 @@ def main() -> int:
             tokens[i] = t
         merges = (tpath / "merges.txt").read_text(encoding="utf-8").split("\n")
         types = json.loads((tpath / "token_type.json").read_text())
-        # the pack's own pre-tokenizer split and Unicode normalization (a family whose tokenizer.json
-        # declares another regex than qwen35's ships it: MiMo v2 does); absent, the Qwen default, as before
         tcfg = json.loads((tpath / "tokenizer.json").read_text(encoding="utf-8")) \
             if (tpath / "tokenizer.json").exists() else {}
         tok = ST.Tokenizer(tokens, merges, types, pre_pattern=tcfg.get("pre_pattern"),
                            normalizer=tcfg.get("normalizer"))
-    hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
+    hub = hub_from_config(cfg, a.mcp_config)
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
@@ -7129,7 +6796,6 @@ def main() -> int:
             print("the vision encoder starts with the first picture (elastic) ..." if elastic else
                   "loading the vision encoder ..." if not lazy else
                   "vision encoder unloaded; it starts with the model ...", flush=True)
-            # relative paths are the config's cwd's, as for the engine below
             vcfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                         if k in ("exe", "script", "mmproj", "model") and isinstance(v, str) and not os.path.isabs(v) else v)
                     for k, v in cfg["vision"].items()}
@@ -7141,25 +6807,23 @@ def main() -> int:
                             env=vision_env(cfg, env), lazy=lazy)
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
-        warn_budget_over_ram(engine_args(cfg) if "args" in cfg else [])      # #1080
+        warn_budget_over_ram(engine_args(cfg) if "args" in cfg else [])
         if layer_split_of(cfg):
             try:
-                split = layer_split_value(cfg)          # #644: before the (minutes-long) start
+                split = layer_split_value(cfg)
             except ValueError as e:
                 raise SystemExit(f"[strata] config {e}")
             print(f"[strata] layer split across GPUs {gpu_list(cfg)} ({split})", flush=True)
         elif len(gpu_list(cfg)) > 1:
             print(f"[strata] GPUs {gpu_list(cfg)}: the later card(s) serve as the peer expert tier (--peer-device)",
                   flush=True)
-        # a relative "exe" is the config's cwd's: Windows' CreateProcess resolves "engine/strata.exe" against nothing
-        # it is told about (WinError 2), so it is made absolute here
         exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
         try:
-            silence = engine_silence_s(cfg)             # #481: checked before the (minutes-long) start
+            silence = engine_silence_s(cfg)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         try:
-            effort_end = effort_end_args(cfg, exe, tok)  # #458
+            effort_end = effort_end_args(cfg, exe, tok)
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
         from serve import replicas as rp
@@ -7172,24 +6836,23 @@ def main() -> int:
         else:
             engine = StrataEngine(exe, engine_args(cfg) + (effort_end or []), cwd=cfg.get("cwd"), log=cfg.get("log"),
                                   env=env, lazy=lazy)
-        engine.silence_s = silence                      # an attribute of its own: restart() keeps it
+        engine.silence_s = silence
         warn_tight_ram(engine.info.get("arena_mib"))
         note = desktop_vram_note(cfg.get("backend"), engine.info.get("vram_free_mib"), engine.spawn[1],
                                  linux_desktop()) if not groups else None
-        if note:                                        # #560 #516: before --open starts a browser on that card
+        if note:
             print(note, flush=True)
     else:
         effort_end = None
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
-    # the model's own chat template (exported with its tokenizer), else the original model's
     tpl = tpath / "chat_template.jinja"
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
-    svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True    # #1053: opt-in, off by default
-    if cfg.get("images"):                               # image generation (serve/images.py), set up by setup --images
+    svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True
+    if cfg.get("images"):
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
                     if k in ("exe", "diffusion_model", "vae", "llm", "out_dir") and isinstance(v, str)
                     and not os.path.isabs(v) else v)
@@ -7207,11 +6870,11 @@ def main() -> int:
     if cfg.get("prevent_sleep") is not None and not isinstance(cfg["prevent_sleep"], bool):
         raise SystemExit(f"[strata] config \"prevent_sleep\" must be true or false, not {cfg['prevent_sleep']!r}")
     from serve.keepawake import KeepAwake
-    svc.keep_awake = KeepAwake.create(cfg.get("prevent_sleep") is True)      # #1727: opt-in, Windows only
+    svc.keep_awake = KeepAwake.create(cfg.get("prevent_sleep") is True)
     raw_effort = cfg.get("reasoning_effort")
     if raw_effort is None and a.engine == "strata" and cfg.get("arch") != "mimo_v2":
         raw_effort = QWEN_DEFAULT_REASONING_EFFORT
-    if raw_effort is not None:                          # #1641: the thinking level of requests that name none
+    if raw_effort is not None:
         try:
             svc.config_effort = clean_shared_defaults({"reasoning_effort": raw_effort}).get("reasoning_effort")
         except ValueError as e:
@@ -7219,17 +6882,16 @@ def main() -> int:
         if svc.config_effort:
             print(f"[strata] thinking level: {svc.config_effort} (a request, or the Chat settings shared with other "
                   "apps, can set its own)", flush=True)
-    svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
-    svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default
+    svc.codex_thread_titles = cfg.get("codex_thread_titles") is True
+    svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True
     try:
-        svc.set_aliases(cfg.get("aliases"))             # #297: other names the model answers to
+        svc.set_aliases(cfg.get("aliases"))
     except ValueError as e:
         raise SystemExit(f"[strata] config {e}")
     if svc.aliases:
         print(f"[strata] model aliases: {', '.join(svc.aliases)}", flush=True)
     if ("STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip()) or             any(x == "--api-key" and i + 1 < len(sys.argv) and not sys.argv[i + 1].strip() or x.strip() == "--api-key="
                 for i, x in enumerate(sys.argv)):
-        # #213: an empty key would switch authentication off without a word
         print("[strata] an API key was given but it is empty: set a key, or leave --api-key / STRATA_API_KEY out",
               file=sys.stderr)
         return 2
@@ -7238,7 +6900,7 @@ def main() -> int:
     except ValueError as e:
         print(f'[strata] {e}: set a key, or leave --api-key / STRATA_API_KEY / "api_key" out', file=sys.stderr)
         return 2
-    if not svc.api_key and "api_key" in cfg:             # #569: written, but empty: the server has none (a warning, not a stop)
+    if not svc.api_key and "api_key" in cfg:
         print("[strata] the api_key in the config is empty: this server has no API key (anyone who can reach it can "
               "use it); set one, or leave api_key out", file=sys.stderr, flush=True)
     svc.cors_origins = origins_of(cfg.get("cors_origins"), "cors_origins", wildcard=True)
@@ -7270,8 +6932,6 @@ def main() -> int:
               f"{svc.before_load_timeout_s:g} s", flush=True)
     svc.before_load_ignore_failure = cfg.get("before_load_ignore_failure") is True
     svc.before_load_strict = cfg.get("before_load_strict") is True
-    # --slot-save-path is relative to the working directory the server was started in; the config's slot_save_path
-    # to the config's "cwd" (the engine's folder) when it has one.  Either way the engine gets an absolute path.
     if a.slot_save_path or cfg.get("slot_save_path"):
         try:
             svc.slot_save_path = slot_save_dir(a.slot_save_path) if a.slot_save_path else \
@@ -7280,25 +6940,25 @@ def main() -> int:
             raise SystemExit(f"[strata] {e}")
         print(f"[strata] slot save/restore on: {svc.slot_save_path} (session files are kept until deleted: "
               "about 1.2 GB per 63K-token conversation; restore only files this server wrote)", flush=True)
-    mode = str(cfg.get("anthropic_thinking") or "model")   # #278: "on_request" = only when the request asks
+    mode = str(cfg.get("anthropic_thinking") or "model")
     if mode not in ("model", "on_request"):
         raise SystemExit(f"[strata] config anthropic_thinking must be \"model\" or \"on_request\", not {mode!r}")
     svc.anthropic_think_unasked = mode == "model"
-    recovery = cfg.get("tool_call_recovery", False)     # opt-in: see OutputParser's recover
+    recovery = cfg.get("tool_call_recovery", False)
     if not isinstance(recovery, bool):
         raise SystemExit(f"[strata] config \"tool_call_recovery\" must be true or false, not {recovery!r}")
     svc.tool_call_recovery = recovery
-    etu = cfg.get("env_to_user", False)                # opt-in: see frontend._env_to_user
+    etu = cfg.get("env_to_user", False)
     if not isinstance(etu, bool):
         raise SystemExit(f"[strata] config \"env_to_user\" must be true or false, not {etu!r}")
     import serve.frontend as _frontend
     _frontend.ENV_TO_USER = etu
-    rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)   # #606: opt-out with 0
+    rs = cfg.get("repeat_stop_tokens", REPEAT_STOP_TOKENS)
     if isinstance(rs, bool) or not isinstance(rs, int) or rs < 0:
         raise SystemExit(f"[strata] config \"repeat_stop_tokens\" must be a whole number >= 0 (0 = off), not {rs!r}")
     svc.repeat_stop_tokens = rs
-    svc.effort_end = bool(effort_end)                   # #458: "effort_position": "end" with an engine that has it
-    if cfg.get("reasoning_budget_tokens") is not None:  # #123: a default thinking budget for every request
+    svc.effort_end = bool(effort_end)
+    if cfg.get("reasoning_budget_tokens") is not None:
         try:
             svc.reasoning_budget_tokens = cfg["reasoning_budget_tokens"]
             budget = svc.reasoning_budget({})
@@ -7307,22 +6967,22 @@ def main() -> int:
         if budget:
             print(f"[strata] thinking budget: {budget} tokens (reasoning_budget_tokens; a request can set its own)",
                   flush=True)
-    recovery = cfg.get("reasoning_loop_recovery", False)   # #728: false (default) | "stop" | "recover" (true)
+    recovery = cfg.get("reasoning_loop_recovery", False)
     if recovery is True:
         recovery = "recover"
     if recovery is not False and recovery not in ("stop", "recover"):
         raise SystemExit("[strata] config \"reasoning_loop_recovery\" must be false, \"stop\" or \"recover\", "
                          f"not {recovery!r}")
     svc.reasoning_loop_recovery = recovery
-    svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
-    svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
-    if a.engine == "strata" and groups:                 # replicas: every card of every group
+    svc.gpu_index = (gpu_list(cfg) or [0])[0]
+    svc.gpu_indices = gpu_list(cfg)
+    if a.engine == "strata" and groups:
         svc.gpu_indices = [c for g in groups for c in g]
         svc.gpu_index = svc.gpu_indices[0]
-    svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
+    svc.backend = cfg.get("backend")
     if a.config:
-        svc.config_path = a.config                      # #564: the web page's Settings view
-    if a.config:                                        # the Chat settings shared with other apps, from last time
+        svc.config_path = a.config
+    if a.config:
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:
             svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
@@ -7337,59 +6997,84 @@ def main() -> int:
         print(f"[strata] starting {len(hub.servers)} MCP server{'s' * (len(hub.servers) != 1)} for the web app's "
               f"chat: {', '.join(hub.servers)}", flush=True)
         hub.start()
-        atexit.register(hub.close)                      # the servers Strata started end with it
+        atexit.register(hub.close)
     httpd = serve(svc, host=a.host, port=a.port)
     svc.start_idle_unload()
     svc.start_vision_idle()
-    here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
-    print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
-          f"context {engine.max_context} tokens{', images on' if vision else ''}"
-          f"{', API key required' if svc.api_key else ''})", flush=True)
-    print(f"       open http://{here}:{a.port}/ in a browser to chat; close this window to stop the model", flush=True)
-    if a.host not in ("127.0.0.1", "localhost", "::1"):
-        # issue #26: reachable from other devices - say at which address, and what can still block it
-        ips = lan_addresses()
-        for ip in ips:
-            print(f"       from other devices: http://{ip}:{a.port}/   (API: http://{ip}:{a.port}/v1)", flush=True)
-        if not ips:
-            print("       from other devices: http://<this PC's IP address>:" + str(a.port) + "/", flush=True)
-        if not svc.api_key:
-            print("       WARNING: no API key - anyone on your network can use this model. Add \"api_key\": \"...\" "
-                  "to the config (clients send it as their API key; the web page asks for it)", flush=True)
-        if os.name == "nt":
-            print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "
-                  "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Strata " + str(a.port) + "\" "
-                  "-Direction Inbound -Protocol TCP -LocalPort " + str(a.port) + " -Action Allow -Profile Private\n"
-                  "       (and set this network to Private in Windows' network settings)", flush=True)
-    if a.open and cfg.get("open_browser") is not False:   # #609: the config's "open_browser": false wins (an older
-        import webbrowser                                  # run-<model>.bat still passes --open)
-        webbrowser.open(f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/")
-    # #96: docker stop sends SIGTERM, which Python ignores by default, so the container's PID 1 would be killed after
-    # the grace period with the engine still running. SIGTERM takes Ctrl+C's path below (QUIT to the engine).
-    # SIGINT keeps Python's own handler, so Ctrl+C and a second Ctrl+C work as before.
-    def on_sigterm(signum, frame):
+    _shutting_down_at = [None]
+    _SIGNAL_DEBOUNCE_S = 0.5
+
+    def _on_stop_signal(signum, frame):
+        now = time.monotonic()
+        first = _shutting_down_at[0]
+        if first is None:
+            _shutting_down_at[0] = now
+            raise KeyboardInterrupt
+        if signum == signal.SIGTERM or (now - first) < _SIGNAL_DEBOUNCE_S:
+            return
         raise KeyboardInterrupt
+
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(_sig, _on_stop_signal)
+        except (ValueError, OSError, AttributeError):
+            pass
     try:
-        signal.signal(signal.SIGTERM, on_sigterm)
-    except (ValueError, OSError, AttributeError):         # not the main thread
-        pass
-    try:
+        here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
+        print(f"ready: http://{here}:{a.port}/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, "
+              f"context {engine.max_context} tokens{', images on' if vision else ''}"
+              f"{', API key required' if svc.api_key else ''})", flush=True)
+        print(f"       open http://{here}:{a.port}/ in a browser to chat; close this window to stop the model", flush=True)
+        if a.host not in ("127.0.0.1", "localhost", "::1"):
+            ips = lan_addresses()
+            for ip in ips:
+                print(f"       from other devices: http://{ip}:{a.port}/   (API: http://{ip}:{a.port}/v1)", flush=True)
+            if not ips:
+                print("       from other devices: http://<this PC's IP address>:" + str(a.port) + "/", flush=True)
+            if not svc.api_key:
+                print("       WARNING: no API key - anyone on your network can use this model. Add \"api_key\": \"...\" "
+                      "to the config (clients send it as their API key; the web page asks for it)", flush=True)
+            if os.name == "nt":
+                print("       nothing arrives? Windows Firewall blocks it until allowed: accept its prompt for Python, or run "
+                      "in an admin PowerShell:\n         New-NetFirewallRule -DisplayName \"Strata " + str(a.port) + "\" "
+                      "-Direction Inbound -Protocol TCP -LocalPort " + str(a.port) + " -Action Allow -Profile Private\n"
+                      "       (and set this network to Private in Windows' network settings)", flush=True)
+        if a.open and cfg.get("open_browser") is not False:
+            import webbrowser
+            webbrowser.open(f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/")
         while True:
-            time.sleep(1)                               # Windows never delivers Ctrl+C to an untimed Event.wait()
+            time.sleep(1)
     except KeyboardInterrupt:
-        print("\n[strata] stopping (Ctrl+C again to end the engine at once) ...", flush=True)
-        closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
-                   hub.close if hub is not None else None]
-        for close in filter(None, closers):
-            try:
-                close()
-            except KeyboardInterrupt:                   # a second Ctrl+C: don't wait for the engine to free its memory
-                if getattr(engine, "proc", None):
+        if _shutting_down_at[0] is None:
+            _shutting_down_at[0] = time.monotonic()
+        try:
+            print("\n[strata] stopping (Ctrl+C again to end the engine at once) ...", flush=True)
+            closers = [httpd.shutdown, getattr(engine, "close", None), vision.shutdown if vision else None,
+                       hub.close if hub is not None else None]
+            for close in filter(None, closers):
+                try:
+                    close()
+                except KeyboardInterrupt:
+                    if getattr(engine, "proc", None):
+                        try:
+                            engine.proc.kill()
+                        except OSError:
+                            pass
+        except KeyboardInterrupt:
+            if getattr(engine, "proc", None):
+                try:
                     engine.proc.kill()
+                except OSError:
+                    pass
+        for _sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                signal.signal(_sig, signal.SIG_IGN)
+            except (ValueError, OSError, AttributeError):
+                pass
         try:
             from serve import cache_drop
-            cache_drop.drop_after_exit(engine)           # opt-in (STRATA_DROP_CACHE_ON_EXIT=1), default unchanged
-        except Exception as e:  # noqa: BLE001 - never block the exit
+            cache_drop.drop_after_exit(engine)
+        except Exception as e:
             print(f"[strata] could not release the model files' cache: {e}", flush=True)
         print("[strata] stopped", flush=True)
     return 0

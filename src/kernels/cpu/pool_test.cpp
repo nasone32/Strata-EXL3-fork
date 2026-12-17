@@ -1,18 +1,3 @@
-// src/kernels/cpu/pool_test.cpp - P2.S3's test for the expert pool.
-//
-// The pool's correctness claims are small and specific, so they are checked directly rather than through a
-// timing number:
-//
-//   1. THE SAME ANSWER AS SERIAL.  Every job's output must be bit-identical to running that expert serially.
-//      Each worker owns its own `ExpertScratch`, and the jobs share one read-only activation, so there is no
-//      legitimate source of difference - "close enough" here would be hiding a data race.
-//   2. EVERY JOB RUNS EXACTLY ONCE.  Claiming is `head.fetch_add`, and an off-by-one in the bound is the
-//      classic pool bug: it either drops a job or runs one twice.  Checked with a sentinel-filled output
-//      buffer, so a dropped job is visible as an untouched slot rather than as a slightly wrong number.
-//   3. REPEATED BATCHES.  A pool that works once and hangs or corrupts on the second `run()` is the failure
-//      mode the park protocol exists to prevent, so `run()` is called many times in a row.
-//   4. A BATCH BIGGER AND SMALLER THAN THE WORKER COUNT, because `n < workers` leaves most workers claiming
-//      nothing and `n > workers` is the real case (10 experts, 5 workers).
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 
@@ -49,7 +34,7 @@ double now_ms() {
     return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool selftest = false;
@@ -73,7 +58,6 @@ int main(int argc, char** argv) {
 
     int bad = 0;
 
-    // ---- ten experts off one layer, which is exactly what a token uses
     const int NEXP = 10;
     std::vector<std::vector<uint8_t>> blobs((size_t) NEXP);
     for (int e = 0; e < NEXP; ++e)
@@ -90,7 +74,6 @@ int main(int argc, char** argv) {
     cpu::ActQ act;
     cpu::act_quant_q8_1(x.data(), cpu::H, act);
 
-    // ---- serial reference
     std::vector<float> ref((size_t) NEXP * cpu::H);
     {
         cpu::ExpertScratch ws;
@@ -98,7 +81,6 @@ int main(int argc, char** argv) {
             cpu::s2_expert_vnni_q(blobs[(size_t) e].data(), act, ref.data() + (size_t) e * cpu::H, ws);
     }
 
-    // ---- the pool
     const std::vector<int> cores = cpu::physical_cores(true);
     const int hw = (int) std::thread::hardware_concurrency();
     std::printf("  %-44s %d logical, %d physical (skipping the first)\n", "cores the pool will use",
@@ -112,9 +94,6 @@ int main(int argc, char** argv) {
     std::vector<float> weights((size_t) NEXP);
     for (int e = 0; e < NEXP; ++e) weights[(size_t) e] = 0.1f * (float) (e + 1);
 
-    // ---- 1 + 2: same answer as serial, and every job exactly once.
-    // The output buffer starts at a sentinel no real result can equal, so a job that never runs shows up as
-    // an untouched slot instead of as a plausible number.
     const float SENTINEL = -1.2345e33f;
     for (int e = 0; e < NEXP; ++e) {
         jobs[(size_t) e].blob = blobs[(size_t) e].data();
@@ -138,14 +117,10 @@ int main(int argc, char** argv) {
     std::printf("  %-44s %s (%lld of %d outputs untouched)\n", "every job ran exactly once",
                 not_run ? "*** NO ***" : "yes", not_run, NEXP * cpu::H);
     if (not_run) ++bad;
-    // BIT-IDENTICAL, not "close".  Each worker has a private scratch and the activation is shared read-only,
-    // so any difference at all is a race or a scratch collision - and a tolerance would hide exactly that.
     std::printf("  %-44s %s (%lld of %d differ, worst |d| %.3e)\n", "identical to the serial run",
                 diff ? "*** NO ***" : "yes", diff, NEXP * cpu::H, (double) worst);
     if (diff) ++bad;
 
-    // ---- 3: repeated batches.  A park protocol that works once and corrupts on the second call is the
-    //        exact failure this loop is here to catch.
     {
         int repeats_bad = 0;
         for (int r = 0; r < 200; ++r) {
@@ -163,7 +138,6 @@ int main(int argc, char** argv) {
         if (repeats_bad) ++bad;
     }
 
-    // ---- 4: batch sizes either side of the worker count
     {
         int size_bad = 0;
         for (int n : {1, 2, pool.workers() - 1 > 0 ? pool.workers() - 1 : 1, pool.workers(),
@@ -183,13 +157,6 @@ int main(int argc, char** argv) {
         if (size_bad) ++bad;
     }
 
-    // ---- and the number that matters for the ledger: c for one layer, 10 experts over 48 layers.
-    //
-    // BEST OF N, not a mean.  The first version divided a 10-run total by 10 and reported 6.604 ms per layer -
-    // 2.1 GB/s against L9's measured 42.55 - purely because a CUDA build was running on the same 6-core
-    // machine at the time.  A mean over a contended machine measures the contention; a best-of measures the
-    // instrument, and every other timing tool in this project already takes the best.  The spread is printed
-    // so a contended run is visible rather than being read as a regression.
     {
         const int REPS = 20;
         std::vector<double> t((size_t) REPS, 0.0);

@@ -27,7 +27,6 @@ class Entrypoint(unittest.TestCase):
         self.data = self.tmp / "data"
         (self.opt / ".venv" / "bin").mkdir(parents=True)
         (self.data / "config").mkdir(parents=True)
-        # the stub "python": setup.py --setup writes the config the way setup does; a plain start prints what it would load
         stub = self.opt / ".venv" / "bin" / "python"
         stub.write_text('#!/bin/sh\nif [ "$2" = "--setup" ]; then echo \'{"args": ["from-setup"]}\' > strata-iq3_s.json\n'
                         'else echo "STARTED WITH: $(cat strata-iq3_s.json)"; fi\n', encoding="utf-8")
@@ -44,7 +43,7 @@ class Entrypoint(unittest.TestCase):
 
     def test_edited_volume_config_wins_over_a_regular_file_in_opt(self):
         (self.data / "config" / "strata-iq3_s.json").write_text('{"args": ["edited", "--kv-resident", "32768"]}\n')
-        (self.opt / "strata-iq3_s.json").write_text('{"args": ["stale"]}\n')      # left by an earlier setup
+        (self.opt / "strata-iq3_s.json").write_text('{"args": ["stale"]}\n')
         out = self.run_entry("0")
         self.assertIn("edited", out)
         self.assertNotIn("stale", out)
@@ -55,14 +54,14 @@ class Entrypoint(unittest.TestCase):
         self.assertIn("on-volume", self.run_entry("0"))
 
     def test_first_setup_copies_the_config_to_the_volume_and_the_next_start_links_it(self):
-        out = self.run_entry("0")                                    # no config on the volume: setup runs
+        out = self.run_entry("0")
         self.assertIn("from-setup", out)
         cfg = self.data / "config" / "strata-iq3_s.json"
         self.assertIn("from-setup", cfg.read_text())
         cfg.write_text('{"args": ["edited-later"]}\n')
-        self.assertIn("edited-later", self.run_entry("0"))           # the regular file setup left is replaced by the link
+        self.assertIn("edited-later", self.run_entry("0"))
 
-    def test_existing_link_into_the_data_config_dir_is_kept(self):      # a pod command that picked a config by linking
+    def test_existing_link_into_the_data_config_dir_is_kept(self):
         (self.data / "config" / "strata-iq3_s.json").write_text('{"args": ["plain"]}\n')
         other = self.data / "config" / "strata-iq3_s.1x4.json"
         other.write_text('{"args": ["batch8"]}\n')
@@ -101,7 +100,7 @@ class Entrypoint(unittest.TestCase):
         (self.data / "config" / "strata-iq3_s.json").write_text('{"args": ["x"]}\n')
         env = dict(os.environ, STRATA_DATA=str(self.data), MODEL="IQ3_S", REINSTALL="0", STRATA_CPUINFO=str(info))
         r = subprocess.run([SH, str(self.script)], env=env, capture_output=True, text=True, timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)     # a warning, never a stop (#1584)
+        self.assertEqual(r.returncode, 0, r.stderr)
         return r.stderr
 
     def test_a_cpu_without_avx2_is_warned_not_stopped(self):

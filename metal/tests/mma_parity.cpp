@@ -1,8 +1,3 @@
-// metal/tests/mma_parity.cpp - the simdgroup-matrix GEMV (mma.metal): parity vs double for every dense format, each
-// token of a window bitwise a one-token call, and its speed on the packs' shapes against the per-lane GEMV.
-//
-//   mma_parity            parity
-//   mma_parity --bench    speed, 1 / 3 / 8 tokens
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -25,7 +20,7 @@ int xkind(int t) {
         default: return 0;
     }
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -68,7 +63,6 @@ int main(int argc, char** argv) {
                             se += e * e;
                             sr += ref * ref;
                         }
-                    // the window property: token tt's column vs a one-token call on x shifted to row 0
                     int notex = 0;
                     if (nt > 1) {
                         mtl::Pipeline p1 = cx.pipeline(lib, "gemv_mma_" + std::to_string(t) + "_2", mtl::Constants().i(4, 1));
@@ -76,7 +70,6 @@ int main(int argc, char** argv) {
                             mtl::Dispatch d1 = d;
                             d1.p = &p1;
                             d1.args = {mtl::Arg::B(W), mtl::Arg::B(x, 4 * (size_t)tt * n_in), mtl::Arg::B(y1), mtl::Arg::V(a)};
-                            // rows past the window come from the following tokens' memory: padding only
                             cx.run({d1});
                             notex += std::memcmp(y1.ptr, y.as<float>() + tt * n_out, 4 * n_out) != 0;
                         }
@@ -130,7 +123,6 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < 5; ++i) t.push_back(cx.run(ds) / ds.size());
                 return median(t);
             };
-            // the per-lane GEMV with its usual tile
             const int L = s.n_in >= 6144 ? 32 : (s.n_out <= 640 || s.type == ref::Q2_0 || s.type == ref::BF16) ? 32 : 16;
             const int S = s.n_in >= 6144 ? 8 : 4, K = s.n_in >= 6144 ? 2 : 1;
             mtl::Pipeline pl = cx.pipeline(lib, "gemv_" + std::to_string(s.type) + "_" + std::to_string(L) + "_1_" +

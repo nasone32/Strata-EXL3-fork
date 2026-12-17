@@ -16,7 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
-import calibrate as CAL  # noqa: E402
+import calibrate as CAL
 
 
 class FakeEngine:
@@ -58,7 +58,6 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(res["settings"], {})
 
     def test_small_gain_is_noise(self):
-        # 2% better at pcie 0.35: below MIN_GAIN, so the default stays
         res, _ = self.run_with(lambda f, p, w: 51.0 if abs(f - 0.35) < 1e-6 else 50.0)
         self.assertEqual(res["settings"], {})
 
@@ -71,15 +70,12 @@ class Calibrate(unittest.TestCase):
         self.assertNotIn("--pool-workers", res["settings"])
 
     def test_fewer_workers(self):
-        # a hybrid CPU: half the workers is 20% faster
         res, starts = self.run_with(lambda f, p, w: 60.0 if w == 3 else 50.0, workers=6)
         self.assertEqual(res["settings"].get("--pool-workers"), "3")
-        # one start per worker count and per expert-tier candidate, plus the sweep
         self.assertEqual(len(starts), 1 + len(CAL.worker_candidates(6)) + len(CAL.ADAPT_CANDIDATES))
-        self.assertEqual(CAL.arg_value(starts[0], "--spec-min-p"), "0.5")   # measured against the product default
+        self.assertEqual(CAL.arg_value(starts[0], "--spec-min-p"), "0.5")
 
     def test_a_failed_restart_keeps_the_measurements_1337(self):
-        # the top PCIe share wins by far; every later restart (the worker counts, the expert tier) fails to start
         n = {"starts": 0}
 
         def start(args):
@@ -89,7 +85,7 @@ class Calibrate(unittest.TestCase):
             return FakeEngine(args, lambda f, p, w: 80.0 if f == 0.75 else 50.0, 6)
         said = []
         res = CAL.measure(BASE, [[1, 2, 3]] * 3, start, say=said.append)
-        self.assertEqual(res["settings"].get("--pcie-frac"), "0.75")        # steps 1-3 survived
+        self.assertEqual(res["settings"].get("--pcie-frac"), "0.75")
         self.assertGreater(len(res["report"]["failed_starts"]), 1)
         self.assertTrue(any("did not start" in x and "cudaMalloc" in x for x in said))
         self.assertEqual(res["report"]["workers"], {})
@@ -105,21 +101,18 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(list(res["report"]["failed_starts"]), ["3 workers"])
 
     def test_adaptive_tier(self):
-        # a slow-RAM PC: swapping 160 experts per round is 10% faster, 80 is 2% (noise)
         res, starts = self.run_with(lambda f, p, w: 50.0, adapt={"160": 1.10, "80": 1.02})
         self.assertEqual([res["settings"].get(f) for f in CAL.ADAPT_FLAGS], ["1", "160", "0.97"])
         flat, _ = self.run_with(lambda f, p, w: 50.0, adapt={"160": 1.02})
         self.assertFalse(any(f in flat["settings"] for f in CAL.ADAPT_FLAGS))
-        # the candidates are measured with the worker count chosen before
         res, starts = self.run_with(lambda f, p, w: 60.0 if w == 3 else 50.0, workers=6, adapt={"160": 1.10})
         self.assertEqual(res["settings"].get("--pool-workers"), "3")
         self.assertTrue(all(CAL.arg_value(a, "--pool-workers") == "3" for a in starts[-len(CAL.ADAPT_CANDIDATES):]))
         a = CAL.apply(BASE, res["settings"])
         self.assertEqual(CAL.arg_value(a, "--adapt-swaps"), "160")
-        self.assertIsNone(CAL.arg_value(CAL.apply(a, {}), "--adapt-swaps"))   # an old calibration's tier goes
+        self.assertIsNone(CAL.arg_value(CAL.apply(a, {}), "--adapt-swaps"))
 
     def test_old_calibration_is_the_baseline_reset(self):
-        # a config tuned earlier: the measurement starts from the product defaults, not from those values
         base = CAL.apply(BASE, {"--pcie-frac": "0.20", "--pool-workers": "3", "--spec-min-p": "0.70"})
         _, starts = self.run_with(lambda f, p, w: 50.0, base=base)
         self.assertIsNone(CAL.arg_value(starts[0], "--pcie-frac"))
@@ -131,22 +124,21 @@ class Calibrate(unittest.TestCase):
         self.assertEqual(CAL.arg_value(a, "--pcie-frac"), "0.35")
         self.assertEqual(CAL.arg_value(a, "--pool-workers"), "4")
         self.assertEqual(CAL.arg_value(a, "--spec-min-p"), "0.5")
-        b = CAL.apply(a, {})                                # back to the defaults
+        b = CAL.apply(a, {})
         self.assertIsNone(CAL.arg_value(b, "--pcie-frac"))
         self.assertIsNone(CAL.arg_value(b, "--pool-workers"))
         self.assertEqual(b.count("--spec-min-p"), 1)
 
     def test_engine_args_are_the_servers(self):
-        # #447: a "gpu" list is a layer split only with two or more cards; "0,2" is one too; split_skip_if_fits counts
         helper = {"args": BASE + ["--expert-cache-device1", "1800"], "gpu": [0], "env": {"CUDA_VISIBLE_DEVICES": "0,1"}}
-        self.assertEqual(CAL.engine_args(helper), helper["args"])                 # one stage + a helper card: no split
+        self.assertEqual(CAL.engine_args(helper), helper["args"])
         self.assertEqual(CAL.engine_args({"args": BASE, "gpu": 1}), BASE)
         self.assertEqual(CAL.engine_args({"args": BASE, "gpu": [0, 2]}), BASE + ["--layer-split", "auto"])
         self.assertEqual(CAL.engine_args({"args": BASE, "gpu": "0,2", "layer_split": "18"}),
                          BASE + ["--layer-split", "18"])
         self.assertEqual(CAL.engine_args({"args": BASE, "gpu": [0, 1], "split_skip_if_fits": True}),
                          BASE + ["--layer-split", "auto", "--split-skip-if-fits"])
-        own = BASE + ["--layer-split", ""]                                       # the config's own value wins
+        own = BASE + ["--layer-split", ""]
         self.assertEqual(CAL.engine_args({"args": own, "gpu": [0, 1]}), own)
 
     def test_run_measures_with_the_servers_args(self):
@@ -178,17 +170,17 @@ class Calibrate(unittest.TestCase):
                              "split needs a GPU that runs no stage (2 visible, 2 used by the split)")
             with open(log, "a", encoding="utf-8") as f:
                 f.write("Segmentation fault\n")
-            self.assertIn("--expert-cache-remote", CAL.engine_error(str(log), since))   # the engine's own line first
-            self.assertEqual(CAL.engine_error(str(log), log.stat().st_size), None)   # nothing new since
+            self.assertIn("--expert-cache-remote", CAL.engine_error(str(log), since))
+            self.assertEqual(CAL.engine_error(str(log), log.stat().st_size), None)
             self.assertIsNone(CAL.engine_error(None))
             self.assertIsNone(CAL.engine_error(str(Path(d) / "missing.log")))
 
     def test_worker_candidates(self):
         self.assertEqual(CAL.worker_candidates(6), [6, 4, 3, 2])
-        self.assertEqual(CAL.worker_candidates(23), [23, 15, 12, 6])        # a quarter: 4 beat 15 on 8P + 16E
-        self.assertEqual(CAL.worker_candidates(23, (7,)), [23, 15, 12, 6, 7])   # P-cores - 1
-        self.assertEqual(CAL.worker_candidates(35, (17,)), [35, 23, 18, 9, 17])  # 2 sockets: one socket's cores - 1
-        self.assertEqual(CAL.worker_candidates(6, (6, 1, 9)), [6, 4, 3, 2])      # none above the default, none below 2
+        self.assertEqual(CAL.worker_candidates(23), [23, 15, 12, 6])
+        self.assertEqual(CAL.worker_candidates(23, (7,)), [23, 15, 12, 6, 7])
+        self.assertEqual(CAL.worker_candidates(35, (17,)), [35, 23, 18, 9, 17])
+        self.assertEqual(CAL.worker_candidates(6, (6, 1, 9)), [6, 4, 3, 2])
         self.assertEqual(CAL.worker_candidates(3), [3, 2])
         self.assertEqual(CAL.worker_candidates(1), [1])
 
@@ -230,9 +222,7 @@ class SetupIntegration(unittest.TestCase):
         self.assertEqual(CAL.arg_value(written["args"], "--pcie-frac"), "0.20")
         saved = self.S.saved_calibration(written)
         self.assertEqual(saved["settings"], {"--pcie-frac": "0.20"})
-        # another model on the same PC has no calibration yet
         self.assertIsNone(self.S.saved_calibration({**written, "model_name": "swift-iq2_xs"}))
-        # another context size is another key (its KV cache changes the expert cache)
         other = dict(written, args=CAL.with_arg(written["args"], "--max-context", "131072"))
         self.assertIsNone(self.S.saved_calibration(other))
 
@@ -248,7 +238,6 @@ class SetupIntegration(unittest.TestCase):
         self.assertIsNone(self.S.saved_calibration({"args": BASE, "model_name": "m"}))
 
     def test_failed_calibration_says_the_engines_reason(self):
-        # #447: the engine's last error line is printed, and the --calibrate run repeats the failure before it starts
         import contextlib
         import io
         log = Path(self.tmp.name) / "strata-q2_0.log"

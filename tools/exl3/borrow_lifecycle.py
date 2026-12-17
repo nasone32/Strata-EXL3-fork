@@ -54,7 +54,7 @@ def long_prompt(tk, count, question):
 def gen(eng, deadline, ids, max_new, stop=False):
     eng.send(f"GEN {max_new} temperature=0 seed=7319 " + ",".join(map(str, ids)))
     if stop:
-        time.sleep(1.0)   # the STOP must land while the long prompt is still being read
+        time.sleep(1.0)
         eng.send("STOP")
     tokens, pp, finish = [], [], None
     while True:
@@ -85,14 +85,12 @@ def run_arm(name, cfg, out, tk, borrow, trace):
             if eng.receive(deadline).startswith("READY "):
                 break
         a = long_prompt(tk, 3000, "Summarize the records above in three sentences.")
-        # a ~1300-token follow-up: the suffix must read BATCHED (one chunk), not through the windows
         follow = long_prompt(tk, 1300, "Now write a detailed technical essay about database indexing "
                                        "tradeoffs, covering B-trees, LSM trees and recovery.")
-        short = chat(tk, "Reply with the single word: ready.")                # ~20 tokens: the window path
-        medium = long_prompt(tk, 300, "Name three benefits of database indexes with examples.")  # one chunk
+        short = chat(tk, "Reply with the single word: ready.")
+        medium = long_prompt(tk, 300, "Name three benefits of database indexes with examples.")
         r = {}
         r["turn1"], r["turn1_pp"], r["turn1_done"] = gen(eng, deadline, a, 48)
-        # the follow-up reuses turn1's prefix (a checkpoint): only the suffix may be read
         r["turn2"], r["turn2_pp"], r["turn2_done"] = gen(eng, deadline, a + r["turn1"] + follow, 32)
         r["short"], r["short_pp"], r["short_done"] = gen(eng, deadline, short, 32)
         r["medium"], r["medium_pp"], r["medium_done"] = gen(eng, deadline, medium, 32)
@@ -121,7 +119,7 @@ def eligibility(name, cfg, out, args_override, expect_line, expect_absent):
     args = list(cfg["_args"])
     for flag, new in args_override:
         if flag in args and args.index(flag) + 1 < len(args):
-            args[args.index(flag) + 1] = new   # the flag's VALUE (e.g. --prefill 8192 -> auto)
+            args[args.index(flag) + 1] = new
         else:
             args += [flag, new]
     d = out / name
@@ -152,7 +150,7 @@ def main():
     cfg = json.loads(a.config.read_text())
     tk = load_tokenizer(cfg["tokenizer"])
     args = list(cfg["args"])
-    for i, v in enumerate(args):   # the lifecycle runs an explicit, smaller chunk than the bench config
+    for i, v in enumerate(args):
         if v == "--prefill" and i + 1 < len(args):
             args[i + 1] = str(a.prefill)
     cfg["_engine"], cfg["_args"] = a.engine, args
@@ -174,17 +172,13 @@ def main():
     for turn in ("turn1", "turn2", "short", "medium", "after"):
         check(f"{turn}_tokens_identical", borrowed[turn] == owned[turn] and len(borrowed[turn]) > 0)
     check("turn1_reached_length", "length" in borrowed["turn1_done"])
-    for turn in ("turn2", "short", "medium", "after"):   # tiny prompts may end on EOS ("stop")
+    for turn in ("turn2", "short", "medium", "after"):
         check(f"{turn}_finish_agrees", borrowed[f"{turn}_done"].split()[5] == owned[f"{turn}_done"].split()[5])
     check("cancel_acknowledged", "cancel" in borrowed["cancel_done"] and "cancel" in owned["cancel_done"])
-    # prefix reuse: turn2's ~1350-token suffix reads in fewer chunks than turn1's 3000 tokens.
-    # PP prints once per chunk, so the line count is the read shape, not a timing signal.
     check("turn1_three_steps", len(borrowed["turn1_pp"]) >= 2 and len(owned["turn1_pp"]) >= 2)
     check("turn2_prefix_reused", len(borrowed["turn2_pp"]) < len(borrowed["turn1_pp"]) and
           len(owned["turn2_pp"]) < len(owned["turn1_pp"]))
     check("medium_one_chunk", len(borrowed["medium_pp"]) <= 2 and len(owned["medium_pp"]) <= 2)
-    # the loan lifecycle itself: a restore per completed request that read batched (turn1, turn2,
-    # medium and the cancelled read); the window requests restore nothing because nothing was lent
     check("loan_restore_count", len(restores) >= 4)
     check("after_cancel_valid_request", len(borrowed["after"]) > 0 and borrowed["after"] == owned["after"])
 

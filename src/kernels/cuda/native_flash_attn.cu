@@ -43,9 +43,6 @@ __device__ __forceinline__ float warp_max(float x) {
     return x;
 }
 
-// D=256,ncols=1,F16/F16; 128 threads, nthreads_KQ=nthreads_V=8,
-// four values (float2) per load, four V columns per iteration. Padded length256
-// gives ntiles_KV=ceil(256/D)=1, so the pinned launcher selects grid.y=1.
 __launch_bounds__(128, 1)
 __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                        const half* __restrict__ v, const int32_t* __restrict__ step,
@@ -122,10 +119,6 @@ __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                     const int d = 2 * (i + j);
                     const float a = cell < width ? __half2float(v[(cell * 2 + kv) * 256 + d]) : 0.0f;
                     const float b = cell < width ? __half2float(v[(cell * 2 + kv) * 256 + d + 1]) : 0.0f;
-                    // The pinned sm120a binary contracts the old-accumulator
-                    // rescale with the FIRST addition: fma(rescale,old,round(V*w)).
-                    // Later columns use fma(V,w,acc). Explicit intrinsics retain
-                    // that order despite this adapter's masked-load branches.
                     if (k0 == 0) {
                         vkq[i0 / 8 + j].x = __fmaf_rn(rescale, vkq[i0 / 8 + j].x, __fmul_rn(a, weight));
                         vkq[i0 / 8 + j].y = __fmaf_rn(rescale, vkq[i0 / 8 + j].y, __fmul_rn(b, weight));
@@ -187,7 +180,7 @@ void validate_spans(const Span* spans, int count) {
         }
     }
 }
-} // namespace
+}
 
 void native_flash_attn_short_step(const float* q, const uint16_t* k, const uint16_t* v,
                                   const int32_t* step, int64_t capacity, int max_context,
@@ -209,4 +202,4 @@ void native_flash_attn_short_step(const float* q, const uint16_t* k, const uint1
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("native FlashAttention launch: ") + cudaGetErrorString(result));
 }
-} // namespace strata::kernels
+}

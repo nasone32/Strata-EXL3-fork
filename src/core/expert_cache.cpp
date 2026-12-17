@@ -1,15 +1,12 @@
-// src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 
-// #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
-// the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
 #define STRATA_EC_NO_VMM 1
 #endif
 
 #include <cuda_runtime.h>
 #if !defined(STRATA_EC_NO_VMM)
-#include <cuda.h>   // #533: the virtual memory management types (the functions come through the runtime's entry points)
+#include <cuda.h>
 #endif
 
 #include <algorithm>
@@ -22,15 +19,11 @@
 
 namespace strata::core {
 
-// See the header.  NVIDIA's DGX Spark Porting Guide (section 5.5, "Memory reporting on UMA systems") recommends the same:
-// not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here (unlike
-// NVIDIA's reference snippet): an expert cache that pushes the system into swap would be far slower than a smaller one.
 size_t device_free_bytes() {
     size_t free_b = 0, total_b = 0;
     cudaMemGetInfo(&free_b, &total_b);
-#if defined(__linux__) && !defined(STRATA_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
-    // per device: a box can mix an integrated GPU (an APU) with a discrete one, and the answer is the CURRENT device's
-    static std::atomic<int> uma_cache[64];   // 0 unknown, 1 integrated (unified memory), 2 discrete
+#if defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    static std::atomic<int> uma_cache[64];
     bool unified_memory = false;
     {
         int dev = 0, v = 0;
@@ -50,7 +43,6 @@ size_t device_free_bytes() {
             while (std::fgets(line, sizeof line, m))
                 if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
             std::fclose(m);
-            // STRATA_UMA_HEADROOM_GIB: a whole number of GiB, 0..1024; anything else keeps the default 6 (said once)
             static const long gib = [] {
                 const char* h = std::getenv("STRATA_UMA_HEADROOM_GIB");
                 if (h == nullptr) return 6L;
@@ -89,8 +81,6 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         return false;
     }
     const uint32_t version = hdr[0], nl = hdr[1], ne = hdr[2], want = hdr[3], n_ranked = hdr[4];
-    // the version comes first: the fields after it are only known to be these in a version 1 file, so a later
-    // format is refused by its number rather than read as if it were this one
     if (version != 1) {
         std::fclose(f);
         char buf[256];
@@ -194,13 +184,12 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         err = "write_expert_profile: cannot create " + tmp;
         return false;
     }
-    // the format is little-endian (make_profile.py's "<"): so is every machine this engine runs on
     bool ok = std::fwrite("STRP", 1, 4, f) == 4 && std::fwrite(hdr, 4, 5, f) == 5 &&
               (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
               std::fwrite(table.data(), 4, table.size(), f) == table.size();
     ok = (std::fclose(f) == 0) && ok;
     std::error_code ec;
-    if (ok) std::filesystem::rename(tmp, path, ec);   // replaces an existing file (MoveFileEx / rename(2))
+    if (ok) std::filesystem::rename(tmp, path, ec);
     if (!ok || ec) {
         std::filesystem::remove(tmp, ec);
         err = "write_expert_profile: cannot write " + path;
@@ -211,9 +200,6 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 
 ExpertCache::~ExpertCache() { close(); }
 
-// ---- #533: the segmented arena (--vram-elastic).  The driver API's virtual memory functions, looked up through the
-// runtime (no link against the driver library): one address range for the whole arena, backed by physical segments,
-// and the tail's segments unmapped / mapped again later.  Nothing here runs unless a segment size was set.
 #if !defined(STRATA_EC_NO_VMM)
 namespace {
 struct Vmm {
@@ -268,7 +254,6 @@ CUmemAllocationProp device_prop(int dev) {
     return prop;
 }
 
-// one segment: a physical allocation mapped at `va`, readable and writable by this device
 bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned long long& handle) {
     const CUmemAllocationProp prop = device_prop(dev);
     CUmemGenericAllocationHandle h = 0;
@@ -289,7 +274,7 @@ bool map_segment(const Vmm& v, int dev, CUdeviceptr va, size_t bytes, unsigned l
     handle = (unsigned long long) h;
     return true;
 }
-}  // namespace
+}
 #endif
 
 bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
@@ -335,7 +320,7 @@ bool ExpertCache::open_segmented(uint64_t want, std::string& err) {
             std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
                           "segmented cache could not be allocated", i + 1, segs_.size(),
                           (double) seg_size_[i] / 1073741824.0);
-            err = buf;   // "cudaMalloc failed": the auto cache's smaller-retry path reads it as an allocation failure
+            err = buf;
             release_segmented();
             return false;
         }
@@ -375,7 +360,6 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
     if (bytes >= full_bytes()) return slots_;
     if (bytes <= 0) return 0;
     if (off_.empty()) return blob_ > 0 ? bytes / blob_ : 0;
-    // off_[i + 1] is slot i's end: count the slots whose end is at most `bytes`
     return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
 }
 
@@ -389,7 +373,7 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string& err) {
     return false;
 #else
     const Vmm& v = vmm();
-    int64_t keep = 0, at = 0;   // the segments [0, keep) hold the first keep_bytes
+    int64_t keep = 0, at = 0;
     while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
     if (keep >= mapped_segs_) return true;
     if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -461,8 +445,8 @@ bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
 #endif
 
 namespace {
-bool g_cache_vmm = false;   // set_vmm
-}  // namespace
+bool g_cache_vmm = false;
+}
 
 void ExpertCache::set_vmm(bool enabled) { g_cache_vmm = enabled; }
 
@@ -480,15 +464,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 
     const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
 
-    // ---- **THE ALLOCATION IS CHECKED AGAINST THE CARD, NOT AGAINST THE REQUEST.**
-    //
-    // `cudaMalloc` failing is the easy case. The one that matters is a machine where the weights already own
-    // most of VRAM: the cache then takes what is left and `slots()` would report the number ASKED FOR while
-    // `device_slot()` walks off the end. So the free-VRAM figure is read and compared BEFORE the allocation,
-    // and the two numbers are named in the refusal.
     size_t free_b = 0, total_b = 0;
     if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess) {
-        free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
+        free_b = device_free_bytes();
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
@@ -502,10 +480,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
-    if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
+    if (seg_req_ > 0) {
         if (!open_segmented(want, err)) return false;
     } else if (g_cache_vmm && vmm_available()) {
-        // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
         if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
             char buf[256];
@@ -524,8 +501,6 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         err = buf;
         return false;
     }
-    // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
-    // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
     if (cudaMemset(base_, 0, (size_t) want) != cudaSuccess) {
         err = "ExpertCache: cudaMemset of the slot arena failed";
         close();
@@ -547,8 +522,6 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     next_free_ = 0;
     fills_ = 0;
     admitted_ = 0;
-    // R4.2g: each layer starts at the bottom of its own range.  Built here rather than lazily so `admit`
-    // stays allocation-free on the token path.
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
     for (int64_t l = 0; l < n_layers; ++l) {
         int64_t lo = 0, hi = 0;
@@ -564,11 +537,9 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
-        // 256-byte aligned slots, so every blob starts where the kernels' vector loads expect it
         off[i + 1] = off[i] + ((uint64_t) slot_bytes[i] + 255) / 256 * 256;
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
-    // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
     if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
@@ -580,8 +551,6 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         return false;
     }
 #endif
-    // #369: each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized
-    // "slots", so its seeds are not slot indices
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
     for (int64_t l = 0; l < n_layers; ++l) {
         int64_t lo = 0, hi = 0;
@@ -601,7 +570,7 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (vmm_) {
-        vmm_.reset();   // unmaps and frees every chunk it still holds
+        vmm_.reset();
         base_ = nullptr;
     } else if (base_ != nullptr) {
         cudaFree(base_);
@@ -619,8 +588,6 @@ void ExpertCache::close() {
     layer_next_.clear();
 }
 
-/// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
-/// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
 void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
     lo = 0;
     hi = 0;
@@ -639,18 +606,16 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
     if (residency_[at] != kNotResident) return residency_[at];
-    // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
-    // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
     if (per_layer_) {
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
+        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
     }
-    if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
+    if (next_free_ >= slots_) return kNotResident;
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
 }
@@ -701,8 +666,6 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         return false;
     }
 #if defined(STRATA_USE_HIP)
-    // Bound HIP's pageable-source staging to one expert instead of repeatedly
-    // registering regions of the mmap. The blocking copy completes before reuse.
     if (!blocking_staging_ || n > blocking_staging_bytes_) {
         err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
         return false;
@@ -753,9 +716,6 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
         err = "ExpertCache::verify_slot: slot outside the arena";
         return false;
     }
-    // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
-    // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
-    // comparison meaningful.
     std::vector<uint8_t> got((size_t) nb);
     const cudaError_t e = cudaMemcpy(got.data(), src, (size_t) nb, cudaMemcpyDeviceToHost);
     if (e != cudaSuccess) {
@@ -775,4 +735,4 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::strin
     return true;
 }
 
-}  // namespace strata::core
+}

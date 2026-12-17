@@ -22,7 +22,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import setup  # noqa: E402
+import setup
 
 SHA = re.compile(r"/resolve/[0-9a-f]{40}/")
 
@@ -53,7 +53,7 @@ def quiet(fn, *args, **kw):
 class HuggingFacePins(unittest.TestCase):
     def test_every_model_url_is_pinned(self):
         for name, fam in setup.FAMILIES.items():
-            if fam.get("ready"):                       # ready-made packs: pinned per file (test_ready_packs_pinned)
+            if fam.get("ready"):
                 continue
             for key in ("hf", "mmproj_hf"):
                 with self.subTest(family=name, key=key):
@@ -94,7 +94,6 @@ class HuggingFacePins(unittest.TestCase):
                 raise not_found(req.full_url)
             return Response(b"model bytes", status=200)
 
-        # the pinned Hugging Face path itself (setup's --source huggingface; auto may pick ModelScope)
         with tempfile.TemporaryDirectory() as d, mock.patch.object(setup.urllib.request, "urlopen", urlopen), \
                 mock.patch.dict(setup.os.environ, {"STRATA_SOURCE": "huggingface"}):
             dst = Path(d) / "m.gguf"
@@ -142,7 +141,6 @@ class HuggingFacePins(unittest.TestCase):
             mtp_fetch.REPO = pinned
 
     def test_hf_endpoint(self):
-        # #495: HF_ENDPOINT (a mirror) serves the same pinned revision; a trailing slash and blanks are dropped
         repo = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
         with mock.patch.dict(setup.os.environ, {}, clear=False):
             setup.os.environ.pop("HF_ENDPOINT", None)
@@ -164,13 +162,12 @@ class HuggingFacePins(unittest.TestCase):
                 importlib.reload(mtp_fetch)
                 self.assertTrue(mtp_fetch.REPO.startswith("https://hf-mirror.com/Qwen/Qwen3.8-Flash-Next/resolve/"))
                 self.assertRegex(mtp_fetch.REPO, SHA)
-                self.assertTrue(mtp_fetch.pinned())                 # the tensors' SHA-256 checks still apply
+                self.assertTrue(mtp_fetch.pinned())
         finally:
             importlib.reload(mtp_fetch)
         self.assertTrue(mtp_fetch.REPO.startswith("https://huggingface.co/"))
 
     def test_step5_names_the_folder(self):
-        # #495: where setup expects the model files, and how to give it files downloaded by hand
         from test_setup_golden import PROFILES, install
         ram, found = PROFILES["96GB-1x16GB"]
         with mock.patch.dict(setup.os.environ, {"HF_ENDPOINT": "https://hf-mirror.com"}):
@@ -282,7 +279,7 @@ class Engine(unittest.TestCase):
     def test_an_archive_that_does_not_unpack_is_not_kept(self):
         """#397, for an archive that does not unpack (not a zip, or a damaged one): it kept its zip and .done mark,
         so every later run failed on it, even after the right one was published."""
-        with tempfile.TemporaryDirectory() as folder:  # a --prebuilt folder, through the real download()
+        with tempfile.TemporaryDirectory() as folder:
             asset = Path(folder) / setup.PREBUILT_ASSET
             asset.write_bytes(b"<html>not a zip</html>")
             with self.assertRaises(zipfile.BadZipFile):
@@ -336,14 +333,14 @@ class Requirements(unittest.TestCase):
         ran, stamp = self.pip(None, lines)
         self.assertEqual(ran, lines)
         self.assertEqual(sorted(stamp), sorted(lines))
-        self.assertEqual(self.pip(stamp, lines)[0], [])                       # the second run: nothing
+        self.assertEqual(self.pip(stamp, lines)[0], [])
 
     def test_an_install_from_before_the_pins_is_left_alone(self):
         lines = setup.requirement_lines()
         legacy = sorted(setup.PY_PACKAGES) + ["nvidia-cublas==13.0.2.14"]
         deps = {"markupsafe", "certifi", "charset-normalizer", "idna", "urllib3", "colorama"}
         self.assertEqual(self.pip(legacy, lines, installed=deps)[0], [])
-        missing = [p for p in legacy if p != "psutil"]                         # an older list without psutil
+        missing = [p for p in legacy if p != "psutil"]
         ran, _ = self.pip(missing, lines, installed=deps)
         self.assertEqual(ran, ["psutil==7.2.2"])
 

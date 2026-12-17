@@ -8,7 +8,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from serve import server  # noqa: E402
+from serve import server
 
 
 class ControlCancelTest(unittest.TestCase):
@@ -31,13 +31,13 @@ class ControlCancelTest(unittest.TestCase):
         cancel = threading.Event()
         eng = self._engine(["PP 256 4096 1 100.0", "PP 512 4096 2 100.0", "PP 768 4096 3 100.0", "DONE 0"])
         gen = eng._control(cancel, lambda t: None)
-        self.assertIsNone(next(gen))               # first PP line, nothing cancelled yet
+        self.assertIsNone(next(gen))
         self.assertEqual(eng.sent, [])
         cancel.set()
-        self.assertIsNone(next(gen))               # the next PP line: STOP goes out now
+        self.assertIsNone(next(gen))
         self.assertEqual(eng.sent, ["STOP"])
         self.assertIsNone(next(gen))
-        self.assertEqual(eng.sent, ["STOP"])       # once
+        self.assertEqual(eng.sent, ["STOP"])
 
     def test_no_stop_without_cancel(self):
         eng = self._engine(["PP 256 4096 1 100.0", "DONE 0"])

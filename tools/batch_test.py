@@ -9,7 +9,7 @@ import argparse, json, os, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import strata_tokenizer as ST  # noqa: E402
+import strata_tokenizer as ST
 
 QUESTIONS = [
     "Explique en detail le fonctionnement d'un B-tree.",
@@ -114,7 +114,6 @@ def main():
                     break
             solo.append(got)
 
-    # batch: admit every prompt, then the slots decode together
     got = {i: [] for i in range(len(prompts))}
     done = {}
     t_admit = time.time()
@@ -168,7 +167,7 @@ def main():
     if a.dump:
         Path(a.dump).write_text(json.dumps({"solo": solo, "batch": [got[i] for i in range(len(prompts))]}), encoding="utf-8")
     eng.send("QUIT")
-    eng.p.wait(timeout=180)   # the next run needs the GPUs back
+    eng.p.wait(timeout=180)
     return 0 if ok else 2
 
 

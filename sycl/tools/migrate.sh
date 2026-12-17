@@ -1,9 +1,4 @@
 #!/usr/bin/env bash
-# CUDA -> SYCL migration of the Strata engine with SYCLomatic (dpct), run inside strata-sycl-dev.
-#   sycl/migrate.sh [repo] [out]      repo defaults to the Strata_B70 checkout beside this dir
-# Writes a compilation database first (there is no nvcc here, so CMake cannot make one), then migrates every
-# CUDA-touching source into <out> mirroring the tree. Files dpct leaves alone are not copied - the port's
-# CMake falls back to the original for those, so the diff against upstream stays the port itself.
 set -euo pipefail
 repo=${1:-/work/Strata_B70}
 out=${2:-$repo/sycl}
@@ -11,8 +6,7 @@ hdr=${CUDA_HEADERS:-/cuda-headers/include}
 set +u; source /opt/intel/oneapi/setvars.sh >/dev/null 2>&1 || true; set -u
 export PATH=/opt/intel/oneapi/dpcpp-ct/latest/bin:$PATH
 cd "$repo"
-# the compilation database: every .cu plus every .cpp/.hpp that includes a CUDA header
-db_dir=$(mktemp -d)                                        # outside the checkout: nothing to ignore in git
+db_dir=$(mktemp -d)
 trap 'rm -rf "$db_dir"' EXIT
 python3 - "$repo" "$hdr" "$db_dir" <<'PY'
 import json, os, re, sys, subprocess
@@ -36,8 +30,6 @@ json.dump(db, open(os.path.join(db_dir, "compile_commands.json"), "w"), indent=1
 print(len(db), "translation units")
 PY
 mkdir -p "$out"
-# --use-experimental-features: graph (cudaGraph -> sycl_ext_oneapi_graph), matrix (mma -> joint_matrix)
-# --gen-helper-function: copy the dpct helper headers next to the output so the port builds without the tool
 dpct -p "$db_dir" --in-root="$repo" --out-root="$out" \
      --cuda-include-path="$hdr" \
      --use-experimental-features=graph,matrix,logical-group,masked-sub-group-operation,occupancy-calculation,free-function-queries,local-memory-kernel-scope-allocation,bindless_images,virtual_mem,root-group,non-uniform-groups \

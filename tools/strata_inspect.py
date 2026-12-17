@@ -25,13 +25,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-import quantscope as qs  # noqa: E402
+import quantscope as qs
 
 FINGERPRINTS = ROOT / "data" / "gguf_fingerprints.json"
-ARCH = "qwen4exp"                                       # Qwen3.8-Flash-Next's general.architecture
-PREVIEW_ARCHS = {"qwen35moe": "Qwen3.6-35B-A3B"}         # model families Strata knows but does not run yet (T0)
+ARCH = "qwen4exp"
+PREVIEW_ARCHS = {"qwen35moe": "Qwen3.6-35B-A3B"}
 
-# the files setup installs: (family, model, ModelScope repository, file name prefix) - for --fingerprints
 KNOWN = [
     ("qwen", "Q2_0", "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "Q2_0/"),
     ("qwen", "IQ2_XS", "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF", "IQ2_XS/"),
@@ -139,7 +138,7 @@ def make_fingerprints(out: Path) -> None:
     for v in table.values():
         for r, ts in v.pop("roles").items():
             union[r] |= set(ts)
-    table["_roles"] = {r: sorted(ts) for r, ts in sorted(union.items())}   # every quantization each tensor has
+    table["_roles"] = {r: sorted(ts) for r, ts in sorted(union.items())}
     out.write_text(json.dumps(table, indent=1) + "\n", encoding="utf-8")
 
 

@@ -11,9 +11,9 @@ from serve import structured
 from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 try:
-    import jsonschema  # noqa: F401
+    import jsonschema
     HAVE_JSONSCHEMA = True
-except ImportError:                  # optional: json_schema answers are then only checked to be one object
+except ImportError:
     HAVE_JSONSCHEMA = False
 
 
@@ -105,11 +105,9 @@ class Structured(unittest.TestCase):
         self.assertEqual(self.chat('{"answer":4}', response_format=fmt)[0], 200)
         for script in ('[]', '{"x":NaN}', '{"x":1,"x":2}', '{"x":1e999}', 'no json at all', '{"x":'):
             self.assertEqual(self.chat(script, response_format=fmt)[0], 502)
-        # #762: the JSON object is taken out of a code fence or the prose around it (the object itself stays strict)
         for script in ('```json\n{}\n```', 'Here it is: {"answer":4} - done'):
             self.assertEqual(self.chat(script, response_format=fmt)[0], 200, script)
         self.assertEqual(self.chat('{"answer":4}', response_format=fmt, max_tokens=5)[0], 502)
-        # Plain text callers retain normal streaming, without a JSON validation gate.
         self.assertEqual(self.chat("Prose.", response_format={"type": "text"})[0], 200)
 
     def test_rejected_schema_does_not_load_the_engine_or_retry(self):
@@ -147,8 +145,6 @@ class Structured(unittest.TestCase):
             load.assert_not_called()
 
     def test_without_jsonschema_an_object_is_still_required(self):
-        # jsonschema is optional: without it json_schema answers are checked to be one JSON object, json_object
-        # never needs it, and nothing is imported at server start
         with mock.patch.object(structured, "_jsonschema", False):
             self.assertEqual(self.chat()[0], 200)
             for script in ("## Film Plan - Photobooth", "[1, 2]"):
@@ -158,8 +154,6 @@ class Structured(unittest.TestCase):
             self.assertEqual(self.chat('{"answer":4}', response_format={"type": "json_object"})[0], 200)
 
     def test_root_unions_of_object_shapes_are_accepted(self):
-        # A root anyOf of object shapes (sent by apps written against llama.cpp's grammar path) still means
-        # "one JSON object", so it is accepted; a non-object answer is still refused.
         claim = {"type": "object", "additionalProperties": False, "required": ["claim_text"],
                  "properties": {"claim_text": {"type": "string", "minLength": 1}}}
         empty = {"type": "object", "additionalProperties": False, "required": ["outcome"],
@@ -187,8 +181,8 @@ class Structured(unittest.TestCase):
             {"anyOf": []},
             {"oneOf": [obj, {"type": "array"}]},
             {"allOf": [{"type": "string"}]},
-            {"properties": {"x": {"type": "string"}}},           # no type: any JSON value validates
-            {"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/a"}}},   # reference cycle
+            {"properties": {"x": {"type": "string"}}},
+            {"$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#/$defs/a"}}},
             {"$ref": "#/$defs/missing", "$defs": {}},
             {"$ref": "#/$defs/s", "$defs": {"s": {"type": "string"}}},
         ]

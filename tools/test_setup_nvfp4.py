@@ -19,7 +19,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import setup  # noqa: E402
+import setup
 
 A, B = "owner/pack-a", "owner/pack-b"
 REV_A, REV_B = "a" * 40, "b" * 40
@@ -83,7 +83,7 @@ class ReadyPacks(unittest.TestCase):
 
     def test_a_wrong_file_is_refused_and_deleted(self):
         bad = self.mirror / A / "resolve" / REV_A / "dense-a.gguf"
-        bad.write_bytes(b"dense X")                    # same size, other bytes
+        bad.write_bytes(b"dense X")
         with self.assertRaises(SystemExit):
             quiet(setup.ready_fetch, "NVFP4", self.models)
         self.assertFalse((self.models / "owner--pack-a" / "dense-a.gguf").exists())
@@ -100,7 +100,7 @@ class Family(unittest.TestCase):
     def test_sizes_and_family(self):
         self.assertTrue(setup.FAMILIES["nvfp4"]["ready"])
         names = [m for m in setup.MODELS if "nvfp4" in setup.MODELS[m].get("families", ())]
-        self.assertEqual(names, ["NVFP4", "NVFP4-NVIDIA"])   # the GPTQ pack first: the default size
+        self.assertEqual(names, ["NVFP4", "NVFP4-NVIDIA"])
         for m in names:
             d = setup.MODELS[m]
             self.assertTrue(d["nvidia_only"])
@@ -135,9 +135,9 @@ class MockedInstall(unittest.TestCase):
         self.assertEqual(self.flag(a, "--native-dense-gguf"), dense)
         self.assertTrue(self.flag(a, "--ple-gguf").endswith("/ple-fp8.gguf"))
         self.assertTrue(self.flag(a, "--embd-gguf").endswith("/token-embd-bf16.gguf"))
-        self.assertNotIn("--mmap-experts", a)              # 128 GB: every expert in RAM
+        self.assertNotIn("--mmap-experts", a)
         self.assertNotIn("--resident-experts", a)
-        self.assertNotIn("vision", cfg)                    # --yes: images default off, as for every model
+        self.assertNotIn("vision", cfg)
         self.assertEqual(cfg["model_name"], "qwen3.8-flash-next-nvfp4-nvfp4")
         self.assertIn("Qwen Community License", out)
 
@@ -157,10 +157,10 @@ class MockedInstall(unittest.TestCase):
         self.assertIn("NVIDIA Open Model License", out)
 
     def test_96gb_keeps_every_expert_in_ram_64gb_takes_the_ram_budget(self):
-        code, out, cfg, _ = self.run_install("96GB-1x16GB")    # 68 GB of experts + 10 GB beside them fit 95.8
+        code, out, cfg, _ = self.run_install("96GB-1x16GB")
         self.assertEqual(code, 0, out[-2000:])
         self.assertFalse({"--mmap-experts", "--resident-experts"} & set(cfg["args"]))
-        code, out, cfg, _ = self.run_install("64GB-1x32GB")    # 64 GB: the RAM-budget mode (RAM less 24 GB)
+        code, out, cfg, _ = self.run_install("64GB-1x32GB")
         self.assertEqual(code, 0, out[-2000:])
         a = cfg["args"]
         self.assertFalse({"--mmap-experts", "--resident-experts"} & set(a))

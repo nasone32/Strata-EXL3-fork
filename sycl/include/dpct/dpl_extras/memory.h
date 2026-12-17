@@ -12,9 +12,6 @@
 #include <oneapi/dpl/memory>
 #include "functional.h"
 
-// Memory management section:
-// device_pointer, device_reference, swap, device_iterator, malloc_device,
-// device_new, free_device, device_delete
 namespace dpct {
 namespace detail {
 template <typename T>
@@ -45,7 +42,7 @@ using __buffer_allocator =
 #else
     sycl::buffer_allocator;
 #endif
-} // namespace detail
+}
 
 #ifdef DPCT_USM_LEVEL_NONE
 template <typename T, sycl::access_mode Mode = sycl::access_mode::read_write,
@@ -107,19 +104,17 @@ template <typename T>
 }
 
 namespace internal {
-// struct for checking if iterator is heterogeneous or not
 template <typename Iter,
-          typename Void = void> // for non-heterogeneous iterators
+          typename Void = void>
 struct is_hetero_iterator : std::false_type {};
 
-template <typename Iter> // for heterogeneous iterators
+template <typename Iter>
 struct is_hetero_iterator<
     Iter, typename std::enable_if<Iter::is_hetero::value, void>::type>
     : std::true_type {};
-} // namespace internal
+}
 
 #ifdef DPCT_USM_LEVEL_NONE
-// Must be forward declared due to default argument
 template <typename T>
 device_pointer<T> device_new(device_pointer<void>, const T &,
                              const std::size_t = 1);
@@ -133,7 +128,6 @@ protected:
   sycl::buffer<ValueType, 1, Allocator> buffer;
   std::size_t idx;
 
-  // Declare friend to give access to protected buffer and idx members
   template <typename T>
   friend device_pointer<T> device_new(device_pointer<void>, const T &,
                                       const std::size_t);
@@ -158,30 +152,20 @@ public:
 #endif
   device_pointer_base(const std::size_t count)
       : buffer(sycl::range<1>(count / sizeof(ValueType))), idx() {}
-  // buffer has no default ctor we pass zero-range to create an empty buffer
   device_pointer_base() : buffer(sycl::range<1>(0)) {}
   device_pointer_base(const device_pointer_base &in)
       : buffer(in.buffer), idx(in.idx) {}
   pointer get() const {
-    // This code returns a pointer data within to a sycl buffer accessor which
-    // is leaving scope. This relies on undefined behavior and may not provide
-    // a valid pointer to data inside that buffer.
     auto res =
         (const_cast<device_pointer_base *>(this)->buffer.get_host_access())
             .get_pointer();
     return res + idx;
   }
   operator ValueType *() {
-    // This code returns a pointer to data within a sycl buffer accessor which
-    // is leaving scope. This relies on undefined behavior and may not provide
-    // a valid pointer to data inside that buffer.
     auto res = (buffer.get_host_access()).get_pointer();
     return res + idx;
   }
   operator ValueType *() const {
-    // This code returns a pointer to data within a sycl buffer accessor which
-    // is leaving scope. This relies on undefined behavior and may not provide
-    // a valid pointer to data inside that buffer.
     auto res =
         (const_cast<device_pointer_base *>(this)->buffer.get_host_access())
             .get_pointer();
@@ -211,11 +195,11 @@ public:
     return idx - std::distance(oneapi::dpl::begin(buffer), it);
   }
 
-  std::size_t get_idx() const { return idx; } // required
+  std::size_t get_idx() const { return idx; }
 
   sycl::buffer<ValueType, 1, Allocator> get_buffer() {
     return buffer;
-  } // required
+  }
 };
 
 template <sycl::access_mode Mode, typename Allocator>
@@ -232,16 +216,15 @@ public:
   using pointer = void *;
   using reference = value_type &;
   using iterator_category = std::random_access_iterator_tag;
-  using is_hetero = std::true_type; // required
+  using is_hetero = std::true_type;
   using is_passed_directly = std::false_type;
-  static constexpr sycl::access_mode mode = Mode; // required
+  static constexpr sycl::access_mode mode = Mode;
 
   device_pointer(sycl::buffer<value_type, 1> in, std::size_t i = 0)
       : base_type(in, i) {}
 #ifdef __USE_DPCT
   template <typename OtherT> device_pointer(OtherT *ptr) : base_type(ptr) {}
 #endif
-  // needed for malloc_device, count is number of bytes to allocate
   device_pointer(const std::size_t count) : base_type(count) {}
   device_pointer() : base_type() {}
   device_pointer(const device_pointer &in) : base_type(in) {}
@@ -253,7 +236,6 @@ public:
     this->idx -= backward;
     return *this;
   }
-  // include operators from base class
   using base_type::operator++;
   using base_type::operator--;
   device_pointer &operator++() {
@@ -279,15 +261,14 @@ public:
   using pointer = T *;
   using reference = T &;
   using iterator_category = std::random_access_iterator_tag;
-  using is_hetero = std::true_type; // required
+  using is_hetero = std::true_type;
   using is_passed_directly = std::false_type;
-  static constexpr sycl::access_mode mode = Mode; // required
+  static constexpr sycl::access_mode mode = Mode;
 
   device_pointer(sycl::buffer<T, 1> in, std::size_t i = 0) : base_type(in, i) {}
 #ifdef __USE_DPCT
   template <typename OtherT> device_pointer(OtherT *ptr) : base_type(ptr) {}
 #endif
-  // needed for malloc_device, count is number of bytes to allocate
   device_pointer(const std::size_t count) : base_type(count) {}
   device_pointer() : base_type() {}
   device_pointer(const device_pointer &in) : base_type(in) {}
@@ -306,7 +287,6 @@ public:
                 sycl::range<1>(sizeof(value_type) * this->buffer.size()));
     return device_pointer<void>(converted_buf, this->idx);
   }
-  // include operators from base class
   using base_type::operator++;
   using base_type::operator--;
   device_pointer &operator++() {
@@ -376,18 +356,16 @@ public:
   using reference = value_type &;
   using const_reference = const value_type &;
   using iterator_category = std::random_access_iterator_tag;
-  using is_hetero = std::false_type;         // required
-  using is_passed_directly = std::true_type; // required
+  using is_hetero = std::false_type;
+  using is_passed_directly = std::true_type;
 
   device_pointer(void *p) : base_type(static_cast<value_type *>(p)) {}
-  // needed for malloc_device, count is number of bytes to allocate
   device_pointer(const std::size_t count) : base_type(count) {}
   device_pointer() : base_type() {}
   pointer get() const { return static_cast<pointer>(this->ptr); }
   operator void *() { return this->ptr; }
   operator void *() const { return this->ptr; }
 
-  // include operators from base class
   using base_type::operator++;
   using base_type::operator--;
   device_pointer &operator++() {
@@ -420,11 +398,10 @@ public:
   using reference = T &;
   using const_reference = const T &;
   using iterator_category = std::random_access_iterator_tag;
-  using is_hetero = std::false_type;         // required
-  using is_passed_directly = std::true_type; // required
+  using is_hetero = std::false_type;
+  using is_passed_directly = std::true_type;
 
   device_pointer(T *p) : base_type(p) {}
-  // needed for malloc_device, count is number of bytes to allocate
   device_pointer(const std::size_t count) : base_type(count) {}
   device_pointer() : base_type() {}
   device_pointer &operator=(const device_iterator<T> &in) {
@@ -434,7 +411,6 @@ public:
   operator device_pointer<void>() {
     return device_pointer<void>(static_cast<void *>(this->ptr));
   }
-  // include operators from base class
   using base_type::operator++;
   using base_type::operator--;
   device_pointer &operator++() {
@@ -468,9 +444,9 @@ public:
   using pointer = T *;
   using reference = T &;
   using iterator_category = std::random_access_iterator_tag;
-  using is_hetero = std::true_type;                // required
-  using is_passed_directly = std::false_type;      // required
-  static constexpr sycl::access_mode mode = Mode; // required
+  using is_hetero = std::true_type;
+  using is_passed_directly = std::false_type;
+  static constexpr sycl::access_mode mode = Mode;
 
   device_iterator() : Base() {}
   device_iterator(sycl::buffer<T, 1, Allocator> vec, std::size_t index)
@@ -478,7 +454,7 @@ public:
   device_iterator(const Base &dev_ptr) : Base(dev_ptr) {}
   template <sycl::access_mode inMode>
   device_iterator(const device_iterator<T, inMode, Allocator> &in)
-      : Base(in.buffer, in.idx) {} // required for iter_mode
+      : Base(in.buffer, in.idx) {}
   device_iterator &operator=(const device_iterator &in) {
     Base::buffer = in.buffer;
     Base::idx = in.idx;
@@ -544,11 +520,11 @@ public:
   bool operator<=(const device_iterator &it) const { return !(*this > it); }
   bool operator>=(const device_iterator &it) const { return !(*this < it); }
 
-  std::size_t get_idx() const { return Base::idx; } // required
+  std::size_t get_idx() const { return Base::idx; }
 
   sycl::buffer<T, 1, Allocator> get_buffer() {
     return Base::buffer;
-  } // required
+  }
 };
 #else
 template <typename T> class device_iterator : public device_pointer<T> {
@@ -563,17 +539,17 @@ public:
   using pointer = typename Base::pointer;
   using reference = typename Base::reference;
   using iterator_category = std::random_access_iterator_tag;
-  using is_hetero = std::false_type;         // required
-  using is_passed_directly = std::true_type; // required
+  using is_hetero = std::false_type;
+  using is_passed_directly = std::true_type;
   static constexpr sycl::access_mode mode =
-      sycl::access_mode::read_write; // required
+      sycl::access_mode::read_write;
 
   device_iterator() : Base(nullptr), idx(0) {}
   device_iterator(T *vec, std::size_t index) : Base(vec), idx(index) {}
   device_iterator(const Base &dev_ptr) : Base(dev_ptr), idx(0) {}
   template <sycl::access_mode inMode>
   device_iterator(const device_iterator<T> &in)
-      : Base(in.ptr), idx(in.idx) {} // required for iter_mode
+      : Base(in.ptr), idx(in.idx) {}
   device_iterator(const device_iterator &in) = default;
   device_iterator &operator=(const device_iterator &in) = default;
 
@@ -636,9 +612,9 @@ public:
   bool operator<=(const device_iterator &it) const { return !(*this > it); }
   bool operator>=(const device_iterator &it) const { return !(*this < it); }
 
-  std::size_t get_idx() const { return idx; } // required
+  std::size_t get_idx() const { return idx; }
 
-  device_iterator &get_buffer() { return *this; } // required
+  device_iterator &get_buffer() { return *this; }
 
   std::size_t size() const { return idx; }
 };
@@ -681,7 +657,6 @@ void free(PolicyOrTag &&policy_or_tag, Pointer ptr) {
 #else
 namespace internal {
 
-// Utility that converts a policy to a tag or reflects a provided tag
 template <typename PolicyOrTag> struct policy_or_tag_to_tag {
 private:
   using decayed_policy_or_tag_t = ::std::decay_t<PolicyOrTag>;
@@ -716,12 +691,8 @@ template <typename PolicyOrTag>
 inline constexpr bool is_host_policy_or_tag_v =
     is_host_policy_or_tag<PolicyOrTag>::value;
 
-} // namespace internal
+}
 
-// TODO: Make this class an iterator adaptor.
-// tagged_pointer provides a wrapper around a raw pointer type with a tag of the
-// location of the allocated memory. Standard pointer operations are supported
-// with this class.
 template <typename T, typename Tag> class tagged_pointer {
 public:
   using value_type = T;
@@ -782,9 +753,6 @@ private:
   T *m_ptr;
 };
 
-// Void specialization for tagged pointers. Iterator traits are not provided but
-// conversion to other non-void tagged pointers is allowed. Pointer arithmetic
-// is disallowed with this specialization.
 template <typename Tag> class tagged_pointer<void, Tag> {
 public:
   using difference_type = ::std::ptrdiff_t;
@@ -793,7 +761,6 @@ public:
   tagged_pointer(pointer ptr) : m_ptr(ptr) {}
   operator const void *() const { return m_ptr; }
   operator void *() { return m_ptr; }
-  // Enable tagged void pointer to convert to all other raw pointer types.
   template <typename OtherPtr> operator OtherPtr *() const {
     return static_cast<OtherPtr *>(this->m_ptr);
   }
@@ -804,8 +771,6 @@ private:
 
 namespace internal {
 
-// Internal utility to return raw pointer to allocated memory. Note that host
-// allocations are not device accessible (not pinned).
 template <typename PolicyOrTag>
 void *malloc_base(PolicyOrTag &&policy_or_tag, const ::std::size_t num_bytes) {
   using decayed_policy_or_tag_t = ::std::decay_t<PolicyOrTag>;
@@ -813,8 +778,6 @@ void *malloc_base(PolicyOrTag &&policy_or_tag, const ::std::size_t num_bytes) {
     return ::std::malloc(num_bytes);
   } else {
     sycl::queue q;
-    // Grab the associated queue if a device policy is provided. Otherwise, use
-    // default constructed.
     if constexpr (oneapi::dpl::execution::is_execution_policy_v<
                       decayed_policy_or_tag_t>) {
       q = policy_or_tag.queue();
@@ -825,7 +788,7 @@ void *malloc_base(PolicyOrTag &&policy_or_tag, const ::std::size_t num_bytes) {
   }
 }
 
-} // namespace internal
+}
 
 template <typename PolicyOrTag>
 auto malloc(PolicyOrTag &&policy_or_tag, const ::std::size_t num_bytes) {
@@ -849,8 +812,6 @@ void free(PolicyOrTag &&policy_or_tag, Pointer ptr) {
     ::std::free(ptr);
   } else {
     sycl::queue q;
-    // Grab the associated queue if a device policy is provided. Otherwise, use
-    // default constructed.
     if constexpr (oneapi::dpl::execution::is_execution_policy_v<
                       decayed_policy_or_tag_t>) {
       q = policy_or_tag.queue();
@@ -895,7 +856,6 @@ device_pointer<T> device_new(device_pointer<void> p, const T &value,
                             oneapi::dpl::end(converted_buf), value);
   return device_pointer<T>(converted_buf, p.idx);
 }
-// buffer manages lifetime
 template <typename T> void free_device(device_pointer<T> ptr) {}
 #else
 template <typename T>
@@ -945,9 +905,6 @@ device_pointer<T> get_device_pointer(const device_pointer<T> &ptr) {
 }
 
 template <typename T> T *get_raw_pointer(const device_pointer<T> &ptr) {
-  // This code returns a pointer to data within a sycl buffer accessor which has
-  // left scope. This relies on undefined behavior and may not provide a valid
-  // pointer to data inside that buffer.
   return ptr.get();
 }
 
@@ -971,6 +928,6 @@ template <typename T> T &get_raw_reference(T &ref) {
   return ref;
 }
 
-} // namespace dpct
+}
 
 #endif

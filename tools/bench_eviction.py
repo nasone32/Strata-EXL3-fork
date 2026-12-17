@@ -48,10 +48,10 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import make_profile as MP  # noqa: E402  (the profile reader; the trace format doc lives there too)
+import make_profile as MP
 
-N_LAYER = MP.N_LAYER      # 48, fixed like make_profile's
-N_EXPERT = MP.N_EXPERT    # 512; --n-expert for a pruned model
+N_LAYER = MP.N_LAYER
+N_EXPERT = MP.N_EXPERT
 
 
 def encode(layer, expert):
@@ -77,7 +77,7 @@ def read_trace(path, n_expert=N_EXPERT, n_layers=N_LAYER):
         for e in struct.unpack_from("<%di" % k, blob, off):
             if 0 <= layer < n_layers and 0 <= e < n_expert:
                 codes.append(encode(layer, e))
-        off += 8 * k  # the ids and the weights
+        off += 8 * k
     return codes
 
 
@@ -119,7 +119,7 @@ class FillOnly(Sim):
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
         self.resident = set()
-        self.used = defaultdict(int)  # scope -> slots taken
+        self.used = defaultdict(int)
 
     def prefill(self, pairs):
         for layer, e in pairs:
@@ -148,11 +148,9 @@ class Lru(Sim):
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
         from collections import OrderedDict
-        self.od = defaultdict(OrderedDict)  # scope -> {code: None}
+        self.od = defaultdict(OrderedDict)
 
     def prefill(self, pairs):
-        # Take each scope's top pairs in RANKED order, then insert them reversed so rank 0 lands
-        # at the MRU end.  (Iterating the profile reversed would seat its COLD end instead.)
         chosen, used = [], defaultdict(int)
         for layer, e in pairs:
             s = self.scope(layer)
@@ -191,12 +189,11 @@ class LfuDecay(Sim):
         self.decay_window = decay_window
         self.incr = 1.0
         self.tick = 0
-        self.counts = {}                    # code -> scaled count
-        self.heaps = defaultdict(list)      # scope -> [(count, tick, code)]
-        self.used = defaultdict(int)        # scope -> slots taken
+        self.counts = {}
+        self.heaps = defaultdict(list)
+        self.used = defaultdict(int)
 
     def prefill(self, pairs):
-        # Same two-step as Lru.prefill: top pairs per scope in ranked order, newest tick to rank 0.
         chosen, used = [], defaultdict(int)
         for layer, e in pairs:
             s = self.scope(layer)
@@ -216,14 +213,14 @@ class LfuDecay(Sim):
         tick, self.tick = self.tick, self.tick + 1
         layer, _ = decode(code)
         s = self.scope(layer)
-        if code in self.counts:             # resident (an evicted pair's count is deleted with it)
+        if code in self.counts:
             self.counts[code] += self.incr
             heapq.heappush(self.heaps[s], (self.counts[code], tick, code))
             self.hits += 1
             return True
         if self.used[s] >= self.capacity(layer):
             h = self.heaps[s]
-            while h:                        # drop stale heap entries until the true minimum surfaces
+            while h:
                 c, _, cand = h[0]
                 if self.counts.get(cand) == c:
                     break
@@ -246,8 +243,8 @@ class Oracle(Sim):
 
     def __init__(self, *args, **kw):
         super().__init__(*args, **kw)
-        self.cur = {}                       # code -> its next use at the current position (T: never)
-        self.heaps = defaultdict(list)      # scope -> [(-next_use, code)], lazy like LfuDecay's
+        self.cur = {}
+        self.heaps = defaultdict(list)
         self.used = defaultdict(int)
 
     def prepare(self, codes):

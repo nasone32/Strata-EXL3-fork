@@ -1,8 +1,3 @@
-// sycl/include/strata/prefill/gdn_xe.hpp - the prompt GDN recurrence for Intel GPUs (variant 6 of
-// gdn_recurrence_variant, src/prefill/kernels.dp.cpp).  The column kernel's four row groups and their 32-long FMA
-// chains, in the same order, but a 16-lane sub-group holds four columns x four row groups (lane % 4 = column,
-// lane / 4 = row group), so the two cross-row-group sums are sub-group shuffles instead of SLM round trips, and a
-// token needs one work-group barrier instead of five.  Bit-identical to variant 0 on an Arc A770.
 #pragma once
 #include <sycl/sycl.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -13,8 +8,6 @@ constexpr int GDN_XE_S = 128, GDN_XE_HK = 16, GDN_XE_HV = 48, GDN_XE_C = 10240;
 constexpr int GDN_XE_CB = 16, GDN_XE_NCB = GDN_XE_S / GDN_XE_CB;
 constexpr int GDN_XE_NT = GDN_XE_CB * 4;
 
-// Do not replace with reduce_over_group: keep ((p0+p1)+p2)+p3,
-// exactly the old red[0][c]+red[1][c]+red[2][c]+red[3][c] expression.
 inline float gdn_xe_sum4(sycl::sub_group sg, float x, unsigned c) {
     const float p0 = sycl::select_from_group(sg, x, c);
     const float p1 = sycl::select_from_group(sg, x, c + 4);
@@ -55,8 +48,6 @@ inline void gdn_xe_body(sycl::nd_item<1> it, float* __restrict__ state,
     };
     if (T > 0) fetch(0);
     for (int64_t t = 0; t < T; ++t) {
-        // Alternate q/k banks. The barrier at t-1 guarantees every read of
-        // bank t-2 has finished before we overwrite it at t. No end barrier.
         const unsigned bank = (t & 1) * 2 * GDN_XE_S;
 #pragma unroll
         for (unsigned u = 0; u < 2; ++u) {
@@ -86,14 +77,11 @@ inline void gdn_xe_body(sycl::nd_item<1> it, float* __restrict__ state,
     for (unsigned r = 0; r < RPG; ++r) base[r * rs] = s[r];
 }
 
-// Intel GPUs only (the caller checks gdn_xe_device).  256 GRFs a thread: an offline DG2 (acm-g10) compile of this kernel
-// spilled 4000 bytes a thread at the default 128.  Keeping the state in SLM instead of registers removed the spill
-// but ran ~4x slower on an A770 (13.7 vs 3.1-3.3 ms at T=1000, same bits), so the state stays in registers.
 inline sycl::event gdn_xe_launch(sycl::queue& q, float* state, const float* h,
                                 const float* gate, const float* beta, float* out, int64_t T) {
     const auto range = sycl::nd_range<1>(GDN_XE_HV * GDN_XE_NCB * GDN_XE_NT, GDN_XE_NT);
     return q.submit([&](sycl::handler& cgh) {
-        sycl::local_accessor<float, 1> inputs(4 * GDN_XE_S, cgh);   // two q/k banks, 2048 bytes a work-group
+        sycl::local_accessor<float, 1> inputs(4 * GDN_XE_S, cgh);
         cgh.parallel_for<class GdnXeLargeGrf>(range,
             sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
@@ -101,4 +89,4 @@ inline sycl::event gdn_xe_launch(sycl::queue& q, float* state, const float* h,
             });
     });
 }
-} // namespace strata::prefill::detail
+}

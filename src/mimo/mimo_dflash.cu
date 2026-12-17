@@ -1,28 +1,9 @@
-// src/mimo/mimo_dflash.cu - see include/strata/mimo/dflash.hpp.
-//
-// The DFlash drafter in three layers:
-//
-//   from_dir/dflash_load   the config.json reader (mimo_json, the same tiny parser MiMo's own
-//                          geometry uses) and the BF16 -> F16 loader (safetensors.hpp, mmap);
-//                          the o_proj x attention_value_scale fold happens here, exactly once.
-//   the kernels            correctness-first SIMT, no tensor cores: an m-row F16 GEMV/GEMM
-//                          (F32 accumulate, one output row per block so a weight row is read
-//                          from VRAM once and the m tiles hit L2), a width-generic RMSNorm, a
-//                          per-head RMSNorm (q_norm/k_norm - BEFORE rope, which is rope.cu's
-//                          order), silu*up, conversions and the residual add.
-//   the drafter            the ring bookkeeping (exllamav3's SWAState semantics: page-granular
-//                          front drop, draft appends speculatively, commit overwrites from
-//                          taps) plus the draft round, which calls kernels::mimo_attn_block
-//                          for the bidirectional window attention with sinks.
-//
-// Everything runs on the default stream; positions/lengths handed to the attention kernel are
-// DEVICE buffers built here (small H2D copies per round, measured away later if they matter).
 #include "strata/mimo/dflash.hpp"
 
 #include "strata/artifact/safetensors.hpp"
-#include "strata/core/mimo_geometry.hpp"   // mimo_json, the tiny config reader
+#include "strata/core/mimo_geometry.hpp"
 #include "strata/kernels/bf16_bits.hpp"
-#include "strata/kernels/cpu/exl3.hpp"     // exl3_reconstruct_weight (the shared decode)
+#include "strata/kernels/cpu/exl3.hpp"
 #include "strata/kernels/exl3.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/mimo_attn.hpp"
@@ -51,7 +32,7 @@ using strata::kernels::f16_from_f32;
 using strata::kernels::f32_from_bf16;
 using strata::kernels::f32_from_f16;
 
-constexpr int kThreads = 128;   // gemm/reduction width
+constexpr int kThreads = 128;
 constexpr int kNormThreads = 256;
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -60,11 +41,6 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-// --------------------------------------------------------------------------- gemm / elementwise
-
-// y[m][n_out] F32 = x[m][n_in] F16 @ w[n_out][n_in]^T.  Grid (ceil(m/8), n_out): the m tiles of
-// one output row are consecutive in the schedule, so a weight row streams from VRAM once and the
-// remaining tiles read it through L2.  Eight m rows per block; rows past m are skipped.
 __global__ void df_gemm_kernel(const uint16_t* __restrict__ x, int64_t n_in,
                                const uint16_t* __restrict__ w, float* __restrict__ y,
                                int64_t n_out, int m) {
@@ -83,7 +59,7 @@ __global__ void df_gemm_kernel(const uint16_t* __restrict__ x, int64_t n_in,
     __shared__ float red[8][kThreads / 32];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const float s = warp_sum(acc[j]);   // every lane shuffles; lane 0 keeps the result
+        const float s = warp_sum(acc[j]);
         if (lane == 0) red[j][warp] = s;
     }
     __syncthreads();
@@ -98,9 +74,6 @@ __global__ void df_gemm_kernel(const uint16_t* __restrict__ x, int64_t n_in,
     }
 }
 
-// The fc projection over the TAPS ARRAY: y[m][n_out] = sum_t taps[t][m][th] . w[o][t*th + i].
-// taps is a DEVICE array of n_taps DEVICE pointers, each [m][th] F16 - the engine exports each
-// tapped target layer's states separately, so nothing is concatenated on the way in.
 __global__ void df_gemm_taps_kernel(const uint16_t* const* __restrict__ taps, int64_t th,
                                     int n_taps, const uint16_t* __restrict__ w,
                                     float* __restrict__ y, int64_t n_out, int m, int64_t skip_rows) {
@@ -124,7 +97,7 @@ __global__ void df_gemm_taps_kernel(const uint16_t* const* __restrict__ taps, in
     __shared__ float red[8][kThreads / 32];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
-        const float s = warp_sum(acc[j]);   // every lane shuffles; lane 0 keeps the result
+        const float s = warp_sum(acc[j]);
         if (lane == 0) red[j][warp] = s;
     }
     __syncthreads();
@@ -145,8 +118,6 @@ void launch_gemm(const uint16_t* x, int64_t n_in, const uint16_t* w, float* y, i
     df_gemm_kernel<<<grid, kThreads, 0, (cudaStream_t) stream>>>(x, n_in, w, y, n_out, m);
 }
 
-// y = w * x / rms(x): F16 in/out, F32 math, one block per row.  IN-PLACE SAFE (x == y): the
-// sum pass reads the whole row before the write pass touches it.
 __global__ void df_rmsnorm_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                   uint16_t* __restrict__ y, int64_t n, float eps) {
     const int64_t row = blockIdx.x;
@@ -172,13 +143,10 @@ __global__ void df_rmsnorm_kernel(const uint16_t* __restrict__ x, const uint16_t
         yr[i] = f16_from_f32(f32_from_f16(xr[i]) * inv * f32_from_f16(w[i]));
 }
 
-// Per-head RMSNorm IN PLACE over q/k rows [m][n_heads][head_dim] with weight [head_dim].  This
-// is the drafter's q_norm/k_norm, and it runs BEFORE rope (rope.cu: load_head; apply_norm();
-// apply_rope();) - the parity test pins that order against a swapped reference.
 __global__ void df_headnorm_kernel(uint16_t* __restrict__ qk, int n_heads, int head_dim,
                                    const uint16_t* __restrict__ w, float eps) {
-    (void) n_heads;   // the grid already encodes it; kept for the call-site symmetry
-    const int64_t rh = blockIdx.x;   // row * n_heads + head
+    (void) n_heads;
+    const int64_t rh = blockIdx.x;
     uint16_t* h = qk + rh * head_dim;
     float ss = 0.0f;
     for (int i = threadIdx.x; i < head_dim; i += blockDim.x) {
@@ -218,7 +186,6 @@ __global__ void df_residual_add_kernel(float* __restrict__ x, const float* __res
     if (i < n) x[i] += y[i];
 }
 
-// act = silu(gate) * up, F32 math, F16 store (the reference's GatedMLP with interm_dtype half)
 __global__ void df_silu_mul_kernel(const float* __restrict__ g, const float* __restrict__ u,
                                    uint16_t* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -227,9 +194,6 @@ __global__ void df_silu_mul_kernel(const float* __restrict__ g, const float* __r
     y[i] = f16_from_f32(gv / (1.0f + __expf(-gv)) * u[i]);
 }
 
-// The draft block's rows 1..block-1 all carry the SAME mask_embedding vector (the reference
-// embeds the whole block with the target's table, then overwrites the trailing block_size - 1
-// rows with mask_embedding - only row 0's embed survives, which the hook wrote already).
 __global__ void df_mask_rows_kernel(const uint16_t* __restrict__ mask_row,
                                     uint16_t* __restrict__ blk, int mask_rows, int64_t hidden) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -238,16 +202,14 @@ __global__ void df_mask_rows_kernel(const uint16_t* __restrict__ mask_row,
     blk[hidden + i] = mask_row[i % hidden];
 }
 
-}  // namespace
-
-// ------------------------------------------------------------------------------- config from dir
+}
 
 DflashConfig from_dir(const std::string& dir, std::string* error) {
     using namespace strata::core::mimo_json;
     DflashConfig c;
     const auto fail = [&](const std::string& what) {
         if (error) *error = "dflash " + dir + ": " + what;
-        c.taps.clear();   // a failed parse must not look usable
+        c.taps.clear();
         return c;
     };
     FILE* f = std::fopen((dir + "/config.json").c_str(), "rb");
@@ -268,8 +230,6 @@ DflashConfig from_dir(const std::string& dir, std::string* error) {
     }
     if (!doc || doc->type != Value::Type::Object) return fail("config.json is not an object");
 
-    // It must say it is a DFlash drafter (architectures carries DFlashDraftModel; model_type is
-    // the target's, qwen3, so that key says nothing here).
     const Value* archs = doc->find("architectures");
     bool is_dflash = false;
     if (archs && archs->type == Value::Type::Array) {
@@ -278,7 +238,6 @@ DflashConfig from_dir(const std::string& dir, std::string* error) {
     }
     if (!is_dflash) return fail("architectures does not list DFlashDraftModel");
 
-    // dflash_config sub-object plus the top-level fallbacks later releases use
     const Value* dc = doc->find("dflash_config");
     auto cfg_num = [&](const char* key, double& out) -> bool {
         const Value* v = dc ? dc->find(key) : nullptr;
@@ -303,7 +262,7 @@ DflashConfig from_dir(const std::string& dir, std::string* error) {
     if (get_int(doc.get(), "num_key_value_heads", v64)) c.n_kv_head = (int) v64;
     if (get_int(doc.get(), "head_dim", v64)) c.head_dim_qk = (int) v64;
     if (get_int(doc.get(), "v_head_dim", v64)) c.head_dim_v = (int) v64;
-    double prf = 0.5;   // the drafter's own default; the real config pins 0.5 explicitly too
+    double prf = 0.5;
     if (get_number(doc.get(), "partial_rotary_factor", prf)) c.n_rot = (int) (c.head_dim_qk * prf);
     if (get_number(doc.get(), "rope_theta", dv)) c.rope_theta = dv;
     if (get_number(doc.get(), "rms_norm_eps", dv)) c.rms_eps = dv;
@@ -315,8 +274,6 @@ DflashConfig from_dir(const std::string& dir, std::string* error) {
     if (c.causal) return fail("is_causal true is not implemented (the MiMo drafter is bidirectional)");
     if (cfg_int("mask_token_id", v64)) c.mask_token = (int) v64;
     if (cfg_num("attention_value_scale", dv)) c.value_scale = dv;
-    // sinks: a bool under dflash_config / top level, else add_swa_attention_sink_bias (the real
-    // config's spelling), else present (the dflash family ships sink biases)
     bool sinks = true;
     const Value* sv = dc ? dc->find("attention_sink_bias") : nullptr;
     if (!sv) sv = doc->find("attention_sink_bias");
@@ -325,8 +282,6 @@ DflashConfig from_dir(const std::string& dir, std::string* error) {
     c.has_sinks = sinks;
     if (get_int(doc.get(), "target_hidden_size", v64)) c.target_hidden = (int) v64;
 
-    // taps: the checkpoint's target_layer_ids (+ tap_shift, exllamav3's default 1 - the real
-    // config pins 0).  The list order is the concat order the fc weight expects.
     const Value* ids = dc ? dc->find("target_layer_ids") : nullptr;
     if (!ids) ids = doc->find("target_layer_ids");
     if (!ids || ids->type != Value::Type::Array) return fail("target_layer_ids missing");
@@ -339,8 +294,6 @@ DflashConfig from_dir(const std::string& dir, std::string* error) {
     }
     if (c.taps.empty()) return fail("target_layer_ids is empty");
 
-    // every layer must be sliding_attention: the ring, the window and the block kernel are
-    // built for windowed layers only
     const Value* lts = doc->find("layer_types");
     if (lts && lts->type == Value::Type::Array) {
         if ((int) lts->arr.size() != c.n_layers) return fail("layer_types length != num_hidden_layers");
@@ -349,7 +302,6 @@ DflashConfig from_dir(const std::string& dir, std::string* error) {
                 return fail("only all-sliding_attention drafter layers are supported");
     }
 
-    // strata-only knobs for the scaled parity fixture (the real config carries neither)
     if (cfg_int("dflash_ring_page", v64)) c.page = (int) v64;
     if (cfg_int("dflash_ring", v64)) c.ring = (int) v64;
     c.window_right = c.causal ? 0 : c.window - 1;
@@ -357,15 +309,13 @@ DflashConfig from_dir(const std::string& dir, std::string* error) {
     const int group = c.n_q_head / c.n_kv_head;
     if (c.n_layers < 1 || c.hidden < 1 || c.inter < 1 || c.block < 2 || c.window < 2 ||
         c.head_dim_qk < 8 || c.head_dim_qk % 8 != 0 || c.head_dim_qk > 256 ||
-        c.head_dim_v != c.head_dim_qk ||   // o_proj width; the drafter has no asymmetric v head
+        c.head_dim_v != c.head_dim_qk ||
         c.n_rot % 2 != 0 || c.n_rot > c.head_dim_qk || c.n_q_head % c.n_kv_head != 0 ||
         (group != 1 && group != 8) || c.page < 1 || !(c.rms_eps > 0.0) || !(c.rope_theta > 0.0) ||
         !(c.value_scale > 0.0) || c.target_hidden < 1)
         return fail("config geometry is outside what the drafter implements (see DflashConfig)");
     return c;
 }
-
-// ------------------------------------------------------------------------------- weight loading
 
 namespace {
 
@@ -384,8 +334,6 @@ __global__ void df_quantize_q8(const uint16_t* weights, uint8_t* blocks, int64_t
         ((int8_t*) (output + 2))[i] = (int8_t) roundf(strata::kernels::f32_from_f16(weights[b * 32 + i]) * inv);
 }
 
-// Reads one BF16 (or F16) tensor, checks it is [rows, cols] (or [cols] when rows == 1),
-// converts to F16 (x scale), uploads.  Throws std::runtime_error naming the tensor on failure.
 uint16_t* upload_bf16(const SafetensorsFile& f, const std::string& name, int64_t rows, int64_t cols,
                       double scale) {
     const StTensor* t = f.find(name);
@@ -447,18 +395,11 @@ float* upload_sinks(const SafetensorsFile& f, const std::string& name, int64_t n
     return (float*) d;
 }
 
-// ------------------------------------------------------------- EXL3 (the quantized dflash/ dir)
-//
-// The dflash dir is a SINGLE safetensors file (no index.json), so Exl3Model's multi-shard
-// accessor does not apply; this resolves one linear out of the file with the SAME validation
-// Exl3Model::linear does, and the decode itself is the shared kernels::cpu path mimo_pack
-// calls - no trellis math lives here.
-
 struct DfExl3 {
     const uint16_t* trellis = nullptr;
     const uint16_t* suh = nullptr;
     const uint16_t* svh = nullptr;
-    int ki = 0, nj = 0, bits = 0, frac = 0, cb = 2;   // cb 2 = mul1
+    int ki = 0, nj = 0, bits = 0, frac = 0, cb = 2;
     int in() const { return ki * 16; }
     int out() const { return nj * 16; }
     int words() const { return 16 * bits + 8 * frac; }
@@ -492,8 +433,6 @@ DfExl3 df_exl3_linear(const SafetensorsFile& f, const std::string& base) {
     return L;
 }
 
-/// Runs `fn(begin, end)` over [0, n) in equal slices on the mimo_pack band-pool convention
-/// (STRATA_MIMO_THREADS, default min(hardware_concurrency, 8)).  First worker error wins.
 void parallel_slices(int n, const std::function<void(int, int)>& fn) {
     const char* env = std::getenv("STRATA_MIMO_THREADS");
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
@@ -518,11 +457,6 @@ void parallel_slices(int n, const std::function<void(int, int)>& fn) {
     if (!err.empty()) throw std::runtime_error(err);
 }
 
-/// Reconstructs one EXL3 linear to the drafter's F16 [out, in] layout (rows contiguous), with
-/// `scale` folded in (o_proj's attention_value_scale, exactly once).  exl3_reconstruct_weight
-/// emits the INPUT-major [in, out] image, so this reconstructs in whole-128-row bands - one
-/// Hadamard block per band, bands never share a 128-row group, exactly mimo_pack's job rule -
-/// and transposes banded afterwards.  `expect_out`/`expect_in` pin the config's dimensions.
 std::vector<uint16_t> reconstruct_linear(const SafetensorsFile& f, const std::string& base,
                                          int64_t expect_out, int64_t expect_in, double scale) {
     const DfExl3 L = df_exl3_linear(f, base);
@@ -530,7 +464,6 @@ std::vector<uint16_t> reconstruct_linear(const SafetensorsFile& f, const std::st
         throw std::runtime_error(base + " is " + std::to_string(L.out()) + "x" + std::to_string(L.in()) +
                                  ", expected " + std::to_string(expect_out) + "x" +
                                  std::to_string(expect_in));
-    // 1. decode to [in][out], bands of 8 i-tiles (128 rows) across the pool
     const int nj = L.nj, words = L.words(), n_out = L.out();
     std::vector<uint16_t> rec((size_t) L.in() * L.out());
     const int bands = (L.ki + 7) / 8;
@@ -543,7 +476,6 @@ std::vector<uint16_t> reconstruct_linear(const SafetensorsFile& f, const std::st
                 rec.data() + (size_t) i0 * 16 * n_out, L.frac);
         }
     });
-    // 2. the fold (o_proj only), then the transpose to [out][in], both sliced across the pool
     if (scale != 1.0)
         parallel_slices((int) rec.size(), [&](int b, int e) {
             for (int i = b; i < e; ++i)
@@ -551,7 +483,6 @@ std::vector<uint16_t> reconstruct_linear(const SafetensorsFile& f, const std::st
         });
     std::vector<uint16_t> w((size_t) expect_out * expect_in);
     const int64_t in_n = expect_in, out_n = expect_out;
-    // 32x32 tiles keep both sides of the transpose inside cache lines
     const int64_t tile = 32;
     const int64_t tiles = ((in_n + tile - 1) / tile) * ((out_n + tile - 1) / tile);
     parallel_slices((int) tiles, [&](int b, int e) {
@@ -608,7 +539,7 @@ uint16_t* upload_f16(std::vector<uint16_t>& host, const char* what) {
     return (uint16_t*) d;
 }
 
-}  // namespace
+}
 
 void dflash_unload(Dflash* d) {
     if (!d) return;
@@ -645,8 +576,6 @@ bool dflash_load(Dflash* d, const std::string& dir, std::string* error) {
             return false;
         }
 
-        // dir-shape pick: the quantized dir keeps everything in ONE model.safetensors whose
-        // linears are trellis; the bf16 dir ships plain tensors (and a separate mask file)
         std::string wpath = dir + "/model.safetensors";
         bool have_model = false;
         {
@@ -662,20 +591,12 @@ bool dflash_load(Dflash* d, const std::string& dir, std::string* error) {
         d->q8_linears = q8 && q8[0] == '1';
         if (gpu_load) std::fprintf(stderr, "dflash: EXL3 GPU reconstruction + F16 transpose\n");
         d->quantized = quantized;
-        // the bf16 dir's separate mask file opens lazily (the quantized dir has none)
         std::unique_ptr<SafetensorsFile> mf;
         const auto mask_file = [&]() -> const SafetensorsFile& {
             if (!mf) mf = std::make_unique<SafetensorsFile>(dir + "/mask_embedding.safetensors");
             return *mf;
         };
 
-        // Every linear either reconstructs from the trellis (quantized) or converts from BF16.
-        // THE o_proj FOLD IS VARIANT-SPECIFIC, and the real dirs pin it: the bf16 dir's tensors
-        // are raw (fold x attention_value_scale at load, like exllamav3's FP16 load path),
-        // while the EXL3 dir was quantized from ALREADY-FOLDED weights (exllamav3's converter
-        // quantizes its loaded model, and load_exl3 never applies weight_scale), so the
-        // reconstructed o_proj must NOT be folded again - measured on the real pair: the
-        // reconstruction lands at 0.610x of (bf16 x 0.612), i.e. at 0.612x of the raw bf16 row.
         const auto linear = [&](const std::string& base, int64_t out, int64_t in,
                                  double scale_bf16) -> uint16_t* {
             uint16_t* result;
@@ -696,10 +617,8 @@ bool dflash_load(Dflash* d, const std::string& dir, std::string* error) {
             const auto status = cudaStreamSynchronize(nullptr);
             (void) cudaFree(result);
             if (status != cudaSuccess) { (void) cudaFree(blocks); throw std::runtime_error("dflash: Q8 quantization failed"); }
-            return (uint16_t*) blocks; // opaque layer weight, freed by the existing owner
+            return (uint16_t*) blocks;
         };
-        // the raw tensors: BF16 (the quantized file keeps them BF16 inside model.safetensors,
-        // including mask_embedding; the bf16 dir keeps mask_embedding in its own file)
         const auto raw16 = [&](const SafetensorsFile& f, const std::string& name, int64_t n) {
             return upload_bf16(f, name, 1, n, 1.0);
         };
@@ -738,8 +657,6 @@ bool dflash_load(Dflash* d, const std::string& dir, std::string* error) {
         return false;
     }
 }
-
-// ------------------------------------------------------------------------------- the drafter
 
 namespace {
 
@@ -796,7 +713,7 @@ void mask_rows(const uint16_t* mask_row, uint16_t* blk, int mask_rows_n, int64_t
     df_mask_rows_kernel<<<(unsigned) ((n + 511) / 512), 512>>>(mask_row, blk, mask_rows_n, hidden);
 }
 
-}  // namespace
+}
 
 bool DflashDrafter::init(const Dflash& w, DflashEmbedFn embed, DflashArgmaxFn argmax,
                          void* user, int max_rows) {
@@ -908,8 +825,6 @@ void DflashDrafter::reset() {
     committed = 0;
 }
 
-// Moves ring rows [shift, cache_pos) down to [0, ...) in every layer, via the staging buffer
-// (the two memcpys per tensor never alias).  Caller bumps window_beg by shift.
 void DflashDrafter::ring_shift_(int shift, int64_t cache_pos, std::string* err) {
     const int64_t keep = cache_pos - shift;
     const int64_t vrow = (int64_t) cfg.n_kv_head * cfg.head_dim_v;
@@ -949,9 +864,6 @@ bool DflashDrafter::commit_from_taps(const uint16_t* const* taps, int64_t positi
     }
     const int S = cfg.ring_size();
     int64_t cache_pos = position - window_beg;
-    // plan_state_rows: page-granular front drop when the write would pass the ring's end.
-    // keep > 0 keeps what fits of the old run; keep <= 0 (a jump longer than the ring) keeps
-    // nothing and drops the batch's first -keep rows entirely
     int64_t skip = 0;
     if (cache_pos + rows > S) {
         const int64_t shift = (cache_pos + rows + cfg.page - 1) / cfg.page * cfg.page - S;
@@ -972,7 +884,7 @@ bool DflashDrafter::commit_from_taps(const uint16_t* const* taps, int64_t positi
         }
     }
     const int n = (int) (rows - skip);
-    if (n <= 0) {   // nothing survives the drop; the window has moved past the whole batch
+    if (n <= 0) {
         committed = position + rows;
         return true;
     }
@@ -981,7 +893,6 @@ bool DflashDrafter::commit_from_taps(const uint16_t* const* taps, int64_t positi
         std::fprintf(stderr, "dflash: taps pointer upload failed\n");
         return false;
     }
-    // fc over the taps, then hidden_norm, once for every layer
     gemm_taps(sc_taps, cfg.target_hidden, (int) cfg.taps.size(), weights_view.fc_w, sc_cf, cfg.hidden, n, skip);
     f32_to_f16(sc_cf, sc_ctx, (int64_t) n * cfg.hidden);
     rmsnorm(sc_ctx, weights_view.hidden_norm, sc_ctx, n, cfg.hidden, (float) cfg.rms_eps);
@@ -1013,7 +924,7 @@ bool DflashDrafter::commit_from_taps(const uint16_t* const* taps, int64_t positi
             return false;
         }
     }
-    committed = position + rows;   // erases any speculative block the last draft left
+    committed = position + rows;
     return true;
 }
 
@@ -1031,7 +942,6 @@ bool DflashDrafter::draft(int32_t carry_token_id, int64_t P, int32_t* out_ids, i
     if (b < 2 || b > cfg.block || !out_ids) return false;
     const int S = cfg.ring_size();
     int64_t cache_pos = P - window_beg;
-    // _decode_state_prep's shift: whole pages, enough for the block's append
     if (cache_pos + b > S) {
         const int shift = (b + cfg.page - 1) / cfg.page * cfg.page;
         std::string err;
@@ -1043,9 +953,8 @@ bool DflashDrafter::draft(int32_t carry_token_id, int64_t P, int32_t* out_ids, i
         window_beg += shift;
         cache_pos -= shift;
     }
-    if (cache_pos < 0) cache_pos = 0;   // cannot happen while page <= ring, kept honest
+    if (cache_pos < 0) cache_pos = 0;
 
-    // the block: row 0 = the target's embed of the carry (hook writes it), rows 1.. = mask
     embed_fn(carry_token_id, sc_blk, hooks_user);
     mask_rows(weights_view.mask_embed, sc_blk, b - 1, cfg.hidden);
     f16_to_f32(sc_blk, sc_x, (int64_t) b * cfg.hidden);
@@ -1069,7 +978,6 @@ bool DflashDrafter::draft(int32_t carry_token_id, int64_t P, int32_t* out_ids, i
     const double sm_scale = 1.0 / std::sqrt((double) cfg.head_dim_qk);
     for (int l = 0; l < cfg.n_layers; ++l) {
         const DflashLayer& ly = weights_view.layers[l];
-        // attention half
         f32_to_f16(sc_x, sc_nx, (int64_t) b * cfg.hidden);
         rmsnorm(sc_nx, ly.ln1, sc_nx, b, cfg.hidden, (float) cfg.rms_eps);
         gemm(sc_nx, cfg.hidden, ly.q_w, sc_g1, cfg.q_dim(), b, this);
@@ -1084,7 +992,6 @@ bool DflashDrafter::draft(int32_t carry_token_id, int64_t P, int32_t* out_ids, i
                                        cfg.rope_theta, nullptr);
         gemm(sc_nx, cfg.hidden, ly.v_w, sc_g1, cfg.kv_dim(), b, this);
         f32_to_f16(sc_g1, sc_v, (int64_t) b * cfg.kv_dim());
-        // append the block SPECULATIVELY: ring slots [P, P + block)
         if (cudaMemcpyAsync((void*) (ring_k_layer(l) + (size_t) cache_pos * cfg.kv_dim()), sc_k,
                             (size_t) b * cfg.kv_dim() * 2, cudaMemcpyDeviceToDevice) != cudaSuccess ||
             cudaMemcpyAsync((void*) (ring_v_layer(l) + (size_t) cache_pos * vrow), sc_v,
@@ -1092,7 +999,6 @@ bool DflashDrafter::draft(int32_t carry_token_id, int64_t P, int32_t* out_ids, i
             std::fprintf(stderr, "dflash: block append failed\n");
             return false;
         }
-        // bidirectional window attention over [committed ring rows + this block]
         strata::kernels::mimo_attn_block(sc_q, ring_k_layer(l), ring_v_layer(l), sc_attn, sc_rpos,
                                          sc_len, b, cfg.n_q_head, cfg.n_kv_head, cfg.head_dim_qk,
                                          cfg.head_dim_v, S, cfg.window, cfg.window_right, ly.sink,
@@ -1100,7 +1006,6 @@ bool DflashDrafter::draft(int32_t carry_token_id, int64_t P, int32_t* out_ids, i
         f32_to_f16(sc_attn, sc_o_in, b * att_w);
         gemm(sc_o_in, att_w, ly.o_w, sc_g1, cfg.hidden, b, this);
         residual_add(sc_x, sc_g1, (int64_t) b * cfg.hidden);
-        // MLP half
         f32_to_f16(sc_x, sc_nx, (int64_t) b * cfg.hidden);
         rmsnorm(sc_nx, ly.ln2, sc_nx, b, cfg.hidden, (float) cfg.rms_eps);
         gemm(sc_nx, cfg.hidden, ly.gate_w, sc_gate, cfg.inter, b, this);
@@ -1111,9 +1016,8 @@ bool DflashDrafter::draft(int32_t carry_token_id, int64_t P, int32_t* out_ids, i
     }
     f32_to_f16(sc_x, sc_nx, (int64_t) b * cfg.hidden);
     rmsnorm(sc_nx, weights_view.final_norm, sc_state, b, cfg.hidden, (float) cfg.rms_eps);
-    // proposals: argmax over the TARGET lm_head of state rows 1..block-1
     argmax_fn(sc_state + cfg.hidden, b - 1, out_ids, hooks_user);
     return true;
 }
 
-}  // namespace strata::mimo
+}

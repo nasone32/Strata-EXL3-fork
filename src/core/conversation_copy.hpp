@@ -14,18 +14,13 @@
 
 namespace strata::core::conversation_detail {
 
-/// Conversation snapshot / checkpoint copies go through a private non-blocking stream of the current device
-/// instead of the legacy (null) stream.  A plain cudaMemcpy is ordered against every blocking stream of the
-/// device, and while another thread captures a graph on one (a drafter or a stage worker), HIP refuses it with
-/// "operation would make the legacy stream depend on a capturing blocking stream".  The caller's contract is
-/// unchanged: the device was synchronized before the copy (the copy itself is complete on return).
 inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes) {
     int dev = 0;
     cudaError_t e = cudaGetDevice(&dev);
     if (e != cudaSuccess) return e;
     thread_local std::vector<cudaStream_t> streams;
     if (dev < 0) dev = 0;
-    if ((size_t) dev >= streams.size()) streams.resize((size_t) dev + 1, nullptr);   // never destroyed: process lifetime
+    if ((size_t) dev >= streams.size()) streams.resize((size_t) dev + 1, nullptr);
     if (!streams[(size_t) dev]) {
         e = cudaStreamCreateWithFlags(&streams[(size_t) dev], cudaStreamNonBlocking);
         if (e != cudaSuccess) { streams[(size_t) dev] = nullptr; return e; }
@@ -34,17 +29,10 @@ inline cudaError_t copy_nonblocking(void* dst, const void* src, size_t bytes) {
     e = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, s);
     if (e != cudaSuccess) return e;
     e = cudaStreamSynchronize(s);
-    core::progress_beat();   // #2049: a parked conversation is many of these; each one that lands is progress
+    core::progress_beat();
     return e;
 }
 
-/// #2049 #2065 #1971: a host-to-host copy that tells the watchdog it is moving.  Parked state (the running
-/// checkpoints, the K/V segments) sits in ordinary pageable memory for the whole session; when the OS has written
-/// it to the pagefile, copying it back runs at the drive's page-in speed (measured in the reports: ~190 hard faults
-/// a second, under 1 MB/s) and one memcpy of it stays silent past the 60 s limit, so the watchdog ended an engine
-/// that was only slow.  One beat per 1 MiB slice keeps a copy that moves alive and still lets a real stall show.
-/// STRATA_TEST_SLOW_COPY_US=N (tests only): every 1 MiB slice of a checkpoint copy takes N microseconds more, as when
-/// the OS has paged the checkpoints out and each slice is read back from the drive.  Unset: no delay.
 inline long test_slow_copy_us() {
     static const long v = [] { const char* e = std::getenv("STRATA_TEST_SLOW_COPY_US"); return e ? std::atol(e) : 0L; }();
     return v;
@@ -87,4 +75,4 @@ inline std::vector<ConversationCheckpoint> copy_checkpoints_beating(const std::v
     return out;
 }
 
-} // namespace strata::core::conversation_detail
+}

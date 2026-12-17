@@ -14,8 +14,6 @@ import os
 import shutil
 from pathlib import Path
 
-# (key, kind, help).  kind: "bool", "int>=0", "num>=0", ("enum", values), "names", or ("sampling", check) for a key
-# of the "sampling" block, ("arg", flag) for an engine option kept in "args".
 EDITABLE = [
     ("sampling.temperature", ("sampling", "num>=0"),
      "Default temperature for requests that send none (0 = greedy, the default without a sampling block)"),
@@ -108,7 +106,7 @@ def check(key: str, v, cfg: dict):
         return _number(key, v)
     if k == "arg":
         return _number(key, v, whole=True)
-    rule = kind[1]                                     # a sampling key: the server's own rules
+    rule = kind[1]
     if rule == "num>=0":
         return float(_number(key, v))
     if rule == "0<x<=1":
@@ -124,7 +122,7 @@ def apply(cfg: dict, changes: dict) -> tuple[dict, list[str]]:
     if not isinstance(changes, dict) or not changes:
         raise ValueError('send {"set": {"<key>": <value or null>, ...}}')
     checked = {k: check(k, v, cfg) for k, v in changes.items()}
-    new = json.loads(json.dumps(cfg))                  # a deep copy: the caller's dict is left alone
+    new = json.loads(json.dumps(cfg))
     changed = []
     for key, v in checked.items():
         if value_of(new, key) == v:

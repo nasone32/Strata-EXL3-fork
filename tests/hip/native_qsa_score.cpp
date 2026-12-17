@@ -1,4 +1,3 @@
-// Device parity for the scalar HIP implementation of the optional native QSA scorer.
 #include <hip/hip_runtime.h>
 #include "strata/kernels/native_qsa_score.hpp"
 

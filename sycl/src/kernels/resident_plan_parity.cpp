@@ -1,14 +1,3 @@
-// src/kernels/resident_plan_parity.cpp - the verify window's device-built expert plan (#783 PR-e: the parallel
-// grouping and the prefix scan that replaced thread 0's serial pass) against a host replay of its contract:
-// distinct experts in routing order, each with its entries ascending, `ptr[g]` = the expert's slot, counts / start /
-// dst / tok / start2 in the host pool's layout.
-//
-// n = 1..80 entries (a window of up to kVerifyMaxT tokens x 10 experts), ids drawn from pools of 3..512 experts so
-// duplicates run from "every entry the same expert" to "all distinct", with and without a slot table (`slot_off`).
-// Both modes are run: with a `skip` word (ring when the plan was built, 0 when an expert was not resident - and
-// then the plan is untouched) and without one (the all-resident graph: a non-resident expert gives an empty plan and
-// sets *plan_err).
-// Every word of the plan the host pool would read is compared with memcmp. GPU, synthetic, no model.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -26,7 +15,7 @@ namespace k = strata::kernels;
 namespace {
 void ck(dpct::err0 e, const char *w) {
 }
-}  // namespace
+}
 
 int main() {
     const int K = 10, NE = 512;
@@ -35,7 +24,7 @@ int main() {
     const size_t plan_words = (size_t) (ptr_off + 4 * capx + capx + 16);
     std::mt19937 rng(783);
     const long long blob = 1337;
-    uint8_t* const cache_base = reinterpret_cast<uint8_t*>(uintptr_t(0x40000000));   // never dereferenced
+    uint8_t* const cache_base = reinterpret_cast<uint8_t*>(uintptr_t(0x40000000));
 
     int32_t *d_ids, *d_res, *d_plan;
     unsigned long long* d_off;
@@ -61,24 +50,12 @@ int main() {
        "err");
 
     std::vector<int32_t> res(NE);
-    for (int e = 0; e < NE; ++e) res[e] = (e * 37 + 11) % 1000;      // distinct slots, not the identity
+    for (int e = 0; e < NE; ++e) res[e] = (e * 37 + 11) % 1000;
     std::vector<unsigned long long> off(1024);
     for (int s = 0; s < 1024; ++s) off[s] = (unsigned long long) s * 4096 + (s % 7) * 64;
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_res, res.data(), NE * 4).wait()),
        "res");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_off, off.data(), 1024 * 8).wait()),
        "off");
@@ -90,20 +67,13 @@ int main() {
             std::vector<int32_t> ids(n);
             for (int i = 0; i < n; ++i) ids[i] = (int32_t) ((rng() % pool) * (512 / pool));
             const bool use_off = (n + variant) % 2 == 1;
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             ck(DPCT_CHECK_ERROR(
                    (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_ids, ids.data(), n * 4).wait()),
                "ids");
 
-            // host replay
             std::vector<int32_t> counts = {0, n, 0}, start, dst(n), tok(n);
             std::vector<unsigned long long> ptr;
-            std::vector<int> first_seen;     // group -> expert
+            std::vector<int> first_seen;
             for (int i = 0; i < n; ++i) {
                 int g = -1;
                 for (size_t q = 0; q < first_seen.size(); ++q)
@@ -123,7 +93,7 @@ int main() {
             }
             start[groups] = n;
 
-            for (int mode = 0; mode < 2; ++mode) {   // 0: general kernel with a skip word, 1: all resident
+            for (int mode = 0; mode < 2; ++mode) {
                 ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                         .memset(d_plan, 0xAB, plan_words * 4)
                                         .wait()),
@@ -168,26 +138,13 @@ int main() {
         }
     }
 
-    // a routed expert that is not resident: the general kernel leaves the plan alone and zeroes *skip
     {
         std::vector<int32_t> res2 = res;
         res2[5] = -1;
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR(
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_res, res2.data(), NE * 4).wait()),
            "res2");
         const int32_t ids[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR(
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_ids, ids, sizeof ids).wait()),
            "ids");

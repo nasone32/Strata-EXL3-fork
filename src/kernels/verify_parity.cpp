@@ -1,9 +1,3 @@
-// src/kernels/verify_parity.cpp - batched / split verify-window kernels against the kernels they replace, BITWISE.
-//
-// A verify window's token t must come out bit for bit as it would in a window of any other size (the drafts are
-// accepted exactly when greedy decode would have produced them), so every kernel here is checked against the
-// one it stands in for, on random inputs that include -0.0, denormals, NaN, -inf and large values.  The tests
-// follow eddoursul's fork (MIT; verify_parity.cpp), ported to this tree's kernels.
 #include "strata/kernels/sampler.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -47,14 +41,11 @@ template <typename T> std::vector<T> down(const T* d, size_t n) {
     return h;
 }
 
-// argmax_rows against sample_tokens' greedy pick and row_top_prob_split against row_top_prob, bitwise: rows of both
-// vocabularies with ties at the maximum (the lowest index wins), NaN, -inf, a row with no value above -inf, and
-// launches repeated on one scratch (each must leave its counters at zero)
 int test_argmax(std::mt19937& rng, cudaStream_t s) {
     using namespace strata::kernels;
     int bad = 0;
     std::normal_distribution<float> nd(0.0f, 4.0f);
-    uint8_t* sa = dev<uint8_t>(argmax_rows_scratch_bytes(8));   // one scratch for every row count, as in the engine
+    uint8_t* sa = dev<uint8_t>(argmax_rows_scratch_bytes(8));
     uint8_t* st = dev<uint8_t>(row_top_prob_scratch_bytes(8));
     check(cudaMemset(sa, 0, argmax_rows_scratch_bytes(8)), "memset");
     check(cudaMemset(st, 0, row_top_prob_scratch_bytes(8)), "memset");
@@ -65,10 +56,10 @@ int test_argmax(std::mt19937& rng, cudaStream_t s) {
             for (int r = 0; r < rows; ++r) {
                 float* row = h.data() + (size_t) r * n;
                 const int a = (int) (rng() % n), b = (int) (rng() % n);
-                row[a] = row[b] = 40.0f;                       // a tie at the maximum
-                row[(int) (rng() % n)] = std::nanf("");        // never picked
+                row[a] = row[b] = 40.0f;
+                row[(int) (rng() % n)] = std::nanf("");
                 row[(int) (rng() % n)] = -INFINITY;
-                if (r == 2)                                    // no value above -inf: 0
+                if (r == 2)
                     for (int i = 0; i < n; ++i) row[i] = i % 7 ? -INFINITY : std::nanf("");
             }
             float* d_l = dev<float>(h.size());
@@ -107,7 +98,7 @@ int test_argmax(std::mt19937& rng, cudaStream_t s) {
     return bad;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {

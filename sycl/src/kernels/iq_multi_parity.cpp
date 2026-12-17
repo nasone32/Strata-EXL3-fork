@@ -1,19 +1,3 @@
-// src/kernels/iq_multi_parity.cpp - the IQ kernels that decode each weight part once for every
-// column / entry, against the older kernels that decode it again per column.  Synthetic blocks, no model.
-//
-//     build/iq_multi_parity            the checks (a ctest; needs the GPU)
-//     build/iq_multi_parity --bench    the checks, then old/new timings of both paths
-//
-// (1) iq_mmvq, every format it takes, ncols 1..8 and 11 (the > 8 split): the new output must be BITWISE equal to
-//     the old one (iq_set_old_kernels), and within float rounding of a double reference built from the GPU's own
-//     dequantizer (validated against gguf-py by iq_parity) and the dequantized q8_1 activations - a gross-error
-//     guard, not the contract.
-// (2) native_expert_grouped, every gate/up format with the down formats: groups of 0..11 entries (more than a pass
-//     of GRP_NC), unused grid rows (cap_groups > groups), scattered destinations; bitwise, new vs old, the rows it
-//     must not write included.
-//
-// Random bytes are valid codes for every format here (all grid indices are in range); only the fp16 block scales
-// are set, small enough that the grouped path's SwiGLU output keeps a finite fp16 q8_1 scale.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -68,7 +52,6 @@ const char* name_of(int t) {
 }
 int block_values(int t) { return t == 20 ? 32 : t == 42 ? 64 : 256; }
 
-// `rows` rows of `n` values of format t: random bytes, then a finite fp16 scale in every block
 std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& rng) {
     const size_t rb = k::iq_row_bytes(t, n), bs = k::iq_row_bytes(t, block_values(t));
     std::vector<uint8_t> w((size_t) rows * rb);
@@ -76,12 +59,10 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
     for (auto& b : w) b = (uint8_t) byte(rng);
     for (size_t o = 0; o < w.size(); o += bs) {
         if (t == 29) {
-            // IQ1_M: the fp16 scale is the top nibbles of the four scale words (bytes 48..55); nibble 3 carries the
-            // sign and the exponent's top bits: 0x1 / 0x2 (or 0x9 / 0xA) keeps it in 2^-11 .. 2^-3
             const uint8_t nib = (uint8_t) ((sgn(rng) == 0 ? 0x8 : 0x0) | (1 + (byte(rng) & 1)));
             w[o + 55] = (uint8_t) ((w[o + 55] & 0x0F) | (nib << 4));
         } else {
-            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // 2^-13 .. 2^-6
+            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
             std::memcpy(&w[o], &h, 2);
         }
     }
@@ -95,7 +76,6 @@ std::vector<float> random_x(size_t n, std::mt19937& rng) {
     return x;
 }
 
-// q8_1 blocks (fp16 scale, fp16 sum, 32 int8) back to floats
 std::vector<double> dequant_q8_1(const std::vector<uint8_t>& q, size_t n) {
     std::vector<double> v(n);
     for (size_t b = 0; b < n / 32; ++b) {
@@ -108,12 +88,11 @@ std::vector<double> dequant_q8_1(const std::vector<uint8_t>& q, size_t n) {
 }
 
 #include "iq2xs_host_tables.inc"
-// IQ2_XS decoded on the CPU from ggml's tables (dequantize_row_iq2_xs), a reference independent of the GPU dequantizer
 std::vector<float> host_iq2_xs(const std::vector<uint8_t>& w, size_t n) {
     std::vector<float> y(n);
     const size_t nb = n / 256;
     for (size_t i = 0; i < nb; ++i) {
-        const uint8_t* b = w.data() + i * 74;   // fp16 d, 32 x uint16 qs, 8 scales
+        const uint8_t* b = w.data() + i * 74;
         uint16_t dh; std::memcpy(&dh, b, 2);
         const float d = k::f32_from_f16(dh);
         const uint8_t* sc = b + 66;
@@ -133,21 +112,13 @@ std::vector<float> host_iq2_xs(const std::vector<uint8_t>& w, size_t n) {
     return y;
 }
 
-// ------------------------------------------------------------------------------------------------ (1) iq_mmvq
 void check_mmvq(int t, int n_in, int n_out, dpct::queue_ptr s,
                 std::mt19937 &rng) {
     const auto w = random_rows(t, n_out, n_in, rng);
     uint8_t* dw = dalloc<uint8_t>(w.size());
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dw, w.data(), w.size()).wait()),
        "w");
-    // the double reference's weights: the GPU dequantizer (iq_parity checks it against gguf-py)
     float* dwf = dalloc<float>((size_t) n_out * n_in);
     k::iq_dequant_f32(t, dw, (int64_t) n_out * n_in, dwf, s);
     std::vector<float> wf((size_t) n_out * n_in);
@@ -158,12 +129,6 @@ void check_mmvq(int t, int n_in, int n_out, dpct::queue_ptr s,
     const int max_cols = 11;
     const auto x = random_x((size_t) max_cols * n_in, rng);
     float* dx = dalloc<float>(x.size());
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dx, x.data(), x.size() * 4).wait()),
        "x");
@@ -176,7 +141,7 @@ void check_mmvq(int t, int n_in, int n_out, dpct::queue_ptr s,
        "xq");
     const auto xd = dequant_q8_1(xq, (size_t) max_cols * n_in);
     std::vector<float> hw;
-    if (t == 17) {   // IQ2_XS: the GPU dequantizer against the CPU decode
+    if (t == 17) {
         hw = host_iq2_xs(w, (size_t) n_out * n_in);
         double md = 0, mx = 0;
         size_t nd = 0;
@@ -258,7 +223,6 @@ void check_mmvq(int t, int n_in, int n_out, dpct::queue_ptr s,
         sycl::free(dy_new, dpct::get_in_order_queue());
 }
 
-// ---------------------------------------------------------------------------------- (2) native_expert_grouped
 struct Grouped {
     k::NativeExpertLayout L;
     int n_groups = 0, n_ent = 0, cap_groups = 0, cap_ent = 0, n_tok = 0;
@@ -269,12 +233,12 @@ struct Grouped {
     uint8_t *dxq = nullptr, *dscr = nullptr;
     float* dout = nullptr;
     size_t out_floats = 0;
-    std::vector<int32_t> h_start, h_tok, h_dst;   // the host copies, for reference()
+    std::vector<int32_t> h_start, h_tok, h_dst;
 
     Grouped(int gu, int dt, int64_t H, int64_t FF, const std::vector<int>& counts, int tokens, std::mt19937& rng) {
         L = k::native_expert_layout(gu, dt, H, FF);
         n_groups = (int) counts.size();
-        cap_groups = n_groups + 2;              // the extra grid rows must exit
+        cap_groups = n_groups + 2;
         n_tok = tokens;
         std::vector<int32_t> start(1, 0), tok, dst;
         for (int c : counts) start.push_back(start.back() + c);
@@ -290,18 +254,11 @@ struct Grouped {
         h_dst = dst;
         std::vector<unsigned long long> ptr;
         for (int g = 0; g < n_groups; ++g) {
-            // one blob per group: gate rows | up rows (format gu, H values) | down rows (format dt, FF values)
             auto b = random_rows(gu, 2 * FF, H, rng);
             const auto d = random_rows(dt, H, FF, rng);
             b.insert(b.end(), d.begin(), d.end());
             if (b.size() != L.bytes) { std::fprintf(stderr, "blob size %zu != %zu\n", b.size(), L.bytes); std::exit(2); }
             uint8_t* db = dalloc<uint8_t>(b.size());
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             ck(DPCT_CHECK_ERROR(
                    (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(db, b.data(), b.size()).wait()),
                "blob");
@@ -313,21 +270,9 @@ struct Grouped {
         dn = dalloc<int32_t>(1);
         ddst = dalloc<int32_t>(cap_ent);
         dtok = dalloc<int32_t>(cap_ent);
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dptr, ptr.data(),
                                                               ptr.size() * 8).wait()),
            "ptr");
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                dstart, start.data(), start.size() * 4).wait()),
            "start");
@@ -335,33 +280,15 @@ struct Grouped {
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dn, &n_groups, 4).wait()),
            "n");
         if (n_ent) {
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                    ddst, dst.data(), dst.size() * 4).wait()),
                "dst");
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                    dtok, tok.data(), tok.size() * 4).wait()),
                "tok");
         }
         const auto x = random_x((size_t) tokens * H, rng);
         dx = dalloc<float>(x.size());
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR(
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dx, x.data(), x.size() * 4).wait()),
            "x");
@@ -389,9 +316,6 @@ struct Grouped {
         k::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, cap_groups, cap_ent, dxq, dscr, dout, s);
         k::iq_set_old_kernels(false);
     }
-    // An independent reference: every entry through iq_mmvq (itself checked against a double-precision CPU reference
-    // above), one column at a time - gate and up rows against the token's q8_1 activations, SwiGLU into q8_1, the down
-    // rows against that.  Not bitwise the grouped path (accumulation order), so it is compared with a tolerance.
     std::vector<float> reference(dpct::queue_ptr s) {
         const int64_t H = L.n_embd, FF = L.n_ff;
         float *g = dalloc<float>(FF), *u = dalloc<float>(FF), *y = dalloc<float>(H);
@@ -421,7 +345,7 @@ struct Grouped {
         ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                 .memset(dout, 0xFF, out_floats * 4)
                                 .wait()),
-           "memset"); // NaN rows: must stay NaN where nothing writes
+           "memset");
         ck(DPCT_CHECK_ERROR(
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                    .memset(dscr, 0,
@@ -441,7 +365,6 @@ struct Grouped {
 
 void check_grouped(int gu, int dt, int64_t H, int64_t FF, dpct::queue_ptr s,
                    std::mt19937 &rng) {
-    // 0..11 entries per group: one pass, a partial pass, two passes and three passes of GRP_NC = 4
     Grouped G(gu, dt, H, FF, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng);
     const auto a = G.result(true, s), b = G.result(false, s);
     size_t diff = 0, written = 0;
@@ -450,7 +373,6 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, dpct::queue_ptr s,
         diff += std::memcmp(&a[i], &b[i], 4) != 0;
         if (i < (size_t) G.n_ent * H) { ++written; finite = finite && std::isfinite(b[i]); }
     }
-    // against the independent reference: the lane kernels (the default) and the other path, rows that are written
     {
         const auto r = G.reference(s);
         auto bad = [&](const std::vector<float>& v) {
@@ -476,7 +398,6 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, dpct::queue_ptr s,
     }
 }
 
-// ------------------------------------------------------------------------------------------------ --bench
 float time_ms(dpct::queue_ptr s, int it, const auto &fn) {
     dpct::event_ptr e0, e1;
     e0 = new sycl::event();
@@ -502,23 +423,11 @@ void bench(dpct::queue_ptr s, std::mt19937 &rng) {
     for (int t : {16, 17, 18, 21, 22, 29}) {
         const auto w = random_rows(t, n_out, n_in, rng);
         uint8_t* dw = dalloc<uint8_t>(w.size());
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR(
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dw, w.data(), w.size()).wait()),
            "w");
         const auto x = random_x((size_t) 8 * n_in, rng);
         float* dx = dalloc<float>(x.size());
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR(
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dx, x.data(), x.size() * 4).wait()),
            "x");
@@ -541,7 +450,6 @@ void bench(dpct::queue_ptr s, std::mt19937 &rng) {
             sycl::free(dxq, dpct::get_in_order_queue());
             sycl::free(dy, dpct::get_in_order_queue());
     }
-    // the verify window's shape: 2560 x 640 experts, 16 groups of m entries each
     for (int gu : {16, 17, 18, 21, 22, 29}) {
         std::printf("%-8s/Q2_0 grouped, 16 groups of m entries:", name_of(gu));
         for (int m : {1, 2, 3, 4, 8}) {
@@ -555,24 +463,14 @@ void bench(dpct::queue_ptr s, std::mt19937 &rng) {
     }
 }
 
-// #606: the q8_1 activation quantizers (quantize_q8_1_rows, native_quantize_q8_1 and the shared expert's fused
-// native_swiglu_quantize_q8_1) against a host transcription of the 0.1.38 formula: every finite block bit for bit; a
-// block whose sum (or scale) overflowed fp16 is now stored finite (the largest half, its sign), with its values in the
-// int8 range.  The fused one gets gate = 32 and up = x / 32: silu(32) is 32 in float, so its activations are x exactly.
 void check_q8_1_finite(dpct::queue_ptr s, std::mt19937 &rng) {
     const int n = 2560, rows = 3, nb = n / 32;
     std::vector<float> x = random_x((size_t) rows * n, rng);
-    for (int i = 0; i < 32; ++i) x[(size_t) 5 * 32 + i] = 3000.0f;                  // sum 96,000: overflowed
-    for (int i = 0; i < 32; ++i) x[(size_t) 9 * 32 + i] = i == 3 ? -70000.0f : 0.5f;   // sum -69,984.5
-    for (int i = 0; i < 32; ++i) x[(size_t) 13 * 32 + i] = 2000.0f + i;            // sum 64,496: finite, kept
-    x[(size_t) n + 40] = 2.0e7f;                                                    // amax / 127 overflowed too
+    for (int i = 0; i < 32; ++i) x[(size_t) 5 * 32 + i] = 3000.0f;
+    for (int i = 0; i < 32; ++i) x[(size_t) 9 * 32 + i] = i == 3 ? -70000.0f : 0.5f;
+    for (int i = 0; i < 32; ++i) x[(size_t) 13 * 32 + i] = 2000.0f + i;
+    x[(size_t) n + 40] = 2.0e7f;
     float* dx = dalloc<float>(x.size());
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dx, x.data(), x.size() * 4).wait()),
        "x");
@@ -580,21 +478,9 @@ void check_q8_1_finite(dpct::queue_ptr s, std::mt19937 &rng) {
     for (size_t i = 0; i < x.size(); ++i) up[i] = x[i] / 32.0f;
     float* dg = dalloc<float>(x.size());
     float* du = dalloc<float>(x.size());
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dg, gate.data(), x.size() * 4).wait()),
        "gate");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(du, up.data(), x.size() * 4).wait()),
        "up");
@@ -614,7 +500,7 @@ void check_q8_1_finite(dpct::queue_ptr s, std::mt19937 &rng) {
             const float* v = x.data() + (size_t) b * 32;
             float lane[32], amax = 0.0f;
             for (int i = 0; i < 32; ++i) { lane[i] = v[i]; amax = std::max(amax, std::fabs(v[i])); }
-            for (int o = 16; o > 0; o >>= 1) {   // the warp's butterfly: every lane ends with the same sum
+            for (int o = 16; o > 0; o >>= 1) {
                 float nx[32];
                 for (int i = 0; i < 32; ++i) nx[i] = lane[i] + lane[i ^ o];
                 std::memcpy(lane, nx, sizeof lane);
@@ -630,10 +516,8 @@ void check_q8_1_finite(dpct::queue_ptr s, std::mt19937 &rng) {
                 uint8_t want[36];
                 std::memcpy(want, &od, 2);
                 std::memcpy(want + 2, &os, 2);
-                for (int i = 0; i < 32; ++i)   // CUDA's roundf: half away from zero, as std::round
+                for (int i = 0; i < 32; ++i)
                     want[4 + i] = (uint8_t) (int8_t) (amax == 0.0f ? 0.0f : std::round(v[i] / d));
-                // native_mmvq.cu is built with --use_fast_math (its divisions are approximate): there the sum must be
-                // the same bits, the scale within one fp16 step and each value within one step
                 bool near = path >= 1 && gs == os && std::abs((int) gd - (int) od) <= 1;
                 for (int i = 0; near && i < 32; ++i) near = std::abs((int) (int8_t) g[4 + i] - (int) (int8_t) want[4 + i]) <= 1;
                 if (std::memcmp(want, g, 36) == 0 || near) ++same;
@@ -658,7 +542,7 @@ void check_q8_1_finite(dpct::queue_ptr s, std::mt19937 &rng) {
     sycl::free(dq, dpct::get_in_order_queue());
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -667,12 +551,12 @@ int main(int argc, char** argv) {
        "stream");
     std::mt19937 rng(18);
     for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42}) {
-        check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
+        check_mmvq(t, 2560, 67, s, rng);
         check_mmvq(t, 1024, 5, s, rng);
     }
     for (int gu : {16, 17, 18, 21, 22, 23, 29, 42}) {
-        for (int dt : {20, 42}) check_grouped(gu, dt, 2560, 640, s, rng);   // the model's shape
-        check_grouped(gu, 23, 1024, 512, s, rng);                           // IQ4_XS down needs n_ff % 256 == 0
+        for (int dt : {20, 42}) check_grouped(gu, dt, 2560, 640, s, rng);
+        check_grouped(gu, 23, 1024, 512, s, rng);
     }
     check_q8_1_finite(s, rng);
     if (do_bench) bench(s, rng);

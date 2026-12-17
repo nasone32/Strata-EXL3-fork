@@ -13,9 +13,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from serve.frontend import OutputParser  # noqa: E402
+from serve.frontend import OutputParser
 
-# "42" for a string parameter stays a string only when the call finds its tool's schema
 SCHEMA = [{"name": "capture", "parameters": {"properties": {"content": {"type": "string"}}}}]
 CALL = "<tool_call>\n<function= capture>\n<parameter=content>\n42\n</parameter>\n</function>\n</tool_call>"
 
@@ -23,7 +22,7 @@ CALL = "<tool_call>\n<function= capture>\n<parameter=content>\n42\n</parameter>\
 def calls(text, stream_tools):
     p = OutputParser(thinking=True, tools=SCHEMA, stream_tools=stream_tools)
     evs = []
-    for i in range(0, len(text), 3):                   # fed in small pieces, as a stream arrives
+    for i in range(0, len(text), 3):
         evs += p.feed(text[i:i + 3])
     evs += p.finish("stop")
     return [(e.call.name, e.call.arguments) for e in evs if e.kind == "tool_call"]

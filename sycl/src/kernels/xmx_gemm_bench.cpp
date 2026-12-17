@@ -1,5 +1,3 @@
-// xmx_gemm_bench: the XMX quantized GEMM against dequant + oneMKL on random experts.
-//   xmx_gemm_bench [ty=18] [M=96] [mode=gu|down] [reps=50]
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/xmx_gemm.hpp"
 #include <sycl/sycl.hpp>
@@ -31,7 +29,7 @@ int main(int argc, char** argv) {
     auto blob = [&]() {
         std::vector<uint8_t> b(rows_per_blob * row_bytes);
         for (auto& x : b) x = (uint8_t) rng();
-        for (size_t o = 0; o + 1 < b.size(); o += blk_bytes) { b[o] = 0x00; b[o + 1] = 0x3C; }   // d = 1.0 in every block
+        for (size_t o = 0; o + 1 < b.size(); o += blk_bytes) { b[o] = 0x00; b[o + 1] = 0x3C; }
         return b;
     };
     std::vector<uint8_t> hg = blob(), hu = gu ? blob() : std::vector<uint8_t>();
@@ -48,7 +46,6 @@ int main(int argc, char** argv) {
     q->memcpy(dg, hg.data(), hg.size()).wait();
     if (gu) q->memcpy(du, hu.data(), hu.size()).wait();
     q->memcpy(dx, hx.data(), hx.size() * 2).wait();
-    // the reference path: the engine's dequant kernels + oneMKL (what prefill.cpp runs today)
     dpct::blas::descriptor_ptr h = new dpct::blas::descriptor();
     h->set_queue(q);
     auto dequant = [&]() {

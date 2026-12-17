@@ -87,9 +87,8 @@ def decode_weight_hat(trellis, cb: int) -> np.ndarray:
     if bits < 1 or words * 16 != 256 * bits:
         raise ValueError("bad trellis tail dim %d (not 256*K/16)" % words)
     perm_i = tile_perm_inv()
-    # Decode all tiles in one batch, then un-permute each 16x16 tile to row-major.
-    flat = decode_tiles_lut(cb, tr.reshape(ki * nj, words), bits)   # (ki*nj, 256) TC order
-    rm = flat[:, perm_i].reshape(ki, nj, 16, 16)                    # row-major tiles
+    flat = decode_tiles_lut(cb, tr.reshape(ki * nj, words), bits)
+    rm = flat[:, perm_i].reshape(ki, nj, 16, 16)
     out = rm.transpose(0, 2, 1, 3).reshape(ki * 16, nj * 16)
     return out.astype(np.float16)
 

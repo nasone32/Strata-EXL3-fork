@@ -1,24 +1,3 @@
-// src/kernels/gemm_outdtype_probe.cu - bounded rocBLAS GEMM output-dtype probe (no engine change).
-//
-// Question (candidate #3 from the exllamav3-amd source survey): does gfx1100 + this rocBLAS
-// (core-7.14, cublas shim) run f16-in GEMMs with an f32 C meaningfully slower than with an f16 C,
-// both at CUBLAS_COMPUTE_32F?  On gfx1151 + hipblaslt the reference fork measured f32-out
-// 5.2-5.6x SLOWER at prefill shapes (fa32aaa, +23% prefill by GEMM-ing into an f16 buffer and
-// widening; their PPL was bit-identical because their consumers round to f16 anyway).  gfx1100
-// here is UNMEASURED - this probe measures it at Strata's real shapes:
-//
-//   grouped/recon expert GEMM layout (exl3.cu project(): OP_N/OP_N, W column-major [out,in],
-//     ld = out): gate/up N=2048 K=4096 and down N=4096 K=2048, rows 2/4/8/16/32/64
-//   dense/lm_head layout (Gemm::f16: OP_T/OP_N, W row-major [N,K] ld = K): lm_head
-//     N=152576 K=4096 rows 4/8/16/32/64/512, plus a dense-projection shape N=8192 K=4096
-//
-// It also compares VALUES: f32-C vs f16-C-widened (different kernel selection can change the
-// reduction/accumulation order - byte identity is REPORTED, never assumed; f16 C can also
-// overflow to inf where f32 C would not - max |y| is printed so the f16 headroom is explicit).
-//
-// Usage: gemm_outdtype_probe [device]
-// Output: one line per (shape, rows): ms f32-out, ms f16-out, speedup, byte-equal count, max|y|.
-
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cublas_v2.h>
@@ -38,7 +17,6 @@ float one_f = 1.0f, zero_f = 0.0f;
 __global__ void fill_f16_kernel(uint16_t* p, int64_t n, uint32_t seed) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    // xorshift -> [-1, 1) f16: deterministic, no host round-trip for the 1.25 GiB lm_head weight
     uint32_t s = seed ^ (uint32_t) (i * 2654435761u);
     s ^= s >> 13; s *= 0x5bd1e995u; s ^= s >> 15;
     const float v = ((int) (s & 0xFFFF) - 32768) * (1.0f / 32768.0f);
@@ -85,7 +63,7 @@ double time_gemm(cublasHandle_t blas, cudaStream_t st, bool bench_f32,
     return (double) ms / reps;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const int device = argc > 1 ? std::atoi(argv[1]) : 0;
@@ -118,17 +96,10 @@ int main(int argc, char** argv) {
         fill_f16_kernel<<<(unsigned) (((int64_t) 512 * s.k + 255) / 256), 256, 0, st>>>(x, (int64_t) 512 * s.k, 99u);
         CK(cudaStreamSynchronize(st));
         for (int rows : rows_set) {
-            if (std::strcmp(s.what, "lm_head") == 0 && rows == 2) continue;   // decode rows measured at 4+
+            if (std::strcmp(s.what, "lm_head") == 0 && rows == 2) continue;
             const int reps = rows <= 64 ? 200 : 50;
             const double ms32 = time_gemm(blas, st, true, s.n, rows, s.k, s.op_t, w, x, y32, y16, reps);
             const double ms16 = time_gemm(blas, st, false, s.n, rows, s.k, s.op_t, w, x, y32, y16, reps);
-            // values: one more pass each, then three comparisons.  NO assumption that the two
-            // GemmEx calls share a reduction order: (a) float_equal = exact f32 equality of the
-            // raw f32-C result vs the widened f16-C result (a BITS comparison would be
-            // memcmp-style; this is value ==, labelled as such); (b) round_match = whether the
-            // f16-C half equals round_to_nearest_even(f32-C) BIT-FOR-BIT per element - the exact
-            // question "is the f16 output just the rounded f32 result"; (c) nonfinite counters on
-            // both outputs (f16 can overflow where f32 does not).
             BK(cublasGemmEx(blas, s.op_t ? CUBLAS_OP_T : CUBLAS_OP_N, CUBLAS_OP_N, s.n, rows, s.k, &one_f,
                             w, CUDA_R_16F, s.op_t ? s.k : s.n, x, CUDA_R_16F, s.k, &zero_f, y32, CUDA_R_32F, s.n,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
@@ -150,7 +121,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < a.size(); ++i) {
                 if (a[i] == b2[i]) ++float_equal;
                 if (!std::isfinite(a[i])) ++nonfinite32;
-                if ((h[i] & 0x7C00u) == 0x7C00u) ++nonfinite16;   // inf/nan half exponent, either sign
+                if ((h[i] & 0x7C00u) == 0x7C00u) ++nonfinite16;
                 if (h[i] == __half_as_ushort(__float2half(a[i]))) ++round_match;
                 if (std::fabs(a[i]) > max_abs) max_abs = std::fabs(a[i]);
                 const double d = std::fabs((double) a[i] - (double) b2[i]);

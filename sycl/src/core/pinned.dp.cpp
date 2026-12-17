@@ -1,4 +1,3 @@
-// src/core/pinned.cu - P2.S1: the pinned host arena and the parallel expert load.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -15,8 +14,6 @@
 #include <mutex>
 #include <thread>
 
-// Loader fix: `fseek`/`ftell` are 32-bit on Windows by default (and the pack is 42.9 GB), and the 64-bit
-// spelling is not the same on the two platforms the engine builds for.
 #ifdef _WIN32
 #define STRATA_FSEEK64(f, o) _fseeki64((f), (long long) (o), SEEK_SET)
 #else
@@ -53,10 +50,6 @@ struct SharedArenaHeader {
 };
 static_assert(sizeof(SharedArenaHeader) <= kSharedArenaHeaderBytes);
 
-// A 2 MB-aligned reservation.  Large pages first, then the largest alignment the OS will give us for free.
-// A non-empty shared_file instead maps one file whose first 4 KiB identify the pack and whose remaining bytes
-// are the resident arena.  This shared-file layout is intended for tmpfs (/dev/shm); hugetlbfs would need
-// hugepage-aligned file size and arena offset rather than the 4 KiB header layout used here.
 void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::string& shared_file,
               uint64_t shared_pack_hash, void*& mapping_base, uint64_t& mapping_bytes) {
     mapping_base = nullptr;
@@ -66,10 +59,6 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         note = "shared-file arena backing is not implemented on Windows";
         return nullptr;
     }
-    // MEM_LARGE_PAGES needs SeLockMemoryPrivilege.  Having it assigned to the account is not enough: the
-    // PROCESS must enable it in its own token (AdjustTokenPrivileges) before VirtualAlloc, or the call fails.
-    // An account without the assignment, or a failure to enable, leaves the process as it was: VirtualAlloc
-    // then refuses and the 4 KB fallback below runs - that is the EXPECTED outcome on a desktop.
     {
         HANDLE tok = nullptr;
         if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) {
@@ -78,19 +67,13 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             if (LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) {
                 tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
                 if (!AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr) && GetLastError() != ERROR_NOT_ALL_ASSIGNED)
-                    (void) 0;   // nothing actionable: the large-page attempt below reports the outcome
+                    (void) 0;
             }
             CloseHandle(tok);
         }
     }
-    // MEM_LARGE_PAGES needs SeLockMemoryPrivilege; a normal account does not have it and VirtualAlloc then
-    // fails with ERROR_PRIVILEGE_NOT_HELD.  That is the EXPECTED outcome on a desktop, not an error.
     SIZE_T large = GetLargePageMinimum();
-    // A/B switch: STRATA_NO_LARGEPAGES=1 skips the large-page attempt, same run, same boot.
     if (large > 0 && std::getenv("STRATA_NO_LARGEPAGES") == nullptr) {
-        // MEM_LARGE_PAGES requires the allocation size to be an exact multiple of the large page size -
-        // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
-        // Round up: the slack is under 2 MB and the tail stays unused.
         const SIZE_T lbytes = (SIZE_T) (((SIZE_T) bytes + large - 1) / large * large);
         void* p = VirtualAlloc(nullptr, lbytes, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES,
                                PAGE_READWRITE);
@@ -99,8 +82,6 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             note = "large pages (" + std::to_string((unsigned long long) large) + " B)";
             return p;
         }
-        // 1450 (ERROR_NO_SYSTEM_RESOURCES) is the large-page pool saying no, 87 is a size that is not a
-        // multiple of the minimum, 1314 is the privilege: without the byte count the three read as one bug.
         note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B (GetLargePageMinimum=" +
                std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
                std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
@@ -201,8 +182,6 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         return (uint8_t*) map + kSharedArenaHeaderBytes;
     }
 
-    // STRATA_NO_LARGEPAGES=1 is the same-run A/B switch the Windows branch documents; honor it
-    // here too, so the large-page path can be compared without changing the pool or rebooting.
     if (std::getenv("STRATA_NO_LARGEPAGES") != nullptr) {
         note = "large pages skipped (STRATA_NO_LARGEPAGES); using 4 KB pages";
     } else {
@@ -213,9 +192,6 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
             note = "hugetlb 2 MB pages";
             return p;
         }
-        // MAP_HUGETLB is all-or-nothing: a pool smaller than the mapping fails exactly like an absent
-        // one, and the old message guessed "no hugetlb pool configured" either way. Name the shortfall:
-        // how many 2 MiB pages the mapping needs against what vm.nr_hugepages actually holds.
         const unsigned long long need = ((unsigned long long) bytes + (1ull << 21) - 1) / (1ull << 21);
         unsigned long long pool = 0;
         bool have_pool = false;
@@ -226,9 +202,6 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         note = "MAP_HUGETLB unavailable (needed " + std::to_string(need) + " 2 MiB pages, vm.nr_hugepages=" +
                (have_pool ? std::to_string(pool) : std::string("?")) + "); using 4 KB pages";
     }
-    // No hugetlb mapping: a 2 MiB-aligned anonymous mapping with MADV_HUGEPAGE, so transparent huge pages back
-    // it where THP is "madvise" (the common distro default). The CPU expert pool streams whole experts out of
-    // this arena; with 4 KB pages every 3 MB expert costs ~750 TLB misses.
     constexpr uint64_t kAlign = 2ull << 20;
     const uint64_t padded = bytes + kAlign;
     void* raw = mmap(nullptr, padded, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -240,10 +213,6 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     const uintptr_t end = aligned + bytes, raw_end = start + padded;
     if (raw_end > end) munmap((void*) end, raw_end - end);
     void* p = (void*) aligned;
-    // #771: with THP "always" the kernel already backs this mapping with huge pages where it can; the extra
-    // MADV_HUGEPAGE only adds direct reclaim and compaction on every fault (defrag=madvise), which on a fragmented
-    // machine stretched a 25 s start to 432 s.  So it is not asked for there.  STRATA_NO_ARENA_THP=1 skips it
-    // anywhere (the request alone; STRATA_NO_LARGEPAGES also skips the hugetlb try).
     std::string thp_mode;
     if (std::FILE* f = std::fopen("/sys/kernel/mm/transparent_hugepage/enabled", "r")) {
         char line[128] = {0};
@@ -282,7 +251,7 @@ void release(void* p, uint64_t bytes) {
 #endif
 }
 
-}  // namespace
+}
 
 uint64_t fnv1a64(const uint8_t* p, uint64_t n, uint64_t seed) {
     uint64_t h = seed;
@@ -294,29 +263,19 @@ uint64_t fnv1a64(const uint8_t* p, uint64_t n, uint64_t seed) {
 }
 
 namespace {
-/*
-DPCT1010: SYCL uses exceptions to report errors and does not use the error
-codes. The cudaGetLastError function call was replaced with 0. You need to
-rewrite this code.
-*/
 bool clear_error() {(void)0; return true; }
-}  // namespace
+}
 
 int arena_pin_cap_gib() {
     const char* e = std::getenv("STRATA_ARENA_PIN_GIB");
     if (e == nullptr || *e == '\0') return -1;
-    if (std::string(e) == "auto") return -2;   // #243: the Windows shared-memory budget sets the sliced pin's cap
+    if (std::string(e) == "auto") return -2;
     const int v = std::atoi(e);
     return v < 0 ? -1 : v;
 }
 
 namespace {
 #ifdef _WIN32
-// #243: how much of the arena the sliced registration may pin on Windows when the whole arena was refused.
-// Page-locked memory the GPU maps is charged to its shared (non-local) WDDM segment; pinned slice by slice until
-// the driver refused one (28 GiB of a 63 GB PC), that segment was left full and every later cudaMalloc failed
-// "out of memory".  4 GiB of the budget stay free for what the engine allocates after the arena; without the DXGI
-// numbers, RAM/2 - 8 GiB (the budget is about half the RAM).  False: no limit could be worked out.
 bool sliced_pin_limit(uint64_t& limit, std::string& why) {
     constexpr uint64_t GiB = 1ull << 30;
     char buf[256];
@@ -341,7 +300,7 @@ bool sliced_pin_limit(uint64_t& limit, std::string& why) {
     return true;
 }
 #endif
-}  // namespace
+}
 
 namespace {
 std::vector<uint64_t> uniform_bounds(uint64_t bytes, uint64_t slice) {
@@ -351,10 +310,10 @@ std::vector<uint64_t> uniform_bounds(uint64_t bytes, uint64_t slice) {
     if (!b.empty()) b.push_back(b.back() + slice);
     return b;
 }
-}  // namespace
+}
 
 PinnedArena::PinnedArena(uint64_t bytes, uint64_t slice) : PinnedArena(bytes, uniform_bounds(bytes, slice)) {
-    if (slice_bytes) slice_bytes = slice;   // sliced registration: record the uniform size
+    if (slice_bytes) slice_bytes = slice;
 }
 
 PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t> &bounds,
@@ -369,10 +328,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t> &bounds,
         mapping_bytes = bytes;
     }
 
-    // Register with CUDA BEFORE any page is touched: cudaHostRegister pins what is resident now, and a region
-    // that has already been faulted in page by page is far more expensive to register and may fail outright.
     if (base) {
-        // #243: STRATA_ARENA_PIN_GIB=N caps the registration from the start where the caller set no cap
         const int env_gib = arena_pin_cap_gib();
         uint64_t cap = max_pinned_bytes;
         std::string cap_why = "by the engine (multi-GPU under WDDM, or remote experts)";
@@ -383,44 +339,22 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t> &bounds,
         const bool capped = cap > 0 && cap < bytes && bounds.size() >= 2;
         const dpct::err0 e =
             capped ? 0 :
-                   /*
-                   DPCT1027: The call to cudaHostRegister was replaced with
-                   0 because SYCL currently does not support registering of
-                   existing host memory for use by device. Use USM to allocate
-                   memory for use by host and device.
-                   */
                 0;
         if (!capped && e == 0) {
             note = "cudaHostRegister PORTABLE ok; " + note;
             registered_bytes = bytes;
         } else if (bounds.size() >= 2 && (capped || clear_error())) {
-            // Plan v0.3 P5: the whole range is refused, so pin it slice by slice from the start.  The rest stays
-            // resident through the working-set lock below.  (P6: slices may differ in size, one per layer.)
-            slice_bytes = 1;   // sliced; the uniform constructor records the size
+            slice_bytes = 1;
             bool limited = capped;
             uint64_t limit = cap;
             std::string limit_why;
 #ifdef _WIN32
-            // #243 (opt-in, STRATA_ARENA_PIN_GIB=auto): not up to the driver's refusal but below the shared-memory
-            // budget, for a PC where the full sliced pin leaves WDDM refusing later allocations.  Not the default: a
-            // 64 GB PC pins 30 GiB past that budget without trouble, and capping it at 26 cost ~20% prompt speed.
             if (!capped && env_gib == -2) limited = sliced_pin_limit(limit, limit_why);
 #endif
             for (size_t i = 0; i + 1 < bounds.size(); ++i) {
                 const uint64_t off = bounds[i], n = bounds[i + 1] - bounds[i];
                 if (limited && (off > limit || n > limit - off)) break;
-                /*
-                DPCT1027: The call to cudaHostRegister was replaced with 0
-                because SYCL currently does not support registering of existing
-                host memory for use by device. Use USM to allocate memory for
-                use by host and device.
-                */
                 if (0 != 0) {
-                    /*
-                    DPCT1010: SYCL uses exceptions to report errors and
-                    does not use the error codes. The cudaGetLastError function
-                    call was replaced with 0. You need to rewrite this code.
-                    */
                     (void)0;
                     break;
                 }
@@ -435,12 +369,6 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t> &bounds,
                      ? "cudaHostRegister limited to " +
                            std::to_string(cap >> 30) + " GiB " + cap_why + "; "
                      :
-                     /*
-                     DPCT1009: SYCL reports errors using exceptions and
-                     does not use error codes. Please replace the
-                     "get_error_string_dummy(...)" with a real error-handling
-                     function.
-                     */
                      "cudaHostRegister of the whole arena FAILED (" +
                          std::string(dpct::get_error_string_dummy(e)) + "); " +
                          (limited ? "slices capped at " + std::string(gib) +
@@ -452,7 +380,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t> &bounds,
                 std::to_string(registered_bytes >> 30) + " GiB); " + note;
             if (registered_bytes < bytes) {
                 const char* env = std::getenv("STRATA_ARENA_LOCK");
-                if (backing == PageBacking::LargePages) {   // #779: large pages cannot be paged out: nothing to lock
+                if (backing == PageBacking::LargePages) {
                     note = "large pages are resident without a lock; " + note;
                 } else if (env == nullptr || std::string(env) != "0") {
                     const strata::platform::LockResult lr =
@@ -462,37 +390,13 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t> &bounds,
                 }
             }
         } else {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
             note = std::string("cudaHostRegister FAILED (") +
                    dpct::get_error_string_dummy(e) +
                    ") - the arena is NOT pinned, so copies will be slow; " +
                    note;
-            // **CONSUME THE ERROR, OR IT LIES ABOUT SOMETHING ELSE LATER.**
-            //
-            // `cudaGetLastError()` returns the last error and CLEARS it; until something reads it, the error
-            // state is sticky.  This failure is caught and handled right here - the arena is simply not pinned -
-            // but leaving it set meant the next `cudaGetLastError()` in the engine, which is `gr_read`'s launch
-            // check, reported "out of memory" for kernels that allocate nothing.  That cost a round: the arena
-            // was written off as not fitting the machine when in fact the only thing wrong was a stale error
-            // from this line.
-            //
-            // It is the same trap `gr.cu` warns about for ASYNC faults, in the other direction: a synchronous
-            // failure is sticky too, and it lies about where it happened just as convincingly.
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not
-            use the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             (void)0;
-            // Plan v0.3 P0.1: keep it RESIDENT instead. Unpinned, Windows trims the arena under memory pressure
-            // and the CPU pool's rate then depends on the OS; locking it through the working set needs no
-            // special privilege. STRATA_ARENA_LOCK=0 is the A/B arm.
             const char* env = std::getenv("STRATA_ARENA_LOCK");
-            if (backing == PageBacking::LargePages) {       // #779: large pages cannot be paged out: nothing to lock
+            if (backing == PageBacking::LargePages) {
                 note = "large pages are resident without a lock; " + note;
             } else if (env == nullptr || std::string(env) != "0") {
                 const strata::platform::LockResult lr = strata::platform::lock_resident(base, bytes);
@@ -518,7 +422,7 @@ PinnedArena::PinnedArena(uint64_t bytes, const std::vector<uint64_t>& bounds, De
         mapping_base = base;
         mapping_bytes = bytes;
     }
-    slice_bytes = 1;   // sliced: one registration per layer
+    slice_bytes = 1;
 }
 
 void PinnedArena::register_slices(std::atomic<int> &ready) try {
@@ -526,17 +430,7 @@ void PinnedArena::register_slices(std::atomic<int> &ready) try {
     int i = 0;
     for (; base != nullptr && i < n; ++i) {
         const uint64_t off = bounds_[(size_t) i], len = bounds_[(size_t) i + 1] - off;
-        /*
-        DPCT1027: The call to cudaHostRegister was replaced with 0 because
-        SYCL currently does not support registering of existing host memory for
-        use by device. Use USM to allocate memory for use by host and device.
-        */
         if (0 != 0) {
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             (void)0;
             break;
         }
@@ -547,9 +441,9 @@ void PinnedArena::register_slices(std::atomic<int> &ready) try {
     }
     note = "cudaHostRegister per layer, pipelined with the load: " + std::to_string(registered_slices) + " of " +
            std::to_string(n) + " slices pinned; " + note;
-    if (i < n && base != nullptr) {   // the rest stays resident through the working-set lock, as the sliced fallback does
+    if (i < n && base != nullptr) {
         const char* env = std::getenv("STRATA_ARENA_LOCK");
-        if (backing == PageBacking::LargePages) {           // #779: large pages cannot be paged out: nothing to lock
+        if (backing == PageBacking::LargePages) {
             note = "large pages are resident without a lock; " + note;
         } else if (env == nullptr || std::string(env) != "0") {
             const strata::platform::LockResult lr =
@@ -558,7 +452,7 @@ void PinnedArena::register_slices(std::atomic<int> &ready) try {
             note = lr.note + "; " + note;
         }
     }
-    ready.store(INT_MAX, std::memory_order_release);   // every slice done (or given up on)
+    ready.store(INT_MAX, std::memory_order_release);
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -570,20 +464,8 @@ PinnedArena::~PinnedArena() {
     if (base) {
         if (locked_bytes) strata::platform::unlock_resident((uint8_t*) base + (slice_bytes ? registered_bytes : 0), locked_bytes);
         if (slice_bytes) {
-            /*
-            DPCT1027: The call to cudaHostUnregister was replaced with 0
-            because SYCL currently does not support registering of existing host
-            memory for use by device. Use USM to allocate memory for use by host
-            and device.
-            */
             for (uint64_t off : slice_starts) 0;
         } else {
-            /*
-            DPCT1026: The call to cudaHostUnregister was removed because
-            SYCL currently does not support registering of existing host memory
-            for use by device. Use USM to allocate memory for use by host and
-            device.
-            */
         }
         release(mapping_base ? mapping_base : base, mapping_bytes ? mapping_bytes : capacity);
         base = nullptr;
@@ -637,7 +519,7 @@ LoadStats load_experts_direct(const std::string& path, uint8_t* dst, const std::
         for (;;) {
             const size_t i = next.fetch_add(1);
             if (i >= pieces.size()) break;
-            if (ready != nullptr)      // the slice must be registered before its pages are touched
+            if (ready != nullptr)
                 while (ready->load(std::memory_order_acquire) <= pieces[i].layer + 1) std::this_thread::yield();
             OVERLAPPED ov{};
             ov.Offset = (DWORD) pieces[i].off;
@@ -700,7 +582,6 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
         LARGE_INTEGER size{};
         GetFileSizeEx(h, &size);
         total_bytes += (uint64_t) size.QuadPart;
-        // random offsets: a probe must not find the blocks an earlier probe put into the cache
         for (int i = 0; i < kSamples && (uint64_t) size.QuadPart > 2ull * kRead; ++i) {
             seed = seed * 6364136223846793005ull + 1442695040888963407ull;
             const uint64_t off = ((seed >> 17) % ((uint64_t) size.QuadPart - kRead)) / kRead * kRead;
@@ -722,7 +603,6 @@ bool experts_unbuffered(const std::vector<std::string>& files, uint64_t arena_by
     ms.dwLength = sizeof ms;
     GlobalMemoryStatusEx(&ms);
     const uint64_t avail = ms.ullAvailPhys;
-    // what the cache could keep beside the arena (~4 GiB for everything else)
     const uint64_t need = read_bytes == kAllFileBytes ? total_bytes : read_bytes;
     const bool keepable = strata::platform::file_cache_keeps(avail, arena_bytes, need);
     char msg[256];
@@ -756,28 +636,19 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<uint64_t> layer_hash((size_t) layers, 1469598103934665603ull);
     std::atomic<uint64_t> next_layer{0};
-    std::atomic<uint64_t> read_ns_sum{0};   // summed over the threads: see LoadStats::read_seconds
+    std::atomic<uint64_t> read_ns_sum{0};
     std::atomic<uint64_t> copy_ns_sum{0};
     std::mutex err_mu;
     std::string err;
 
     auto worker = [&]() {
         std::vector<uint8_t> buf((size_t) chunk);
-        // One handle per thread, seeked once per layer: a shared handle would need a lock around the seek and
-        // would serialise the very thing the threads are here to parallelise.  `fread` on a `FILE*` rather than
-        // `std::ifstream`: see the header - MSVC's `basic_filebuf::xsgetn` splits any request larger than
-        // `_INTERNAL_BUFSIZ - 1` into 4095-byte freads, which turned one 8 MiB chunk into ~2048 4 KiB reads.
-        // `fread` sees a request bigger than the stream buffer and passes it to `_read()`/
-        // `ReadFile()` unchanged, so the chunk size reaches the disk.  Buffered, not `FILE_FLAG_NO_BUFFERING`:
-        // the cache should still hold what it can.
         FILE* f = std::fopen(path.c_str(), "rb");
         if (f == nullptr) {
             std::lock_guard<std::mutex> g(err_mu);
             err = "cannot open " + path;
             return;
         }
-        // A `FILE*` has no destructor that closes it, and this function has early returns below (open, seek and
-        // short-read failures), so the guard is what keeps the closing correct on every path.
         struct Closer {
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
@@ -786,13 +657,12 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
         for (;;) {
             const uint64_t L = next_layer.fetch_add(1);
             if (L >= layers) break;
-            if (ready != nullptr)      // the slice must be registered before its pages are touched
+            if (ready != nullptr)
                 while (ready->load(std::memory_order_acquire) <= (int) L + 1) std::this_thread::yield();
             const uint64_t off = layer_off[(size_t) L];
             uint64_t remaining = layer_bytes[(size_t) L];
             uint64_t pos = 0;
             uint64_t h = 1469598103934665603ull;
-            // 64-bit seek: the pack is 42.9 GB, so the 32-bit `fseek` would wrap past 4 GiB
             if (STRATA_FSEEK64(f, off) != 0) {
                 std::lock_guard<std::mutex> g(err_mu);
                 err = "seek to " + std::to_string(off) + " B failed in layer " + std::to_string(L);
@@ -804,8 +674,6 @@ LoadStats load_experts_ranges(const std::string& path, uint8_t* dst, const std::
                 const size_t got = std::fread(buf.data(), 1, (size_t) n, f);
                 read_ns += (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(
                                std::chrono::steady_clock::now() - t_read).count();
-                // A short read is EOF or an I/O error, never a silent zero fill: say WHERE and HOW SHORT, and
-                // keep going no further - the caller turns this into a refused load, not a wrong answer.
                 if (got != (size_t) n) {
                     std::lock_guard<std::mutex> g(err_mu);
                     err = "short read in layer " + std::to_string(L) + ": got " + std::to_string(got) + " of "
@@ -861,14 +729,7 @@ StreamStats stream_bandwidth(const uint8_t *src, uint64_t bytes, uint64_t chunk,
     }
     s = dpct::get_current_device().create_queue(true);
 
-    // one untimed pass so the first transfer's page-fault and setup cost is not in the measurement
     for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         s->memcpy(dst, src + off, (size_t)chunk);
     }
     s->wait();
@@ -876,12 +737,6 @@ StreamStats stream_bandwidth(const uint8_t *src, uint64_t bytes, uint64_t chunk,
     const auto t0 = std::chrono::steady_clock::now();
     for (int it = 0; it < iters; ++it) {
         for (uint64_t off = 0; off + chunk <= bytes; off += chunk) {
-            /*
-            DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-            API. While the origin API might be synchronous, it depends on the
-            type of operand memory, so you may need to call wait() on event
-            return by memcpy API to ensure synchronization behavior.
-            */
             s->memcpy(dst, src + off, (size_t)chunk);
         }
     }
@@ -898,4 +753,4 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-}  // namespace strata::core
+}

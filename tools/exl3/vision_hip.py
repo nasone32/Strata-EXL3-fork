@@ -21,17 +21,17 @@ import tempfile
 
 import numpy as np
 
-try:                                                   # imported as a package (tools on sys.path) ...
+try:
     from .codebook import codebook_lut
-except ImportError:                                    # ... or as a script from inside tools/exl3
+except ImportError:
     import os
     import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from exl3.codebook import codebook_lut                            # noqa: E402
+    from exl3.codebook import codebook_lut
 
 SOURCE = Path(__file__).with_name("vision_hip.hip")
 COMPILERS = ("/opt/rocm/bin/amdclang++", "/usr/bin/amdclang++", "amdclang++", "/opt/rocm/bin/hipcc", "hipcc")
-_CACHE = {}                                            # arch -> kernels (or None: not usable)
+_CACHE = {}
 
 
 def _cache_dir() -> Path:
@@ -81,7 +81,6 @@ def _load(arch: str, device: str = "cuda:0"):
             fd, temp = tempfile.mkstemp(prefix="vision_hip_", suffix=".so.tmp", dir=target.parent)
             os.close(fd)
             try:
-                # -l:<soname> picks the runtime PyTorch already loaded (one HIP runtime per process)
                 command = [compiler, "-x", "hip", "--offload-arch=" + arch, "-shared", "-fPIC", "-O3",
                            "-o", temp, str(SOURCE),
                            "-L" + str(Path(runtime).parent), "-l:" + Path(runtime).name,
@@ -89,7 +88,7 @@ def _load(arch: str, device: str = "cuda:0"):
                 built = subprocess.run(command, capture_output=True, text=True, timeout=180)
                 if built.returncode:
                     raise OSError("HIP build failed: " + " ".join(built.stderr.splitlines()[-3:])[:300])
-                os.replace(temp, target)               # atomic: concurrent encoders see only a complete file
+                os.replace(temp, target)
             finally:
                 if os.path.exists(temp):
                     os.unlink(temp)
@@ -107,7 +106,6 @@ def _open(target: Path, device: str = "cuda:0"):
     lib = ctypes.CDLL(str(target))
     k = type("Kernels", (), {})()
     k.codebook = _bind(lib, "vh_codebook", ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
-    # pointers first, then plain ints: the callers pass tensor.data_ptr() and the stream handle as Python ints
     k.unpack = _bind(lib, "vh_unpack", ctypes.c_int,
                      *([ctypes.c_void_p] * 2 + [ctypes.c_int] * 8 + [ctypes.c_void_p]))
     k.had_in = _bind(lib, "vh_had_in", ctypes.c_int,

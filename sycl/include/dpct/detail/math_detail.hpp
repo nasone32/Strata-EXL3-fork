@@ -10,7 +10,6 @@
 #define __DPCT_DETAIL_MATH_DETAIL_HPP__
 
 namespace dpct {
-// forward declar
 template <typename T> inline T clamp(T val, T min_val, T max_val);
 
 namespace detail {
@@ -72,8 +71,6 @@ struct average {
   }
 };
 
-/// Extend the 'val' to 'bit' size, zero extend for unsigned int and signed
-/// extend for signed int.
 template <typename T> inline auto zero_or_signed_extent(T val, unsigned bit) {
   if constexpr (std::is_signed_v<T>) {
     if constexpr (std::is_same_v<T, int32_t>) {
@@ -257,6 +254,6 @@ template <typename T> sycl::vec<T, 2> extract_and_sign_or_zero_extend2(T val) {
       .template convert<T>();
 }
 
-} // namespace detail
-} // namespace dpct
-#endif //!__DPCT_DETAIL_MATH_DETAIL_HPP__
+}
+}
+#endif

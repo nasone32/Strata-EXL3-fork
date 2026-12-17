@@ -1,4 +1,3 @@
-// metal/src/gguf_lite.cpp - see gguf_lite.h.
 #include "gguf_lite.h"
 
 #include "ref_quant.h"
@@ -33,7 +32,6 @@ struct Reader {
         return s;
     }
 };
-// value types: 0 u8 1 i8 2 u16 3 i16 4 u32 5 i32 6 f32 7 bool 8 string 9 array 10 u64 11 i64 12 f64
 size_t scalar_size(uint32_t t) {
     switch (t) {
         case 0: case 1: case 7: return 1;
@@ -53,7 +51,7 @@ double scalar_num(Reader& r, uint32_t t) {
     r.ok = false;
     return 0;
 }
-}  // namespace
+}
 
 bool File::open(const std::string& p, std::string& err) {
     path = p;
@@ -114,4 +112,4 @@ File::~File() {
     if (map) munmap(map, map_bytes);
 }
 
-}  // namespace gguf
+}

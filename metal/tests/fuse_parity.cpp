@@ -1,9 +1,3 @@
-// metal/tests/fuse_parity.cpp - the decode latency fusions against the kernels they replace, BITWISE, for 1..4
-// tokens:
-//   gemv_cat (gemv.metal)   ssm_alpha + ssm_beta (BF16 2560 -> 48 + 48) in one dispatch  ==  two gemv dispatches
-//   router_route            the router GEMV + moe_route in one dispatch  ==  gemv + moe_route (logits, ids, w, plan;
-//                           twice in a row: the counter resets)
-//   gr_norm_comb (gr2.metal) the MoE combine folded into the next gr_norm  ==  moe_combine_sh + gr_norm (R', xn)
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -21,7 +15,7 @@ struct MoeArgs {
 constexpr int P_INTS = 16 + 128 + 128 + 4 + 128 * 3, P_TOKENT = 16 + 128 + 128 + 4 + 128 * 2;
 struct GrArgs { uint32_t n_embd, hc, hc_lr, n_tok, apply; float eps; };
 struct GlueArgs { uint32_t n, n_tok, n_embd, topk; };
-}  // namespace
+}
 
 int main() {
     mtl::Context cx;
@@ -65,7 +59,6 @@ int main() {
         fails += !ok;
         std::printf("gemv_cat (alpha + beta) ntok %d: bitwise %s\n", nt, ok ? "PASS" : "FAIL");
     }
-    // ---- router_route
     {
         for (int rty : {ref::BF16, ref::F32}) {
         const int NE = 512;
@@ -117,7 +110,6 @@ int main() {
         }
         }
     }
-    // ---- gr_norm_comb
     {
         const int HC = 4, TOPK = 10;
         mtl::Buffer R0 = cx.alloc(4 * MAXT * HC * N), R1 = cx.alloc(4 * MAXT * HC * N), R2 = cx.alloc(4 * MAXT * HC * N),

@@ -1,4 +1,3 @@
-// src/core/session.cpp - one token through all 48 layers.  See the header for why the graphs are per-layer.
 #include "strata/core/session.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/core/progress.hpp"
@@ -20,8 +19,6 @@
 #include <cstring>
 #include <vector>
 
-// `_mm_pause` for the doorbell spin.  Guarded because it is x86-only; a target without it still builds, the
-// spin is just less polite to the pipeline.
 #if defined(_MSC_VER) || defined(__x86_64__) || defined(__i386__)
 #include <immintrin.h>
 #define STRATA_SPIN_PAUSE() _mm_pause()
@@ -36,18 +33,13 @@ constexpr uint64_t SESSION_STATE_ALIGN = 256;
 
 uint64_t align_up(uint64_t n, uint64_t a) { return (n + a - 1) / a * a; }
 
-/// The floats one GDN layer's recurrent + conv state needs.  `gdn_buffers_bytes` carves them for ONE layer and
-/// `GdnBuffers::state`/`conv_state` point INTO that carve, so a session with 36 GDN layers has to give each one
-/// its own - they cannot share, because the recurrence is the whole point.
 uint64_t gdn_state_floats(const ModelGeometry& g) {
     return (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size +
            (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
 }
 
-}  // namespace
+}
 
-/// `NG_HIST` rows of `hc_dim` floats: the PLE conv's history, which is the ONLY PLE state that lives in the
-/// session arena.  The table and the weights are model-level and the caller owns them.
 static uint64_t ple_hist_bytes() {
     return (uint64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM * sizeof(float);
 }
@@ -55,7 +47,6 @@ static uint64_t ple_hist_bytes() {
 uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int64_t layer_lo, int64_t layer_hi) {
     if (layer_hi < 0 || layer_hi > g.n_layers) layer_hi = g.n_layers;
     if (layer_lo < 0) layer_lo = 0;
-    // QSA layers are `l % interval == interval-1`, so exactly `bound / interval` of them live below `bound`
     const int64_t I = std::max<int64_t>(g.qsa_interval, 1);
     const int64_t q_lo = layer_lo / I, q_hi = layer_hi / I;
     const int64_t q_n = std::max<int64_t>(q_hi - q_lo, g.n_qsa_layers() > 0 ? 1 : 0);
@@ -63,13 +54,12 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k, int
     uint64_t n = 0;
     n += gdn_buffers_bytes(g);
     n += (uint64_t) gdn_n * gdn_state_floats(g) * 4;
-    // One QSA state carries the RoPE table; the others borrow it (P7: 64 MiB per layer at 262K).
     if (g.n_qsa_layers() > 0)
         n += qsa_state_bytes(g, max_cells, true) + (uint64_t) (q_n - 1) * qsa_state_bytes(g, max_cells, false);
     n += qsa_buffers_bytes(g, max_cells);
     n += moe_buffers_bytes(g, k);
     n += block_buffers_bytes(g);
-    n += ple_hist_bytes();                       // the PLE's NG_HIST normalized history rows
+    n += ple_hist_bytes();
     return align_up(n, SESSION_STATE_ALIGN) + 4096;
 }
 
@@ -99,19 +89,12 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     gdn_buffers_init(g, take(gdn_buffers_bytes(g)), s.gdn);
     s.gdn_state = (float*) take((uint64_t) s.gdn_alloc * gdn_state_floats(g) * 4);
 
-    // the QSA states are separate allocations carved from one arena, because `QsaState` is a struct of
-    // pointers and `qsa_state_init` writes them - a contiguous array would need the arena to be laid out the
-    // same way, which is a coupling with nothing to gain.  Only the range's ordinals are initialized; the
-    // rest stay value-initialized nulls.  The FIRST ALLOCATED one (the session's primary, ordinal qsa_ord0)
-    // owns the RoPE table that the others - and the prefill staging identity, and the MTP drafter - borrow.
     const uint64_t first = qsa_state_bytes(g, max_cells, true), rest = qsa_state_bytes(g, max_cells, false);
     s.qsa_state_arena = take(g.n_qsa_layers() > 0 ? first + (uint64_t) (s.qsa_alloc - 1) * rest : 0);
     s.qsa_states = new QsaState[(size_t) g.n_qsa_layers()]();
     s.qsa_buf_arena = take(qsa_buffers_bytes(g, max_cells));
 
     uint8_t* qp = (uint8_t*) s.qsa_state_arena;
-    // a layer whose pinned RAM could not be had (KV streaming's host copy) is half-built: going on would have the
-    // attention read null host pointers at the first request ("illegal memory access"), so the session fails here
     for (int64_t j = 0; j < s.qsa_alloc; ++j)
         if (qsa_state_init(g, max_cells, qp + (j == 0 ? 0 : first + (uint64_t) (j - 1) * rest),
                            s.qsa_states[s.qsa_ord0 + j], j == 0 ? nullptr : &s.qsa_states[s.qsa_ord0]) == 0)
@@ -122,8 +105,6 @@ uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void
     moe_buffers_init(g, k, s.moe_arena, s.moe);
     s.block_arena = take(block_buffers_bytes(g));
     block_buffers_init(g, s.block_arena, s.block);
-    // THE PLE HISTORY: NG_HIST rows of hc_dim floats, row-fastest.  Sequence state, carved here and zeroed by
-    // `session_zero`; it survives every token, which is the whole point of a conv history.
     s.ple_hist = (float*) take(ple_hist_bytes());
     s.R = s.block.R;
     return used;
@@ -138,16 +119,15 @@ void session_release(SessionState& s) {
 }
 
 #if defined(STRATA_GPU_METAL)
-}  // namespace strata::core
+}
 namespace strata::metal_engine {
-void window_reset();   // metal/src/engine/window.cpp: the decode window's running state back to a new sequence's
-}  // namespace strata::metal_engine
+void window_reset();
+}
 namespace strata::core {
 #endif
 
 void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, void* stream) {
 #if defined(STRATA_GPU_METAL)
-    // the running state lives in the Metal decode window; the session's own device buffers are not read there
     (void) g; (void) R_init; (void) stream;
     strata::metal_engine::window_reset();
     s.ple_prev[0] = -1;
@@ -156,8 +136,6 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     return;
 #endif
     cudaStream_t cs = (cudaStream_t) stream;
-    // the residual: `hc` copies of the one vector a caller hands in.  A real sequence's first token is the
-    // embedding broadcast to every stream, which is the reference's own initial condition.
     if (R_init != nullptr) {
         for (int64_t c = 0; c < g.hc; ++c)
             cudaMemcpyAsync(s.block.R + (size_t) c * g.n_embd, R_init, (size_t) g.n_embd * 4,
@@ -165,23 +143,14 @@ void session_zero(SessionState& s, const ModelGeometry& g, const float* R_init, 
     } else {
         cudaMemsetAsync(s.block.R, 0, (size_t) g.hc * g.n_embd * 4, cs);
     }
-    // every owned GDN layer's recurrence and conv history
     cudaMemsetAsync(s.gdn_state, 0, (size_t) s.gdn_alloc * gdn_state_floats(g) * 4, cs);
-    // and every owned QSA layer's cache and indexer
     for (int64_t j = 0; j < s.qsa_alloc; ++j) qsa_state_zero(s.qsa_states[s.qsa_ord0 + j], g, stream);
-    // **AND THE PLE'S CONV HISTORY AND TOKEN WINDOW.**  A sequence that started with a warm history would
-    // convolve over rows belonging to a different sequence - the conv reads NG_HIST previous NORMALIZED rows,
-    // so a stale one is a real contribution and not a zero.  The token window resets to `NG_HIST`-many nulls
-    // for the same reason: `ngram_rows` treats a missing predecessor as the EOS cut, which is what a sequence
-    // boundary IS.
     cudaMemsetAsync(s.ple_hist, 0, (size_t) ple_hist_bytes(), cs);
     s.ple_prev[0] = -1;
     s.ple_prev[1] = -1;
     s.ple_token = -1;
 }
 
-/// Sets `s.gdn.state`/`conv_state` for `layer`, which is what makes one layer's GDN state its own.  Shared by
-/// the direct and captured paths so the two cannot disagree about which slice a layer owns.
 void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     if (is_qsa_layer(g, layer)) return;
     int64_t gdn_index = 0;
@@ -190,8 +159,6 @@ void gdn_point_at(const ModelGeometry& g, int64_t layer, SessionState& s) {
     s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
 }
 
-/// The per-token staging every QSA layer's captured H2D reads FROM.  Must run before each replay: the graphs
-/// captured the SOURCE POINTER, not the value, and that is exactly why the buffers are pinned and fixed.
 void stage_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, SessionState& s) {
     const strata::kernels::QsaShapes sh = qsa_shapes(g);
     for (int64_t j = 0; j < s.qsa_alloc; ++j) {
@@ -227,10 +194,6 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
         const bool qsa = is_qsa_layer(g, l);
         QsaState& qst = qsa ? s.qsa_states[qsa_index] : s.qsa_states[s.qsa_primary()];
 
-        // **TWO GRAPHS PER LAYER, SPLIT AT THE ROUTER.**  `pre` ends with the doorbell rung; the host then runs
-        // the CPU pool on what it published; `post` combines those experts with THIS layer's weights.  Capturing
-        // them together is what the old single graph could not do, and the reason it could not is that
-        // `moe_combine` needs the pool's answer and the pool needs the router's.
         auto capture = [&](bool post, cudaGraphExec_t* out, const char* what, int half = 0,
                            int stage_prefix = 0) -> bool {
             cudaStream_t cs = nullptr;
@@ -243,8 +206,6 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
                 return false;
             }
             err.clear();
-            // R0.9: `half` is 0 for every mode except the split capture, where it selects a prefix of the
-            // stages so the mixer and the FFN-front-plus-router can be timed separately.
             const bool ok = post
                                 ? block_layer_post(tables, g, l, s.k, s.moe, s.block, parts, (void*) cs, err)
                                 : block_layer_pre(tables, g, l, 0, 0, s.gdn, qst, s.qsa_bufs, s.moe, s.k,
@@ -269,22 +230,20 @@ bool session_capture(const WeightTable& tables, const ModelGeometry& g, SessionS
             cudaGraphDestroy(graph);
             return true;
         };
-        if (!capture(/*post=*/false, &gr.execs[l], "pre")) return false;
-        if (!capture(/*post=*/true, &gr.posts[l], "post")) return false;
+        if (!capture( false, &gr.execs[l], "pre")) return false;
+        if (!capture( true, &gr.posts[l], "post")) return false;
         if (split) {
-            if (!capture(/*post=*/false, &gr.preA[l], "preA", /*half=*/1)) return false;
-            if (!capture(/*post=*/false, &gr.preB[l], "preB", /*half=*/2)) return false;
-            // Prefixes 1..5, ALL through the new parameter - including the fifth, so that it and the fourth
-            // differ only in the one stage between them and not in how many nodes their graphs carry.
+            if (!capture( false, &gr.preA[l], "preA", 1)) return false;
+            if (!capture( false, &gr.preB[l], "preB", 2)) return false;
             for (int k = 1; k <= 5; ++k)
-                if (!capture(/*post=*/false, &gr.preP[k - 1][l], "preP", /*half=*/0, /*stage_prefix=*/k))
+                if (!capture( false, &gr.preP[k - 1][l], "preP", 0, k))
                     return false;
         }
         ++gr.n;
         if (qsa) ++qsa_index;
     }
     gr.captured = true;
-    gr.parts_dev = const_cast<float*>(parts);   // the address the graphs baked in; the loop copies here
+    gr.parts_dev = const_cast<float*>(parts);
     return true;
 }
 
@@ -312,8 +271,6 @@ bool session_replay_full(const ModelGeometry& g, int64_t pos, int32_t pos_base, 
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
     for (int64_t l = 0; l < g.n_layers; ++l) {
-        // `pre[l]` then `post[l]`, in the order `session_loop` uses.  The two are ordered on one stream, and
-        // `post[l]` reads what `pre[l]` wrote, so they cannot be reordered or run concurrently.
         cudaError_t e = cudaGraphLaunch(gr.execs[l], cs);
         if (e != cudaSuccess) {
             err = "session_replay_full: pre[" + std::to_string(l) + "]: " + cudaGetErrorString(e);
@@ -338,9 +295,6 @@ bool session_replay_stages_per_layer(const ModelGeometry& g, int64_t pos, int32_
     cudaStream_t cs = (cudaStream_t) stream;
     stage_token(g, pos, pos_base, s);
 
-    // Four events PER LAYER rather than four reused ones: reusing them would need a synchronisation after
-    // every layer to read them before the next launch overwrote them, and a per-layer sync would report the
-    // serialised time rather than the graph's.
     const int64_t n = g.n_layers;
     std::vector<cudaEvent_t> ev((size_t) (n * 4));
     for (auto& e : ev) {
@@ -460,7 +414,6 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
     double t[5] = {0, 0, 0, 0, 0};
     mixer_per_layer.assign((size_t) n, 0.0);
     for (int64_t l = 0; l < n; ++l) {
-        // The residual as this layer receives it, before any prefix has advanced it.
         cudaMemcpyAsync(saved, s.block.R, r_floats * sizeof(float), cudaMemcpyDeviceToDevice, cs);
         for (int k = 1; k <= 5; ++k) {
             if (k > 1) cudaMemcpyAsync(s.block.R, saved, r_floats * sizeof(float), cudaMemcpyDeviceToDevice, cs);
@@ -486,7 +439,7 @@ bool session_replay_stage_prefixes(const ModelGeometry& g, int64_t pos, int32_t 
         cudaEventElapsedTime(&d, ev[(size_t) (l * 6 + 3)], ev[(size_t) (l * 6 + 4)]);
         cudaEventElapsedTime(&e, ev[(size_t) (l * 6 + 4)], ev[(size_t) (l * 6 + 5)]);
         t1 += a; t2 += b; t3 += c; t4 += d; t5 += e;
-        mixer_per_layer[(size_t) l] = (double) c;   // prefix 3 IS the mixer: stages 0..2
+        mixer_per_layer[(size_t) l] = (double) c;
     }
     t[0] = t1;
     t[1] = t2 - t1;
@@ -540,7 +493,6 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
         return false;
     }
     parts_bytes = parts_bytes_in;
-    // MAPPED as well as pinned: the token graph's handoff kernel reads it through its device pointer.
     if (cudaHostAlloc((void**) &y_miss, parts_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
         err = "SessionLoopScratch: cudaHostAlloc for the pool's staging failed";
         return false;
@@ -551,13 +503,6 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
         free();
         return false;
     }
-    // **PIN THE HOST ONCE, NOT ONCE PER TOKEN.**  `ExpertPool` builds its workers from `physical_cores(true)`,
-    // which drops the first physical core so the host loop can spin without taking a worker's cycles - and
-    // nothing in the pool can pin the host, so if this does not happen the spin is free to land on a worker's
-    // core or its SMT sibling.  The symptom is not an error: it is a CPU path at 26.9 GB/s where the same pool
-    // runs at 36.32.  It was being done and undone on EVERY token, which is a syscall pair on the critical path
-    // for a property that wants to hold for the whole session.
-    // The host's core is the pool's reserved one: the first physical core, or the last with --host-core last (F12).
     const int host_core = strata::kernels::cpu::planned_host_core();
     if (host_core >= 0) {
         pinned_core = strata::kernels::cpu::pin_current_thread(host_core);
@@ -569,13 +514,11 @@ bool SessionLoopScratch::init(size_t parts_bytes_in, std::string& err) {
             pinned = pinned_core.valid;
         }
     }
-    strata::aux_cpus::note_owned_thread();   // the host: --aux-cpus leaves it where it is
+    strata::aux_cpus::note_owned_thread();
     return true;
 }
 
 void SessionLoopScratch::free() {
-    // Restores the caller's affinity on every path, including teardown: a library that silently leaves its
-    // caller's thread nailed to one core is worse than one that never pinned at all.
     if (pinned) {
         strata::kernels::cpu::restore_thread_affinity(pinned_core);
         pinned = false;
@@ -598,30 +541,8 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     const size_t parts_bytes = (size_t) k * g.n_embd * 4;
     ++gr.calls_total;
 
-    // ================================ THE POSITION, WHICH THIS LOOP NEVER STAGED ================================
-    //
-    // **EVERY TOKEN AFTER THE FIRST USED TO REPLAY POSITION 0.**  The QSA layers read their per-token counts from
-    // `st.step` and `st.pos_dev`, which are DEVICE buffers filled by an H2D copy captured INTO each graph.  A
-    // graph bakes the SOURCE POINTER, not the value - so the copy re-reads the pinned host buffers on every
-    // replay, and those hold whatever was last written there.  `session_capture` left them at position 0.
-    //
-    // `layer.hpp` documents the requirement this loop was missing: "The per-token staging every QSA layer's
-    // captured H2D reads FROM.  Must run before each replay: the graphs captured the SOURCE POINTER, not the
-    // value, and that is exactly why the buffers are pinned and fixed."  `session_replay` calls `stage_token`;
-    // `session_loop` did not.  **A single-token test cannot see a position that never advances** - which is why
-    // the whole suite passed while a 20-token prompt rotated every token at position 0.
     stage_token(g, pos, pos_base, s);
 
-    // ---- **THE TOKEN PATH ALLOCATES NOTHING (P2.T10, review finding H3).**
-    //
-    // Everything this loop needs on the host - the pinned staging for the pool's answer, the doorbell probe
-    // event, and the host pin - lives in a `SessionLoopScratch` owned by the SESSION and passed in.  It used to
-    // be created here, once per token, and `cudaFreeHost` at the end of the call IMPLICITLY SYNCHRONISES THE
-    // DEVICE, so every token finished with a device-wide sync that nothing had asked for.  A comment here said
-    // "allocated once"; once per token is not once.
-    //
-    // Passing `nullptr` keeps the old behaviour so existing callers and tests are unaffected: the loop builds a
-    // local scratch and frees it on every exit path below, including the error returns.
     SessionLoopScratch local;
     if (scratch == nullptr) {
         if (!local.init(parts_bytes, err)) return false;
@@ -636,31 +557,13 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
         return false;
     }
 
-    // HOST-side staging for the pool's answer.  It is copied to `gr.parts_dev` before the next launch, on the
-    // same stream, so the ordering is the stream's and no captured node is needed for it.
-    //
-    // ---- **PINNED, BECAUSE A COPY FROM PAGEABLE MEMORY IS NOT ASYNCHRONOUS AT ALL.**
-    //
-    // `cudaMemcpyAsync` with a pageable source cannot DMA: the driver first memcpys the bytes into an internal
-    // pinned bounce buffer, SYNCHRONOUSLY, on this thread, and only then enqueues the transfer.  So the "async"
-    // copy would be a blocking memcpy plus a driver round trip, on the critical path of all 48 layers.  The
-    // doorbell's `h_x_f` is `cudaHostAlloc(Mapped)` for exactly this reason and this buffer is the same kind of
-    // object.
     float* y_miss = scratch->y_miss;
     cudaEvent_t probe = scratch->probe;
 
-    // the first layer has no previous layer's experts: `y_miss` starts at zero, which is what "hits are empty
-    // in this phase" means once every miss has been computed
     cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
     doorbell_reset(*s.db);
     uint32_t expected = 0;
 
-    // **`pre[0]` IS LAUNCHED BEFORE THE LOOP SO EVERY ITERATION HAS THE SAME SHAPE**: poll the ring that
-    // `pre[l]` published, run the pool on it, combine, then start layer `l+1`'s `pre`.
-    //
-    // SLOT 0 OF THE DUMP IS THE INPUT, not a layer output.  `s.R` holds the embedding broadcast to every stream
-    // when this function is entered, which is the reference's `hc_init` node - so dumping it here is what splits
-    // "the input to layer 0 is already wrong" from "layer 0 is wrong".
     if (dump_layers != nullptr) {
         const size_t n = (size_t) g.hc * (size_t) g.n_embd;
         const cudaError_t de = cudaMemcpyAsync(dump_layers, s.R, n * sizeof(float), cudaMemcpyDeviceToHost, cs);
@@ -683,67 +586,37 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
     for (int64_t l = 0; l < g.n_layers; ++l) {
         const auto t_launch = std::chrono::steady_clock::now();
 
-        // ---- poll for the ring.  **THE DRIVER CALL IS NOW A FALLBACK, NOT THE MECHANISM.**
         const uint32_t want = ++expected;
         bool rang = false;
         bool mid_graph = false;
-        // VOLATILE, because the device writes this through mapped pinned memory and a cached host line would
-        // never see it.  Read through a volatile pointer so the compiler re-issues the load every iteration -
-        // otherwise this whole spin collapses into `while (true) { }`.
         volatile uint32_t* const seq = s.db->h_seq;
         for (;;) {
-            // **THE PER-ITERATION DRIVER CALL IS REQUIRED, AND THREE EXPERIMENTS NOW SAY SO.**  Round 287
-            // throttled this to one call in 64 and broke tests 51 and 56; adding `__threadfence_system()` to
-            // `doorbell_ring_kernel` and a volatile read here, then throttling, broke them again.  So the call
-            // is not merely flushing submission (round 195's reading) and it is not a missing fence either: on
-            // this driver, the device's write to mapped pinned memory becomes host-visible only when the driver
-            // is entered.  The fence and the volatile read are kept because they are correct and cost nothing -
-            // without them the ring's ordering against `x_f`/`ids`/`weights` is unstated - but they do not
-            // remove the need for the call, and nothing here should be read as claiming they do.
             const cudaError_t q = cudaEventQuery(probe);
             if (!rang && *seq >= want) {
                 rang = true;
                 mid_graph = (q != cudaSuccess);
             }
-            if (q == cudaSuccess) break;                 // the graph has ended
+            if (q == cudaSuccess) break;
             if (q != cudaErrorNotReady) {
                 err = "session_loop: query at layer " + std::to_string(l) + ": " + cudaGetErrorString(q);
                 return false;
             }
-            if (rang) break;                             // rung, and the graph is still running: the overlap
+            if (rang) break;
             STRATA_SPIN_PAUSE();
         }
         if (mid_graph) ++gr.rings_mid_graph;
-        // the window, from just before the launch to the instant the ring was seen
         const auto t_ring = std::chrono::steady_clock::now();
         gr.ms_to_ring += std::chrono::duration<double, std::milli>(t_ring - t_launch).count();
         if (!rang) {
-            // The graph finished without the ring being observed.  `h_seq` is monotonic, so this is not a race
-            // - it means the ring never happened, which is the failure round 199 found in a captured event.
             err = "session_loop: layer " + std::to_string(l) + " ended without ringing";
             return false;
         }
 
-        // ---- **THE GPU'S HALF GOES FIRST, SO IT RUNS WHILE THE CPU DOES ITS HALF.**  `Launch` only enqueues:
-        // the quantize and the grouped expert kernel land on `main_cs` and the GPU starts on them immediately,
-        // while the host is still inside `pool` below.  Nothing here waits.
         if (hits != nullptr) hits(user, cs, HitPhase::Launch, s.db->h_ids, k);
 
-        // ---- the pool, on the bytes the doorbell published.  **THESE ARE LAYER `l`'s EXPERTS.**
         if (pool != nullptr) pool(user, s.db->h_x_f, s.db->h_ids, s.db->h_weights, g.n_embd, k, y_miss);
 
-        // ---- **AND THEY ARE COMBINED BY LAYER `l`, NOT BY LAYER `l+1`.**
-        //
-        // This copy and the launch below are the whole of the L100 fix.  `moe_combine` multiplies `parts` by
-        // THIS layer's `b.weights`, so `parts` must be THIS layer's expert outputs; the previous form copied
-        // the pool's answer into `parts_dev` for the NEXT layer, which computed
-        // `sum_j w_{l+1}[j] * expert_{ids_l,j}(x_l)` - both the selection and the input one layer stale while
-        // the weights were current.  It produced finite, fluent, deterministic tokens that were not the
-        // model's, and no timing test could see it.
         cudaMemcpyAsync(gr.parts_dev, y_miss, parts_bytes, cudaMemcpyHostToDevice, cs);
-        // ---- **AND THEN THE COMBINE.**  Stream-ordered after the copy above, so `hit_out` is added to misses
-        // that are already in `parts`, and before `post[l]`, whose `moe_combine` reads the sum.  A no-op when
-        // there is no VRAM tier or nothing is resident, which is every layer until the cache warms.
         if (hits != nullptr) hits(user, cs, HitPhase::Combine, nullptr, 0);
         {
             const cudaError_t pe = cudaGraphLaunch(gr.posts[l], cs);
@@ -752,10 +625,6 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
                 return false;
             }
         }
-        // ---- the C1 oracle.  `s.R` now holds layer `l`'s residual and keeps it until `post[l+1]` writes it, so
-        // a copy enqueued HERE - after `post[l]`, before `pre[l+1]` - is ordered correctly by the stream alone.
-        // Nothing is synchronised: the loop's existing final sync is what completes these.  See the note on
-        // `dump_layers` in session.hpp for why this is an enqueue and not a read.
         if (dump_layers != nullptr) {
             const size_t n = (size_t) g.hc * (size_t) g.n_embd;
             const cudaError_t de = cudaMemcpyAsync(dump_layers + (size_t) (l + 1) * n, s.R, n * sizeof(float),
@@ -766,16 +635,11 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             }
         }
         if (!overlap) {
-            // THE COMPARISON ARM.  The same sequence with the pipeline removed: the CPU does not start until the
-            // layer is over, so nothing overlaps and the difference is attributable to the doorbell alone.
             if (cudaStreamSynchronize(cs) != cudaSuccess) {
                 err = "session_loop: sync at layer " + std::to_string(l);
                 return false;
             }
         }
-        // ---- and layer l+1's routing starts.  `pre[l+1]` touches none of the buffers `post[l]` reads, because
-        // the two are ordered on one stream and `pre[l+1]`'s first use of `bb.mixed`/`bb.inject` is its own
-        // `gr_read`, which comes after `post[l]` has consumed them.
         if (l + 1 < g.n_layers) {
             const cudaError_t ne = cudaGraphLaunch(gr.execs[l + 1], cs);
             if (ne != cudaSuccess) {
@@ -784,15 +648,6 @@ bool session_loop(const ModelGeometry& g, int64_t pos, int32_t pos_base, Session
             }
             cudaEventRecord(probe, cs);
         }
-        // ---- **THE SECOND HALF OF THE ROUND TRIP, AND THE HALF NOTHING WAS MEASURING.**
-        //
-        // From seeing the ring to having queued the next `pre`.  Everything in here is a driver call, and on
-        // the token path the GPU has nothing left to run for most of it - `pre[l]` has already rung, and
-        // `post[l]` cannot start until this code launches it.  So this interval is GPU-idle time, and it is
-        // the number that decides whether the fix is R2.4 (fewer launches per layer) or a faster kernel.
-        //
-        // It INCLUDES the `!overlap` synchronisation when that arm is selected, which is deliberate: that arm
-        // exists to show what the pipeline is worth, and hiding its cost here would defeat the comparison.
         gr.ms_host += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_ring).count();
     }
     if (cudaStreamSynchronize(cs) != cudaSuccess) { err = "session_loop: final sync"; return false; }
@@ -807,9 +662,6 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
     int64_t gdn_index = 0;
 
     for (int64_t l = 0; l < g.n_layers; ++l) {
-        // THE GDN LAYERS EACH GET THEIR OWN STATE, and `GdnBuffers` carries it - so the session points the
-        // shared scratch at the right slice before each call.  Sharing one state across 36 layers would make
-        // every layer start from the previous layer's recurrence, which produces a perfectly finite answer.
         if (!is_qsa_layer(g, l)) {
             s.gdn.state = s.gdn_state + (size_t) gdn_index * gdn_state_floats(g);
             s.gdn.conv_state = s.gdn.state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
@@ -829,10 +681,6 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
         if (is_qsa_layer(g, l)) ++qsa_index;
 
         if (sync_every_layer) {
-            // THE DEBUG MODE, and its cost is the point: it is a real synchronisation after every layer, which
-            // P2.X3 forbids in the fast path.  It exists to turn an ASYNCHRONOUS error - a kernel reading a
-            // buffer a later layer wrote, or an out-of-range launch - into a failure AT THE LAYER THAT CAUSED
-            // IT, instead of a wrong number 40 layers later or at the end of the token.
             const cudaError_t e = cudaStreamSynchronize(cs);
             if (e != cudaSuccess) {
                 err = "layer " + std::to_string(l) + ": " + cudaGetErrorString(e);
@@ -843,7 +691,7 @@ bool session_token(const WeightTable& tables, const ModelGeometry& g, int64_t po
     return true;
 }
 
-}  // namespace strata::core
+}
 
 namespace strata::core {
 
@@ -883,7 +731,6 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
                              s.ple.ready() ? &s.ple : nullptr);
         if (!ok) { err = "session_capture_token: pre layer " + std::to_string(l) + ": " + err; break; }
         if (hits != nullptr) {
-            // After the ring (and the shared expert): the GPU's experts run while the CPU computes the misses.
             strata::kernels::moe_hit_select(s.moe.ids, hits->d_res + l * hits->n_expert, (int) s.k,
                                             (int) hits->n_expert, hits->d_slot, hits->d_dst, hits->d_count, (void*) cs);
             strata::kernels::quantize_q8_0_scaled(s.block.mixed, hits->x_q8, hits->x_scale, g.n_embd, (void*) cs);
@@ -892,7 +739,6 @@ bool session_capture_token(const WeightTable& tables, const ModelGeometry& g, Se
                                                     hits->x_scale);
         }
         strata::kernels::doorbell_wait(s.db->d_flag, s.db->d_seq, (void*) cs);
-        // A kernel, not a memcpy node: a copy-engine node splits the WDDM submission (measured 67 flushes/token).
         strata::kernels::copy_from_mapped(parts_dev, y_dev, (int64_t) (parts_bytes / sizeof(float)), (void*) cs);
         if (hits != nullptr)
             strata::kernels::moe_hit_add(parts_dev, hits->hit_out, hits->d_dst, hits->d_count, s.k, g.n_embd, (void*) cs);
@@ -931,10 +777,10 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
     doorbell_reset(*s.db);
     const cudaError_t le = cudaGraphLaunch(tg.exec, cs);
     if (le != cudaSuccess) { err = std::string("session_run_token: launch: ") + cudaGetErrorString(le); return false; }
-    (void) cudaStreamQuery(cs);                     // one flush, so WDDM submits the graph now
+    (void) cudaStreamQuery(cs);
     static const int flush_us = [] {
         const char* e = std::getenv("STRATA_TG_FLUSH_US");
-        return e ? std::atoi(e) : 2000;   // 24 Sep: 0 flushes run as fast as 5 us ones; this only notices faults
+        return e ? std::atoi(e) : 2000;
     }();
     volatile uint32_t* const seq = s.db->h_seq;
     volatile uint32_t* const flag = s.db->h_flag;
@@ -950,7 +796,6 @@ bool session_run_token(const ModelGeometry& g, int64_t pos, int32_t pos_base, Se
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
             if (now - last_flush > std::chrono::microseconds(flush_us)) {
-                // A slow ring: flush the submission queue once more, and notice a fault or a finished graph.
                 last_flush = now;
                 ++tg.flushes;
                 const cudaError_t q = cudaStreamQuery(cs);
@@ -988,4 +833,4 @@ void token_graph_free(TokenGraph& tg) {
     tg = TokenGraph{};
 }
 
-}  // namespace strata::core
+}

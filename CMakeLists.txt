@@ -1,16 +1,5 @@
-﻿# Strata Engine - top-level build (P1.S1).
-#
-# Targets (phase-1 Ă‚Â§P1.S1): `strata_artifact` (no CUDA dependency), `tests`.  `strata_plan` and the C++
-# `strata-pack` are added when their sources exist - a target with no sources would make the build graph
-# claim something the tree does not have, which is worse than an absent target.
-#
-# CUDA targets arrive in Phase 2.  The kernels need sm_80 or newer (tf32 mma, bf16 math) and the guard
-# below refuses anything older: silently building for a pre-Ampere arch would produce a binary that runs
-# and is wrong about its own performance, which is the worst of both outcomes.
-cmake_minimum_required(VERSION 3.24)
+﻿cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.44.1 LANGUAGES CXX)
-# EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
-# own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(STRATA_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
 if(STRATA_ENABLE_SYCL)
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
@@ -25,21 +14,12 @@ option(STRATA_QWEN4_35B "Compile Strata trunk/kernels for Qwen4-35B-A3B (qwen4_m
 if(STRATA_QWEN4_35B)
   add_compile_definitions(STRATA_QWEN4_35B=1)
 endif()
-# issue #31: release builds keep a PDB beside the exe (not shipped in it), so a minidump from a stalled engine can
-# be read back to the exact source line
 if(MSVC AND CMAKE_BUILD_TYPE STREQUAL "Release")
   add_compile_options($<$<COMPILE_LANGUAGE:CXX>:/Zi>)
   add_link_options(/DEBUG /OPT:REF /OPT:ICF)
 endif()
 
-# The prebuilt release (setup.py downloads it, so users need no compiler): ggml's CPU backend for any AVX2 CPU
-# instead of this machine's (Strata's own AVX-512 kernels are per-file and chosen at run time either way), and
-# the MSVC runtime linked in, so no Visual C++ redistributable is needed.
 option(STRATA_PORTABLE "build for other PCs: AVX2 baseline, static MSVC runtime" OFF)
-# EXPERIMENTAL, opt-in: an engine for CPUs without AVX2 (#394, #595, #623), compiled on that PC.  ggml-cpu, which then
-# computes every CPU expert row, is built for this floor instead of AVX2 or the build host: "avx" (Sandy/Ivy Bridge:
-# AVX, no FMA/F16C/AVX2) or "none" (SSE4.2 + POPCNT: Nehalem/Westmere).  Strata's own AVX2/AVX-512 kernels stay in the
-# binary behind their CPU checks; the router lookahead gets an AVX1 kernel.  Empty (the default) changes nothing.
 set(STRATA_ISA_FLOOR "" CACHE STRING "experimental older-CPU build: empty (default, AVX2 floor), avx, or none (SSE4.2)")
 set_property(CACHE STRATA_ISA_FLOOR PROPERTY STRINGS "" avx none)
 if(NOT STRATA_ISA_FLOOR STREQUAL "" AND NOT STRATA_ISA_FLOOR STREQUAL "avx" AND NOT STRATA_ISA_FLOOR STREQUAL "none")
@@ -60,11 +40,6 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
-# AMD gfx906 (MI50, wave64): the same .cu sources compiled as HIP through the gfx906 compat layer.  The CUDA runtime and
-# cuBLAS names are mapped by the headers in include/strata/platform/hip_compat/, which go first on the include path,
-# and CUDA::cudart / CUDA::cublas become aliases of HIP's targets, so every CUDA target below stays as it is.  This is
-# separate from STRATA_ENABLE_HIP (the wave32 RDNA backend): with it on, STRATA_ENABLE_CUDA is on and
-# STRATA_ENABLE_HIP stays off, so every "CUDA" branch of the tree is the one taken.
 option(STRATA_HIP_GFX906 "Build the CUDA targets for AMD gfx906 through HIP (wave64 compat layer)" OFF)
 if(STRATA_HIP_GFX906)
   if(STRATA_ENABLE_HIP)
@@ -74,16 +49,7 @@ if(STRATA_HIP_GFX906)
 endif()
 option(STRATA_ENABLE_HIP "Build the HIP targets for wave32 AMD GPUs (gfx1100, gfx1201; gfx1012/gfx1030 unvalidated)" OFF)
 option(STRATA_PREFILL_MMQ "Build the optional GGML MMQ prefill path for HIP" OFF)
-# MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K (Unsloth's UD-Q4/Q5/Q6_K_XL experts; on HIP also the dense GGUF
-# projections, STRATA_DENSE_MMQ).  On by default since MODEL-UPDATE Phase 1: on CUDA they are their own library
-# (strata_kq, loaded only for a model with these formats: the engine loads every kernel of its own binary at start,
-# CUDA_MODULE_LOADING=EAGER, and these took ~3.8 MB of VRAM - 3 IQ3_XXS expert slots on a P100 - from every model); on
-# HIP a code object loads on first use, so they cost other models nothing there (R9700: the same slots).  Used at run
-# time with STRATA_MMQ_KQ=1 (opt-in: it changes the prompt's rounding against the FP16 path).
 option(STRATA_MMQ_KQUANTS "Build the MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K: the experts of Unsloth's K-quant files, and on HIP the dense GGUF projections (STRATA_DENSE_MMQ)" ON)
-# Q6_K gate/up in the grouped expert kernels (Unsloth's UD-Q6_K_XL, and layer 2 of UD-Q5_K_XL; docs/QUANTS.md).  On by
-# default since MODEL-UPDATE Phase 1: one more instance per grouped kernel in iq_kernels.cu, +19 KB of sm_60 code,
-# measured to leave every expert-cache slot count as it was (P100, R9700).  -DSTRATA_Q6K_EXPERTS=OFF drops it.
 option(STRATA_Q6K_EXPERTS "Build the Q6_K gate/up grouped expert kernels (UD-Q6_K_XL, UD-Q5_K_XL)" ON)
 if(STRATA_Q6K_EXPERTS)
   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
@@ -98,7 +64,6 @@ endif()
 if(STRATA_ENABLE_HIP)
   include(cmake/hip_backend.cmake)
 endif()
-# The test suite and the micro benchmarks live in tests/ and bench/micro/, which the published source leaves out.
 set(_strata_tests_default OFF)
 if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro)
   set(_strata_tests_default ON)
@@ -106,8 +71,6 @@ endif()
 option(STRATA_BUILD_TESTS "Build the test suite" ${_strata_tests_default})
 option(STRATA_BUILD_CONVERSATION_TESTS "Build standalone conversation cache tests" OFF)
 option(STRATA_WERROR "Treat compiler warnings as errors" OFF)
-# #2027: defined here, before the GPU section reads it to register the native-expert tests (it was defined at the
-# native-experts section far below, so a first configure registered four tests fewer than the second)
 option(STRATA_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
 
 if(STRATA_BUILD_CONVERSATION_TESTS)
@@ -150,35 +113,20 @@ if(STRATA_HIP_GFX906)
   set(_strata_gpu_blas_target CUDA::cublas)
   set(_strata_gpu_include_directories ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 elseif(STRATA_ENABLE_CUDA)
-  # #585: CMake links CUDA code with the STATIC runtime by default, and the targets below also link CUDA::cudart (the
-  # DLL's import library).  MSVC with a CUDA 12.x toolkit - the experimental Pascal/Volta build - then fails with
-  # LNK1169 (every cudart symbol defined twice); GNU ld lets it pass.  That build links the shared runtime alone.  The
-  # ready-made engine (CUDA 13, no STRATA_EXPERIMENTAL_SM60) is unchanged; -DCMAKE_CUDA_RUNTIME_LIBRARY overrides.
   if(MSVC AND STRATA_EXPERIMENTAL_SM60 AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
   endif()
   enable_language(CUDA)
-  # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
-  # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
   option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
   endif()
   foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
-    string(REGEX REPLACE "-.*$" "" _base "${_a}")     # 120-real / 120-virtual are still 120
-    # Turing port: developed and measured on sm_120 (RTX 50); the tf32 mma in the QSA scorer has a
-    # portable fp32-FMA fallback, so RTX 20 (75), 30 (86), RTX 40 (89) and RTX 50 (120) build too.
-    # Pre-sm_75 is refused.
+    string(REGEX REPLACE "-.*$" "" _base "${_a}")
     if(_base STREQUAL "native" OR _base STREQUAL "all" OR _base STREQUAL "all-major")
       continue()
     endif()
-    # STRATA_EXPERIMENTAL_SM60: a Pascal (sm_60, GP100-class) or Volta (sm_70, V100 / Titan V, #236) build.
-    # These sit below every architecture the kernels were written for, so two intrinsics are replaced below
-    # their arch - `__dp4a` (6.1+) and `__nanosleep` (7.0+) - in include/strata/kernels/dp4a.hpp, which is
-    # bit-exact for the first and merely a shorter pause for the second (sm_70 has both).  Community-tested,
-    # not in the ready-made engine; RTX 20/30/40/50 cards must use the release engine instead.  It needs a CUDA
-    # 12.x toolkit: CUDA 13 dropped sm_60 and sm_70 (nvcc fails CMake's compiler test with "compute_70").
     if(_base LESS 75 AND NOT STRATA_EXPERIMENTAL_SM60)
       message(FATAL_ERROR
         "Strata needs an NVIDIA GPU of compute capability 7.5 or newer (RTX 20 / 30 / 40 / 50 series), but "
@@ -189,15 +137,12 @@ elseif(STRATA_ENABLE_CUDA)
       message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES '${CMAKE_CUDA_ARCHITECTURES}': even the experimental build "
                           "needs compute capability 6.0 (sm_60) or newer")
     endif()
-    # #220 / #224: RTX 50 engines built with CUDA 12.8 crashed in the prompt path on Linux (13.0 and newer did not)
     if(_base GREATER_EQUAL 120 AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
       message(WARNING "Building for sm_${_base} (RTX 50) with CUDA ${CMAKE_CUDA_COMPILER_VERSION}: engines built with "
                       "CUDA 12.8 crashed on long prompts on these cards (issues #220, #224). Use CUDA 13.0 or newer.")
     endif()
   endforeach()
   if(STRATA_EXPERIMENTAL_SM60)
-    # every target sees it: the Pascal / Volta code paths (the Volta prompt attention, PR #600) are compiled into this
-    # build only, so the ready-made engine (sm_75+) keeps exactly the code it had
     add_compile_definitions(STRATA_EXPERIMENTAL_SM60=1)
   endif()
   message(STATUS "Strata: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
@@ -210,13 +155,6 @@ elseif(STRATA_ENABLE_HIP)
   set(_strata_gpu_include_directories ${STRATA_HIP_COMPAT_INCLUDE_DIR})
 endif()
 
-# Warnings live on an INTERFACE target the project's own code links, NOT in add_compile_options: applied
-# globally they would also hit FetchContent'd Catch2, whose -W4 warnings are not this project's to fix and
-# whose /WX failures would be indistinguishable from our own.
-#
-# Every flag is guarded by COMPILE_LANGUAGE:CXX.  Without that guard nvcc receives bare `/W4 /utf-8` and dies
-# with "A single input file is required for a non-link phase" - it parses them as inputs rather than host
-# flags.  Host flags for CUDA must go through -Xcompiler, which is what COMPILE_LANGUAGE:CUDA does below.
 add_library(strata_warnings INTERFACE)
 target_compile_options(strata_warnings INTERFACE
   $<$<AND:$<COMPILE_LANGUAGE:CXX>,$<CXX_COMPILER_ID:MSVC>>:/W4>
@@ -233,45 +171,26 @@ if(STRATA_WERROR)
     $<$<COMPILE_LANGUAGE:HIP>:-Werror>)
 endif()
 
-# ---- strata_artifact -------------------------------------------------------
 option(STRATA_EXPERIMENTAL_BAND8_TEST "Build isolated direct CPU-BAND8 GPU parity prototype" OFF)
 if(STRATA_EXPERIMENTAL_BAND8_TEST AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
-  # Includes exl3.cu in its own diagnostic TU to inspect raw float partials and
-  # compare identical template kernels without linking/rebuilding the engine.
   add_executable(exl3_band8_gpu_parity EXCLUDE_FROM_ALL
     src/kernels/exl3_band8_gpu_parity.cu src/kernels/cpu/exl3.cpp)
   target_include_directories(exl3_band8_gpu_parity PRIVATE include ${_strata_gpu_include_directories})
   target_link_libraries(exl3_band8_gpu_parity PRIVATE ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
-  # Joint CPU+2-GPU offload service-unit bench (same isolated pattern; the checkpoint smoke
-  # lives here before any full-matrix sweep). Links the REAL CPU service TU, compiled fresh
-  # against the current 48-byte Exl3CpuMatrix ABI (engine binaries stay untouched).
   add_executable(exl3_band8_joint_partition EXCLUDE_FROM_ALL
     src/kernels/exl3_band8_joint_partition.cu src/kernels/cpu/exl3_moe.cpp)
   target_include_directories(exl3_band8_joint_partition PRIVATE include src ${_strata_gpu_include_directories})
   target_link_libraries(exl3_band8_joint_partition PRIVATE ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
-  # Focused build mode: no engine/ggml configuration or unrelated targets.
   return()
 endif()
 
-# Header-only, and that is a deliberate property rather than an unfinished split: the GGUF reader and the
-# scalar dequantizers hold no state worth hiding, and a header-only boundary cannot introduce a
-# duplicate-symbol or missing-declaration bug into code that is already validated against the real artifact.
 add_library(strata_artifact INTERFACE)
 target_include_directories(strata_artifact INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_artifact INTERFACE strata_warnings)
 
-# Persistent shared CPU/GPU band-8 expert cache (notes/EXL3-BAND8-FEASIBILITY-2026-11-06.md).
-# The FIRST compiled artifact target: exl3_model.hpp stays header-only and virtual-only
-# (Exl3ExpertBacking), so native/CPU-only builds keep compiling without this TU. The MiMo
-# library links this once packed-expert integration lands; nothing else needs to. CPU-only,
-# POSIX mmap like safetensors.hpp.
 add_library(strata_exl3_band8_store STATIC src/artifact/exl3_band8_store.cpp src/artifact/exl3_resident.cpp)
 target_include_directories(strata_exl3_band8_store PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_exl3_band8_store PUBLIC strata_warnings)
-# CPU-only cache builder CLI for the SAME generation the engine's STRATA_MIMO_BAND8 path opens
-# (an 80 GiB-class pack job runs beside idle GPUs, holding none of their memory).  Links the
-# store + the CPU-only headers (mimo_geometry/mimo_expert_tensor) ONLY - no GPU context, no
-# engine - and writes nothing unless invoked with an explicit --model/--cache.
 add_executable(exl3_band8_build src/artifact/exl3_band8_build.cpp)
 target_link_libraries(exl3_band8_build PRIVATE strata_exl3_band8_store strata_warnings)
 
@@ -286,13 +205,9 @@ if(STRATA_ENABLE_HY4 OR STRATA_HY4_ONLY)
     message(FATAL_ERROR "The experimental Hy4 runner requires Linux or Windows HIP on x86-64 with AVX2/FMA/F16C")
   endif()
   find_package(OpenMP REQUIRED COMPONENTS CXX)
-  # The runner also opens an EXL3 checkpoint DIRECTORY (config.json + safetensors, the same architecture as the
-  # GGUF): the GGUF shard path is what a FILE selects and is unchanged.  OFF leaves the runner GGUF-only.
   option(STRATA_HY4_EXL3 "Let the Hy4 runner load the hy_v4_flash EXL3 checkpoint directory" ON)
   add_executable(strata-hy4 src/program/hy4.cpp src/program/hy4_dfly.cpp src/kernels/cpu/kq_avx2.cpp)
   if(STRATA_HY4_EXL3)
-    # The EXL3 CPU code (the scalar reference decode and the CPU expert tier) keeps Strata's per-function ISA
-    # attributes, so it is compiled WITHOUT the runner's -mavx2 flags, in its own library.
     find_package(Threads REQUIRED)
     target_sources(strata-hy4 PRIVATE src/program/hy4_exl3.cpp)
     target_compile_definitions(strata-hy4 PRIVATE STRATA_HY4_EXL3=1)
@@ -311,9 +226,6 @@ if(STRATA_ENABLE_HY4 OR STRATA_HY4_ONLY)
   if(STRATA_ENABLE_HIP)
     target_sources(strata-hy4 PRIVATE src/program/hy4_hip.hip)
     if(STRATA_HY4_EXL3)
-      # The dense EXL3 projections ride Strata's EXL3 HIP kernels (src/kernels/cuda/exl3.cu); the
-      # GPU-resident forward (every layer in VRAM, hy4_gpu.hpp) and Stage 5 WMMA batched prefill
-      # (hy4_prefill.hpp) have their kernels here.
       target_sources(strata-hy4 PRIVATE src/program/hy4_exl3_hip.hip src/program/hy4_gpu.hip src/program/hy4_prefill.hip)
     endif()
     target_compile_definitions(strata-hy4 PRIVATE STRATA_HY4_HIP=1)
@@ -338,7 +250,6 @@ if(STRATA_ENABLE_HY4 OR STRATA_HY4_ONLY)
     add_executable(hy4_verify_test tests/core/hy4_verify_test.cpp)
     target_link_libraries(hy4_verify_test PRIVATE strata_warnings)
     add_test(NAME hy4_verify_test COMMAND hy4_verify_test)
-    # Which routed rows of a --draft verify window reach the --expert-adapt placement (src/program/hy4_adapt.hpp).
     add_executable(hy4_adapt_test tests/core/hy4_adapt_test.cpp)
     target_link_libraries(hy4_adapt_test PRIVATE strata_warnings)
     add_test(NAME hy4_adapt_test COMMAND hy4_adapt_test)
@@ -350,58 +261,44 @@ endif()
 
 add_executable(strata-dequant src/artifact/dequant.cpp)
 target_link_libraries(strata-dequant PRIVATE strata_artifact)
-# this file is now nothing but the CLI entry point, and its inherited guard spells that as a "selftest"
 target_compile_definitions(strata-dequant PRIVATE STRATA_DEQUANT_SELFTEST)
 if(STRATA_BUILD_TESTS)
   add_executable(logit_bias_test src/core/logit_bias_test.cpp)
   target_include_directories(logit_bias_test PRIVATE include)
   add_test(NAME logit_bias_test COMMAND logit_bias_test)
-  # the reader refuses a duplicate tensor name at open, naming it (a synthetic GGUF: no model, no GPU)
   add_executable(gguf_reader_test src/artifact/gguf_reader_test.cpp)
   target_link_libraries(gguf_reader_test PRIVATE strata_artifact)
   add_test(NAME gguf_reader_test COMMAND gguf_reader_test)
-  # a split model's shards and their joint view: missing shard, split keys, duplicates, truncation (synthetic)
   add_executable(gguf_split_test tests/core/gguf_split_test.cpp)
   target_link_libraries(gguf_split_test PRIVATE strata_artifact)
   add_test(NAME gguf_split_test COMMAND gguf_split_test)
-  # the model families (qwen4exp, qwen35moe): the guards, the geometry from metadata, the layout tables (synthetic)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
   add_test(NAME model_family_test COMMAND model_family_test)
-  # how --batch cuts a prompt read into pieces (a layer split with no slot decoding must still reach a BYIELD)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
-  # the model's geometry from its metadata, and the check against the kernels' compiled shape (synthetic)
   add_executable(gguf_geometry_test tests/core/gguf_geometry_test.cpp)
   target_link_libraries(gguf_geometry_test PRIVATE strata_artifact)
   add_test(NAME gguf_geometry_test COMMAND gguf_geometry_test)
 
-  # the hipBLASLt tuning header's architecture gate: RDNA4 siblings share solution IDs, RDNA3 siblings share
-  # theirs, cross-family pairs and version mismatches stay rejected (synthetic tables: no model, no GPU)
   add_executable(tuning_header_arch_family_test tests/prefill/tuning_header_arch_family_test.cpp)
   target_include_directories(tuning_header_arch_family_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
   add_test(NAME tuning_header_arch_family_test COMMAND tuning_header_arch_family_test)
 
-  # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
   target_include_directories(split_rules_test PRIVATE include)
   add_test(NAME split_rules_test COMMAND split_rules_test)
 
-  # the default CPU prefill share is not armed when every expert is resident (#1595): header-only rule, no GPU
   add_executable(share_rules_test tests/prefill/share_rules_test.cpp)
   target_include_directories(share_rules_test PRIVATE include)
   add_test(NAME share_rules_test COMMAND share_rules_test)
 
-  # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
   add_test(NAME host_limits_test COMMAND host_limits_test)
 endif()
 
-# ---- strata_plan ----------------------------------------------------------
-# Also header-only.  A "planner" that hides state would be one whose decision is not inspectable, and the
-# whole point of P1.S9 is that the decision is arithmetic you can check by hand.
 add_library(strata_plan INTERFACE)
 target_include_directories(strata_plan INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(strata_plan INTERFACE strata_warnings)
@@ -409,20 +306,14 @@ target_link_libraries(strata_plan INTERFACE strata_warnings)
 add_executable(strata-plan src/plan/plan_main.cpp)
 target_link_libraries(strata-plan PRIVATE strata_plan)
 
-# ---- strata_core (GPU runtime) ---------------------------------------------
-# Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/core/graph.cpp src/core/weights.cpp
                                src/core/layout.cpp src/artifact/exl3_pack.cpp src/artifact/mimo_pack.cpp)
   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-  target_link_libraries(strata_core PRIVATE strata_kernels_cpu)   # the EXL3 loader dequantizes the indexer via the CPU codec
+  target_link_libraries(strata_core PRIVATE strata_kernels_cpu)
   if(STRATA_ENABLE_CUDA AND STRATA_EXPERIMENTAL_SM60)
-    # the runtime device check (src/core/device.cu) admits the cards this build was made for (#236)
     target_compile_definitions(strata_core PRIVATE STRATA_EXPERIMENTAL_SM60=1)
   endif()
-  # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
-  # cudaEventQuery: the .cu sources get cudart through the CUDA language rules, a .cpp does not, and the
-  # linker error ("unresolved external symbol cudaGraphInstantiate") names the function rather than the cause.
   target_link_libraries(strata_core PUBLIC strata_plan strata_warnings ${_strata_gpu_runtime_target})
 
   add_executable(strata-device src/core/device_main.cpp)
@@ -436,12 +327,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata-concurrent PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata-overlap src/core/overlap_main.cpp)
-  # a .cpp that calls cudaMemcpyAsync itself needs the toolkit headers and cudart explicitly
   target_include_directories(strata-overlap PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata-overlap PRIVATE strata_core strata_kernels ${_strata_gpu_runtime_target})
 
-  # The load test needs the 34 GB artifact, so it is registered ONLY where that artifact exists.  A test that
-  # silently skips is a test that stops running; an absent registration is visible in the configure output.
   if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin)
     add_test(NAME expert_arena_load
              COMMAND strata-load --file ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin --layers 1)
@@ -450,10 +338,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     message(STATUS "strata: pack/full/experts.bin absent - the expert arena load test is NOT registered")
   endif()
 
-  # ---- strata_kernels (P2.S2) ----
-  # Naive first, each with a parity test against a reference that was itself validated against ggml.  The
-  # kernels link `strata_artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
-  # reference is the whole point - a kernel checked against another copy of itself proves nothing.
   add_library(strata_kernels STATIC src/kernels/cuda/dequant_s2.cu src/kernels/cuda/s2_gemv.cu
                           src/kernels/cuda/exl3.cu
                           src/kernels/cuda/exl3_experts.cu
@@ -511,17 +395,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact strata_exl3_band8_store)
   target_link_libraries(strata_kernels PRIVATE ${_strata_gpu_blas_target})
-  # ngram.cpp decodes EXL3 n-gram rows with the shared CPU codebook/row decoder (strata_kernels_cpu).
   target_link_libraries(strata_kernels PRIVATE strata_kernels_cpu)
-  # perf-review D-1: the tensor-core prompt attention vs the FP32 kernel and FP64 (GPU, synthetic, no model); with
-  # the tests, or alone with -DSTRATA_PARITY_PROMPT_ATTN=ON.  CUDA only: HIP compiles the tensor-core kernel out.
   if((STRATA_BUILD_TESTS OR STRATA_PARITY_PROMPT_ATTN) AND STRATA_ENABLE_CUDA)
     add_executable(qsa_prompt_attn_parity src/kernels/qsa_prompt_attn_parity.cpp)
     target_include_directories(qsa_prompt_attn_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
     target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels CUDA::cudart)
   endif()
-  # #512: the top-k's active-block bound (Turing's dispatch, forced on any card by STRATA_TOPK_ACTIVE_ANY) against
-  # the capacity rule, selected ids bitwise
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     add_executable(qsa_topk_active_parity src/kernels/qsa_topk_active_parity.cpp)
     target_include_directories(qsa_topk_active_parity PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -529,17 +408,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_topk_active_parity COMMAND qsa_topk_active_parity)
     set_tests_properties(qsa_topk_active_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
-  # the QSA selection (block scores on the warp kernel and the tensor-core one, top-k): a GPU bench with a
-  # scorer-vs-scorer comparison and an FP64 accuracy gate (synthetic, no model); the ctest runs a 32K context under a
-  # 262144-cell capacity (the top-k dispatch follows the capacity) and exits non-zero on a failed gate
   if((STRATA_BUILD_TESTS OR STRATA_PARITY_PROMPT_ATTN) AND STRATA_ENABLE_HIP)
     add_executable(qsa_select_bench src/kernels/qsa_select_bench.cpp)
     set_source_files_properties(src/kernels/qsa_select_bench.cpp PROPERTIES LANGUAGE HIP)
     target_link_libraries(qsa_select_bench PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME qsa_select_bench COMMAND qsa_select_bench 32768 256 3 262144)
   endif()
-  # the same on CUDA: the tensor-core scorer (sm_80+) or the FP32 tiled one (below sm_80, and forced on any card by
-  # STRATA_QSA_WARP=1 in the second test) against the warp kernel and FP64, at 32K and 131K
   if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
     add_executable(qsa_select_bench src/kernels/qsa_select_bench.cpp)
     target_include_directories(qsa_select_bench PRIVATE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
@@ -548,9 +422,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME qsa_select_bench_fp32_tiled COMMAND qsa_select_bench 131072 256 3 262144)
     set_tests_properties(qsa_select_bench_fp32_tiled PROPERTIES ENVIRONMENT "STRATA_QSA_WARP=1;STRATA_SELECT_SIMT=1")
   endif()
-  # plan v0.3 P6: llama.cpp's block layouts and codebook grids for the i-quant formats (MIT, third_party/ggml)
   target_include_directories(strata_kernels PRIVATE third_party/ggml)
-  # Match the pinned llama.cpp CUDA arithmetic contract for this adapter only.
   if(STRATA_ENABLE_CUDA)
     set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
       src/kernels/cuda/native_gr_norm.cu
@@ -567,15 +439,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_qsa_score.cu
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   elseif(STRATA_ENABLE_HIP)
-    # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
-    # FMA changes tie results. The embedding gather also relies on separately rounded operations.
     set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
   endif()
 
   set(STRATA_ORACLE_SOURCE_DIR "" CACHE PATH "Pinned llama.cpp source for independent CUDA parity tests")
   set(STRATA_ORACLE_BUILD_DIR "" CACHE PATH "Matching existing shared llama.cpp build")
-  # This oracle is a CUDA ggml build; do not pull CUDA libraries into a HIP build.
   if(STRATA_ENABLE_CUDA AND STRATA_ORACLE_SOURCE_DIR AND STRATA_ORACLE_BUILD_DIR)
     foreach(parity IN ITEMS native_mmvq native_bf16 native_shared native_gr_norm native_moe native_gdn native_gr_postops native_router native_gdn_preprocess native_gdn_pipeline native_qsa native_rope native_ple_postops native_flash_attn native_qsa_indexer native_qsa_score)
     add_executable(${parity}_parity bench/micro/${parity}_parity.cpp)
@@ -598,11 +467,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endforeach()
   endif()
 
-  # ---- strata_engine (P2.S5) -----------------------------------------------------
-  # The COMPOSED layer lives here and not in `strata_core`, because it calls kernels and `strata_kernels`
-  # already links `strata_core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
-  # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
-  # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/dflash2.cpp
@@ -625,8 +489,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(exchange_storage_test PROPERTIES TIMEOUT 60)
   endif()
 
-  # available_host_bytes(): MemAvailable, cgroup limits and the operator's --memory-limit-mib cap on fixture directories
-  # - no GPU, no CUDA
   if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/memory_guard_test.cpp")
     add_executable(memory_guard_test tests/core/memory_guard_test.cpp src/core/conversation_memory.cpp)
     target_include_directories(memory_guard_test PRIVATE include)
@@ -644,10 +506,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(vmm_test PRIVATE strata_engine)
     add_test(NAME vmm_test COMMAND vmm_test)
     set_tests_properties(vmm_test PROPERTIES TIMEOUT 60)
-    # The resident RAM mode with a layer split: the copy keeps each stage's lend region, and the experts the
-    # prompt path borrows are served from RAM (the file source reads none of them).  The device calls are
-    # wrapped - conversation_transfer_test's pattern - and `pin = false` keeps the copy pageable, so this
-    # runs on a CPU-only PC.
     if(NOT STRATA_ENABLE_HIP AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
       add_executable(split_lend_complement_test tests/core/split_lend_complement_test.cpp)
       target_link_libraries(split_lend_complement_test PRIVATE strata_engine)
@@ -660,7 +518,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(split_lend_complement_test PROPERTIES ENVIRONMENT "CUDA_VISIBLE_DEVICES=-1" TIMEOUT 120)
     endif()
   endif()
-  # #477: the learned expert profile (--expert-profile-save): its order and make_profile.py's file format (CPU only)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/expert_profile_save_test.cpp")
     enable_testing()
     add_executable(expert_profile_save_test tests/core/expert_profile_save_test.cpp)
@@ -668,7 +525,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME expert_profile_save_test COMMAND expert_profile_save_test)
     set_tests_properties(expert_profile_save_test PROPERTIES TIMEOUT 60)
   endif()
-  # the profile header's version is enforced: a version other than 1 is refused by its number (CPU only)
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/expert_profile_version_test.cpp")
     enable_testing()
     add_executable(expert_profile_version_test tests/core/expert_profile_version_test.cpp)
@@ -677,18 +533,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     set_tests_properties(expert_profile_version_test PROPERTIES TIMEOUT 60)
   endif()
   if(STRATA_BUILD_TESTS AND STRATA_NATIVE_EXPERTS)
-    # native_experts.txt v2-v4 (the real packs' copies and the per-role shard column) and the arena filled from
-    # synthetic GGUF shards at the real expert dimensions
     add_executable(expert_layout_test tests/core/expert_layout_test.cpp)
     target_link_libraries(expert_layout_test PRIVATE strata_engine)
     add_test(NAME expert_layout_test COMMAND expert_layout_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/native_experts)
     set_tests_properties(expert_layout_test PROPERTIES TIMEOUT 60)
-    # #326: a native pack's BF16 (--compat-bf16) PLE key stays in the arena; a quantized key row loads as before
     add_executable(native_dense_ple_key_test tests/core/native_dense_ple_key_test.cpp)
     target_link_libraries(native_dense_ple_key_test PRIVATE strata_engine)
     add_test(NAME native_dense_ple_key_test COMMAND native_dense_ple_key_test)
     set_tests_properties(native_dense_ple_key_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
-    # #369: per-layer admission on a sized (native pack) cache starts each layer in its own range
     add_executable(expert_cache_per_layer_test tests/core/expert_cache_per_layer_test.cpp)
     target_link_libraries(expert_cache_per_layer_test PRIVATE strata_engine)
     add_test(NAME expert_cache_per_layer_test COMMAND expert_cache_per_layer_test)
@@ -720,13 +572,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
 
-  # `strata generate` (P2.S6).  The FIRST user-facing program: everything under it is a component, and this is
-  # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
-  # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
-  # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
   add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
   if(STRATA_ENABLE_HIP)
-    # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
   endif()
   target_include_directories(strata_prefill PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
@@ -743,19 +590,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
 
-  # NEW-MODELS-PLAN.md T1: Qwen3.6-35B-A3B's reference path (one GPU, the model resident, plain kernels), checked
-  # against llama.cpp by tools/qwen35/; the engine itself does not run the family yet
   add_executable(strata-q36ref src/qwen35/q36ref.cu)
   target_include_directories(strata-q36ref PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
   target_link_libraries(strata-q36ref PRIVATE strata_kernels strata_warnings ${_strata_gpu_runtime_target})
-  # the engine path for the same family (serve protocol, prompt chunks, decode graph): src/qwen35/q36_engine.cu, a
-  # library that `strata` switches to for a qwen35moe model (the family switch at the top of its main) and that
-  # strata-q36 wraps on its own
   add_library(strata_qwen35 STATIC src/qwen35/q36_engine.cu)
   target_include_directories(strata_qwen35 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata_qwen35 PRIVATE strata_prefill strata_kernels strata_warnings ${_strata_gpu_runtime_target})
   if(STRATA_NATIVE_EXPERTS)
-    # the hybrid mode (experts that do not all fit in VRAM): the CPU expert pool on ggml-cpu's arithmetic
     target_link_libraries(strata_qwen35 PRIVATE strata_kernels_cpu)
     target_compile_definitions(strata_qwen35 PRIVATE STRATA_Q36_CPU_POOL=1)
   endif()
@@ -764,18 +605,8 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(strata PRIVATE strata_qwen35)
   target_compile_definitions(strata PRIVATE STRATA_HAVE_QWEN35=1)
 
-  # MiMo v2 (EXL3, notes/MIMO-V2-PORT.md): the third family's engine path (src/mimo/mimo_engine.cu).  Phase A
-  # is the driver skeleton (argument parsing, config.json geometry via mimo_detect_config, the family switch in
-  # generate.cpp) and the router kernel; the pack load, attention and expert execution are phase B, and the
-  # driver says so cleanly instead of running a wrong model.  Unconditional in the GPU builds: phase A needs no
-  # dependency the tree does not already have (geometry + router are this tree's own).
   add_library(strata_mimo STATIC src/mimo/mimo_engine.cu src/mimo/mimo_mtp.cu src/mimo/mimo_dflash.cu)
   target_include_directories(strata_mimo PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
-  # mimo_mtp.cu: the multi-row projections run through prefill::Gemm (cuBLAS / rocBLAS).
-  # strata_exl3_band8_store: the STRATA_MIMO_BAND8 packed-expert backing resolved by
-  # mimo_engine.cu's load_engine - PRIVATE: only this library (and the CLI binaries that link
-  # it) need the concrete store; Native/Qwen models keep no link dependency on it, and the
-  # store's own CPU unit test links it standalone.
   target_link_libraries(strata_mimo PRIVATE strata_prefill strata_kernels strata_engine strata_warnings strata_exl3_band8_store ${_strata_gpu_runtime_target})
   add_executable(strata-mimo src/mimo/mimo_main.cpp)
   target_link_libraries(strata-mimo PRIVATE strata_mimo ${_strata_gpu_runtime_target})
@@ -814,8 +645,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       list(APPEND _strata_hip_tests hip_handoff)
     endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/hip/mapped_alias.cpp")
-      # #325: reports what a hipHostGetDevicePointer alias is on this stack (on Windows: the host pointer, and a
-      # D2D copy into it does not land - hip_handoff's timeout there). A diagnosis: exits 0 whenever it ran.
       add_executable(hip_mapped_alias tests/hip/mapped_alias.cpp)
       target_link_libraries(hip_mapped_alias PRIVATE strata_kernels strata_hip_runtime)
       add_test(NAME hip_mapped_alias COMMAND hip_mapped_alias)
@@ -834,36 +663,29 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       add_test(NAME hip_prefill_native_batch COMMAND hip_prefill_native_batch)
       list(APPEND _strata_hip_tests hip_prefill_native_batch)
     endif()
-    # Aurora: the prompt GDN recurrence's per-head kernel against the column-split + norm kernels, bitwise
     add_executable(hip_gdn_rec_head tests/hip/gdn_rec_head.cpp)
     target_link_libraries(hip_gdn_rec_head PRIVATE strata_prefill strata_hip_runtime)
     add_test(NAME hip_gdn_rec_head COMMAND hip_gdn_rec_head)
     list(APPEND _strata_hip_tests hip_gdn_rec_head)
-    # #313: the RDNA3 / RDNA3.5 WMMA dense GEMMs (opt-in STRATA_WMMA_GEMM=1) against a reference
     add_executable(hip_prefill_wmma_gemm_parity tests/hip/prefill_wmma_gemm_parity.cpp)
     target_include_directories(hip_prefill_wmma_gemm_parity PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
     target_link_libraries(hip_prefill_wmma_gemm_parity PRIVATE strata_prefill strata_hip_runtime)
     add_test(NAME hip_prefill_wmma_gemm_parity COMMAND hip_prefill_wmma_gemm_parity)
-    set_tests_properties(hip_prefill_wmma_gemm_parity PROPERTIES SKIP_RETURN_CODE 77)   # no matrix cores: skipped
+    set_tests_properties(hip_prefill_wmma_gemm_parity PROPERTIES SKIP_RETURN_CODE 77)
     list(APPEND _strata_hip_tests hip_prefill_wmma_gemm_parity)
-    # S (STRATA_HCD_EXACT): the exact HC down kernel against hipBLASLt solution 1176 / 1177 (needs STRATA_HIPBLASLT_TUNING; exit 77 else)
     add_executable(hip_prefill_hcd_exact_parity tests/hip/prefill_hcd_exact_parity.cpp)
     target_link_libraries(hip_prefill_hcd_exact_parity PRIVATE strata_prefill strata_hip_runtime)
     add_test(NAME hip_prefill_hcd_exact_parity COMMAND hip_prefill_hcd_exact_parity)
     set_tests_properties(hip_prefill_hcd_exact_parity PROPERTIES SKIP_RETURN_CODE 77)
     list(APPEND _strata_hip_tests hip_prefill_hcd_exact_parity)
-    # The prompt path's route / MoE combines at a runtime routes-per-token (--experts): the artifact's k, 16 and
-    # the other values of 1..32 against a host replay of each contract
     add_executable(hip_prefill_runtime_k_test tests/hip/prefill_runtime_k_test.cpp)
     target_link_libraries(hip_prefill_runtime_k_test PRIVATE strata_prefill strata_hip_runtime)
     add_test(NAME hip_prefill_runtime_k_test COMMAND hip_prefill_runtime_k_test)
     list(APPEND _strata_hip_tests hip_prefill_runtime_k_test)
-    # S6: the AMD fast router against the portable kernel, bitwise
     add_executable(hip_router_fast tests/hip/router_fast.cpp)
     target_link_libraries(hip_router_fast PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME hip_router_fast COMMAND hip_router_fast)
     list(APPEND _strata_hip_tests hip_router_fast)
-    # S6: the RDNA4 matrix-core prompt attention (STRATA_HIP_WMMA) against the FP32 kernel and FP64; skips off gfx12
     add_executable(hip_prompt_attn_wmma src/kernels/qsa_prompt_attn_parity.cpp)
     target_link_libraries(hip_prompt_attn_wmma PRIVATE strata_kernels strata_hip_runtime)
     add_test(NAME hip_prompt_attn_wmma COMMAND hip_prompt_attn_wmma 32768 2048 3)
@@ -889,9 +711,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   endif()
 
   add_executable(dequant_s2_parity src/kernels/dequant_s2_parity.cpp)
-  # The tests are HOST C++ files that call cudaMalloc/cudaMemcpy themselves, so they need the toolkit headers
-  # and cudart explicitly: enabling the CUDA language gives those to .cu sources automatically, but a .cpp
-  # target is just a C++ target and gets neither.
   target_include_directories(dequant_s2_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dequant_s2_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME dequant_s2_parity COMMAND dequant_s2_parity --selftest)
@@ -904,13 +723,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(iq_parity src/kernels/iq_parity.cpp)
   target_include_directories(iq_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(iq_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-  # TODO 24: the i-quant fixtures are generated, not shipped.  tools/iq_fixture.py needs python3 + numpy
-  # and the repository's vendored gguf-py (no pip installs); it writes deterministic fixtures into the
-  # BUILD directory (the source tree is not touched).  The CTest fixture makes generation-to-test order
-  # explicit even under parallel execution; a fixture-generation failure fails iq_parity with it.
   find_package(Python3 COMPONENTS Interpreter QUIET)
-  # the generator needs an interpreter WITH numpy: probe the configured one, the setup's .venv, and the
-  # system python3; -DIQ_FIXTURE_PYTHON=... overrides the search outright.
   set(_iq_python "")
   set(_iq_candidates "")
   if(IQ_FIXTURE_PYTHON)
@@ -938,7 +751,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME iq_parity_fixtures
              COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tools/iq_fixture.py
                      --out ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
-    # exit 3: numpy or the vendored gguf-py is missing (a trimmed third_party) - a skip, not a failure
     set_tests_properties(iq_parity_fixtures PROPERTIES FIXTURES_SETUP iq_fixture_data SKIP_RETURN_CODE 3)
     add_test(NAME iq_parity COMMAND iq_parity ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
     set_tests_properties(iq_parity PROPERTIES FIXTURES_REQUIRED iq_fixture_data SKIP_RETURN_CODE 3)
@@ -948,68 +760,45 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                    "need python3 with numpy and the repository's vendored gguf-py")
   endif()
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
-    # native_mmvq's multi_exact contract, bitwise: a T-column call against T single-column calls on the same Q8_1
-    # bytes, with the flag off as the negative control (synthetic, GPU, no model; the control assumes 32-lane warps).
-    # HIP too (2026-11-05): the tree's wave32 backend is the same source; the wide/bunch sections cover the MiMo
-    # dense shapes.  (The gfx906 wave64 build keeps its CUDA-layout ctest below; this branch is gfx1100-class.)
     add_executable(mmvq_multi_parity src/kernels/mmvq_multi_parity.cpp)
     target_include_directories(mmvq_multi_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(mmvq_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-    # the P1/P2 dense-QKV width choice on the real MiMo shapes (same input bytes, engine loop shapes,
-    # alternating reps; --tsv for the notes table)
     add_executable(mimo_qkv_bench bench/micro/mimo_qkv_bench.cpp)
     target_include_directories(mimo_qkv_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(mimo_qkv_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
-    # R1 prototype's static route-replay microbench (STRATA_EXL3_RESIDENT_DIRECT_DMA): the
-    # staging-transport delta on the REAL model's bytes - one resident backing, two streams
-    # over it (flag unset vs armed), interleaved fixed miss schedules.  Read-only on the
-    # packed cache (reuses the existing generation).  EXCLUDE_FROM_ALL semantics: this
-    # micro bench is not part of any test suite; run it explicitly with a real model.
     add_executable(exl3_resident_dma_bench EXCLUDE_FROM_ALL bench/micro/exl3_resident_dma_bench.cpp)
     target_include_directories(exl3_resident_dma_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(exl3_resident_dma_bench PRIVATE strata_kernels strata_engine
                                                                      strata_exl3_band8_store
                                                                      ${_strata_gpu_runtime_target})
     add_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
-    if(STRATA_HIP_GFX906)   # the CUDA layout, where the negative control has power (the wave64 one is exact at every T)
+    if(STRATA_HIP_GFX906)
       add_test(NAME mmvq_multi_parity_cuda_layout COMMAND mmvq_multi_parity)
       set_tests_properties(mmvq_multi_parity_cuda_layout PROPERTIES ENVIRONMENT "STRATA_MMVQ_WAVE=0")
     endif()
   endif()
   if(STRATA_ENABLE_CUDA)
-    # fork F4: the 2-4 column dense projections from the interleaved q8_1 copy, bitwise vs native_mmvq (GPU, synthetic)
     add_executable(mmvq_il_parity src/kernels/mmvq_il_parity.cpp)
     target_include_directories(mmvq_il_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(mmvq_il_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME mmvq_il_parity COMMAND mmvq_il_parity)
-    # the wide dequant kernels (a thread per 8 values; sm_61's default), bitwise vs the per-group ones (GPU, synthetic,
-    # no model; --bench adds old/new timings)
     add_executable(dequant_wide_parity src/kernels/dequant_wide_parity.cpp)
     target_include_directories(dequant_wide_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(dequant_wide_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME dequant_wide_parity COMMAND dequant_wide_parity)
   endif()
-  # programmatic dependent launch (pdl.hpp) in a captured verify-shaped chain: bitwise vs ordinary launches over
-  # replays with poisoned buffers, and only kernel-to-kernel programmatic edges (GPU, synthetic, no model; the edges
-  # are only made on sm_90+, elsewhere it checks that there are none).  NVIDIA only: PDL is a CUDA feature.
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
     add_executable(pdl_parity src/kernels/pdl_parity.cpp)
     target_include_directories(pdl_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(pdl_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME pdl_parity COMMAND pdl_parity)
-    # PDL is opt-in (STRATA_DF_PDL); the test checks the opted-in path, whose PDL capture forces programmatic launches
     set_tests_properties(pdl_parity PROPERTIES ENVIRONMENT "STRATA_DF_PDL=1")
   endif()
-  # the IQ kernels that decode a weight part once for every column/entry, bitwise vs the per-column ones
-  # (GPU, synthetic, no model; --bench adds old/new timings)
   add_executable(iq_multi_parity src/kernels/iq_multi_parity.cpp)
   target_include_directories(iq_multi_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(iq_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME iq_multi_parity COMMAND iq_multi_parity)
-  # the prompt path's DeltaNet recurrence: gdn_rec_kh_kernel against gdn_rec_cols_pipe_kernel, bitwise (GPU,
-  # synthetic, no model; --bench adds timings).  NVIDIA only: cp.async and the CUDA occupancy API (not on gfx906)
   if(STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
-    # Independent pinned expert uploads: byte parity and stream/event ordering.
     add_executable(dma_batch_parity tests/core/dma_batch_parity.cu)
     target_include_directories(dma_batch_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(dma_batch_parity PRIVATE ${_strata_gpu_runtime_target})
@@ -1022,19 +811,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(gdn_rec_parity src/prefill/gdn_rec_parity.cu)
     target_link_libraries(gdn_rec_parity PRIVATE ${_strata_gpu_runtime_target})
     add_test(NAME gdn_rec_parity COMMAND gdn_rec_parity)
-    # the prompt path's BF16 products against cuBLAS's own BF16 GEMM, within fp32 rounding (sm_7x runs them on the
-    # FP16 tensor cores; GPU, synthetic, no model; --bench adds timings)
     add_executable(gemm_bf16_parity src/prefill/gemm_bf16_parity.cu)
     target_link_libraries(gemm_bf16_parity PRIVATE strata_prefill )
     add_test(NAME gemm_bf16_parity COMMAND gemm_bf16_parity)
-    # Pascal, opt-in STRATA_DENSE_F32=1: the dense projections' FP16 GEMMs as cublasSgemm on FP32 copies, bitwise vs
-    # the cuBLAS FP16 call over a sweep of chunk sizes (GPU, synthetic, no model; --full sweeps every size, --bench
-    # adds timings).  Not a ctest: whether the two agree is a property of the cuBLAS build, which this checks.
     add_executable(gemm_f32_parity src/prefill/gemm_f32_parity.cu)
     target_link_libraries(gemm_f32_parity PRIVATE strata_prefill )
   endif()
-  # native_expert_grouped's group stride and fused SwiGLU + q8_1, bitwise vs the launches before them (GPU, synthetic,
-  # no model; --bench adds v1/new timings of a window's 48 calls in a graph)
   add_executable(native_grouped_parity src/kernels/native_grouped_parity.cpp)
   target_include_directories(native_grouped_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(native_grouped_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1043,7 +825,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(shared_expert_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(shared_expert_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME shared_expert_parity COMMAND shared_expert_parity --selftest)
-  # the split / batched verify-window kernels (from eddoursul's fork), bitwise vs the kernels they replace; CUDA only
   if(STRATA_ENABLE_CUDA)
     add_executable(verify_parity src/kernels/verify_parity.cpp)
     target_include_directories(verify_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1077,19 +858,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(sampler_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME sampler_parity COMMAND sampler_parity --selftest)
   set_tests_properties(sampler_parity PROPERTIES ENVIRONMENT "STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=0")
-  # the GPU verifier of probabilistic draft acceptance against the host reference (STRATA_SPEC_PROB)
   add_executable(spec_verify_parity src/kernels/spec_verify_parity.cpp)
   target_include_directories(spec_verify_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(spec_verify_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME spec_verify_parity COMMAND spec_verify_parity)
   set_tests_properties(spec_verify_parity PROPERTIES ENVIRONMENT "STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=0")
-  # the same fixtures on the other two sampled paths: the one-block kernel and the 0.1.20 kernel
   add_test(NAME sampler_parity_one_block COMMAND sampler_parity --selftest)
   set_tests_properties(sampler_parity_one_block PROPERTIES ENVIRONMENT "STRATA_OLD_SAMPLER=0;STRATA_SAMPLER_ONE_BLOCK=1")
   add_test(NAME sampler_parity_old COMMAND sampler_parity --selftest)
   set_tests_properties(sampler_parity_old PROPERTIES ENVIRONMENT "STRATA_OLD_SAMPLER=1;STRATA_SAMPLER_ONE_BLOCK=0")
-  # S19: the decode QSA top-k and the greedy argmax on thread-block clusters (sm_90+) vs the one-CTA kernels, bitwise,
-  # captured in a graph too (GPU, synthetic, no model; skips below sm_90); --bench: per-call times
   if(STRATA_ENABLE_CUDA)
     add_executable(decode_cluster_parity src/kernels/decode_cluster_parity.cpp)
     target_include_directories(decode_cluster_parity PRIVATE ${_strata_gpu_include_directories})
@@ -1107,14 +884,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(quantize_act_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME quantize_act_parity COMMAND quantize_act_parity --selftest)
 
-  # the verify window's routing in one multi-column BF16 projection + one top-k, bitwise the per-token calls
   add_executable(route_window_parity src/kernels/route_window_parity.cpp)
   target_include_directories(route_window_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(route_window_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME route_window_parity COMMAND route_window_parity)
 
-  # STRATA_ROUTE_RESIDENT's swap: the warp-per-token kernel against a scalar reference of the same semantics,
-  # bitwise on the ids, the weights and the four counters (GPU, synthetic, no model)
   add_executable(route_resident_parity src/kernels/route_resident_parity.cu)
   target_include_directories(route_resident_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(route_resident_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1125,28 +899,23 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_include_directories(router_top10_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(router_top10_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME router_top10_parity COMMAND router_top10_parity --selftest)
-  # #783 PR-c: the multi-token router and the k = 10 float4 combine, bitwise against the single-token contracts
   add_executable(native_multi_parity src/kernels/native_multi_parity.cpp)
   target_include_directories(native_multi_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(native_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME native_multi_parity COMMAND native_multi_parity)
-  # #783 PR-d: the batched K/V append (INT8, Q4_0, the hybrid fold) against the per-cell appends, memcmp
   add_executable(kv_steps_parity src/kernels/kv_steps_parity.cpp)
   target_include_directories(kv_steps_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_steps_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_steps_parity COMMAND kv_steps_parity)
-  # #783 PR-e: the device-built expert plan (parallel grouping + prefix scan) against a host replay of its contract
   add_executable(resident_plan_parity src/kernels/resident_plan_parity.cpp)
   target_include_directories(resident_plan_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(resident_plan_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME resident_plan_parity COMMAND resident_plan_parity)
-  # #783 PR-g: the multi-token hyper-connection read/write (exact-T projections under them) against the single-token calls
   add_executable(gr_multi_parity src/kernels/gr_multi_parity.cpp)
   target_include_directories(gr_multi_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(gr_multi_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME gr_multi_parity COMMAND gr_multi_parity)
   if(STRATA_HIP_GFX906)
-    # the S6 router (STRATA_HIP_ROUTER_FAST=1 on gfx906) against the portable kernel, bitwise, on wave64
     add_executable(hip_router_fast tests/hip/router_fast.cpp)
     target_include_directories(hip_router_fast PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(hip_router_fast PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1177,21 +946,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(qsa_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME qsa_parity COMMAND qsa_parity --selftest)
 
-  # the QSA top-k the engine dispatches against the original kernel: identical ids on both sides of the register
-  # kernel's reach, with tied and with equal scores (synthetic, no model)
   add_executable(qsa_topk_parity src/kernels/qsa_topk_parity.cpp)
   target_include_directories(qsa_topk_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(qsa_topk_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME qsa_topk_parity COMMAND qsa_topk_parity --selftest)
 
-  # ---- P2.S4: the PLE n-gram hash, the IQ4_NL table read, and the PLE block ----
-  # `ngram.cpp` is host-only but lives in `strata_kernels` because `ple.cu` shares its geometry constants, and
-  # splitting them across two libraries would only add a layer.
-  #
-  # The pack, the original GGUF and the ggml capture are all REQUIRED inputs: this test's oracles are real
-  # artifacts, so the working directory is pinned to the source tree and a missing input is a hard error
-  # INSIDE the test.  A test that passes by finding nothing to compare is the failure mode this project keeps
-  # re-learning.
   add_executable(ple_parity src/kernels/ple_parity.cpp)
   target_include_directories(ple_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1201,30 +960,24 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     --in "${STRATA_PLE_FIXTURE_DIR}/ple_in.bin" --out "${STRATA_PLE_FIXTURE_DIR}/ple_out.bin"
     WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
-  # Plan v0.3 P7: INT8 KV storage vs a host reference and vs the FP16 path (GPU, synthetic, no model).
   add_executable(kv_q8_parity src/kernels/kv_q8_parity.cpp)
   target_include_directories(kv_q8_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_q8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_q8_parity COMMAND kv_q8_parity)
 
-  # KV streaming (docs/kv-streaming-design.md): streamed vs resident attention, bitwise (GPU, synthetic, no model).
   add_executable(kv_stream_parity src/kernels/kv_stream_parity.cpp)
   target_include_directories(kv_stream_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_stream_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_stream_parity COMMAND kv_stream_parity)
 
-  # PR #120: the hybrid K8V4 KV (INT8 K + rotated Q4_0 V) vs host references (GPU, synthetic, no model).
   add_executable(kv_hybrid_parity src/kernels/kv_hybrid_parity.cpp)
   target_include_directories(kv_hybrid_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_hybrid_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_hybrid_parity COMMAND kv_hybrid_parity)
-  # PR #21: Q4_0 KV with Walsh-Hadamard rotation vs a host reference (GPU, synthetic, no model).
   add_executable(kv_q4_parity src/kernels/kv_q4_parity.cpp)
   target_include_directories(kv_q4_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(kv_q4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME kv_q4_parity COMMAND kv_q4_parity)
-  # the verify window's one-launch forms (hyper-connection write, PLE post-ops with the commit's
-  # history snapshots) vs the per-token launches they replace, bitwise (GPU, synthetic, no model)
   add_executable(verify_batch_parity src/kernels/verify_batch_parity.cpp)
   target_include_directories(verify_batch_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(verify_batch_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1234,14 +987,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(cvec_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME cvec_parity COMMAND cvec_parity)
 
-  # The rewritten per-hit and grouped expert kernels vs the previous ones, bitwise (GPU, synthetic, no model).
-  # `--bench` adds previous/new timings on engine-like shapes.
   add_executable(s2_expert_grouped_parity src/kernels/s2_expert_grouped_parity.cpp)
   target_include_directories(s2_expert_grouped_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(s2_expert_grouped_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME s2_expert_grouped_parity COMMAND s2_expert_grouped_parity --selftest)
 
-  # Plan v0.3 P3: native MMVQ for 1..8 tokens (bitwise selftest + --bench timing); synthetic data, no model.
   if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/native_mmvq_multi.cpp")
     add_executable(native_mmvq_multi bench/micro/native_mmvq_multi.cpp)
     target_include_directories(native_mmvq_multi PRIVATE ${_strata_gpu_include_directories})
@@ -1249,7 +999,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME native_mmvq_multi COMMAND native_mmvq_multi --selftest)
   endif()
 
-  # Plan v0.3 P0.1: working-set lock of a host region (CPU only).
   add_executable(platform_memory_test src/platform/memory_test.cpp)
   target_link_libraries(platform_memory_test PRIVATE strata_core ${_strata_gpu_runtime_target})
   add_test(NAME platform_memory_test COMMAND platform_memory_test)
@@ -1260,24 +1009,17 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME pinned_shared_test COMMAND pinned_shared_test)
   endif()
 
-  # Plan v0.3 P2: the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
   add_executable(ple_reader_test src/ngram/ple_reader_test.cpp)
   target_include_directories(ple_reader_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(ple_reader_test PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME ple_reader_selftest COMMAND ple_reader_test --selftest)
 
-  # The GPU test runs ON THE TARGET PC. `--selftest` allocates
-  # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -
-  # which is correct: an engine that targets one GPU should not report a pass for having no GPU.
   if(STRATA_ENABLE_CUDA)
     add_test(NAME cuda_device_selftest COMMAND strata-device --selftest)
   else()
     add_test(NAME hip_device_selftest COMMAND strata-device --selftest)
   endif()
 
-  # ---- P2.S5: the GraphRegistry --------------------------------------------------
-  # A .cu because the test needs real kernels to capture; it links `strata_core` and not `strata_kernels`,
-  # because what it exercises is the capture machinery and not any kernel in it.
   if(STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/graph_registry_test.cu")
     add_executable(graph_registry_test bench/micro/graph_registry_test.cu)
     target_include_directories(graph_registry_test PRIVATE ${_strata_gpu_include_directories})
@@ -1285,11 +1027,6 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME graph_registry_test COMMAND graph_registry_test)
   endif()
 
-  # ---- P2.S5's GATE: is a device<->pinned-memory handoff graph-capturable? --------------------
-  # The doorbell protocol puts the D2H of `x_f` and the miss list INSIDE G[l] - that is the whole overlap.  The
-  # phase doc says to verify this "before building on it", and this project has already lost two rounds to
-  # building first (a memory-only spin that DEADLOCKS on Windows, and a `cudaEventRecord` inside a capture that
-  # is SILENTLY DROPPED).  It links only cudart: it is about the capture machinery, not about any kernel.
   if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/pinned_capture.cu")
     add_executable(pinned_capture bench/micro/pinned_capture.cu)
     target_include_directories(pinned_capture PRIVATE ${_strata_gpu_include_directories})
@@ -1297,25 +1034,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_test(NAME pinned_capture COMMAND pinned_capture)
   endif()
 
-  # Tells tests/CMakeLists.txt to add the CUDA-dependent Catch2 target.  It cannot be declared there
-  # unconditionally: tests/ is added at the end of this file, but the flag has to be known before it runs.
   if(STRATA_ENABLE_CUDA)
     set(STRATA_CUDA_TESTS ON)
   endif()
 endif()
 
-# ---- strata_kernels_cpu (P2.S3) ----
-#
-# A SEPARATE LIBRARY from `strata_kernels`, and `/arch:AVX512` is set on the SOURCE rather than on the target
-# so that the flag applies only to the TU that needs it.  Both parts matter:
-#
-#   * the CPU expert kernel uses `_mm256_dpbusd_epi32` (AVX512-VNNI) and `_mm256_multishift_epi64_epi8`
-#     (AVX512-VBMI); without the flag MSVC reports undeclared intrinsics and never mentions AVX-512;
-#   * a TU compiled WITH `/arch:AVX512` may use AVX-512 in ANY of its code, so the scalar fallback and the
-#     test drivers must NOT be in it - otherwise the fallback is not a fallback, it is the same bet with
-#     worse opt-out.  `cpu_require_expert_support()` therefore refuses at startup on a CPU without the
-#     features, and the fallback exists for tests, exactly as P2.S3 specifies.
-# Plan v0.3 P6: speculation components that need no GPU.
 add_library(strata_spec STATIC src/spec/suffix_drafter.cpp src/spec/controller.cpp src/spec/draft_policy.cpp
             src/spec/draft_source.cpp)
 target_include_directories(strata_spec PUBLIC include)
@@ -1347,38 +1070,30 @@ if(STRATA_BUILD_TESTS OR STRATA_BUILD_CONVERSATION_TESTS)
   add_executable(message_boundary_test src/program/message_boundary_test.cpp)
   target_include_directories(message_boundary_test PRIVATE include)
   add_test(NAME message_boundary_test COMMAND message_boundary_test)
-  # a layer split's ring override and the lend slots sized with it: the RAM copy must keep every borrowed slot (CPU)
   add_executable(split_ring_test src/program/split_ring_test.cpp)
   target_include_directories(split_ring_test PRIVATE include)
   add_test(NAME split_ring_test COMMAND split_ring_test)
-  # the serve loop's conversation-cache retention policy (header-only, no library to link)
   add_executable(conv_cache_test src/program/conv_cache_test.cpp)
   target_include_directories(conv_cache_test PRIVATE include)
   add_test(NAME conv_cache_test COMMAND conv_cache_test)
-  # which path computes the draft layer's prompt K/V, and STRATA_SPLIT_MTP_BATCH's parsing (header-only, CPU)
   add_executable(draft_kv_plan_test src/program/draft_kv_plan_test.cpp)
   target_include_directories(draft_kv_plan_test PRIVATE include)
   add_test(NAME draft_kv_plan_test COMMAND draft_kv_plan_test)
-  # coupled draft sampling's counter and penalty-ring arithmetic (header-only, CPU)
   add_executable(coupled_draft_test src/core/coupled_draft_test.cpp)
   target_include_directories(coupled_draft_test PRIVATE include)
   add_test(NAME coupled_draft_test COMMAND coupled_draft_test)
-  # probabilistic draft acceptance (STRATA_SPEC_PROB): rejection sampling preserves p - chi-square over 2M trials per case (CPU)
   add_executable(spec_prob_test src/core/spec_prob_test.cpp)
   target_include_directories(spec_prob_test PRIVATE include)
   add_test(NAME spec_prob_test COMMAND spec_prob_test)
-  # the f32 -> bf16 rounding against ggml's, NaN included, over every f32 bit pattern (header-only, CPU)
   add_executable(bf16_bits_test src/kernels/bf16_bits_test.cpp)
   target_include_directories(bf16_bits_test PRIVATE include)
   add_test(NAME bf16_bits_test COMMAND bf16_bits_test)
   add_executable(f16_convert_test tests/platform/f16_convert_test.cpp)
   target_include_directories(f16_convert_test PRIVATE include)
   add_test(NAME f16_convert_test COMMAND f16_convert_test)
-  # the batch window's row layout (a slot's group of proposed rows, the layer split's hand-off capacity; header-only, CPU)
   add_executable(batch_rows_test tests/core/batch_rows_test.cpp)
   target_include_directories(batch_rows_test PRIVATE include)
   add_test(NAME batch_rows_test COMMAND batch_rows_test)
-  # how many pipelined slot groups --batch runs with: the 0.1.41 default, and --batch-mtp keeping it serial (header-only, CPU)
   add_executable(batch_groups_test src/program/batch_groups_test.cpp)
   target_include_directories(batch_groups_test PRIVATE include)
   add_test(NAME batch_groups_test COMMAND batch_groups_test)
@@ -1388,26 +1103,15 @@ add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu
             src/kernels/cpu/expert_layout.cpp src/kernels/cpu/q2_avx2.cpp src/kernels/cpu/exl3.cpp
             src/kernels/cpu/exl3_moe.cpp)
 target_include_directories(strata_kernels_cpu PUBLIC include)
-# Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
-# and the engine picks the kernels at run time (cpu_avx512_ok).
 if(MSVC)
   set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-  # exl3_moe.cpp: the ported CPU expert tier carries its per-tier functions behind runtime
-  # dispatch; MSVC has no per-function targets, so the whole TU takes AVX-512 and supported()
-  # requires at least AVX2 at run time.  GCC/Clang compile it WITHOUT flags: every tier is a
-  # function target attribute.
   set_source_files_properties(src/kernels/cpu/exl3_moe.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
 else()
-  # GCC/Clang spell it differently, and `-mavx512vnni` alone is not enough: VBMI is a separate feature bit.
   set_source_files_properties(src/kernels/cpu/expert.cpp
                               PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx512vbmi;-mf16c;-mfma")
   set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
 endif()
-# AVX-VNNI (Alder Lake, Sapphire Rapids and later): the AVX-2 expert kernels' vpdpwssd / vpdpbusd copies (q2_avx2.cpp,
-# iq_avx2.cpp; *_rows.inl), taken at run time where cpu_avxvnni_ok().  GCC and Clang compile only those functions with
-# target("avxvnni") - never -mavxvnni on a file, which would let the compiler use it anywhere - and MSVC takes the
-# intrinsics under /arch:AVX2.  A compiler without them (GCC < 11, Clang < 12) builds the files without the copies.
 include(CheckCXXSourceCompiles)
 if(MSVC)
   set(CMAKE_REQUIRED_FLAGS "/arch:AVX2")
@@ -1435,25 +1139,18 @@ set_property(SOURCE src/kernels/cpu/q2_avx2.cpp APPEND PROPERTY COMPILE_DEFINITI
 find_package(Threads REQUIRED)
 target_link_libraries(strata_kernels_cpu PUBLIC Threads::Threads)
 
-# EXL3 safetensors reader + real-model reconstruction check (docs/EXL3.md).  Reports a checksum to
-# compare against tools/exl3/check_real.py on the actual model.
 add_executable(strata-safetensors src/artifact/safetensors_exl3_check.cpp)
 target_include_directories(strata-safetensors PRIVATE include)
 target_link_libraries(strata-safetensors PRIVATE strata_kernels_cpu)
 
-# Multi-shard EXL3 model accessor + real-model reconstruction check (docs/EXL3.md).
 add_executable(strata-exl3-model src/artifact/exl3_model_check.cpp)
 target_include_directories(strata-exl3-model PRIVATE include)
 target_link_libraries(strata-exl3-model PRIVATE strata_kernels_cpu)
 
-# The ported CPU expert tier (src/kernels/cpu/exl3_moe.cpp) against the CPU oracle on the real
-# model: tolerance vs exl3_folded_gemv, multi-row bit-exactness, swizzled-vs-native layout,
-# --sum for cross-tier comparisons, --bench for warm throughput (docs/EXL3.md).
 add_executable(strata-exl3-cpu-parity src/kernels/exl3_cpu_parity.cpp)
 target_include_directories(strata-exl3-cpu-parity PRIVATE include)
 target_link_libraries(strata-exl3-cpu-parity PRIVATE strata_kernels_cpu)
 
-# GPU EXL3 GEMV on real expert weights vs the CPU reference (needs the downloaded model).
 if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   add_executable(strata-exl3-gpu src/kernels/exl3_gpu_model_check.cpp)
   target_include_directories(strata-exl3-gpu PRIVATE ${_strata_gpu_include_directories} include)
@@ -1461,10 +1158,6 @@ if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   add_executable(strata-exl3-moe src/kernels/exl3_moe_layer_check.cpp)
   target_include_directories(strata-exl3-moe PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(strata-exl3-moe PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
-  # --draft dflash2 (docs/EXL3.md): the compressed-EXL3 drafter's GPU arithmetic against the same EXL3 CPU
-  # oracle on the real checkpoint's shapes and rows, plus the checkpoint-side dtype/flatten checks.  The
-  # test runs only when STRATA_DFLASH2_TEST_DIR names the downloaded drafter directory (a bare ctest on a
-  # machine without the 518 MB checkpoint stays green; the target always builds).
   add_executable(dflash2_parity src/kernels/dflash2_parity.cpp)
   target_include_directories(dflash2_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(dflash2_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -1473,31 +1166,19 @@ if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
     add_test(NAME dflash2_parity COMMAND dflash2_parity ${STRATA_DFLASH2_TEST_DIR})
     set_tests_properties(dflash2_parity PROPERTIES TIMEOUT 300)
   endif()
-  # The real expert-stream prefill path (run_device) with STRATA_EXL3_WAVESYNC=1 against the per-tile
-  # barrier, on the synthetic model directory tools/test_exl3_loader.py writes (multi-wave, both
-  # dispatch arms, slot eviction, bit-for-bit output comparison).
   add_executable(strata-exl3-wave src/kernels/exl3_wave_check.cpp)
   target_include_directories(strata-exl3-wave PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(strata-exl3-wave PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
-  # OPT-IN grouped small-M engine-seam check (STRATA_EXL3_SMALL_M in the host-IO expert service):
-  # four flag arms over one window battery, byte-identity plus dispatch-coverage assertions.
   add_executable(strata-exl3-smallm-seam src/kernels/exl3_small_m_seam.cpp)
   target_include_directories(strata-exl3-smallm-seam PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(strata-exl3-smallm-seam PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
-  # NON-PRODUCTION diagnostic (decode-isolation): the staging span decomposed into pread /
-  # pinned memcpy / 9-plane H2D enqueues / worker scheduling, plus the hit/miss split's pure
-  # two-pass issue cost and the prebuilt-descriptor (slot-table) probe on device-resident weights.
   add_executable(strata-exl3-transport src/kernels/exl3_transport_bench.cpp
                                    src/kernels/cuda/exl3_transport_spin.cu)
   target_include_directories(strata-exl3-transport PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(strata-exl3-transport PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
-  # NON-PRODUCTION diagnostic (small-M verification windows): the resident grouped trellis-reuse
-  # prototype (exl3_moe_rows_grouped) against the current indexed GEMV per-call, on real 3bpw
-  # expert weights - parity oracles plus per-call GPU spans, host issue, e2e and 48-call chains.
   add_executable(strata-exl3-smallm src/kernels/exl3_small_m_bench.cpp)
   target_include_directories(strata-exl3-smallm PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(strata-exl3-smallm PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
-  # what a dense EXL3 linear would cost requantized to a ggml K-quant (the native MMVQ path)
   add_executable(strata-exl3-native src/kernels/exl3_native_check.cpp)
   target_include_directories(strata-exl3-native PRIVATE ${_strata_gpu_include_directories} include
                              $<TARGET_PROPERTY:ggml-base,INTERFACE_INCLUDE_DIRECTORIES>)
@@ -1507,9 +1188,6 @@ if(STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA)
   target_link_libraries(strata-exl3-pack PRIVATE strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
 endif()
 
-# EXL3 decode (docs/EXL3.md): the scalar CPU kernel against the numpy format specification in
-# tools/exl3 (codebook.py, reconstruct.py).  CPU-only, no model, no GPU.  The fixture is generated from
-# the specification, so a mismatch is always the port's fault.
 if(STRATA_BUILD_TESTS)
   add_executable(exl3_route_plan_test src/kernels/exl3_route_plan_test.cpp)
   target_include_directories(exl3_route_plan_test PRIVATE include)
@@ -1517,26 +1195,14 @@ if(STRATA_BUILD_TESTS)
   add_executable(peer_adapt_plan_test src/kernels/peer_adapt_plan_test.cpp)
   target_include_directories(peer_adapt_plan_test PRIVATE include)
   add_test(NAME peer_adapt_plan_test COMMAND peer_adapt_plan_test)
-  # Half-integer-K trellis (MiMo v2's 2.26 bpw): the CPU decode against exllamav3's own frac
-  # storage (a golden tile from the real encoder + an in-test reference of the pack/unpack math)
-  # and the loader's relaxed validation.  CPU-only, no model, no python.
   add_executable(exl3_frac_k_test src/artifact/exl3_frac_k_test.cpp)
   target_include_directories(exl3_frac_k_test PRIVATE include)
   target_link_libraries(exl3_frac_k_test PRIVATE strata_kernels_cpu)
   add_test(NAME exl3_frac_k_test COMMAND exl3_frac_k_test)
-  # Persistent band-8 packed-expert store (notes/EXL3-BAND8-FEASIBILITY-2026-11-06.md): a tiny
-  # synthetic safetensors fixture exercises all four verified rates, the byte-exact permutation
-  # through BOTH linear() pointers and pread(locate()) spans, model integration with a shared
-  # backing (legacy Native unchanged), and every refusal/recovery path (corrupt manifests,
-  # stale fingerprints, locks, interrupted builds, low disk, optional checksums). CPU-only,
-  # writes only under /tmp/opencode, bounded and checked in-test.
   add_executable(exl3_band8_store_test src/artifact/exl3_band8_store_test.cpp)
   target_include_directories(exl3_band8_store_test PRIVATE include)
   target_link_libraries(exl3_band8_store_test PRIVATE strata_exl3_band8_store strata_kernels_cpu)
   add_test(NAME exl3_band8_store_test COMMAND exl3_band8_store_test)
-  # The same binary with the CPU expert tier capped at AVX2 (STRATA_EXL3_CPU_MAX_ISA is read
-  # at static initialisation): the in-arena Avx2Swz2 repack's CPU parity then runs its
-  # `avx2_swz2` kernel against the native `avx2_tiles` service, bitwise, on every host.
   add_test(NAME exl3_band8_store_test_avx2
            COMMAND ${CMAKE_COMMAND} -E env STRATA_EXL3_CPU_MAX_ISA=avx2 $<TARGET_FILE:exl3_band8_store_test>)
   add_executable(exl3_parity src/kernels/exl3_parity.cpp)
@@ -1573,8 +1239,6 @@ if(STRATA_BUILD_TESTS)
     else()
       message(STATUS "STRATA tests: install tools/exl3/requirements.txt for tokenizer validation")
     endif()
-    # One fixture per integer bitrate: every released EXL3 branch uses integer K only
-    # (2.05: K=2/4, 3.05: 3/5, 4.05: 4/6, 5.05: 5/6/7, 6.05: 6/8).
     foreach(_k RANGE 1 8)
       add_test(NAME exl3_parity_fixtures_k${_k}
                COMMAND ${_exl3_python} ${CMAKE_CURRENT_SOURCE_DIR}/tools/exl3/emit_fixture.py
@@ -1588,10 +1252,7 @@ if(STRATA_BUILD_TESTS)
   endif()
 endif()
 
-# EXL3 GPU reconstruct against the CPU reference (synthetic, no model).
 if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
-  # The MiMo v2 pack against a synthetic mini checkpoint the test writes (validate rules, the
-  # o_proj fold, the BF16 embed, the expert-name prefix on a K=2.5 expert layer).
   add_executable(mimo_pack_test src/artifact/mimo_pack_test.cpp)
   target_include_directories(mimo_pack_test PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(mimo_pack_test PRIVATE strata_core strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -1604,7 +1265,6 @@ if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
   target_include_directories(exl3_gemv_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(exl3_gemv_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME exl3_gemv_parity COMMAND exl3_gemv_parity)
-  # the dense multirow trellis GEMV (A9): m-row call vs CPU reference and vs m==1 calls (gfx11 only)
   add_executable(exl3_dense_mr_parity src/kernels/exl3_dense_mr_parity.cpp)
   target_include_directories(exl3_dense_mr_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(exl3_dense_mr_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -1614,25 +1274,17 @@ if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
   target_link_libraries(exl3_moe_multi_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME exl3_moe_multi_parity COMMAND exl3_moe_multi_parity)
   set_tests_properties(exl3_moe_multi_parity PROPERTIES SKIP_RETURN_CODE 77)
-  # The STRATA_EXL3_WMMA_STG_PAD env=1-at-first-read proof needs a fresh process (the apply-once
-  # flag is spent after the first call), so ctest drives it as a separate invocation with the env
-  # set through cmake -E env - no process spawning inside the test binary (portable).
   add_test(NAME exl3_moe_multi_parity_stgpad_env
            COMMAND ${CMAKE_COMMAND} -E env STRATA_EXL3_WMMA_STG_PAD=1 $<TARGET_FILE:exl3_moe_multi_parity> --stg-pad-flag-test)
   set_tests_properties(exl3_moe_multi_parity_stgpad_env PROPERTIES SKIP_RETURN_CODE 77)
-  # STRATA_EXL3_GEMM_FP16_OUT focused parity (both epilogues of exl3_moe_group_gemm and
-  # exl3_moe_recon_batch vs the double-accum CPU oracle with the engine's F16 boundaries).
   add_executable(exl3_gemm_fp16_out_parity src/kernels/exl3_gemm_fp16_out_parity.cpp)
   target_include_directories(exl3_gemm_fp16_out_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(exl3_gemm_fp16_out_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME exl3_gemm_fp16_out_parity COMMAND exl3_gemm_fp16_out_parity)
   set_tests_properties(exl3_gemm_fp16_out_parity PROPERTIES SKIP_RETURN_CODE 77)
-  # The STRATA_EXL3_GEMM_FP16_OUT env=1-at-first-read proof needs a fresh process (same rule as
-  # the stg_pad flag above: cmake -E env drives it, no process spawning inside the test binary).
   add_test(NAME exl3_gemm_fp16_out_parity_env
            COMMAND ${CMAKE_COMMAND} -E env STRATA_EXL3_GEMM_FP16_OUT=1 $<TARGET_FILE:exl3_gemm_fp16_out_parity> --fp16-out-flag-test)
   set_tests_properties(exl3_gemm_fp16_out_parity_env PROPERTIES SKIP_RETURN_CODE 77)
-  # the async EXL3 peer tier primitive (static subset, PeerExperts shape; tests only at this stage)
   add_executable(exl3_peer_test src/kernels/exl3_peer_test.cpp)
   target_include_directories(exl3_peer_test PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(exl3_peer_test PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
@@ -1647,32 +1299,19 @@ if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
   add_executable(exl3_moe_window_bench src/kernels/exl3_moe_window_bench.cpp)
   target_include_directories(exl3_moe_window_bench PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(exl3_moe_window_bench PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
-  # Bounded rocBLAS GEMM output-dtype probe (candidate #3 of the 2026-11-03 exllamav3-amd survey):
-  # f16-in/f32-out vs f16-out at the engine's real shapes; no engine path changes.
   add_executable(gemm_outdtype_probe src/kernels/gemm_outdtype_probe.cu)
   target_include_directories(gemm_outdtype_probe PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(gemm_outdtype_probe PRIVATE ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
-  # MiMo v2 attention (notes/MIMO-V2-PORT.md): partial rope + GQA/window/sink attention (K192/V128)
-  # vs the fp64 CPU reference in the test file; positions > 1e6, NaN past seq_len, prefill window edge.
   add_executable(mimo_attn_parity src/kernels/mimo_attn_parity.cpp)
   target_include_directories(mimo_attn_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(mimo_attn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME mimo_attn_parity COMMAND mimo_attn_parity)
   set_tests_properties(mimo_attn_parity PROPERTIES SKIP_RETURN_CODE 77)
-  # MiMo v2 MTP drafter (notes/MIMO-V2-PORT.md §2 "MTP drafter"): the 3-head chain (eh_proj with the
-  # embedding first, pre-norm SWA attention over the head's own flat KV, dense SwiGLU, final norm,
-  # shared lm_head argmax; catch_up / rewind) vs the fp64 CPU reference in the test file; a 6-round
-  # chain, two full rejections, positions > 1500, heads with and without sinks, the K/V-only
-  # committed path vs full forwards.
   add_executable(mimo_mtp_parity src/mimo/mimo_mtp_parity.cpp)
   target_include_directories(mimo_mtp_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(mimo_mtp_parity PRIVATE strata_mimo ${_strata_gpu_runtime_target})
   add_test(NAME mimo_mtp_parity COMMAND mimo_mtp_parity)
   set_tests_properties(mimo_mtp_parity PROPERTIES SKIP_RETURN_CODE 77)
-  # MiMo v2 ENGINE end-to-end (the pre-weights gate): the full greedy forward on the synthetic mini-MiMo
-  # (dense-full layer 0 + MoE-SWA layer 1 with sinks and K=2.5 experts through the real expert stream, a
-  # ragged prefill chunk, decode past the window edge) driven through strata::mimo::run_greedy - the same
-  # core the CLI uses - against the fp64 CPU reference in the test file; the argmax sequence must match.
   add_executable(mimo_engine_parity src/mimo/mimo_engine_parity.cpp)
   add_executable(mimo_window_cpu_plan_test src/mimo/window_cpu_plan_test.cpp)
   target_include_directories(mimo_window_cpu_plan_test PRIVATE include)
@@ -1681,53 +1320,26 @@ if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
   target_link_libraries(mimo_engine_parity PRIVATE strata_mimo strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_test(NAME mimo_engine_parity COMMAND mimo_engine_parity)
   set_tests_properties(mimo_engine_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-  # STRATA_MIMO_BAND8 integration seam (tiny fixture only): teacher-forced logits native vs
-  # band-8 backed bitwise, the opt-in's fast failures, the backing's model intercepts, the
-  # stream's RAM-cache refusal and the peer's refill/open format guards. The packed payload is
-  # fixture-sized (< 1 MiB) under STRATA_BAND8_PARITY_TMP (default: temporary directory) - NO
-  # full-model cache is built or implied by this test. EXCLUDE_FROM_ALL: run explicitly.
   add_executable(mimo_window_quality EXCLUDE_FROM_ALL src/mimo/mimo_window_quality.cpp)
   target_include_directories(mimo_window_quality PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(mimo_window_quality PRIVATE strata_mimo strata_exl3_band8_store strata_kernels_cpu ${_strata_gpu_runtime_target})
   add_executable(mimo_band8_parity EXCLUDE_FROM_ALL src/mimo/mimo_band8_parity.cpp)
-  # The refusal checks invoke the standalone CLI next to this test binary.
   add_dependencies(mimo_band8_parity strata-mimo)
   target_include_directories(mimo_band8_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(mimo_band8_parity PRIVATE strata_mimo strata_exl3_band8_store strata_kernels_cpu ${_strata_gpu_runtime_target})
-  # The STRATA_QWEN_BAND8 opt-in's integration battery at the REAL Qwen 4 bpw geometry
-  # (H=2560 FF=640, all projections K4, nj 40/160 - both non-identity band-8 permutations):
-  # store round-trip on the engine's exact request list, CPU-tier parity through the model+
-  # store registration (layout tag included), the RESIDENT=all packed composition, main-stream
-  # run()/run_multi() byte-parity vs the native twin, the peer tier + landing refill at
-  # REQUESTED widths 0/2/4, and the stream's RAM-cache refusal. Fixture-sized payloads
-  # (< 40 MiB) under STRATA_QWEN_BAND8_TEST_TMP (default: temporary directory) - NO full-model cache.
-  # EXCLUDE_FROM_ALL: run explicitly (needs a GPU).
   add_executable(exl3_qwen_band8_test EXCLUDE_FROM_ALL src/kernels/exl3_qwen_band8_test.cpp)
   target_include_directories(exl3_qwen_band8_test PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(exl3_qwen_band8_test PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
-  # MiMo v2 DFlash drafter (notes/MIMO-V2-PORT.md §1): synthetic dirs written as real safetensors
-  # and loaded through from_dir + dflash_load - the plain bf16 shape AND the EXL3-quantized shape
-  # (random K=4 mul1 trellises reconstructed by the loader, raw BF16/F16 tensors in-file, which
-  # also pins the variant-specific o_proj fold: the bf16 dir folds x0.612 at load, the trellis is
-  # pre-folded) - both against the fp64 CPU reference in the test file; mimo_attn_block parity
-  # (GQA 1/8, sinks dominating the max, bidirectionality, right extent, left clamp), one full
-  # commit/draft/commit/draft round trip with a ring shift and P > ring, speculative-row erasure,
-  # q/k_norm-before-rope order, the mask_embedding overwrite; a smoke pass over the REAL dflash/
-  # + dflash-bf16/ pair when STRATA_DFLASH_REAL_DIR (or the default path) has them.
   add_executable(mimo_dflash_parity src/mimo/mimo_dflash_parity.cpp)
   target_include_directories(mimo_dflash_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(mimo_dflash_parity PRIVATE strata_mimo strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME mimo_dflash_parity COMMAND mimo_dflash_parity)
   set_tests_properties(mimo_dflash_parity PROPERTIES SKIP_RETURN_CODE 77)
-  # MiMo v2 router (notes/MIMO-V2-PORT.md §1): the F16 gemv + sigmoid + noaux_tc biased top-8 + unbiased
-  # renormalised combine vs the fp64 CPU reference in the test file; exact-tie ranks, a bias flipping the
-  # top-8 against the raw sigmoid order, a NaN router row, a saturated row, batch rows, two hidden widths.
   add_executable(mimo_router_parity src/kernels/mimo_router_parity.cpp)
   target_include_directories(mimo_router_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(mimo_router_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME mimo_router_parity COMMAND mimo_router_parity)
   set_tests_properties(mimo_router_parity PROPERTIES SKIP_RETURN_CODE 77)
-  # PleTable::open_exl3 (the EXL3 n-gram table) against the numpy codec.
   add_executable(ple_exl3_parity src/kernels/ple_exl3_parity.cpp)
   target_include_directories(ple_exl3_parity PRIVATE ${_strata_gpu_include_directories} include)
   target_link_libraries(ple_exl3_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
@@ -1741,11 +1353,6 @@ if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_HIP OR STRATA_ENABLE_CUDA))
   endif()
 endif()
 
-# ---- plan v0.3 P6: the i-quant models' CPU experts (IQ2_XS / IQ3_XXS files) ----
-#
-# The CPU computes a native expert with ggml-cpu's own dot products (`ggml_get_type_traits_cpu`), so an IQ
-# weight means exactly what it means in llama.cpp.  ggml is built static from a llama.cpp checkout: a local one
-# with -DSTRATA_GGML_DIR=..., otherwise the pinned upstream commit (third_party/ggml/VERSION.txt).
 set(STRATA_GGML_DIR "" CACHE PATH "llama.cpp checkout to take ggml from (empty: fetch the pinned commit)")
 if(STRATA_PREFILL_MMQ AND NOT STRATA_NATIVE_EXPERTS)
   message(FATAL_ERROR "STRATA_PREFILL_MMQ requires STRATA_NATIVE_EXPERTS=ON for GGML sources")
@@ -1768,9 +1375,6 @@ if(STRATA_NATIVE_EXPERTS)
       set(${_f} ON CACHE BOOL "" FORCE)
     endforeach()
   elseif(STRATA_ISA_FLOOR)
-    # the experimental older-CPU build (STRATA_ISA_FLOOR above): one ggml-cpu for the floor, ggml's "sandybridge"
-    # feature set (SSE4.2 + AVX) or SSE4.2 alone - not the build host's, which may be newer than the PC it runs on.
-    # From the Strata_Dirigo fork (rwkeyes).  ggml's defaults turn the rest on when GGML_NATIVE is off: all off here.
     set(GGML_NATIVE OFF CACHE BOOL "" FORCE)
     set(GGML_CPU_ALL_VARIANTS OFF CACHE BOOL "" FORCE)
     set(GGML_SSE42 ON CACHE BOOL "" FORCE)
@@ -1800,8 +1404,6 @@ if(STRATA_NATIVE_EXPERTS)
     endif()
     add_subdirectory(${strata_llamacpp_SOURCE_DIR}/ggml ${CMAKE_BINARY_DIR}/ggml EXCLUDE_FROM_ALL)
   endif()
-  # part of strata_kernels_cpu (the pool calls these and they call its CPU probe: one library, so GNU ld's
-  # one-pass static linking has no cycle to resolve)
   target_sources(strata_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                            src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx2.cpp
                                            src/kernels/cpu/kq_avx1.cpp src/kernels/cpu/q2_avx1.cpp src/kernels/cpu/iq_avx1.cpp
@@ -1813,12 +1415,8 @@ if(STRATA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
-    # the router lookahead's AVX1 dot (older CPUs; called behind cpu_avx1_ok): no FMA, no 256-bit integer ops
     set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-    # the older CPUs' Q2_0 rows and activation quantizer (q2_avx1.cpp, issue #1699): 128-bit integer lanes,
-    # no FMA/F16C, its own #error guard; called only behind cpu_avx1_ok() && !cpu_avx2_ok()
     set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
-    # the older CPUs' i-quant expert rows (iq_avx1.hpp): 128-bit SSSE3/SSE2 integer, SSE2 float, no FMA/F16C
     set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX")
   else()
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp src/kernels/cpu/nvfp4_avx512.cpp PROPERTIES COMPILE_OPTIONS
@@ -1827,13 +1425,8 @@ if(STRATA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/kq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/nvfp4_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/kernels/cpu/kq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx")
-    # the older CPUs' Q2_0 rows and activation quantizer (q2_avx1.cpp, issue #1699): SSE4.2 + AVX with
-    # AVX2/FMA/F16C explicitly off, so a -march=native build host cannot leak AVX2 code into the file that
-    # runs on a Sandy Bridge Xeon
     set_source_files_properties(src/kernels/cpu/q2_avx1.cpp PROPERTIES COMPILE_OPTIONS
                                 "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
-    # the older CPUs' i-quant expert rows (iq_avx1.hpp): SSE4.2 + AVX with AVX2/FMA/F16C explicitly off, so a
-    # -march=native build host cannot leak AVX2 code into the file that runs on a Sandy Bridge Xeon
     set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS
                                 "-msse4.2;-mavx;-mno-avx2;-mno-fma;-mno-f16c")
   endif()
@@ -1846,12 +1439,10 @@ if(STRATA_NATIVE_EXPERTS)
   target_link_libraries(strata_kernels_cpu PUBLIC ggml-cpu ggml-base)
   target_compile_definitions(strata_kernels_cpu PUBLIC STRATA_NATIVE_EXPERTS=1)
   if(STRATA_BUILD_TESTS)
-    # the Q5_1 block dequantizer (a Q5_1 PLE table) against ggml's, synthetic blocks: no model, no GPU
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
     target_link_libraries(dequant_q5_1_test PRIVATE strata_artifact ggml-base)
     add_test(NAME dequant_q5_1_test COMMAND dequant_q5_1_test)
   endif()
-  # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
   add_executable(router_dot_parity src/kernels/cpu/router_dot_parity.cpp)
   target_link_libraries(router_dot_parity PRIVATE strata_kernels_cpu)
   if(STRATA_BUILD_TESTS)
@@ -1862,26 +1453,19 @@ if(STRATA_NATIVE_EXPERTS)
     add_test(NAME router_dot_parity COMMAND router_dot_parity)
     add_test(NAME router_dot_parity_avx COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_ISA=avx $<TARGET_FILE:router_dot_parity>)
   endif()
-  # the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp) bit for bit against each other at 1..8 tokens and
-  # against ggml-cpu's dot, on random blocks; --bench: ms per expert on one thread, the weights streamed from DRAM
   add_executable(iq_avx2_parity src/kernels/cpu/iq_avx2_parity.cpp)
   target_link_libraries(iq_avx2_parity PRIVATE strata_kernels_cpu)
-  # MODEL-UPDATE: the pool's expert rows per format on T threads against the RAM bandwidth (a benchmark, no test)
   add_executable(kq_cpu_bench src/kernels/cpu/kq_cpu_bench.cpp)
   target_link_libraries(kq_cpu_bench PRIVATE strata_kernels_cpu)
   if(STRATA_BUILD_TESTS)
     add_test(NAME iq_avx2_parity COMMAND iq_avx2_parity)
     add_test(NAME iq_avx2_parity_iq3s_mt1 COMMAND ${CMAKE_COMMAND} -E env STRATA_IQ3S_MT1=1 $<TARGET_FILE:iq_avx2_parity>)
   endif()
-  # the older CPUs' AVX1 expert rows (iq_avx1.cpp) against ggml-cpu's dots and against their own one-token
-  # rows at every width; --bench: ms per expert, the weights streamed from DRAM.  Runs on any AVX CPU:
-  # on an AVX2 machine it checks the older-CPU path as an AVX-only machine would run it.
   add_executable(iq_avx1_parity src/kernels/cpu/iq_avx1_parity.cpp)
   target_link_libraries(iq_avx1_parity PRIVATE strata_kernels_cpu)
   if(STRATA_BUILD_TESTS)
     add_test(NAME iq_avx1_parity COMMAND iq_avx1_parity)
   endif()
-  # the AVX-2 Q8_K activation quantizer against ggml's, byte for byte (--bench: its time)
   add_executable(q8k_quant_parity src/kernels/cpu/q8k_quant_parity.cpp)
   target_link_libraries(q8k_quant_parity PRIVATE strata_kernels_cpu)
   if(STRATA_BUILD_TESTS)
@@ -1889,31 +1473,19 @@ if(STRATA_NATIVE_EXPERTS)
     add_test(NAME q8k_quant_parity_avx COMMAND ${CMAKE_COMMAND} -E env STRATA_FORCE_ISA=avx $<TARGET_FILE:q8k_quant_parity>)
   endif()
   set(_strata_mmq_types q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0)
-  # #296: OrcaRouter Q4_K_S's Q5_0 experts (Q4_K and Q5_1 come with STRATA_MMQ_KQUANTS on CUDA, S5's branch)
   if(STRATA_ORCA_Q4KS_MMQ)
     list(APPEND _strata_mmq_types q5_0)
   endif()
   if(STRATA_ENABLE_CUDA)
-    # prompt-speed plan step 2b: llama.cpp's MMQ kernels (ggml-cuda, MIT) for the prompt path's experts, compiled
-    # from the same checkout as ggml above - only mmq.cuh's instances for the packs' types and the quantizer, with
-    # the few host symbols of ggml-cuda.cu they use in src/prefill/ggml_cuda_host.cu
     if(STRATA_GGML_DIR)
       set(_strata_gg ${STRATA_GGML_DIR}/ggml)
     else()
       set(_strata_gg ${strata_llamacpp_SOURCE_DIR}/ggml)
     endif()
     set(_strata_mmq ${_strata_gg}/src/ggml-cuda)
-    # #136: the Q2_0 pack's prompt experts on Strata's own int8 kernels (moe_fused.cu, opt-in STRATA_PF_FUSED=1; CUDA
-    # only: the HIP branch below keeps MMQ, and an sm_75 device or an sm_75-only build reports them unavailable)
     add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
                 src/prefill/mmq_nvfp4_w4a8.cu
                 src/prefill/ggml_cuda_host.cu ${_strata_mmq}/quantize.cu)
-    # q8_0: the drafter's matrices (E-9); STRATA_ORCA_Q4KS_MMQ adds q5_0 (#296, in _strata_mmq_types), and
-    # STRATA_MMQ_KQUANTS q4_k q5_k q5_1 q6_k, the experts of Unsloth's UD-Q4/Q5/Q6_K_XL (docs/QUANTS.md; the dispatch
-    # follows eddoursul/Strata 7706c1b).  MODEL-UPDATE Phase 1: on CUDA they are a library of their own, strata_kq
-    # (below), loaded only for a model with these experts: the engine loads every kernel of its own binary at start
-    # (CUDA_MODULE_LOADING=EAGER), and these four took ~3.8 MB of VRAM (3 expert slots of IQ3_XXS on a P100) from every
-    # model.  gfx906 (HIP: code objects load on first use) keeps them in strata_mmq.
     set(_strata_mmq_cuda_types ${_strata_mmq_types})
     set(_strata_kq_types q4_k q5_k q5_1 q6_k)
     set(_strata_kq_dso OFF)
@@ -1925,11 +1497,7 @@ if(STRATA_NATIVE_EXPERTS)
     foreach(_t IN LISTS _strata_mmq_cuda_types)
       target_sources(strata_mmq PRIVATE ${_strata_mmq}/template-instances/mmq-instance-${_t}.cu)
     endforeach()
-    # NVFP4: W4A8 (default) in mmq_nvfp4_w4a8.cu with the plain architectures; the opt-in W4A4 needs RTX 50's FP4 MMA,
-    # which exists only in the arch-specific target, so its one unit alone is built with 12x -> 12xa (the default
-    # binary is unchanged and runs on sm_121; a card without that image falls back to W4A8 at run time)
     set(_strata_w4a4_archs ${CMAKE_CUDA_ARCHITECTURES})
-    # (two steps: CMake before 3.29 rejects a \2 whose optional group did not match, "120" alone)
     list(TRANSFORM _strata_w4a4_archs REPLACE "^(12[0-9])$" "\\1a")
     list(TRANSFORM _strata_w4a4_archs REPLACE "^(12[0-9])-(real|virtual)$" "\\1a-\\2")
     add_library(strata_mmq_w4a4 STATIC src/prefill/mmq_nvfp4_w4a4.cu)
@@ -1947,18 +1515,14 @@ if(STRATA_NATIVE_EXPERTS)
     if(MSVC)
       target_compile_options(strata_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/bigobj>)
     endif()
-    # GGML's CUDA error reporting calls cuGetErrorString from the driver API.
     target_link_libraries(strata_mmq PUBLIC ggml-base ${_strata_gpu_runtime_target})
-    if(TARGET CUDA::cuda_driver)   # not in the HIP (gfx906) build, whose CUDA::cudart is a stand-in
+    if(TARGET CUDA::cuda_driver)
       target_link_libraries(strata_mmq PUBLIC CUDA::cuda_driver)
     endif()
     if(STRATA_MMQ_KQUANTS)
       target_compile_definitions(strata_mmq PRIVATE STRATA_MMQ_KQUANTS=1)
     endif()
     if(_strata_kq_dso)
-      # strata_kq: the K-quant MMQ instances with their own copy of ggml_cuda_host.cu's symbols and the static CUDA
-      # runtime, next to the engine (libstrata_kq.so / strata_kq.dll); moe_mmq.cu opens it when a model asks for one
-      # of these formats (STRATA_MMQ_KQ=1).  Without the file the engine runs them on the FP16 prompt path, as before.
       target_compile_definitions(strata_mmq PRIVATE STRATA_KQ_DSO=1)
       target_sources(strata_mmq PRIVATE src/prefill/mmq_kq_loader.cpp)
       if(NOT WIN32)
@@ -1976,7 +1540,6 @@ if(STRATA_NATIVE_EXPERTS)
       endif()
       set_target_properties(strata_kq PROPERTIES CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON
                             CXX_VISIBILITY_PRESET hidden CUDA_VISIBILITY_PRESET hidden)
-      # ggml-base is static: position-independent so a shared library can hold it (the same code otherwise)
       set_target_properties(ggml-base PROPERTIES POSITION_INDEPENDENT_CODE ON)
       target_link_libraries(strata_kq PRIVATE ggml-base)
       if(TARGET CUDA::cuda_driver)
@@ -1990,37 +1553,29 @@ if(STRATA_NATIVE_EXPERTS)
     target_link_libraries(strata_prefill PUBLIC strata_mmq)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1 STRATA_PREFILL_FUSED=1)
     if(STRATA_BUILD_TESTS)
-      # #136: the fused int8 experts against a double-precision reference and the MMQ path (exit 77 below sm_80)
       add_executable(prefill_fused_moe_test tests/cuda/prefill_fused_moe_test.cpp)
       target_link_libraries(prefill_fused_moe_test PRIVATE strata_mmq ggml-base ${_strata_gpu_runtime_target})
       add_test(NAME prefill_fused_moe_test COMMAND prefill_fused_moe_test)
       set_tests_properties(prefill_fused_moe_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-      # #136: the same for the native packs' formats (IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS, down Q2_0 IQ4_NL)
       add_executable(prefill_fused_iq_test tests/cuda/prefill_fused_iq_test.cpp)
       target_link_libraries(prefill_fused_iq_test PRIVATE strata_mmq ggml-base ${_strata_gpu_runtime_target})
       add_test(NAME prefill_fused_iq_test COMMAND prefill_fused_iq_test)
       set_tests_properties(prefill_fused_iq_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     endif()
     if(STRATA_BUILD_TESTS AND STRATA_MMQ_KQUANTS)
-      # the UD-Q4_K_XL expert formats through MMQ against ggml's dequantized weights (synthetic, a few seconds)
       add_executable(prefill_mmq_kquant_test tests/cuda/prefill_mmq_kquant_test.cpp)
       target_link_libraries(prefill_mmq_kquant_test PRIVATE strata_mmq ggml-base ${_strata_gpu_runtime_target})
       add_test(NAME prefill_mmq_kquant_test COMMAND prefill_mmq_kquant_test)
-      # the K-quant MMQ is opt-in at run time (STRATA_MMQ_KQ=1), and on CUDA it is strata_kq next to the test
       set_tests_properties(prefill_mmq_kquant_test PROPERTIES TIMEOUT 120 ENVIRONMENT STRATA_MMQ_KQ=1)
     endif()
-    # the NVFP4 expert products (w4a8 / w4a4, STRATA_PREFILL_NVFP4) against a double-precision reference
     add_executable(mmq_nvfp4_parity src/prefill/mmq_nvfp4_parity.cpp)
     target_link_libraries(mmq_nvfp4_parity PRIVATE strata_mmq ggml-base CUDA::cudart)
-    if(NOT MSVC)   # its FP16 rounding helper uses the F16C intrinsics (GCC/Clang need the target flag)
+    if(NOT MSVC)
       target_compile_options(mmq_nvfp4_parity PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-mf16c>)
     endif()
-    # the routed-expert products (MMQ) timed at the prompt path's shapes (16 experts a launch)
     add_executable(mmq_expert_bench src/prefill/mmq_expert_bench.cpp)
     target_link_libraries(mmq_expert_bench PRIVATE strata_mmq ggml-base CUDA::cudart)
   elseif(STRATA_PREFILL_MMQ)
-    # Compile only the pinned GGML MMQ and activation-quantizer sources used by prefill. This uses
-    # common.cuh's native HIP path without enabling a second GGML HIP backend.
     if(STRATA_GGML_DIR)
       set(_strata_gg "${STRATA_GGML_DIR}/ggml")
     else()
@@ -2030,7 +1585,6 @@ if(STRATA_NATIVE_EXPERTS)
     if(NOT EXISTS "${_strata_mmq}/common.cuh" OR NOT EXISTS "${_strata_mmq}/quantize.cu")
       message(FATAL_ERROR "The selected GGML source is missing the ggml-cuda MMQ sources: ${_strata_mmq}")
     endif()
-    # Aurora: moe_fused.cu's gfx11 and moe_fused_iq.cu's gfx11 / gfx12 WMMA kernels for the prompt experts (opt-in STRATA_PF_FUSED=1)
     set(_strata_mmq_sources
       src/prefill/moe_mmq.cu
       src/prefill/moe_fused.cu
@@ -2038,15 +1592,12 @@ if(STRATA_NATIVE_EXPERTS)
       src/prefill/ggml_cuda_host.cu
       "${_strata_mmq}/quantize.cu")
     if(STRATA_MMQ_KQUANTS)
-      # the same K-quant instances as the CUDA branch: on HIP they serve the dense GGUF projections
-      # of Gemm::native (STRATA_DENSE_MMQ=1), the mixed-quant packs' attention/PLE tensors
       list(APPEND _strata_mmq_types q4_k q5_k q5_1 q6_k)
     endif()
     foreach(_t IN LISTS _strata_mmq_types)
       list(APPEND _strata_mmq_sources "${_strata_mmq}/template-instances/mmq-instance-${_t}.cu")
     endforeach()
     set_source_files_properties(${_strata_mmq_sources} PROPERTIES LANGUAGE HIP)
-    # moe_fused.cu is Strata's own CUDA-shaped source: it takes the HIP compat headers, ggml's MMQ sources do not
     set_source_files_properties(src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
                                 PROPERTIES INCLUDE_DIRECTORIES "${STRATA_HIP_COMPAT_INCLUDE_DIR}")
     add_library(strata_mmq STATIC ${_strata_mmq_sources})
@@ -2063,7 +1614,6 @@ if(STRATA_NATIVE_EXPERTS)
     target_link_libraries(strata_mmq PUBLIC ggml-base hip::host roc::hipblas)
     target_link_libraries(strata_prefill PUBLIC strata_mmq)
     target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1 STRATA_PREFILL_FUSED=1)
-    # Aurora: the gfx11 fused experts against the FP64 reference and MMQ (tests/cuda's test; exit 77 off gfx11)
     add_executable(hip_prefill_fused_moe tests/cuda/prefill_fused_moe_test.cpp)
     target_include_directories(hip_prefill_fused_moe PRIVATE "${_strata_gg}/include")
     target_link_libraries(hip_prefill_fused_moe PRIVATE strata_mmq ggml-base strata_hip_runtime)
@@ -2077,7 +1627,6 @@ if(STRATA_NATIVE_EXPERTS)
     set_tests_properties(hip_prefill_fused_iq PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     list(APPEND _strata_hip_tests hip_prefill_fused_iq)
 
-    # Numerical diagnostic: synthetic layouts by default, optional first-expert IQ3_XXS/IQ4_NL check with a pack.
     add_executable(hip_prefill_mmq_parity tests/hip/prefill_mmq_parity.cpp)
     target_include_directories(hip_prefill_mmq_parity PRIVATE "${_strata_gg}/include")
     target_link_libraries(hip_prefill_mmq_parity PRIVATE strata_prefill)
@@ -2086,19 +1635,16 @@ if(STRATA_NATIVE_EXPERTS)
     list(APPEND _strata_hip_tests hip_prefill_mmq_parity)
   endif()
   if(STRATA_ENABLE_HIP)
-    # Optional real-model diagnostic: pass the GGUF shard containing the native PLE key.
     add_executable(hip_ple_iq4 tests/hip/ple_iq4.cpp)
     target_link_libraries(hip_ple_iq4 PRIVATE strata_kernels strata_hip_runtime ggml-base)
   endif()
-  # the NVFP4 AVX-512 and AVX2 rows vs ggml-cpu's vec_dot, and their speed (CPU only; optional arg: a pack's experts.bin)
   add_executable(nvfp4_avx512_parity src/kernels/cpu/nvfp4_avx512_parity.cpp)
   target_link_libraries(nvfp4_avx512_parity PRIVATE strata_kernels_cpu)
-  add_test(NAME nvfp4_cpu_parity COMMAND nvfp4_avx512_parity)   # random blocks; the AVX2 rows bit-equal to ggml's
+  add_test(NAME nvfp4_cpu_parity COMMAND nvfp4_avx512_parity)
   set_tests_properties(nvfp4_cpu_parity PROPERTIES TIMEOUT 120)
-  if(STRATA_ENABLE_CUDA)   # the NVFP4 decode kernels vs ggml's reference
+  if(STRATA_ENABLE_CUDA)
     add_executable(nvfp4_expert_gpu_parity src/kernels/nvfp4_expert_gpu_parity.cpp)
     target_link_libraries(nvfp4_expert_gpu_parity PRIVATE strata_kernels ggml-base CUDA::cudart)
-    # the decode experts' weight bandwidth on random blobs of a format pair, and an output hash (bit-for-bit checks)
     add_executable(nvfp4_decode_bench src/kernels/nvfp4_decode_bench.cpp)
     target_link_libraries(nvfp4_decode_bench PRIVATE strata_kernels CUDA::cudart)
   endif()
@@ -2109,25 +1655,14 @@ if(STRATA_NATIVE_EXPERTS)
     add_executable(native_expert_bench src/kernels/native_expert_bench.cpp)
     target_include_directories(native_expert_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_expert_bench PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
-    # MODEL-UPDATE: the dense Q8_0 GEMVs at the engine's shapes against the memory bandwidth (a benchmark, no test)
     add_executable(q8_gemv_bench src/kernels/q8_gemv_bench.cpp)
     target_include_directories(q8_gemv_bench PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(q8_gemv_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
-      # Unsloth UD-Q4_K_XL's three expert pairs (and Q8_0 alone, its embedding) on synthetic ggml-quantized weights
-      # at 2560/640: GPU and CPU experts against the float reference, GPU dequantizers against to_float.
-      # q4_K/q5_0 and q5_0/q8_0: a plain llama-quantize "_M" tier GGUF (not Unsloth's dynamic method) commonly
-      # puts Q5_0 on down-projections (sometimes gate/up too) where this model's native_experts.txt had no GPU
-      # kernel for it before; q5_0/q5_0 (both roles Q5_0) is left out of this list since stacking the same
-      # lower-precision format on both roles pushes the GPU path over this test's 3% threshold (quantization
-      # noise, not a kernel bug -- see the PR).
-      # q4_0/q4_0 and q4_0/q4_1: a plain llama-quantize Q4_0 file (bartowski's Qwen3.8-Flash-Next-Q4_0: gate/up Q4_0,
-      # down Q4_0 on 42 layers and Q4_1 on 6)
-      # q6_K/q8_0: Unsloth UD-Q6_K_XL gate/up Q6_K with Q8_0 down (docs/UNSLOTH_Q6.md). Layer 2 is q8_0/q8_0, already listed.
       set(_strata_parity_pairs q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q8_0/q8_0 q4_K/q5_0 q5_0/q8_0 q4_0/q4_0 q4_0/q4_1)
       if(STRATA_Q6K_EXPERTS)
         list(APPEND _strata_parity_pairs q6_K/q8_0)
-      else()   # a pair without GPU kernels (Q6_K gate/up) is refused by native_expert_supported, not run
+      else()
         add_test(NAME native_expert_parity_refuses_q6_K COMMAND native_expert_parity --synthetic q6_K/q8_0)
         set_tests_properties(native_expert_parity_refuses_q6_K PROPERTIES WILL_FAIL TRUE)
       endif()
@@ -2137,18 +1672,15 @@ if(STRATA_NATIVE_EXPERTS)
         set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)
       endforeach()
       add_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
-      # #290: the BF16 token embedding (--embd-gguf) gathered and dequantized bit for bit
       add_test(NAME native_expert_parity_bf16_embd COMMAND native_expert_parity --bf16-embd)
     endif()
   endif()
-  # #296's real-weight checks (OrcaRouter Q4_K_S files; docs/ORCA_Q4_K_S.md) - test programs, not part of a release
   if(STRATA_ENABLE_CUDA AND STRATA_BUILD_TESTS)
     add_executable(ple_q5_parity src/kernels/ple_q5_parity.cpp)
     target_link_libraries(ple_q5_parity PRIVATE strata_kernels strata_artifact ggml-base ${_strata_gpu_runtime_target})
     add_executable(q5_projection_parity src/kernels/q5_projection_parity.cpp)
     target_include_directories(q5_projection_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(q5_projection_parity PRIVATE strata_kernels strata_artifact ggml-base ${_strata_gpu_runtime_target})
-    # #291: the FP8 PLE table (tools/ple_fp8_pack.py) through PleTable vs the checkpoint's own values
     add_executable(ple_fp8_parity src/kernels/ple_fp8_parity.cpp)
     target_link_libraries(ple_fp8_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   endif()
@@ -2169,10 +1701,7 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(pool_affinity_test PRIVATE strata_kernels_cpu)
     add_test(NAME pool_affinity_test COMMAND pool_affinity_test)
   endif()
-  # Plan v0.3 P6: one expert applied to several tokens, bitwise vs the single-token kernel (synthetic, CPU only).
-  # plan v0.3 P5: the device dequantizers vs the artifact's CPU dequantizers on the real shards (not a ctest: needs
-  # the 38 GB model; run it by hand or from tools/gpu_session.py)
-  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)   # #93: it needs the device dequantizers and a GPU runtime
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     add_executable(dequant_bf16_test src/kernels/dequant_bf16_test.cpp)
     target_link_libraries(dequant_bf16_test PRIVATE strata_kernels strata_artifact ${_strata_gpu_runtime_target})
   endif()
@@ -2180,9 +1709,8 @@ if(STRATA_BUILD_TESTS)
   add_executable(expert_multi_test src/kernels/cpu/expert_multi_test.cpp)
   target_link_libraries(expert_multi_test PRIVATE strata_kernels_cpu)
   add_test(NAME expert_multi_test COMMAND expert_multi_test)
-  set_tests_properties(expert_multi_test PROPERTIES SKIP_RETURN_CODE 77)   # no AVX-512: skipped
+  set_tests_properties(expert_multi_test PROPERTIES SKIP_RETURN_CODE 77)
 
-  # PR #706: the opt-in AVX-2 Q2_0 bit-plane kernel (STRATA_Q2_BITPLANE=1) against the legacy one, bitwise alone/window
   if(STRATA_BUILD_TESTS AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64|x64|X86")
     add_executable(q2_bitplane_parity src/kernels/cpu/q2_bitplane_parity.cpp)
     target_link_libraries(q2_bitplane_parity PRIVATE strata_kernels_cpu)
@@ -2192,24 +1720,16 @@ if(STRATA_BUILD_TESTS)
 
   add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
   target_link_libraries(expert_parity PRIVATE strata_kernels_cpu)
-  # The pack is a REQUIRED input, not an optional one: this test compares against a real expert blob, and a
-  # missing file would otherwise be reported as a pass by a test that skipped everything.
   add_test(NAME expert_parity COMMAND expert_parity --selftest
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
   add_executable(pool_test src/kernels/cpu/pool_test.cpp)
   target_link_libraries(pool_test PRIVATE strata_kernels_cpu)
   add_test(NAME pool_test COMMAND pool_test --selftest WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-  # issue #29: tiny batches with sleeping workers, as on a big-VRAM card; a hang fails it
   add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
   target_link_libraries(pool_stress PRIVATE strata_kernels_cpu)
   add_test(NAME pool_stress COMMAND pool_stress 20)
 
-  # #795: nothing an AVX2-only CPU can reach may hold AVX-512 / AVX-VNNI-class instructions.  (1) the linked test binary
-  # (every CPU kernel file plus ggml-cpu; on Linux, the kernel library) is disassembled and any function with such instructions must be a kernel of
-  # a wide-ISA file, not a weak / COMDAT copy and not a probe or helper that every CPU runs; (2) with -DSTRATA_SDE=<sde>
-  # (Intel SDE) the CPU tests run on an emulated AVX2-only Haswell and on an Alder Lake (AVX-VNNI, no AVX-512): SDE stops
-  # at the first instruction the chip does not have.
   if(TARGET iq_avx2_parity)
     find_package(Python3 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
@@ -2218,7 +1738,6 @@ if(STRATA_BUILD_TESTS)
         add_test(NAME isa_guard_check COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_isa_guard.py
                  $<TARGET_FILE:iq_avx2_parity> --map $<TARGET_FILE_DIR:iq_avx2_parity>/iq_avx2_parity.map)
       else()
-        # the library, not the binary: a Linux source build compiles ggml-cpu for the build machine on purpose
         add_test(NAME isa_guard_check COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check_isa_guard.py
                  $<TARGET_FILE:strata_kernels_cpu>)
       endif()
@@ -2246,7 +1765,6 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(direct_file_async_test PRIVATE Threads::Threads)
     add_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
-  # --aux-cpus: the CPU-set derivation (pure) and the placement of live threads; header-only, no GPU
   add_executable(aux_cpus_test tests/platform/aux_cpus_test.cpp)
   target_include_directories(aux_cpus_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(aux_cpus_test PRIVATE Threads::Threads)
@@ -2255,13 +1773,11 @@ endif()
 
 if(STRATA_BUILD_TESTS)
   enable_testing()
-  # Model-level checks may be absent from source distributions.
   if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt")
     add_subdirectory(tests)
   endif()
 endif()
 
-# ---- HIP gfx906: every CUDA source of the tree (and the ggml-cuda MMQ sources) is compiled as HIP ----
 if(STRATA_HIP_GFX906)
   file(GLOB_RECURSE _strata_cu CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/*.cu ${CMAKE_CURRENT_SOURCE_DIR}/bench/micro/*.cu
        ${CMAKE_CURRENT_SOURCE_DIR}/tools/vision/*.cu)

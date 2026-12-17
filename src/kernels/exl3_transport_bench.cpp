@@ -1,35 +1,3 @@
-// src/kernels/exl3_transport_bench.cpp - NON-PRODUCTION diagnostic harness (decode-isolation).
-//
-// Isolates, on the REAL 3bpw model's miss geometry, two costs the engine profile lumps together:
-//
-//  A. The staging span (the ~18.5 ms "upload" interval of a warm decode window) decomposed into
-//     its parts, matched arms on the same experts/bytes:
-//       (a-current) the engine worker pattern: pread(page cache) -> per-worker 2 pinned buffers
-//                   with done-events -> ONE H2D enqueue per plane under the api mutex (15 workers
-//                   by default; a 1-worker variant exposes scheduling);
-//       (b-pinned)  the same 9-plane enqueue pattern from a preloaded PINNED source (no pread,
-//                   no workers) - isolates DMA+enqueue from the read side;
-//       (b-one-big) one contiguous H2D of the same bytes - the bandwidth UPPER BOUND, not an
-//                   engine prediction;
-//       (c-packed)  per-expert packing into one contiguous pinned buffer (pack CPU cost timed
-//                   SEPARATELY) + one H2D per expert - the fragmentation delta with the pack
-//                   bill accounted.  No new checkpoint format, no RAM shadow: MiBs only.
-//  B. The hit/miss split's pure ISSUE cost with NO miss reads: device-resident weights, the same
-//     math, one all-routes indexed call vs two offset-partitioned calls (T=1: 9+1, T=4: 35+5),
-//     plus the existing test-only slot-table primitive as a READONLY probe of a prebuilt-device-
-//     descriptor path.  Outputs are compared byte-for-byte (the f16 rows both arms write); the
-//     workspace is pre-reserved outside every timed loop; no allocation inside any timed region.
-//     The engine's f16->f32 conversion launch is NOT timed here (common to both arms up to one
-//     extra elementwise launch in the two-pass arm) - the single-vs-two delta is the measurement.
-//
-// Cost definitions (printed with every line): "wall" is host steady_clock around the measured
-// region; "cpu_*_ms" are SUMS across threads (CPU work, never wall); "dma_span_ms"/"gpu_span_ms"
-// are GPU event intervals, elapsed only after the stream synced.  Events are created and
-// destroyed; source buffer lifetimes span all timed regions.  Microbench evidence, NOT engine
-// gains.  Default path of the engine has no new timers - this file is a standalone tool.
-//
-// Usage: exl3_transport_bench <model_dir> [device=0] [experts=54] [layer=0] [reps=20]
-//   experts defaults to 54: one warm tuned-config window's distinct misses (95.9 MiB / 1.77 MiB).
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/kernels/exl3.hpp"
 #include "strata/kernels/exl3_experts.hpp"
@@ -89,14 +57,11 @@ void locate_expert(const Exl3Model& m, int layer, int expert, ExpertPlanes& out)
         }
 }
 
-// Arm (a): faithful to the engine's Impl::stage_one file-read path and worker_loop: pread into
-// one of two pinned buffers (a done-event guards reuse), then ONE H2D enqueue per plane under
-// the api mutex.  No RAM-tier side effect (the engine's decode path has no RAM tier here).
 struct WorkerPool {
     struct Shared {
         const std::vector<ExpertPlanes>* experts = nullptr;
         uint8_t* dst = nullptr;
-        std::vector<std::pair<size_t, size_t>> jobs;   // (expert, plane), engine job-list order
+        std::vector<std::pair<size_t, size_t>> jobs;
         std::atomic<size_t> job_at{0};
         std::atomic<uint64_t> done{0};
         std::atomic<uint64_t> gen{0};
@@ -104,9 +69,9 @@ struct WorkerPool {
         std::mutex api_mu;
         std::mutex mu;
         std::condition_variable cv;
-        std::atomic<double> cpu_pread_ms{0.0};      // SUM across threads: CPU work, not wall
-        std::atomic<double> cpu_enqueue_ms{0.0};    // SUM: in-lock enqueue work
-        std::atomic<double> cpu_lock_wait_ms{0.0};  // SUM: waiting to enter the api mutex
+        std::atomic<double> cpu_pread_ms{0.0};
+        std::atomic<double> cpu_enqueue_ms{0.0};
+        std::atomic<double> cpu_lock_wait_ms{0.0};
         cudaStream_t stream = nullptr;
     } sh;
     struct Buf {
@@ -169,7 +134,7 @@ struct WorkerPool {
                 if (::pread(open_fd(pl.path), b.b[bu], pl.bytes, (off_t) pl.off) != (ssize_t) pl.bytes) return;
                 sh.cpu_pread_ms.fetch_add(ms_between(t0, Clock::now()), std::memory_order_relaxed);
                 const Clock::time_point l0 = Clock::now();
-                const std::lock_guard<std::mutex> lk(sh.api_mu);   // ONE enqueue at a time (engine rule)
+                const std::lock_guard<std::mutex> lk(sh.api_mu);
                 sh.cpu_lock_wait_ms.fetch_add(ms_between(l0, Clock::now()), std::memory_order_relaxed);
                 if (cudaMemcpyAsync(d, b.b[bu], pl.bytes, cudaMemcpyHostToDevice, sh.stream) != cudaSuccess)
                     return;
@@ -205,22 +170,10 @@ struct WorkerPool {
 
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 
-}  // namespace
+}
 
-// The doorbell-style PCIe poll lives in exl3_transport_spin.cu (kernel launches need the GPU
-// language path; this .cpp compiles as host C++).
 void exl3_transport_spin_poll(void* device_flag, unsigned want, void* stream);
 
-// ---------------- the read-path fixture: warm vs (mincore-verified) cold, root-free ----------------
-//
-// A self-created scratch file ONLY (deterministic non-zero bytes, fsync'd, in the caller's
-// artifact dir): posix_fadvise(DONTNEED) drops THAT file's pages - never the model's, never the
-// global cache.  mincore verifies residency before every arm/trial; if eviction is incomplete the
-// result is printed UNKNOWN, not cold.  Both arms read the exact same ranges (every plane of
-// every expert); the mmap-copy arm keeps the mapping alive until the copies drain (the pageable
-// semantics the engine's NO_PREAD arm rides).  /proc/self/io read_bytes and getrusage major-fault
-// deltas evidence whether reads actually hit disk.  EXPLICIT LIMIT: this controlled fixture does
-// NOT establish real-model cold TG - it measures the two read arms under controlled residency.
 size_t read_io_bytes() {
     std::FILE* f = std::fopen("/proc/self/io", "r");
     if (f == nullptr) return (size_t) -1;
@@ -248,14 +201,14 @@ int run_fixture(const std::string& model_dir, const std::string& scratch_dir, in
     std::vector<ExpertPlanes> experts((size_t) K);
     size_t max_plane = 0;
     for (int e = 0; e < K; ++e) {
-        locate_expert(model, 0, e, experts[(size_t) e]);   // geometry only; model data is never read
+        locate_expert(model, 0, e, experts[(size_t) e]);
         for (int p = 0; p < 9; ++p) max_plane = std::max(max_plane, experts[(size_t) e].p[(size_t) p].bytes);
     }
     const size_t total = (size_t) K * experts[0].bytes;
     const std::string path = scratch_dir + "/readpath-fixture.bin";
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (f == nullptr) { std::fprintf(stderr, "fixture: cannot create %s\n", path.c_str()); return 1; }
-    {   // deterministic non-zero bytes (an LCG block pattern, never sparse)
+    {
         std::vector<unsigned char> chunk(1 << 16);
         uint32_t state = 0x5eed1234u;
         for (size_t written = 0; written < total;) {
@@ -276,8 +229,7 @@ int run_fixture(const std::string& model_dir, const std::string& scratch_dir, in
     if (fd < 0) { std::fprintf(stderr, "fixture: cannot open\n"); return 1; }
     void* map = ::mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
     if (map == MAP_FAILED) { ::close(fd); return 1; }
-    constexpr int kBuf = 3;   // the pread arm's pinned ping-pong depth: a buffer is only overwritten
-                              // after its own last H2D copy drained (source valid until drain, like the mapping)
+    constexpr int kBuf = 3;
     uint8_t* pinned = nullptr; uint8_t* dst = nullptr;
     cudaStream_t dma = nullptr;
     cudaEvent_t ev[3] = {nullptr, nullptr, nullptr};
@@ -299,24 +251,23 @@ int run_fixture(const std::string& model_dir, const std::string& scratch_dir, in
         cudaEvent_t ev_g[3]; }
         clean{dma, dst, pinned, map, total, fd, path.c_str(), {ev[0], ev[1], ev[2]}};
 
-    // one "expert" = its 9 plane ranges inside the fixture; both arms read EVERY range
     auto ranges = [&](int e) {
         std::vector<std::pair<size_t, size_t>> out;
         size_t at = (size_t) e * experts[0].bytes;
         for (int p = 0; p < 9; ++p) { out.push_back({at, experts[(size_t) e].p[(size_t) p].bytes}); at += out.back().second; }
         return out;
     };
-    std::vector<std::pair<size_t, size_t>> dst_ranges;   // device destinations, plane-aligned
+    std::vector<std::pair<size_t, size_t>> dst_ranges;
     for (int e = 0; e < K; ++e) {
         size_t at = (size_t) e * experts[0].bytes;
         for (int p = 0; p < 9; ++p) { dst_ranges.push_back({at, experts[(size_t) e].p[(size_t) p].bytes}); at += dst_ranges.back().second; }
     }
-    auto run_pread = [&]() {   // one reader thread; per plane: pread into a free pinned buffer, async H2D
+    auto run_pread = [&]() {
         size_t i = 0;
         for (int e = 0; e < K; ++e)
             for (const auto& [off, bytes] : ranges(e)) {
                 const int b = (int) (i % (size_t) kBuf);
-                if (i >= (size_t) kBuf) (void) cudaEventSynchronize(ev[b]);   // this buffer's last copy drained
+                if (i >= (size_t) kBuf) (void) cudaEventSynchronize(ev[b]);
                 if (::pread(fd, pinned + (size_t) b * max_plane, bytes, (off_t) off) != (ssize_t) bytes)
                     throw std::runtime_error("fixture pread");
                 if (cudaMemcpyAsync(dst + dst_ranges[i].first, pinned + (size_t) b * max_plane, bytes,
@@ -327,7 +278,7 @@ int run_fixture(const std::string& model_dir, const std::string& scratch_dir, in
             }
         (void) cudaStreamSynchronize(dma);
     };
-    auto run_mmap = [&]() {   // pageable source, mapping alive through the drain (NO_PREAD's path)
+    auto run_mmap = [&]() {
         size_t i = 0;
         for (int e = 0; e < K; ++e)
             for (const auto& [off, bytes] : ranges(e)) {
@@ -346,8 +297,8 @@ int run_fixture(const std::string& model_dir, const std::string& scratch_dir, in
     std::printf("fixture wall: host clock around the arm's read+H2D issue through its final "
                 "cudaStreamSynchronize (DMA drained) - both boundaries on the host clock, unlike the "
                 "transport bench's worker-report wall and event dma_span, which are never subtracted\n");
-    {   // WARM: cache the file, verify residency before EVERY arm, then alternate arms trial by trial
-        run_mmap();   // one full pass faults every page in (pageable copy reads the mapping)
+    {
+        run_mmap();
         size_t r = resident_pages(map, total);
         std::printf("fixture warm: resident %zu/%zu pages (%.1f%%)\n", r, npages, 100.0 * (double) r / npages);
         std::vector<double> wp, wm; size_t io0 = read_io_bytes(); int checks = 0, partial = 0;
@@ -368,7 +319,6 @@ int run_fixture(const std::string& model_dir, const std::string& scratch_dir, in
         std::printf("fixture WARM: pread+pinned+H2D %.3f ms | mmap-copy+H2D %.3f ms | read_bytes delta %zu "
                     "(0 expected warm) | mincore checks %d (%d partial)\n", median(wp), median(wm), d_io,
                     checks, partial);
-        // correctness: the device bytes each arm moved must equal the source, outside the timed trials
         std::vector<uint8_t> back(total);
         for (int arm = 0; arm < 2; ++arm) {
             if (arm == 0) run_pread(); else run_mmap();
@@ -380,7 +330,7 @@ int run_fixture(const std::string& model_dir, const std::string& scratch_dir, in
             if (!same) return 1;
         }
     }
-    {   // COLD: fadvise(DONTNEED) THIS FILE ONLY, munmap/remap, mincore-verify before every trial
+    {
         bool verified = true;
         std::vector<double> cp, cm; size_t io_sum = 0; long flt_sum = 0;
         for (int t = 0; t < trials; ++t) {
@@ -388,7 +338,7 @@ int run_fixture(const std::string& model_dir, const std::string& scratch_dir, in
             if (::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) != 0) verified = false;
             map = ::mmap(nullptr, total, PROT_READ, MAP_SHARED, fd, 0);
             if (map == MAP_FAILED) { std::fprintf(stderr, "fixture: remap failed\n"); return 1; }
-            clean.map_g = map;   // the cleanup guard tracks the live mapping (the old one is gone)
+            clean.map_g = map;
             const size_t r = resident_pages(map, total);
             if (r != 0) {
                 std::printf("fixture trial %d: EVICTION-INCOMPLETE (%zu/%zu pages resident) - result UNKNOWN, "
@@ -417,22 +367,6 @@ int run_fixture(const std::string& model_dir, const std::string& scratch_dir, in
     return 0;
 }
 
-// -------- part C (--m5): the M5 bounded experiment - kernel/protocol cost of the resident hit arm --------
-//
-// NON-PRODUCTION microbench, CLEARLY NOT AN ENGINE TG MEASUREMENT.  It quantifies what the
-// test-only `exl3_moe_rows_slot_table` primitive would buy the verifier's resident hit arm over
-// the current host-array `exl3_moe_rows_indexed` path: the GPU kernel difference and the HOST
-// PROTOCOL saving are reported SEPARATELY and never summed into an "ideal tok/s".
-//
-// Contracts exercised (the primitive's header): stable pointers, workspace pre-reserved before
-// the capture (no allocation under replay), table content immutable and resident for every
-// replay (pinned slot subset), invalid-id rejection OUTSIDE capture only (the entry validates on
-// the host and throws before anything launches; a captured graph is built from an already
-// validated warm call), x/input_rows/slot ids alive through each replay.  The readback-validation
-// the PUBLIC entry performs per call is measured as its own probe, so "outside capture" and
-// "replay" costs are distinguishable.  Route counts are T=1 and T=4 with k=10 (the 3bpw model's
-// experts per token); the geometry is the real 2560->640 K3 experts, n_dev of them resident.
-// Commit/rollback and MTP acceptance gates are ENGINE-side; nothing here models them.
 int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
     if (cudaSetDevice(device) != cudaSuccess) { std::fprintf(stderr, "SKIP: no CUDA device %d\n", device); return 77; }
     strata::Exl3Model model(model_dir);
@@ -467,7 +401,7 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
     uint16_t *dx = nullptr, *drows = nullptr; int *drows_idx = nullptr, *dslots = nullptr;
     Exl3Mat *dtg = nullptr, *dtu = nullptr, *dtd = nullptr;
     if (cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaEventCreate(&ev0) != cudaSuccess ||   // timing-enabled: cudaEventElapsedTime needs it
+        cudaEventCreate(&ev0) != cudaSuccess ||
         cudaEventCreate(&ev1) != cudaSuccess ||
         cudaMalloc((void**) &dx, (size_t) 4 * width * 2) != cudaSuccess ||
         cudaMalloc((void**) &drows, (size_t) 40 * width * 2) != cudaSuccess ||
@@ -491,7 +425,7 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
         Exl3Mat *dtg_g, *dtu_g, *dtd_g; std::vector<uint8_t*>& dev_g; }
         guard{ev0, ev1, cs, dx, drows, drows_idx, dslots, dtg, dtu, dtd, dev};
     Exl3MoeWorkspace ws;
-    ws.reserve(40, width, hidden, width, true);   // pre-reserved OUTSIDE every timed loop and the capture
+    ws.reserve(40, width, hidden, width, true);
 
     std::printf("m5: model=%s device=%d resident experts=%d (2560->640 K3, immutable tables, pinned subset), "
                 "k=10 routes/token, T=1 and T=4, reps=%d\n", model_dir.c_str(), device, n_dev, reps);
@@ -509,7 +443,7 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
             (void) cudaEventRecord(ev0, cs);
             fn();
             (void) cudaEventRecord(ev1, cs);
-            const Clock::time_point t1 = Clock::now();   // host-issue ends when the CALL returns
+            const Clock::time_point t1 = Clock::now();
             (void) cudaStreamSynchronize(cs);
             float span = -1;
             (void) cudaEventElapsedTime(&span, ev0, ev1);
@@ -522,7 +456,6 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
 
     for (const int T : {1, 4}) {
         const int R = T * 10;
-        // three route sets: two distinct mixes and one with DUPLICATE slots (scatter order matters)
         std::vector<std::vector<int>> sets(3, std::vector<int>((size_t) R));
         std::vector<std::vector<int>> rows(3, std::vector<int>((size_t) R));
         for (int s = 0; s < 3; ++s)
@@ -545,7 +478,6 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
                                 cudaMemcpyHostToDevice, cs) != cudaSuccess)
                 throw std::runtime_error("m5 upload failed");
         };
-        // reference outputs per set (host-array path), then every arm must match them
         std::vector<std::vector<uint16_t>> ref(3, std::vector<uint16_t>((size_t) R * width));
         for (int s = 0; s < 3; ++s) {
             auto [g, u, d] = host_route(s);
@@ -555,7 +487,6 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
             if (cudaMemcpy(ref[(size_t) s].data(), drows, (size_t) R * width * 2, cudaMemcpyDeviceToHost) != cudaSuccess)
                 throw std::runtime_error("m5 ref readback failed");
         }
-        // slot-table public path must match each set (and reject an invalid id OUTSIDE capture)
         bool st_ok = true;
         for (int s = 0; s < 3; ++s) {
             upload(s);
@@ -582,10 +513,9 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
             std::printf("m5 T-k10 R=%d invalid slot id OUTSIDE capture: %s\n", R,
                         threw ? "throws before launch PASS" : "silent FAIL");
         }
-        // capture the primitive's device work (validation is skipped inside capture by contract)
         upload(0);
         exl3_moe_rows_slot_table(dtg, dtu, dtd, n_dev, dslots, R, width, hidden, width, dx, drows_idx,
-                                 drows, cs, ws);   // warm call: the validation, workspace and statics
+                                 drows, cs, ws);
         (void) cudaStreamSynchronize(cs);
         cudaGraph_t graph = nullptr; cudaGraphExec_t exec = nullptr;
         if (cudaStreamBeginCapture(cs, cudaStreamCaptureModeGlobal) != cudaSuccess) { std::printf("m5 begin-capture FAILED\n"); return 1; }
@@ -593,7 +523,6 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
                                  drows, cs, ws);
         if (cudaStreamEndCapture(cs, &graph) != cudaSuccess || graph == nullptr) { std::printf("m5 end-capture FAILED\n"); return 1; }
         if (cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0) != cudaSuccess) { std::printf("m5 instantiate FAILED\n"); return 1; }
-        // replay with MULTIPLE CHANGED route inputs (sets 0,1,2,0...) - same addresses/types as the host arms
         bool rp_ok = true;
         for (int rep = 0; rep < 6; ++rep) {
             const int s = rep % 3;
@@ -607,7 +536,6 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
         }
         std::printf("m5 T-k10 R=%d graph replay x6 over changed route inputs (3 sets, one duplicated): %s\n",
                     R, rp_ok ? "byte-identical PASS" : "FAIL");
-        // ---- timing arms: the GPU kernel diff and the host protocol cost stay separate ----
         {
             const auto routed = host_route(0);
             const std::vector<Exl3Mat> &g = std::get<0>(routed), &u = std::get<1>(routed), &d = std::get<2>(routed);
@@ -628,7 +556,7 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
         time_arm("slot-table graph replay only (inputs staged)", R, [&] {
             (void) cudaGraphLaunch(exec, cs);
         });
-        {   // the public entry's readback validation alone (what a replay drops)
+        {
             std::vector<int> ids((size_t) R);
             for (int i = 0; i < 5; ++i) {
                 (void) cudaMemcpyAsync(ids.data(), dslots, (size_t) R * sizeof(int), cudaMemcpyDeviceToHost, cs);
@@ -654,21 +582,8 @@ int run_m5(const std::string& model_dir, int device, int n_dev, int reps) {
     return 0;
 }
 
-// -------- part D (--peer): the PEER tier feasibility fixture (EXL3 adapter prototype) --------
-//
-// NON-PRODUCTION, a fixture - NOT an engine TG measurement.  It mirrors PeerExperts'
-// launch/finish contract with the EXL3 backing (Exl3ExpertStream::run_multi - host float X in,
-// host float rows out, per-expert FFN) on a SECOND device: the primary (dev0) computes the SAME
-// expert selection through the same call (the engine's host-IO baseline), the peer (dev1)
-// computes it THERE and the rows come back to the host - the portable-host-buffer path, no P2P
-// assumed (P2P is probed and reported only).  The tier's disjointness/adapt policy is engine-side
-// and only stubbed here as an explicit residency pre-check that REFUSES non-resident ids (the
-// "no quiet wrong-slot fallback" rule).  All sources and workspaces are allocated in setup, never
-// inside a call; every device-sensitive operation runs under a device guard and the caller's
-// device is verified restored afterwards.
 int run_peer(const std::string& model_dir, int dev0, int dev1, int layer_lo, int layer_hi,
              int slots, int reps) {
-    // ---- argument validation BEFORE any device work; bad arguments are a usage error (2)
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess) { std::fprintf(stderr, "peer: no CUDA devices\n"); return 1; }
     if (dev0 < 0 || dev0 >= ndev || dev1 < 0 || dev1 >= ndev || dev0 == dev1 ||
@@ -685,7 +600,6 @@ int run_peer(const std::string& model_dir, int dev0, int dev1, int layer_lo, int
     std::printf("peer: devices %d (primary) and %d (peer); P2P %d/%d probed, NOT relied on\n",
                 dev0, dev1, can01, can10);
     const int n_embd = 2560, n_layers = 48, k = 10;
-    // every device-sensitive operation runs under this guard; it restores the CALLER's device
     struct On {
         int prev;
         explicit On(int d) { cudaGetDevice(&prev); if (prev != d) cudaSetDevice(d); }
@@ -694,7 +608,6 @@ int run_peer(const std::string& model_dir, int dev0, int dev1, int layer_lo, int
     int caller = -1;
     (void) cudaGetDevice(&caller);
     bool ok = true;
-    // the streams own ONLY [layer_lo, layer_hi) - the owned range is passed explicitly
     std::unique_ptr<strata::kernels::Exl3ExpertStream> base, peer;
     size_t free_before = 0, free_after = 0, total_b = 0;
     { On on(dev0); base = std::make_unique<strata::kernels::Exl3ExpertStream>(model_dir, n_embd, n_layers,
@@ -709,7 +622,7 @@ int run_peer(const std::string& model_dir, int dev0, int dev1, int layer_lo, int
                                                                    (size_t) 512 << 20, layer_lo, layer_hi);
         (void) cudaMemGetInfo(&free_after, &total_b);
     }
-    {   // price the exact bytes: cache slots are exact; bytes() also covers scratch (labeled)
+    {
         const size_t cache_bytes = (size_t) slots * (size_t) (layer_hi - layer_lo) * 1862400u;
         std::printf("peer: %d layers [%d,%d), %d slots/layer = %zu cache bytes (%.1f MiB) EXACT; "
                     "stream bytes() %.1f MiB (INCLUDES scratch) per stream; measured permanent VRAM on the "
@@ -718,13 +631,11 @@ int run_peer(const std::string& model_dir, int dev0, int dev1, int layer_lo, int
                     (double) cache_bytes / 1048576.0, (double) peer->bytes() / 1048576.0,
                     (double) (free_before - free_after) / 1048576.0);
     }
-    // X and out live on the host for the whole run (the launch/finish contract's source lifetime)
     std::vector<float> x((size_t) 4 * n_embd), out0((size_t) 4 * k * n_embd), out1((size_t) 4 * k * n_embd);
     uint32_t s = 12345;
     for (auto& v : x) { s = 1103515245u * s + 12345u; v = (float) ((int) (s >> 16) % 2000 - 1000) * 0.001f; }
     std::memset(out0.data(), 0, out0.size() * sizeof(float));
     std::memset(out1.data(), 0, out1.size() * sizeof(float));
-    // finite + non-constant: byte-parity of two NaN/constant buffers must never PASS
     auto sane = [](const float* p, size_t n) {
         if (n == 0) return false;
         size_t finite = 0;
@@ -732,25 +643,20 @@ int run_peer(const std::string& model_dir, int dev0, int dev1, int layer_lo, int
         for (size_t i = 0; i < n; ++i) { if (std::isfinite(p[i])) ++finite; if (p[i] != p[0]) varied = true; }
         return finite == n && varied;
     };
-    // the fixture's launch wrapper: a REAL pre-check before ANY stream call (the adapter's
-    // "refuse, never a quiet fallback" rule, fixture-local - the production guard is NOT built)
     int64_t launches = 0;
     auto resident = [&](int32_t e) { return e >= 100 && e < 100 + slots; };
     auto launch = [&](int layer, const std::vector<int32_t>& ids, int T, std::vector<float>& out,
                       int dev, strata::kernels::Exl3ExpertStream& strm, bool* refused) -> bool {
         *refused = false;
-        if (layer < layer_lo || layer >= layer_hi) { *refused = true; return false; }   // bounds-checked lookup
+        if (layer < layer_lo || layer >= layer_hi) { *refused = true; return false; }
         for (size_t r = 0; r < ids.size(); ++r)
-            if (!resident(ids[r])) { *refused = true; return false; }   // refused BEFORE the stream is called
+            if (!resident(ids[r])) { *refused = true; return false; }
         ++launches;
         On on(dev);
         return strm.run_multi(layer, x.data(), ids.data(), T, k, out.data(), nullptr);
     };
     std::printf("peer limit: fixture transport+compute feasibility, NOT engine TG; run_multi is "
                 "SYNCHRONOUS, so this measures serial roundtrip latency only - no async launch/finish\n");
-    // ---- the FRESH first call on the cold peer stream, BEFORE any correctness/warmup call:
-    // it fills this route set's experts (page cache -> link -> GPU1) AND computes - the number
-    // below includes compute and is not a pure fill time
     std::vector<int32_t> ids0((size_t) k);
     for (int r = 0; r < k; ++r) ids0[(size_t) r] = 100 + (r / 2) % slots;
     double first_call_ms = -1;
@@ -766,13 +672,11 @@ int run_peer(const std::string& model_dir, int dev0, int dev1, int layer_lo, int
 
     for (int T : {1, 4}) {
         const int R = T * k;
-        // route sets: one with duplicates, one distinct mix; experts = the resident subset
         std::vector<std::vector<int32_t>> ids(2, std::vector<int32_t>((size_t) R));
         for (int set = 0; set < 2; ++set)
             for (int r = 0; r < R; ++r)
                 ids[(size_t) set][(size_t) r] = 100 + (set == 0 ? (r / 2) : (r * 3)) % slots;
         for (int layer = layer_lo; layer < layer_hi; ++layer) {
-            // ---- correctness: peer rows == primary rows for the same selection (duplicates included)
             for (int set = 0; set < 2; ++set) {
                 std::memset(out0.data(), 0, out0.size() * sizeof(float));
                 std::memset(out1.data(), 0, out1.size() * sizeof(float));
@@ -792,7 +696,6 @@ int run_peer(const std::string& model_dir, int dev0, int dev1, int layer_lo, int
                     ok = false;
                 }
             }
-            // ---- invalid residency via the REAL wrapper: refused AND the stream was never called
             {
                 std::vector<int32_t> bad = ids[0]; bad[(size_t) R - 1] = 100 + slots + 7;
                 const int64_t before = launches;
@@ -804,8 +707,7 @@ int run_peer(const std::string& model_dir, int dev0, int dev1, int layer_lo, int
                             (long long) before, (long long) launches);
                 ok = ok && pass;
             }
-            if (layer != layer_lo) continue;   // timing on one layer (the per-layer cost is layer-uniform)
-            // ---- timing: primary baseline vs peer roundtrip vs link-only floor
+            if (layer != layer_lo) continue;
             auto wall = [&](const char* what, auto&& fn) {
                 for (int i = 0; i < 5; ++i) fn();
                 std::vector<double> ms;
@@ -826,7 +728,7 @@ int run_peer(const std::string& model_dir, int dev0, int dev1, int layer_lo, int
                 On on(dev1);
                 return peer->run_multi(layer, x.data(), ids[0].data(), T, k, out1.data(), nullptr);
             });
-            {   // link-only floor: the same bytes with no compute (X up, rows down) on GPU1
+            {
                 struct Dev2 {
                     int dev;
                     float *a = nullptr, *b = nullptr;
@@ -929,12 +831,11 @@ int main(int argc, char** argv) {
     for (int e = 0; e < K; ++e)
         for (int p = 0; p < 9; ++p) jobs.push_back({(size_t) e, (size_t) p});
 
-    // -------- arm (a): the engine worker pattern, 15 workers then 1 --------
     for (int workers : {15, 1}) {
         WorkerPool pool;
         pool.start(workers, max_plane, dma, &experts, dst);
         pool.run(jobs);
-        (void) cudaStreamSynchronize(dma);   // warmup: page cache + driver steady state
+        (void) cudaStreamSynchronize(dma);
         std::vector<double> walls;
         double pread_sum = 0, enq_sum = 0, wait_sum = 0, span_sum = 0;
         for (int r = 0; r < reps; ++r) {
@@ -942,9 +843,9 @@ int main(int argc, char** argv) {
             const Clock::time_point t0 = Clock::now();
             (void) cudaEventRecord(ev0, dma);
             pool.run(jobs);
-            const Clock::time_point t1 = Clock::now();   // wall ends when the last worker reports done
+            const Clock::time_point t1 = Clock::now();
             (void) cudaEventRecord(ev1, dma);
-            (void) cudaStreamSynchronize(dma);           // events complete BEFORE elapsed
+            (void) cudaStreamSynchronize(dma);
             float span = -1;
             (void) cudaEventElapsedTime(&span, ev0, ev1);
             walls.push_back(ms_between(t0, t1));
@@ -959,13 +860,7 @@ int main(int argc, char** argv) {
                     (double) total / 1e6 / std::max(median(walls), 1e-9));
     }
 
-    // -------- arm (a+spin): the engine worker pattern WITH a concurrent doorbell-style poll --------
-    // One block spins on a mapped host flag on a separate stream for the whole batch, mirroring
-    // the verifier graph's wait kernel; the host releases it after the batch joins.  Isolates the
-    // PCIe-poll-vs-staging-DMA contention from every other engine-context difference.
     {
-        // Exception safety: the spinner must ALWAYS be released (a spinning kernel would hold
-        // the GPU forever), so every release path funnels through the catch below.
         uint32_t* hflag = nullptr; uint32_t* dflag = nullptr;
         cudaStream_t spin = nullptr;
         try {
@@ -979,7 +874,7 @@ int main(int argc, char** argv) {
         exl3_transport_spin_poll(dflag, 1u << 30, spin);
         pool.run(jobs);
         (void) cudaStreamSynchronize(dma);
-        *hflag = 1u << 30;   // release
+        *hflag = 1u << 30;
         (void) cudaStreamSynchronize(spin);
         std::vector<double> walls; double span_sum = 0;
         for (int r = 0; r < reps; ++r) {
@@ -996,14 +891,14 @@ int main(int argc, char** argv) {
             (void) cudaEventElapsedTime(&span, ev0, ev1);
             walls.push_back(ms_between(t0, t1));
             span_sum += span;
-            *hflag = 0;   // re-arm for the next rep (the spinner of the next rep is launched above)
+            *hflag = 0;
         }
         std::printf("arm-a-spin workers=15: wall %.3f ms | dma_span %.3f ms | %.2f MiB -> %.2f GB/s by span "
                     "(doorbell-style PCIe poll concurrent with the staging DMA)\n",
                     median(walls), span_sum / reps, (double) total / (1 << 20),
                     (double) total / 1e6 / std::max(span_sum / reps, 1e-9));
         } catch (...) {
-            if (hflag != nullptr) *hflag = 1u << 30;   // never leave the GPU spinning
+            if (hflag != nullptr) *hflag = 1u << 30;
             if (spin != nullptr) (void) cudaStreamSynchronize(spin);
             throw;
         }
@@ -1011,11 +906,10 @@ int main(int argc, char** argv) {
         (void) cudaFreeHost(hflag);
     }
 
-    // -------- arm (b): pinned source, the SAME 9-plane enqueue pattern (no pread, no workers) --------
     uint8_t* pinned = nullptr;
     if (cudaMallocHost((void**) &pinned, total) != cudaSuccess) throw std::runtime_error("pinned alloc failed");
     guard.pinned_g = pinned;
-    for (int e = 0; e < K; ++e) {   // one-time preload (setup, untimed)
+    for (int e = 0; e < K; ++e) {
         size_t at = 0;
         for (int p = 0; p < 9; ++p) {
             const Plane& pl = experts[(size_t) e].p[(size_t) p];
@@ -1032,7 +926,7 @@ int main(int argc, char** argv) {
         for (int r = 0; r < reps; ++r) {
             const Clock::time_point t0 = Clock::now();
             (void) cudaEventRecord(ev0, dma);
-            for (const auto& [e, p] : jobs) {   // identical transfer sizes/order, one enqueuer
+            for (const auto& [e, p] : jobs) {
                 size_t at = 0;
                 for (int q = 0; q < (int) p; ++q) at += experts[e].p[(size_t) q].bytes;
                 if (cudaMemcpyAsync(dst + e * experts[0].bytes + at, pinned + e * experts[0].bytes + at,
@@ -1050,7 +944,7 @@ int main(int argc, char** argv) {
                     "(isolates DMA+enqueue from pread/workers)\n",
                     median(walls), span_sum / reps, (double) total / (1 << 20),
                     (double) total / 1e6 / std::max(span_sum / reps, 1e-9));
-        std::vector<double> spans;   // (b-one-big): single contiguous H2D - bandwidth UPPER BOUND
+        std::vector<double> spans;
         for (int r = 0; r < reps; ++r) {
             (void) cudaEventRecord(ev0, dma);
             if (cudaMemcpyAsync(dst, pinned, total, cudaMemcpyHostToDevice, dma) != cudaSuccess)
@@ -1066,13 +960,12 @@ int main(int argc, char** argv) {
                     median(spans), (double) total / (1 << 20), (double) total / 1e6 / std::max(median(spans), 1e-9));
     }
 
-    // -------- arm (c): pack cost (CPU, timed separately) + one H2D per expert --------
     {
         uint8_t* packed = nullptr;
         if (cudaMallocHost((void**) &packed, experts[0].bytes) != cudaSuccess)
             throw std::runtime_error("pack buffer failed");
         double pack_ms = 0;
-        for (int r = 0; r < reps; ++r) {   // one expert's 9 planes -> contiguous, memcpy only
+        for (int r = 0; r < reps; ++r) {
             const Clock::time_point t0 = Clock::now();
             size_t at = 0;
             for (int p = 0; p < 9; ++p) {
@@ -1086,7 +979,7 @@ int main(int argc, char** argv) {
         for (int r = 0; r < reps; ++r) {
             const Clock::time_point t0 = Clock::now();
             (void) cudaEventRecord(ev0, dma);
-            for (int e = 0; e < K; ++e)   // one contiguous H2D per expert
+            for (int e = 0; e < K; ++e)
                 if (cudaMemcpyAsync(dst + (size_t) e * experts[0].bytes, pinned + (size_t) e * experts[0].bytes,
                                     experts[0].bytes, cudaMemcpyHostToDevice, dma) != cudaSuccess)
                     throw std::runtime_error("c copy failed");
@@ -1103,7 +996,6 @@ int main(int argc, char** argv) {
                     (double) total / 1e6 / std::max(span_sum / reps, 1e-9));
     }
 
-    // ================= part B: the split's pure issue cost (device-resident, no reads) =================
     {
         const int n_dev = 10, width = 2560, hidden = 640;
         std::vector<uint8_t*> dev((size_t) n_dev * 9, nullptr);
@@ -1158,7 +1050,7 @@ int main(int argc, char** argv) {
             Exl3Mat *dtg_g, *dtu_g, *dtd_g; std::vector<uint8_t*>& dev_g; } bguard{cs, dx, drows, drows_idx, dslots,
                                                                                     dtg, dtu, dtd, dev};
         Exl3MoeWorkspace ws;
-        ws.reserve(40, width, hidden, width, true);   // PRE-RESERVED outside every timed loop
+        ws.reserve(40, width, hidden, width, true);
 
         struct Ffn { int routes = 0; std::vector<int> rows; std::vector<Exl3Mat> g, u, d; std::vector<int> slot; };
         auto build = [&](int tokens, int k) {
@@ -1182,7 +1074,6 @@ int main(int argc, char** argv) {
             const int R = f.routes, S = split;
             const size_t rows_bytes = (size_t) R * width * 2;
 
-            // reference: one single all-routes call
             upload_rows(f.rows.data(), R);
             exl3_moe_rows_indexed(f.g.data(), f.u.data(), f.d.data(), R, dx, drows_idx, drows, cs, ws);
             (void) cudaStreamSynchronize(cs);
@@ -1191,7 +1082,7 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("ref readback failed");
             (void) cudaMemset(drows, 0, rows_bytes);
 
-            {   // two offset passes, same math - must be byte-identical
+            {
                 upload_rows(f.rows.data(), S);
                 exl3_moe_rows_indexed(f.g.data(), f.u.data(), f.d.data(), S, dx, drows_idx, drows, cs, ws);
                 upload_rows(f.rows.data() + S, R - S);
@@ -1205,7 +1096,7 @@ int main(int argc, char** argv) {
                             std::memcmp(ref.data(), two.data(), rows_bytes) == 0 ? "byte-identical PASS" : "FAIL");
                 (void) cudaMemset(drows, 0, rows_bytes);
             }
-            {   // READONLY probe: the prebuilt slot-table primitive, byte-identity + cost
+            {
                 if (cudaMemcpyAsync(dslots, f.slot.data(), (size_t) R * sizeof(int), cudaMemcpyHostToDevice, cs) != cudaSuccess)
                     throw std::runtime_error("slots upload failed");
                 strata::kernels::exl3_moe_rows_slot_table(dtg, dtu, dtd, n_dev, dslots, R, width, hidden, width,
@@ -1221,7 +1112,6 @@ int main(int argc, char** argv) {
                 (void) cudaMemset(drows, 0, rows_bytes);
             }
 
-            // timing: host issue wall + GPU span (no reads; workspace pre-reserved; events synced first)
             auto time_arm = [&](const char* name, auto&& fn) {
                 for (int i = 0; i < 5; ++i) fn();
                 (void) cudaStreamSynchronize(cs);

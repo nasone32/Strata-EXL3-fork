@@ -22,7 +22,7 @@ from pathlib import Path
 
 import psutil
 
-CELLS = [("4k", 4000, 2), ("32k", 32000, 1)]       # (name, prompt tokens, reps per round)
+CELLS = [("4k", 4000, 2), ("32k", 32000, 1)]
 TEMPS = [0.0, 0.7]
 GEN = 256
 PORT = 8190
@@ -74,7 +74,7 @@ class Engine:
         scfg["port"] = PORT
         scfg.pop("vision", None)
         args = [a for a in scfg["args"]]
-        for k, v in c.get("override", {}).items():          # replace "--flag value" pairs
+        for k, v in c.get("override", {}).items():
             if k in args:
                 args[args.index(k) + 1] = v
             else:
@@ -197,7 +197,7 @@ def cmd_run(a):
             rec_path = out / "raw" / ("%s.jsonl" % cfg["name"])
             try:
                 eng.start(str(out))
-                eng.chat("Say hello.", 0.0, 16)                              # warm-up, discarded
+                eng.chat("Say hello.", 0.0, 16)
                 eng.chat(prompts["4k"][:6000] if "4k" in prompts else "hi", 0.0, 32)
                 for cname, n, reps in cells:
                     for t in TEMPS:

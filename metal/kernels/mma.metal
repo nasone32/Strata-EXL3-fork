@@ -1,17 +1,4 @@
-// metal/kernels/mma.metal - a GEMV for windows of tokens on the simdgroup matrix units (after quant/units.metal).
-//
-// y[t][r] = W[r] . x[t] for NTOK (1..8) tokens: each simdgroup owns 8 rows; the K axis runs in chunks of 128.  Per
-// chunk the simdgroup decodes its 8 x 128 weights - with ref_quant's arithmetic, so a tile element is exactly the
-// dequantized weight - into threadgroup memory, then 16 simdgroup_multiply_accumulate steps take A = the 8 x 8 weight
-// tile and B = the 8 (k) x 8 (token) slice of x, loaded transposed straight from device memory (x has 8 rows: the
-// tokens past the window are padding, and an output column depends only on its own token).
-//
-// Activations are the raw plane (no pre-scaling); n_in must be a multiple of 128.  Every format's units sit inside
-// one 128-wide chunk: Q4_K/Q5_K units span 64 positions, Q6_K units 128, the others are contiguous.
-
-// ---- decoders to actual weights: w[UNIT] and the chunk offsets of its two halves (p0: w[0..H), p1: w[H..UNIT)) ----
 template <int F> struct DW {
-    // generic: w = s * q (quant.metal's deq is ref_quant's order: the scale times the code), contiguous
     static inline void run(device const uchar* row, int u, int k0, thread float* w, thread int& p0, thread int& p1,
                            threadgroup const uint* tab) {
         constexpr int UNIT = fmt<F>::UNIT, UPB = fmt<F>::QK / UNIT;
@@ -22,7 +9,6 @@ template <int F> struct DW {
         p1 = p0 + UNIT / 2;
     }
 };
-// Q2_0: (code - 1) * d
 template <> struct DW<T_Q2_0> {
     static inline void run(device const uchar* row, int u, int k0, thread float* w, thread int& p0, thread int& p1,
                            threadgroup const uint*) {
@@ -72,7 +58,6 @@ template <> struct DW<T_BF16> {
         p1 = p0 + 8;
     }
 };
-// Q4_K / Q5_K: d1 * code - m1 (ref: d * sc, dmin * m), runs at 256b + 64c + 16m and + 32
 template <> struct DW<T_Q4_K> {
     static inline void run(device const uchar* row, int u, int k0, thread float* w, thread int& p0, thread int& p1,
                            threadgroup const uint*) {
@@ -113,7 +98,6 @@ template <> struct DW<T_Q5_K> {
         p1 = p0 + 32;
     }
 };
-// Q6_K: d * sc * (code - 32), runs at 256b + 128n + 32p + 16m and + 64
 template <> struct DW<T_Q6_K> {
     static inline void run(device const uchar* row, int u, int k0, thread float* w, thread int& p0, thread int& p1,
                            threadgroup const uint*) {
@@ -134,7 +118,6 @@ template <> struct DW<T_Q6_K> {
         p1 = p0 + 64;
     }
 };
-// Q3_K: d_all * (sc - 32) * (code - (hbit ? 0 : 4)), contiguous 32
 template <> struct DW<T_Q3_K> {
     static inline void run(device const uchar* row, int u, int k0, thread float* w, thread int& p0, thread int& p1,
                            threadgroup const uint*) {
@@ -162,7 +145,7 @@ struct MmaArgs {
     uint n_in;
     uint n_out;
     uint row_bytes;
-    uint x_stride;   // floats between the 8 token rows of x
+    uint x_stride;
     uint y_stride;
 };
 constant int MMA_NTOK [[function_constant(4)]];

@@ -1,16 +1,3 @@
-// src/kernels/bf16_bits_test.cpp - `bf16_bits.hpp` against ggml's rule, over EVERY f32 bit pattern (CPU only).
-//
-// the rounding add `i + 0x7FFF + bit16` carries out of the mantissa for a NaN, so 0x7FFFFFFF came back as
-// -0 and 0x7F800001 as +inf - an upstream NaN was masked instead of propagated.  `ggml_compute_fp32_to_bf16`
-// (ggml-impl.h at the pinned llama.cpp) tests the NaN first and returns `(i >> 16) | 64`.  Three checks, all
-// exhaustive (2^32 inputs, a few seconds):
-//
-//   1. the header equals ggml's function, transcribed below, on every input;
-//   2. on every NON-NaN input it equals the previous rounding, so the change cannot move a finite value or an
-//      infinity by a single bit;
-//   3. every NaN input gives a quiet NaN of the same sign.
-//
-// And the round trip over all 65,536 bf16 patterns: a non-NaN bf16 survives f32 and back unchanged.
 #include "strata/kernels/bf16_bits.hpp"
 
 #include <cstdint>
@@ -19,13 +6,11 @@
 
 namespace {
 
-/// ggml_compute_fp32_to_bf16, ggml/src/ggml-impl.h (MIT, the ggml authors), on raw bits.
 uint16_t ggml_bf16(uint32_t u) {
     if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64);
     return (uint16_t) ((u + (0x7fffu + ((u >> 16) & 1u))) >> 16);
 }
 
-/// The rule before this fix, kept only to prove the change is confined to NaN inputs.
 uint16_t previous_bf16(uint32_t u) {
     u = (u + ((u >> 16) & 1u) + 0x7FFFu) & 0xFFFF0000u;
     return (uint16_t) (u >> 16);
@@ -33,7 +18,7 @@ uint16_t previous_bf16(uint32_t u) {
 
 bool is_nan_bits(uint32_t u) { return (u & 0x7fffffffu) > 0x7f800000u; }
 
-}  // namespace
+}
 
 int main() {
     unsigned long long vs_ggml = 0, vs_previous = 0, nan_lost = 0, nan_inputs = 0, previous_masked = 0;
@@ -51,7 +36,6 @@ int main() {
         if (is_nan_bits(u)) {
             ++nan_inputs;
             const uint32_t back = (uint32_t) got << 16;
-            // a quiet NaN (bit 22 of the f32) with the input's sign
             if (!is_nan_bits(back) || (back & 0x00400000u) == 0 || (back >> 31) != (u >> 31)) ++nan_lost;
             if (!is_nan_bits((uint32_t) previous_bf16(u) << 16)) ++previous_masked;
         } else if (got != previous_bf16(u)) {

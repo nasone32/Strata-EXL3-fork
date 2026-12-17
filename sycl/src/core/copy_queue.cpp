@@ -1,4 +1,3 @@
-// src/core/copy_queue.cpp - see include/strata/copy_queue.hpp.
 #include "strata/copy_queue.hpp"
 #include "strata/sycl_queue.hpp"
 
@@ -42,7 +41,7 @@ bool load_ze(ZeFns& f) {
     if (!h) return false;
     auto sym = [&](const char* n) { return (void*) GetProcAddress(h, n); };
 #else
-    void* h = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_NOLOAD);   // already loaded by the SYCL runtime
+    void* h = dlopen("libze_loader.so.1", RTLD_NOW | RTLD_NOLOAD);
     if (!h) h = dlopen("libze_loader.so.1", RTLD_NOW);
     if (!h) return false;
     auto sym = [&](const char* n) { return dlsym(h, n); };
@@ -52,16 +51,15 @@ bool load_ze(ZeFns& f) {
     return f.get_groups && f.create_imm;
 }
 #endif
-}  // namespace
+}
 
 bool copy_engine_active() { return g_active.load(); }
 
 namespace {
-// one copy-engine queue per device (a layer split calls this once per card): device -> queue; a device that has none maps to nullptr
 struct DevQ { sycl::device dev; sycl::queue* q; };
 std::vector<DevQ>& dev_queues() { static std::vector<DevQ> v; return v; }
 std::mutex& dev_mu() { static std::mutex m; return m; }
-}  // namespace
+}
 bool is_copy_engine_queue(const sycl::queue* q) {
     if (q == nullptr) return false;
     std::lock_guard<std::mutex> lk(dev_mu());
@@ -79,21 +77,16 @@ sycl::queue* make_copy_engine_queue(const char* what) {
 #else
     std::lock_guard<std::mutex> lk(dev_mu());
     sycl::device dev = dpct::get_current_device();
-    for (const DevQ& d : dev_queues()) if (d.dev == dev) return d.q;   // asked before for this card (nullptr: it has none)
+    for (const DevQ& d : dev_queues()) if (d.dev == dev) return d.q;
     dev_queues().push_back({dev, nullptr});
     const size_t slot = dev_queues().size() - 1;
     try {
 
         if (dev.get_backend() != sycl::backend::ext_oneapi_level_zero) return nullptr;
-        // Battlemage only unless STRATA_COPY_ENGINE=1: on an Arc A750 (i915, JIT) the prompt path hung with it once the stager's
-        // completion flag became a copy-engine memcpy (4K and 600-token prompts, 10+ minutes, GPU not hung), and the measured gain
-        // there was 1.4% (a prompt there is compute bound).
         {
             const char* force = std::getenv("STRATA_COPY_ENGINE");
             if (!(force && force[0] == '1') && strata::intel_gpu_gen(dev) != strata::IntelGpuGen::Battlemage) return nullptr;
         }
-        // The legacy Level Zero adapter already puts memcpy on the copy engine (and its kernel launches are slower); only
-        // the v2 adapter needs this.  SYCL_UR_USE_LEVEL_ZERO_V2=0 selects the legacy one.
         const char* v2 = std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2");
         if (v2 && v2[0] == '0') return nullptr;
         ZeFns zf;
@@ -139,4 +132,4 @@ sycl::queue* make_copy_engine_queue(const char* what) {
 #endif
 }
 
-}  // namespace strata
+}

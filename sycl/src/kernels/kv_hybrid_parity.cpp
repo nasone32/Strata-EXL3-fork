@@ -1,13 +1,3 @@
-// src/kernels/kv_hybrid_parity.cpp - hybrid K8V4 KV against host references (GPU, no model).
-//
-// Exercises the EXACT composed calls the engine's hybrid path makes (layer.cpp / prefill.cpp): the q8/q4
-// append and gather kernels invoked with the unused half's pointers folded onto the used pool, and the
-// fused decode attention's KV_MODE 3 (INT8 K, rotated Q4_0 V) followed by the output's inverse Hadamard.
-//   1. K: INT8 codes + FP16 scales bitwise vs the host reference (kv_q8.hpp's rules);
-//   2. V: after fwht256, Q4_0 blocks bitwise vs the host reference (kv_q4.hpp's rules, PR #21);
-//   3. the composed gathers bitwise vs the host dequantization of those codes;
-//   4. qsa_decode_attn<3> + output fwht vs a host attention over the SAME dequantized K/V (fp32 math), and
-//      bounded against the fp32-true attention from the unquantized K/V.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -31,11 +21,6 @@ namespace k = strata::kernels;
 namespace {
 int g_fail = 0;
 void ck(dpct::err0 e, const char *w) {
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
 }
 template <typename T> T* dalloc(size_t n) {
     T* p = nullptr;
@@ -48,7 +33,6 @@ template <typename T> T* dalloc(size_t n) {
     return p;
 }
 
-// kv_q4_parity.cpp's exact CPU references.
 void fwht256_host_reference(float* x) {
     constexpr int n = 256;
     for (int s = 1; s < n; s *= 2) {
@@ -81,31 +65,22 @@ void quantize_block_q4_0_host(const float* x, k::block_q4_0& blk) {
         blk.qs[i] = xi0 | (xi1 << 4);
     }
 }
-}  // namespace
+}
 
 int main() {
-    // SYCL port: qsa_prompt_attn's tensor-core (mma.sync PTX) kernel is not ported; on SYCL the prompt attention this
-    // test's last step checks exists as the XMX kernel (opt-in in the engine, where the FP32 fallback is faster).
-    // Test the kernel the port has, unless the caller chose (STRATA_PROMPT_ATTN_XMX=0 shows the refusal).
     setenv("STRATA_PROMPT_ATTN_XMX", "1", 0);
     std::printf("=== Running kv_hybrid_parity test ===\n");
     k::QsaShapes s = k::qsa_real_shapes();
     s.page_size = 64;
     const int H = (int) s.n_head_kv, D = (int) s.head_dim, P = (int) s.page_size, G = D / k::KV_Q8_GROUP;
-    const int QH = (int) s.n_head, PER = QH / H;   // query heads per KV head
-    const int pages = 24, cells = pages * P;   // n_chunks >= n_head: the batched merge overlaps queries below that
+    const int QH = (int) s.n_head, PER = QH / H;
+    const int pages = 24, cells = pages * P;
     std::mt19937 rng(17);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
     std::vector<int32_t> table(pages);
     for (int i = 0; i < pages; ++i) table[i] = (i * 5 + 3) % pages;
     int32_t* d_table = dalloc<int32_t>(pages);
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_table, table.data(), pages * 4).wait()),
        "table");
@@ -114,7 +89,6 @@ int main() {
     for (auto& x : K) x = nd(rng) * 0.5f;
     for (auto& x : V) x = nd(rng) * 0.5f;
 
-    // ---- host reference: K in INT8 (kv_q8.hpp), rotated V in Q4_0 (kv_q4.hpp)
     std::vector<int8_t> rk((size_t) cells * H * D);
     std::vector<uint16_t> rk_s((size_t) cells * H * G);
     for (int c = 0; c < cells; ++c)
@@ -128,7 +102,7 @@ int main() {
                 for (int t = 0; t < k::KV_Q8_GROUP; ++t) {
                     int q = 0;
                     if (sf > 0.0f) {
-                        q = (int) std::nearbyint(K[((size_t) c * H + h) * D + g * k::KV_Q8_GROUP + t] / sf);   // rn: ties to even, as the kernel
+                        q = (int) std::nearbyint(K[((size_t) c * H + h) * D + g * k::KV_Q8_GROUP + t] / sf);
                         q = std::max(-127, std::min(127, q));
                     }
                     rk[((size_t) c * H + h) * D + g * k::KV_Q8_GROUP + t] = (int8_t) q;
@@ -145,7 +119,6 @@ int main() {
                 quantize_block_q4_0_host(&Vrot[((size_t) c * H + h) * D + b * 32],
                                          rv4[((size_t) c * H + h) * (D / 32) + b]);
 
-    // ---- device: one cell appended through the COMPOSED hybrid calls, then gathered
     const int64_t q4_row = (int64_t) k::kv_q4_bytes_per_head(D);
     int8_t* d_kq = dalloc<int8_t>((size_t) cells * H * D);
     uint16_t* d_ks = dalloc<uint16_t>((size_t) cells * H * G);
@@ -167,24 +140,12 @@ int main() {
            "vcur");
         int32_t step[k::kStepCount];
         k::qsa_step_fill(step, c, s);
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR(
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_step, step, sizeof step).wait()),
            "step");
-        // exactly what qsa_layer's hybrid branch does
         k::fwht256_inplace_cuda(d_vcur, H, nullptr);
         k::kv_append_q8_step(d_kq, d_kq, d_ks, d_ks, d_table, d_step, d_kcur, d_kcur, s, nullptr, nullptr);
         k::kv_append_q4_step(d_v4, d_v4, d_table, d_step, d_vcur, d_vcur, s, nullptr, nullptr);
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use
-        the error codes. The cudaGetLastError function call was replaced with 0.
-        You need to rewrite this code.
-        */
         ck(0 != 0 ? 0 : 0, "append");
     }
     ck(DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()),
@@ -205,7 +166,6 @@ int main() {
                             .memcpy(hv4.data(), d_v4, hv4.size())
                             .wait()),
        "v4");
-    // the pools are PHYSICAL (page, head, slot); the reference is by LOGICAL cell - compare through the table
     const k::block_q4_0* hv4b = reinterpret_cast<const k::block_q4_0*>(hv4.data());
     for (int c = 0; c < cells; ++c) {
         const long long row = ((long long) table[c / P] * H);
@@ -225,28 +185,15 @@ int main() {
     std::printf("[1/3] composed appends: %s (%d bad values of %zu K / %zu V)\n",
                 append_bad == 0 ? "PASS" : "FAIL", append_bad, hk.size(), rv4.size());
 
-    // gather every cell (ids = all, ascending - the identity selection for width = cells)
     std::vector<int32_t> ids(cells);
     for (int i = 0; i < cells; ++i) ids[i] = i;
     int32_t* d_ids = dalloc<int32_t>(cells);
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_ids, ids.data(), cells * 4).wait()),
        "ids");
     int32_t step[k::kStepCount];
     k::qsa_step_fill(step, cells - 1, s);
-    step[k::kStepWidth] = cells;   // select everything
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
+    step[k::kStepWidth] = cells;
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_step, step, sizeof step).wait()),
        "step2");
@@ -278,16 +225,9 @@ int main() {
     std::printf("[2/3] composed gathers: %s (%d bad of %zu)\n",
                 gather_bad == 0 ? "PASS" : "FAIL", gather_bad, h_ksc.size());
 
-    // ---- attention: qsa_decode_attn KV_MODE 3 over the hybrid pools + output fwht, vs fp32 references
     std::vector<float> q((size_t) QH * D);
     for (auto& x : q) x = nd(rng);
     float* d_q = dalloc<float>(q.size());
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(
            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_q, q.data(), q.size() * 4).wait()),
        "q");
@@ -296,7 +236,7 @@ int main() {
     float* d_scr = dalloc<float>(k::qsa_decode_attn_scratch_floats(cells, s) + 16);
     float* d_attn = dalloc<float>((size_t) QH * D);
     k::qsa_decode_attn_step(d_q, pools, d_ids, d_step, cells, s, d_scr, d_attn, nullptr);
-    k::fwht256_inplace_cuda(d_attn, QH, nullptr);   // the engine's inverse rotation of the output
+    k::fwht256_inplace_cuda(d_attn, QH, nullptr);
     ck(DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()),
        "attn sync");
     std::vector<float> h_attn((size_t) QH * D);
@@ -305,8 +245,6 @@ int main() {
                             .wait()),
        "attn");
 
-    // reference A: attention over the SAME dequantized K/V (isolates the kernel; fp32 host math)
-    // reference B: attention over the TRUE unquantized K/V (bounds the format's error)
     auto host_attn = [&](const std::vector<float>& Keq, const std::vector<float>& Veq, std::vector<float>& out) {
         out.assign((size_t) QH * D, 0.0f);
         for (int h = 0; h < QH; ++h) {
@@ -336,36 +274,21 @@ int main() {
                 const int nib = d % 32 < 16 ? (b.qs[d % 32] & 0x0F) - 8 : ((b.qs[d % 32 - 16] >> 4) - 8);
                 Vdq[((size_t) c * H + h) * D + d] = (float) nib * k::f32_from_f16(b.d);
             }
-    // un-rotate the dequantized V (the kernel returns the output in the UNROTATED domain)
     std::vector<float> Vdq_un(Vdq.size());
     std::memcpy(Vdq_un.data(), Vdq.data(), Vdq.size() * 4);
     for (int c = 0; c < cells * H; ++c) fwht256_host_reference(Vdq_un.data() + (size_t) c * D);
 
-    // ---- batched form with TWO queries and per-query step arrays (the verify.cpp window's exact call)
     {
         const int nq = 2;
         std::vector<float> q2((size_t) nq * QH * D);
         for (auto& x : q2) x = nd(rng);
         float* d_q2 = dalloc<float>(q2.size());
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_q2, q2.data(),
                                                               q2.size() * 4).wait()),
            "q2");
-        // the batched kernel indexes ids[z * cap + ...]: one FULL selection per query
         std::vector<int32_t> ids2((size_t) nq * cells);
         for (int i = 0; i < nq; ++i) for (int c = 0; c < cells; ++c) ids2[(size_t) i * cells + c] = c;
         int32_t* d_ids2 = dalloc<int32_t>((size_t) nq * cells);
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                d_ids2, ids2.data(), ids2.size() * 4).wait()),
            "ids2");
@@ -373,13 +296,7 @@ int main() {
         for (int i = 0; i < nq; ++i) {
             int32_t st2[k::kStepCount];
             k::qsa_step_fill(st2, cells - 1 - i, s);
-            st2[k::kStepWidth] = cells - i;   // slightly different widths, as verify's windows have
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
+            st2[k::kStepWidth] = cells - i;
             ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                    d_steps2 + i * k::kStepCount, st2, sizeof st2).wait()),
                "steps2");
@@ -399,7 +316,6 @@ int main() {
         double per_q[2] = {0.0, 0.0};
         for (int i = 0; i < nq; ++i)
             for (int h = 0; h < QH; ++h) {
-                // reference over the cells this query's width selects (ids are ascending: the first width)
                 const int w = cells - i;
                 std::vector<float> sc(w);
                 float m = -1e30f;
@@ -415,7 +331,7 @@ int main() {
                 for (int d = 0; d < D; ++d) {
                     float acc = 0.0f;
                     for (int c = 0; c < w; ++c)
-                        acc += sc[c] / l * Vdq_un[((size_t) c * H + h / PER) * D + d];   // dim d only
+                        acc += sc[c] / l * Vdq_un[((size_t) c * H + h / PER) * D + d];
                     const double e = (double) std::fabs(h_at2[((size_t) i * QH + h) * D + d] - acc);
                     max_b = std::max(max_b, e);
                     per_q[i] = std::max(per_q[i], e);
@@ -436,16 +352,11 @@ int main() {
         max_deq = std::max(max_deq, (double) std::fabs(h_attn[i] - ref_deq[i]));
         max_true = std::max(max_true, (double) std::fabs(h_attn[i] - ref_true[i]));
     }
-    // The tensor-core prompt path (qsa_prompt_attn, 0.1.22+) takes hybrid pools as KV_MODE 3: INT8 K, and V
-    // dequantized from its q4_0 blocks to fp16 at gather. Its summation order differs from the old kernel's
-    // (accuracy-level, not bitwise - qsa_prompt_attn.hpp says the same of its int8 mode), so: tolerance check
-    // against the SAME dequant reference, output un-rotated exactly as prefill.cpp does.
     {
         float* d_at4 = dalloc<float>((size_t) QH * D);
         const bool took = k::qsa_prompt_attn_batch(d_q, pools, d_ids, d_step, cells, s, d_at4, 1, nullptr);
         if (!took) {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
-            // AMD: the tensor-core prompt path is CUDA-only, so it refuses every pool and the old kernel runs
             std::printf("[5/5] qsa_prompt_attn mode 3: PASS (refused on HIP - the old kernel runs)\n");
 #else
             std::printf("[5/5] qsa_prompt_attn mode 3: FAIL (refused the hybrid pools)\n");
@@ -472,7 +383,7 @@ int main() {
         }
     }
 
-    const bool attn_ok = max_deq < 5e-3;   // fp32 kernel math vs fp64-ish host accumulation
+    const bool attn_ok = max_deq < 5e-3;
     std::printf("[3/3] mode-3 attention + output fwht: %s (vs dequant ref %.2e, vs true fp32 %.2e)\n",
                 attn_ok ? "PASS" : "FAIL", max_deq, max_true);
 

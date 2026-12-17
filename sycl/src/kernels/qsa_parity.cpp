@@ -1,51 +1,3 @@
-// src/kernels/qsa_parity.cpp - P2.S2's test for the QSA cache, indexer, selection and attention.
-//
-// `ref/qsa.py` carries eleven PROPERTY checks and `ref/model.py::_qsa` is the layer as the model runs it.  The
-// readings a prose transcription gets WRONG, each of which produces a well-formed result of the right shape,
-// are computed here the wrong way round AND required to differ MATERIALLY before the kernel is judged against
-// the right one - a test that only does the second half passes against either reading:
-//
-//   1. `pooled[b]` is rotated at the block's FIRST cell.  The reference's PROPERTY 4 pins it against the
-//      block's LAST cell; both give a unit-norm vector and the same downstream shape.
-//   2. Pool THEN norm (`rms_norm(mean(x))`) and not norm THEN pool (`mean(rms_norm(x))`).  `ref/model.py` L358
-//      is explicit, and the two differ whenever the four cells have different magnitudes.
-//   3. The spare slot's key is `rms_norm(raw[0])` - cell ZERO - and not the last raw key, and the tail cells
-//      map to THAT slot and not to the last complete block.  A three-row raw tail cannot produce it unless
-//      cell 0's key is kept, which is what makes this a real design constraint rather than a detail.
-//   4. The indexer's Relu is PER HEAD, summed afterwards.  `relu(sum_h dot_h)` is the rival reading and
-//      differs whenever any head's dot is negative.
-//   5. The q -> kv head map is `q / 12` (integer division), NOT `q % 2`.  `ref/qsa.py` PROPERTY 7 tests the
-//      same thing; with 24 and 2 the two give [0 x12, 1 x12] and [0,1,0,1,...].
-//   6. The attention reads ONLY the selected cells.  The source writes -inf into the mask and zeros at the
-//      top-k indices, so an unselected cell has weight exactly zero even when it would score highest -
-//      PROPERTY 8's fixture, reproduced here with its own numbers.
-//   7. `attn *= sigmoid(gate)` with the gate taken from the SECOND half of each head's 2*head_dim block, and
-//      the rounding to fp16 happening AFTER the multiply (one rounding, not two).
-//   8. The KV cache is PAGED and the page table is not assumed to be the identity: the pool is written and
-//      read back at page_size 1, 4 and 512 with a REVERSED table, and the kernel's own reading of the layout
-//      is compared against two rivals (linear, i.e. the table ignored; and cell-major inside the page).
-//
-// THE METRIC.  Both sums here - the indexer's sum of four relu'd dots and the attention's weighted sum of
-// value rows - cancel, so a plain |want-got|/|want| reports the condition number instead of the arithmetic.
-// The project has made that mistake four times (rounds 169, 189, 194, 196); where a sum is compared below, the
-// denominator is the magnitude of the TERMS.
-//
-// WHAT SETS EACH TOLERANCE, because a tolerance nobody can explain is one nobody can tighten:
-//   * the fp16 converter, the pool contents, the gathered scratch and the spare indexer key: EXACT.  The only
-//     arithmetic is a conversion, and section 0 checks that conversion against numpy's float16 over 395
-//     vectors covering ties in both directions, subnormals and overflow - an oracle sharing no code with it -
-//     plus all 65,536 fp16 patterns in the reverse direction.
-//   * the pooled block keys: 1e-6.  The pooling and the norm are double on both sides and are bit-exact
-//     BEFORE the rotation; the residual is `rope_neox_apply` (f32, reused rather than re-implemented) against
-//     the reference's float64 rotation, the class round 189 measured at ~1e-7.
-//   * the indexer scores: 1e-6 against Sum|dot_h| + |bias|, set by the fp32 storage of the pooled keys -
-//     2^-24 per element over a 128-term dot.
-//   * the selected ids: EXACT.  `docs/capture-format.md` L127 gives `indexer_ids` no tolerance.
-//   * the attention against a reference reading the SAME fp16 cache: 1e-5, set by f32 accumulation over
-//     256-term dots plus `expf`'s 2 ulp.  This is the KERNEL's number.
-//   * the attention against a reference reading the f32 keys: REPORTED and then checked against the phase's
-//     1e-3 for FP16 paths.  That difference is the FP16 CACHE's cost, not the kernel's, and it is kept
-//     separate so a kernel bug cannot hide inside it.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -73,8 +25,6 @@ using strata::kernels::f32_from_f16;
 void check(dpct::err0 e, const char *what) {
 }
 
-/// A device buffer with the boilerplate folded in.  A test that allocates twenty buffers by hand spends its
-/// attention on memcpy arguments instead of on the kernel.
 template <typename T>
 struct Dev {
     T* p = nullptr;
@@ -92,12 +42,6 @@ struct Dev {
     }
     void put(const std::vector<T>& v) {
         if (!p) alloc(v.size());
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                   p, v.data(), v.size() * sizeof(T)).wait()),
               "H2D");
@@ -119,7 +63,6 @@ std::vector<float> as_f(const std::vector<double>& v) {
     return o;
 }
 
-/// Relative error against the magnitude of the TERMS.  See the header comment.
 double rel_terms(double want, double got, double terms) {
     return std::fabs(want - got) / (terms > 1e-30 ? terms : 1e-30);
 }
@@ -151,35 +94,25 @@ void require(const std::string& name, bool ok, const std::string& detail = "") {
     if (!ok) ++g_bad;
 }
 
-// ================= the reference: ref/qsa.py + ref/model.py, in double =================
-
-/// Which of the rival readings to compute.  The defaults are the SOURCE's reading.
 struct Alt {
-    bool rotate_at_block_start = true;  ///< false: rotate at the block's LAST cell         (WRONG)
-    bool pool_then_norm = true;         ///< false: mean of the per-cell norms              (WRONG)
-    bool dead_from_first = true;        ///< false: the spare key from the LAST raw key     (WRONG)
-    bool rope_raw = false;              ///< true:  rotate the raw keys before pooling      (WRONG)
-    bool relu_per_head = true;          ///< false: relu(sum of the head dots)              (WRONG)
-    bool use_relu = true;               ///< false: no relu at all                          (WRONG)
-    bool use_bias = true;               ///< false: drop the per-block bias                 (WRONG)
-    bool kv_divide = true;              ///< false: q % n_head_kv instead of q / 12          (WRONG)
-    bool apply_scale = true;            ///< false: no 1/sqrt(head_dim)                      (WRONG)
-    bool gate_second_half = true;       ///< false: the gate from the FIRST half             (WRONG)
-    bool gate_sigmoid = true;           ///< false: silu instead of sigmoid                  (WRONG)
+    bool rotate_at_block_start = true;
+    bool pool_then_norm = true;
+    bool dead_from_first = true;
+    bool rope_raw = false;
+    bool relu_per_head = true;
+    bool use_relu = true;
+    bool use_bias = true;
+    bool kv_divide = true;
+    bool apply_scale = true;
+    bool gate_second_half = true;
+    bool gate_sigmoid = true;
 };
 
-/// `x*y + z` with the product ROUNDED first, i.e. no FMA contraction.
-///
-/// MSVC contracts `ss += v*v` into an FMA even under /fp:precise, so the reference was MORE accurate than
-/// the kernel's explicit `__fadd_rn(__fmul_rn(v, v))` and the spare key came out one bit different in 7 of
-/// 128 components.  The kernel's arithmetic is what is under test, so the reference REPRODUCES it instead of
-/// beating it; `volatile` is what stops the compiler re-fusing the two operations.
 double mul_add_plain(double x, double y, double z) {
     const volatile double p = x * y;
     return z + p;
 }
 
-/// `ref/qsa.py::rms_norm` in double, in place.  `w` may be empty (w = None).
 void ref_rms_norm(std::vector<double>& x, const std::vector<float>& w, float eps) {
     double ss = 0;
     for (double v : x) ss = mul_add_plain(v, v, ss);
@@ -187,10 +120,6 @@ void ref_rms_norm(std::vector<double>& x, const std::vector<float>& w, float eps
     for (size_t i = 0; i < x.size(); ++i) x[i] = x[i] * inv * (w.empty() ? 1.0 : (double) w[i]);
 }
 
-/// `ref/qsa.py::rope_neox` in double: NEOX pairs (i, i + n_rot/2), partial over the first n_rot dims.
-///
-/// `terms`, when given, receives the magnitude of each component's TERMS - `|a c| + |b s|` where the
-/// rotation subtracts - so a comparison can divide by that instead of by the result, which cancels.
 void ref_rope_neox(std::vector<double>& x, double pos, int n_rot, double theta,
                    std::vector<double>* terms = nullptr) {
     const int half = n_rot / 2;
@@ -211,9 +140,8 @@ void ref_rope_neox(std::vector<double>& x, double pos, int n_rot, double theta,
     }
 }
 
-const int64_t REF_R = 4;    ///< IDX_BLOCK, checked against the shapes at the top of main
+const int64_t REF_R = 4;
 
-/// `QsaCache`, holding f64 rows - the reference never sees an fp16 key.
 struct RefCache {
     std::vector<std::vector<double>> k, v, raw;
     std::vector<double> pos;
@@ -226,7 +154,6 @@ struct RefCache {
     }
 };
 
-/// `QsaCache.pooled_raw(r)` - BEFORE the norm, which is the only place the 1/r divisor is observable.
 std::vector<double> ref_pooled_raw(const RefCache& c) {
     const int64_t n_bid = c.size() / REF_R, dim = (int64_t) c.raw[0].size();
     std::vector<double> out((size_t) n_bid * dim, 0.0);
@@ -237,7 +164,6 @@ std::vector<double> ref_pooled_raw(const RefCache& c) {
     return out;
 }
 
-/// `pooled_keys` + `dead_pooled_key`, in the readback order `indexer_scores` uses: (n_bid + 1, idx_dim).
 std::vector<double> ref_pooled(const RefCache& c, const std::vector<float>& w_kn, float eps, int n_rot,
                                double theta, const Alt& o,
                                std::vector<double>* terms_out = nullptr) {
@@ -273,12 +199,11 @@ std::vector<double> ref_pooled(const RefCache& c, const std::vector<float>& w_kn
     }
     std::vector<double> dead = rows[o.dead_from_first ? 0 : rows.size() - 1];
     ref_rms_norm(dead, w_kn, eps);
-    ref_rope_neox(dead, 0.0, n_rot, theta);      // the identity, but computed the reference's way
+    ref_rope_neox(dead, 0.0, n_rot, theta);
     for (int64_t d = 0; d < dim; ++d) pooled[(size_t) n_bid * dim + d] = dead[(size_t) d];
     return pooled;
 }
 
-/// `ref/qsa.py::indexer_scores` - per CELL, after the `cell_block` mapping.
 std::vector<double> ref_indexer_scores(const std::vector<double>& pooled, int64_t n_bid,
                                        const std::vector<double>& q_idx, int64_t idx_n_head, int64_t idx_dim,
                                        const std::vector<float>& bias, int64_t n_kv, const Alt& o) {
@@ -303,8 +228,6 @@ std::vector<double> ref_indexer_scores(const std::vector<double>& pooled, int64_
     return cell;
 }
 
-/// `ref/qsa.py::select_cells`, spelled with a stable sort rather than the kernel's threshold search, so the
-/// two are independent implementations of one rule: score DESCENDING, ties by ASCENDING index.
 std::vector<int32_t> ref_select(const std::vector<double>& scores, int64_t n_kv, int64_t top_k, bool dense) {
     std::vector<int32_t> idx((size_t) n_kv);
     for (int64_t j = 0; j < n_kv; ++j) idx[(size_t) j] = (int32_t) j;
@@ -320,8 +243,6 @@ std::vector<int32_t> ref_select(const std::vector<double>& scores, int64_t n_kv,
     return idx;
 }
 
-/// `ref/qsa.py::qsa_attend` over an EXPLICIT selected set, reading K/V from whichever table the caller passes
-/// so that one piece of code runs on the f64 keys and on the fp16 cache's exact f32 values.
 std::vector<double> ref_attend(const std::vector<double>& q, int64_t n_head, int64_t n_head_kv, int64_t head_dim,
                                const std::vector<int32_t>& ids, const std::vector<std::vector<double>>& k,
                                const std::vector<std::vector<double>>& v, const Alt& o,
@@ -353,7 +274,6 @@ std::vector<double> ref_attend(const std::vector<double>& q, int64_t n_head, int
     return out;
 }
 
-/// `ref/model.py::_qsa`'s last two lines.
 std::vector<double> ref_gate(const std::vector<double>& attn, const std::vector<double>& q_full, int64_t n_head,
                              int64_t head_dim, const Alt& o) {
     std::vector<double> out((size_t) n_head * head_dim, 0.0);
@@ -367,18 +287,15 @@ std::vector<double> ref_gate(const std::vector<double>& attn, const std::vector<
     return out;
 }
 
-/// {f32 bits, the fp16 bits numpy produces for it} interleaved.  Generated by
-/// `scripts/_gen_f16_oracle.py` from `np.float16(np.float32(x))`: an oracle that shares no code with
-/// f16_bits.hpp, which is the whole point of the table.
 const uint32_t kOracle[] = {
 #include "qsa_oracle_vectors.inc"
 };
 constexpr int kOracleN = (int) (sizeof(kOracle) / sizeof(kOracle[0])) / 2;
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);   // a crash must not swallow what was printed already
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     bool selftest = false, dense = false, bench = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -411,7 +328,6 @@ int main(int argc, char** argv) {
                 (long long) R, (long long) TOPK, (long long) S.page_size, dense ? "DENSE" : "sparse");
     require("the fixture's r is the artifact's IDX_BLOCK", R == REF_R, "r = " + std::to_string(R));
 
-    // ================= 0. the fp16 converter, against numpy =================
     {
         int mism = 0, subnormal = 0;
         for (int i = 0; i < kOracleN; ++i) {
@@ -431,7 +347,7 @@ int main(int argc, char** argv) {
         int bad_rev = 0;
         for (int h = 0; h < 65536; ++h) {
             const int ex = (h >> 10) & 0x1F, man = h & 0x3FF;
-            if (ex == 31) continue;                    // inf/NaN come from the vector table above
+            if (ex == 31) continue;
             const double mag = ex == 0 ? (double) man * std::ldexp(1.0, -24)
                                        : (double) (1024 + man) * std::ldexp(1.0, ex - 25);
             const double want = (h & 0x8000) ? -mag : mag;
@@ -444,14 +360,10 @@ int main(int argc, char** argv) {
                 std::to_string(bad_rev) + " wrong");
     }
 
-    // ================= 1. kv_append: the paged pool, three page granules =================
-    const int64_t TCELLS = 1100;                     // 275 indexer blocks, and 3 pages at page_size 512
+    const int64_t TCELLS = 1100;
     std::vector<float> kcur_all((size_t) TCELLS * NKV * HD), vcur_all((size_t) TCELLS * NKV * HD);
     for (auto& x : kcur_all) x = rnd(1.0);
     for (auto& x : vcur_all) x = rnd(1.0);
-    // EVERY pointer this kernel set takes is a DEVICE pointer - the append sources, the indexer weights
-    // and the rope tables alike.  The first draft passed `&kcur_all[...]`, `w_kn.data()` and
-    // `cos_tab.data()` straight through, and every kernel that dereferenced one took an illegal access.
     Dev<float> dkcur_all, dvcur_all;
     dkcur_all.put(kcur_all);
     dvcur_all.put(vcur_all);
@@ -466,17 +378,12 @@ int main(int argc, char** argv) {
         c.page_size = ps;
         c.n_pages = (TCELLS + ps - 1) / ps;
         c.table.resize((size_t) c.n_pages);
-        for (int64_t i = 0; i < c.n_pages; ++i) c.table[(size_t) i] = (int32_t) (c.n_pages - 1 - i);   // REVERSED
+        for (int64_t i = 0; i < c.n_pages; ++i) c.table[(size_t) i] = (int32_t) (c.n_pages - 1 - i);
         pages.push_back(std::move(c));
     }
     const std::vector<int32_t> ids = {0, 1, 2, 3, 5, 8, 13, 21, 34, 39, 1099, 700};
 
     for (PageCase& c : pages) {
-        // THE PAGE GRANULE IS A PROPERTY OF THE SHAPES, and the kernel takes it from there rather than from an
-        // argument.  The first version of this fixture left it at 512 while the table described 1-cell pages,
-        // so the kernel indexed a 1100-page table as if it had 3 pages and ran off the pool - which is what an
-        // illegal memory access reported.  A test that feeds one geometry and expects another is measuring
-        // itself; the fix is to build the shapes per case.
         strata::kernels::QsaShapes Sc = S;
         Sc.page_size = c.page_size;
         const size_t pool_n = (size_t) c.n_pages * NKV * c.page_size * HD;
@@ -490,23 +397,17 @@ int main(int argc, char** argv) {
 
         int mism = 0, mism_linear = 0, mism_head_major = 0;
         const int64_t rows_avail = (int64_t) (pool_n / (size_t) HD);
-        // A rival layout's address is HYPOTHETICAL: where it would put the value may be outside the pool,
-        // and reading there is a host access violation rather than a mismatch.  Off the end counts as
-        // "the value is not where the rival would put it", which is the claim being tested.
         auto elsewhere = [&](int64_t r) { return r < 0 || r >= rows_avail; };
         for (int64_t cell = 0; cell < TCELLS; ++cell)
             for (int64_t h = 0; h < NKV; ++h)
                 for (int64_t d = 0; d < HD; ++d) {
                     const size_t src = (size_t) (cell * NKV + h) * HD + d;
                     const uint16_t wk = f16_from_f32(kcur_all[src]), wv = f16_from_f32(vcur_all[src]);
-                    // the DECLARED layout: [page][kv_head][page_size][head_dim]
                     const int64_t row = ((int64_t) c.table[(size_t) (cell / c.page_size)] * NKV + h) * c.page_size +
                                         (cell % c.page_size);
                     if (hk[(size_t) row * HD + d] != wk || hv[(size_t) row * HD + d] != wv) ++mism;
-                    // rival (a): the page table ignored, i.e. written at the logical address
                     const int64_t rl = (cell * NKV + h) * c.page_size + (cell % c.page_size);
                     if (elsewhere(rl) || hk[(size_t) rl * HD + d] != wk) ++mism_linear;
-                    // rival (b): cell-major inside the page instead of head-major
                     const int64_t rh = ((int64_t) c.table[(size_t) (cell / c.page_size)] * c.page_size +
                                         (cell % c.page_size)) * NKV + h;
                     if (elsewhere(rh) || hk[(size_t) rh * HD + d] != wk) ++mism_head_major;
@@ -517,8 +418,6 @@ int main(int argc, char** argv) {
         verdict("  the page table is observable at page_size " + std::to_string(c.page_size),
                 (double) mism_linear / n_tot > 0.5,
                 pct((double) mism_linear / n_tot) + " (linear vs declared)");
-        // The head-major rival is IDENTICAL to the declared layout when page_size == 1 (both reduce to
-        // `cell * n_head_kv + h`), so the separation is only asserted where the layouts actually differ.
         if (c.page_size >= 4) {
             verdict("  head-major-in-page is observable at page_size " + std::to_string(c.page_size),
                     (double) mism_head_major / n_tot > 0.5,
@@ -543,25 +442,15 @@ int main(int argc, char** argv) {
                 std::to_string(gm) + " wrong bits");
     }
 
-    // ================= 2. indexer_key_append =================
-    const int64_t NT = 10;                           // 2 complete blocks + a 2-cell tail
-    // The cells sit at POSITIONS 100..109, not at 0..9: `QsaCache.pos` is what the reference rotates by,
-    // and a kernel that assumes position == cell index is wrong for any sequence that does not start at 0
-    // (prefix reuse, phase 5).  With base 100 the two readings are 514% apart, which is asserted below.
+    const int64_t NT = 10;
     const int32_t POS_BASE = 100;
     RefCache rc;
     std::vector<float> raw_flat;
     for (int64_t t = 0; t < NT; ++t) {
         std::vector<double> kk((size_t) (NKV * HD)), vv((size_t) (NKV * HD)), rr((size_t) IDXD);
         for (int64_t i = 0; i < NKV * HD; ++i) { kk[(size_t) i] = gauss(rng); vv[(size_t) i] = gauss(rng); }
-        // cell MAGNITUDES 1, 4, 16, 64 - for the same reason round 196 gave its residual streams different
-        // scales: four i.i.d. rows of normal noise have nearly the same norm by accident, so "pool then norm"
-        // and "norm then pool" would agree to within the noise and the fixture could not see its own trap.
         for (int64_t d = 0; d < IDXD; ++d) rr[(size_t) d] = gauss(rng) * std::pow(4.0, (double) (t % 4));
         for (int64_t d = 0; d < IDXD; ++d) raw_flat.push_back((float) rr[(size_t) d]);
-        // The reference gets the f32 PROMOTION of what the device gets, not the f64 original.  Feeding it
-        // the f64 values left a 6e-8 relative difference, which is invisible in a score but crosses an f32
-        // rounding boundary in one value in four - and the spare key is asserted BIT-EXACT.
         for (int64_t d = 0; d < IDXD; ++d) rr[(size_t) d] = (double) raw_flat[(size_t) t * IDXD + d];
         rc.append(kk, vv, rr, (double) (100 + t));
     }
@@ -577,14 +466,12 @@ int main(int argc, char** argv) {
     const int64_t n_bid = NT / R;
     const size_t pooled_n = (size_t) (n_bid + 1) * IDXD;
     Dev<float> dpooled(pooled_n), ddead((size_t) IDXD), dtail((size_t) (R - 1) * IDXD);
-    Dev<int32_t> dblockpos(1);      // the rotation position, which only the DEVICE may read
-    // The POSITION is a device value now, because a host scalar would be baked into a captured graph.  One
-    // `cudaMemcpy` per cell here; the layer keeps this buffer and updates it per token.
+    Dev<int32_t> dblockpos(1);
     Dev<int32_t> dpos(1);
     {
         strata::kernels::QsaIndexerBuffers bufs{dtail.p, ddead.p, dpooled.p, dblockpos.p};
         Dev<float> draw((size_t) IDXD);
-        for (int64_t t = 0; t < NT; ++t) {      // one cell at a time: the tail is a ring and the spare row MOVES
+        for (int64_t t = 0; t < NT; ++t) {
             check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                        .memcpy(draw.p,
                                                &raw_flat[(size_t)t * IDXD],
@@ -604,8 +491,6 @@ int main(int argc, char** argv) {
         const std::vector<double> want = ref_pooled(rc, w_kn, EPS, (int) S.n_rot, THETA, Alt{}, &terms);
         const std::vector<double> want_raw = ref_pooled_raw(rc);
 
-        // (a) the spare slot: BIT-EXACT, because rope at position 0 is the identity in both (cos = 1, sin = 0
-        //     exactly), so the residual the pooled rows carry from the f32 rope cannot appear here.
         int dead_bad = 0;
         for (int64_t d = 0; d < IDXD; ++d)
             if (got_dead[(size_t) d] != (float) want[(size_t) n_bid * IDXD + d]) ++dead_bad;
@@ -614,10 +499,6 @@ int main(int argc, char** argv) {
         require("the spare slot is at row n_bid and nowhere else", n_bid == 2,
                 "10 cells / r=4 -> 2 complete blocks");
 
-        // (b) the pooled blocks against the reference
-        // THE DENOMINATOR IS THE ROPE'S TERMS, not the result: `a*cos - b*sin` cancels, and the kernel's
-        // rotation runs in f32 over an f32 table (6e-8 per term) while the reference's runs in f64.  Dividing
-        // by the result reports the cancellation, which is what made this read 1.067e-06 against a 1e-6 bar.
         double worst = 0;
         for (int64_t b = 0; b < n_bid; ++b)
             for (int64_t d = 0; d < IDXD; ++d) {
@@ -628,8 +509,6 @@ int main(int argc, char** argv) {
         report("pooled block keys vs the reference", worst, "rel/|rope terms|");
         if (!(worst <= 1e-6)) { std::printf("    *** over 1e-6 ***\n"); ++g_bad; }
 
-        // (c) THE INCOMPLETE TAIL IS NOT POOLED: the two tail cells take the SPARE slot's score, which is cell
-        //     0's key - not their own mean.  A rival reading that pools them would still fill every row.
         {
             std::vector<double> tm((size_t) IDXD, 0.0);
             for (int64_t i = n_bid * R; i < NT; ++i)
@@ -646,8 +525,6 @@ int main(int argc, char** argv) {
         auto sep = [&](const std::string& name, const Alt& a) {
             const std::vector<double> alt = ref_pooled(rc, w_kn, EPS, (int) S.n_rot, THETA, a);
             double num = 0, den = 0;
-            // Rows 0..n_bid INCLUSIVE: the spare slot is row n_bid and three of the four rivals change
-            // nothing else, so leaving it out made "the spare key from the LAST raw key" separate 0.00%.
             for (int64_t b = 0; b <= n_bid; ++b)
                 for (int64_t d = 0; d < IDXD; ++d) {
                     num += std::fabs(alt[(size_t) b * IDXD + d] - want[(size_t) b * IDXD + d]);
@@ -663,8 +540,7 @@ int main(int argc, char** argv) {
         sep("the spare key from the LAST raw key is observable", a3);
         Alt a4; a4.rope_raw = true;
         sep("rotating the RAW indexer keys is observable", a4);
-        {   // THE POSITION BASE.  The same reference with the cells at 0..9 instead of 100..109 - i.e.
-            // what a kernel that equates a cell's position with its index would compute.
+        {
             RefCache flat = rc;
             for (int64_t j = 0; j < NT; ++j) flat.pos[(size_t) j] = (double) j;
             const std::vector<double> alt = ref_pooled(flat, w_kn, EPS, (int) S.n_rot, THETA, Alt{});
@@ -678,9 +554,6 @@ int main(int argc, char** argv) {
                     pct(num / den));
         }
 
-        // (d) THE TRAP THIS FIXTURE CANNOT SEE, measured and reported rather than hidden.  `rms_norm` divides
-        //     by sqrt(mean(x^2) + eps), so the 1/r in the mean cancels EXCEPT through eps: mean and sum differ
-        //     by ~eps/(2*mean(x^2)) relative.  `ref/qsa.py` L463-465 makes the same point about its own test.
         {
             std::vector<double> psum = want_raw;
             for (auto& x : psum) x *= (double) R;
@@ -709,13 +582,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ================= 3. qsa_index =================
     std::vector<float> q_idx((size_t) (IDXN * IDXD));
     for (auto& x : q_idx) x = rnd(1.0);
-    // A bias of ~0.4 against scores of ~20 separates "applies the bias" from "drops it" by 3.4%, which
-    // is not a fixture that can see its own trap. This is a guard for the kernel's optional additional
-    // bias, separate from the mandatory incomplete-tail bias; it is sized to
-    // be comparable with the scores so that dropping it is material.
     std::vector<float> bias((size_t) (n_bid + 1));
     for (auto& x : bias) x = rnd(8.0f);
     {
@@ -733,8 +601,6 @@ int main(int argc, char** argv) {
         const std::vector<double> want =
             ref_indexer_scores(p64, n_bid, q_idx64, IDXN, IDXD, bias, n_kv, Alt{});
 
-        // The score is a SUM of four relu'd dots plus the bias, so the denominator is the magnitude of the
-        // TERMS - |dot| bounds a relu'd dot from above and is what is used here.
         double worst = 0;
         for (int64_t j = 0; j < n_kv; ++j) {
             const int64_t cb = std::min(j / R, n_bid);
@@ -758,7 +624,6 @@ int main(int argc, char** argv) {
         auto sep_scores = [&](const std::string& name, const Alt& a) {
             const std::vector<double> alt = ref_indexer_scores(p64, n_bid, q_idx64, IDXN, IDXD, bias, n_kv, a);
             double num = 0, den = 0;
-            // The mandatory tail bias must not swamp the score-arithmetic fixture.
             for (int64_t j = 0; j < n_bid * R; ++j) {
                 num += std::fabs(alt[(size_t) j] - want[(size_t) j]);
                 den += std::fabs(want[(size_t) j]);
@@ -773,10 +638,6 @@ int main(int argc, char** argv) {
         sep_scores("dropping the per-block bias is observable", a7);
     }
 
-    // Causal decode's incomplete tail must survive even when its dot-product score
-    // ties every completed block. The oracle supplies +1e9 in set_input_qsa;
-    // without it, ascending-index top-k drops every tail after the sparse switch.
-    // Replay one captured graph across block/page boundaries to catch stale bias.
     {
         const int64_t max_n = 20480;
         const int64_t max_blocks = max_n / R + 1;
@@ -842,7 +703,6 @@ int main(int argc, char** argv) {
             "tail stream destroy");
     }
 
-    // ================= 4. topk_512, against an independent sort =================
     {
         const int64_t CAP = strata::kernels::qsa_selection_width(MAXC, S);
         Dev<float> dsc;
@@ -882,19 +742,13 @@ int main(int argc, char** argv) {
         one("topk_512 n_kv = 5000 (random)", 5000);
         one("topk_512 n_kv = 32768 (= kTopkMaxCells)", MAXC);
 
-        // ALL-EQUAL scores: every cell ties, so the answer must be 0..width-1 and any other tie rule shows up
-        // on the first element.  ggml does not specify the rule; the reference and the kernel both say
-        // ascending index, and this is the case that distinguishes them.
         std::fill(sc.begin(), sc.begin() + 2052, 0.25f);
         one("topk_512 with 2052 EQUAL scores (every cell ties)", 2052);
 
-        // a tie BLOCK straddling the cut: 100 cells share the cut score and only some of them fit
         for (int64_t j = 0; j < 5000; ++j) sc[(size_t) j] = (float) (-(double) j);
         for (int64_t j = 2051 - 50; j < 2051 + 50; ++j) sc[(size_t) j] = -1000.0f;
         one("topk_512 with a 100-cell tie straddling the cut", 5000);
 
-        // THE IDENTITY BELOW THE BOUND.  `select_cells` returns `arange` whenever width == n_kv, which is what
-        // "selection skipped when context <= 2,048" means - and it holds to 2,051, not 2,048.
         for (int64_t n : {(int64_t) 2048, (int64_t) 2051}) {
             for (int64_t j = 0; j < n; ++j) sc[(size_t) j] = rnd(1.0);
             const std::vector<int32_t> g = one(std::string("topk_512 n_kv = ") + std::to_string(n) +
@@ -904,7 +758,7 @@ int main(int argc, char** argv) {
             for (int64_t j = 0; j < n && ident; ++j) if (g[(size_t) j] != j) ident = false;
             require("  ...and it really is 0,1,2,...", ident);
         }
-        {   // one past the bound the identity must FAIL, or the two checks above prove nothing
+        {
             for (int64_t j = 0; j < 2052; ++j) sc[(size_t) j] = rnd(1.0);
             const std::vector<int32_t> g = one("topk_512 n_kv = 2052 is NOT the identity", 2052);
             std::vector<char> kept(2052, 0);
@@ -918,10 +772,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ================= 5. qsa_attend on the loud-cell fixture =================
-    // `ref/qsa.py` PROPERTY 8's own numbers: a key with 100 in its first dim against zeros, a value of 10
-    // against 1, and q[:,0] = 1.  The logit gap is 100/sqrt(256) = 6.25, so the loud cell takes ~99% of its
-    // head's weight - and exactly zero when it is not in the selected set.
     {
         const int64_t N = 8;
         std::vector<std::vector<double>> k2, v2;
@@ -952,7 +802,6 @@ int main(int argc, char** argv) {
         for (int64_t j = 0; j < N; ++j) all[(size_t) j] = (int32_t) j;
         for (int64_t j = 0; j < N - 1; ++j) no_loud[(size_t) j] = (int32_t) j;
 
-        // the scratch is written directly here (no pool), so this section is about the attention alone
         strata::kernels::qsa_attend(dq.p, dks.p, dvs.p, N, S, dattn.p, dwt.p, nullptr);
         const std::vector<double> out_all = as_d(dattn.get((size_t) NH * HD));
         strata::kernels::qsa_attend(dq.p, dks.p, dvs.p, N - 1, S, dattn.p, nullptr, nullptr);
@@ -982,13 +831,9 @@ int main(int argc, char** argv) {
         };
         Alt a8; a8.kv_divide = false;
         sep_attend("q % 2 vs q / 12 for the kv head is observable", a8);
-        // The scale trap is NOT asserted on this fixture: its softmax is saturated (the loud cell holds 99%
-        // of the weight, so removing a 16x logit scale moves it to 100% and the output by 1.09%).  It is
-        // asserted on the random 2100-cell fixture below, where the logits are O(10) and the temperature
-        // actually matters.  This is round 196's lesson about a fixture that cannot see its own trap.
         std::printf("  %-48s %-6s %s\n", "  (the scale trap is measured on the random fixture)", "--",
                     "this fixture's softmax is saturated");
-        {   // the mask: the same reference with and without the loud cell in the selected set
+        {
             const std::vector<double> with_loud = ref_attend(q, NH, NKV, HD, all, k2, v2, Alt{}, nullptr);
             const std::vector<double> without = ref_attend(q, NH, NKV, HD, no_loud, k2, v2, Alt{}, nullptr);
             double num = 0, den = 0;
@@ -1000,10 +845,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ================= 6. the whole layer at n_kv = 2100, so the selection is genuinely sparse =============
     int64_t width = 0;
     {
-        const int64_t T = 2100;                      // > 2051, so `width` really truncates
+        const int64_t T = 2100;
         width = strata::kernels::qsa_selection_width(T, S);
         std::vector<float> pk((size_t) T * NKV * HD), pv((size_t) T * NKV * HD), praw((size_t) T * IDXD);
         std::vector<std::vector<double>> k16((size_t) T), v16((size_t) T);
@@ -1023,7 +867,7 @@ int main(int argc, char** argv) {
                 praw[(size_t) t * IDXD + d] = (float) rr[(size_t) d];
             }
             for (int64_t i = 0; i < NKV * HD; ++i) {
-                kk[(size_t) i] = (double) pk[(size_t) t * NKV * HD + i];       // the f32 the device got
+                kk[(size_t) i] = (double) pk[(size_t) t * NKV * HD + i];
                 vv[(size_t) i] = (double) pv[(size_t) t * NKV * HD + i];
             }
             for (int64_t d = 0; d < IDXD; ++d) rr[(size_t) d] = (double) praw[(size_t) t * IDXD + d];
@@ -1035,12 +879,12 @@ int main(int argc, char** argv) {
                 v16[(size_t) t][(size_t) i] = (double) f32_from_f16(f16_from_f32(pv[(size_t) t * NKV * HD + i]));
             }
         }
-        const int64_t p_nbid = T / R;                // 525 complete blocks; the spare key sits at row 525
+        const int64_t p_nbid = T / R;
         const int64_t page_size = 64, n_pages = (T + page_size - 1) / page_size;
-        strata::kernels::QsaShapes Sp = S;           // the granule lives in the shapes: see section 1
+        strata::kernels::QsaShapes Sp = S;
         Sp.page_size = page_size;
         std::vector<int32_t> table((size_t) n_pages);
-        for (int64_t i = 0; i < n_pages; ++i) table[(size_t) i] = (int32_t) (n_pages - 1 - i);   // REVERSED
+        for (int64_t i = 0; i < n_pages; ++i) table[(size_t) i] = (int32_t) (n_pages - 1 - i);
 
         Dev<int32_t> dtab;
         dtab.put(table);
@@ -1089,8 +933,6 @@ int main(int argc, char** argv) {
         require("the selected set matches the reference (2100 cells, width 2051)", sel_sparse == sel_want,
                 std::to_string(width) + " ids");
 
-        // HOW CLOSE IS THE CUT?  `indexer_ids` is an EXACT capture key, so a boundary gap of a few fp32 ulp
-        // would make it sensitive to the accumulation order.  The gap is measured in ulp of the cut score.
         {
             std::vector<char> issel((size_t) T, 0);
             for (int32_t id : sel_sparse) issel[(size_t) id] = 1;
@@ -1098,9 +940,6 @@ int main(int argc, char** argv) {
             for (int32_t id : sel_sparse) lo = std::min(lo, sc_want[(size_t) id]);
             for (int64_t j = 0; j < T; ++j) if (!issel[(size_t) j]) hi = std::max(hi, sc_want[(size_t) j]);
             if (lo == hi) {
-                // The cut sits inside a group of cells that all score exactly the same - here 0.0, a relu
-                // signal with all four head dots negative - so nothing but the ascending-index rule decides
-                // which of them survive.  A gap metric is undefined there; the tie is the finding.
                 int64_t tied_in = 0, tied_out = 0;
                 for (int32_t id : sel_sparse) if (sc_want[(size_t) id] == lo) ++tied_in;
                 for (int64_t j = 0; j < T; ++j) if (!issel[(size_t) j] && sc_want[(size_t) j] == lo) ++tied_out;
@@ -1114,8 +953,6 @@ int main(int argc, char** argv) {
             }
         }
 
-        // the pipeline.  `--qsa-dense` swaps the SELECTION for every cell and keeps everything else; the sparse
-        // selection above is still compared against the reference either way.
         std::vector<int32_t> sel = sel_sparse;
         if (dense) {
             sel.resize((size_t) T);
@@ -1141,7 +978,7 @@ int main(int argc, char** argv) {
             den += std::fabs(attn_f16[i]);
         }
         report("qsa_attend vs the reference on the SAME fp16 cache", num / den, "rel");
-        {   // the SCALE trap, on data whose softmax is not saturated
+        {
             Alt a; a.apply_scale = false;
             const std::vector<double> alt = ref_attend(q64, NH, NKV, HD, sel, k16, v16, a, nullptr);
             double n2 = 0, d2 = 0;
@@ -1169,7 +1006,6 @@ int main(int argc, char** argv) {
             report("the returned weights vs the reference (head 0)", wn / wd, "rel");
         }
 
-        // the gate
         std::vector<float> q_full((size_t) (NH * 2 * HD));
         for (auto& x : q_full) x = rnd(2.0);
         Dev<float> dqf, dattnf;
@@ -1206,14 +1042,9 @@ int main(int argc, char** argv) {
         Alt a11; a11.gate_sigmoid = false;
         sep_gate("silu instead of sigmoid on the QSA gate is observable", a11);
 
-        // DENSE vs SPARSE.  Below the bound the width IS n_kv, so the two paths must agree EXACTLY (P1.S4's
-        // isolation property, `ref/qsa.py` PROPERTY 9b); above it they must differ, or the switch is a no-op.
         require("below the bound, dense and sparse are the SAME selection",
                 ref_select(sc_want, 2000, TOPK, false) == ref_select(sc_want, 2000, TOPK, true));
         {
-            // BOTH SIDES COMPUTED HERE, from their own id lists and independently of `--qsa-dense`.  The first
-            // version compared against the pipeline's `attn`, which in dense mode IS the dense attention - so the
-            // switch silently turned the check into a comparison of a thing with itself and reported 0.00%.
             const std::vector<int32_t> dense_all = ref_select(sc_want, T, TOPK, true);
             auto attend_ids = [&](const std::vector<int32_t>& ids) {
                 Dev<int32_t> did;
@@ -1236,7 +1067,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ================= 7. the empty selection =================
     {
         Dev<float> dq((size_t) NH * HD), dattn((size_t) NH * HD);
         dq.put(std::vector<float>((size_t) NH * HD, 1.0f));
@@ -1248,9 +1078,8 @@ int main(int argc, char** argv) {
         require("an EMPTY selection gives a zero attention, not a NaN", allz, "all 6144 elements zero");
     }
 
-    // ================= 8. --bench: what one QSA layer costs at 32K of context =================
     if (bench) {
-        const int64_t T = MAXC;                      // 32,768 cells = 32K of context
+        const int64_t T = MAXC;
         const int64_t nbid = T / R;
         const int64_t ps = S.page_size, n_pages = (T + ps - 1) / ps;
         const int64_t w = strata::kernels::qsa_selection_width(T, S);
@@ -1333,24 +1162,10 @@ int main(int argc, char** argv) {
         });
     }
 
-    // ================= 6. indexer_key_append IS CAPTURABLE =================
-    //
-    // THE PROPERTY THE DEVICE-POSITION REFACTOR WAS FOR, TESTED DIRECTLY rather than argued.  `indexer_key_append`
-    // took `int64_t pos` as a host scalar, which a CUDA graph bakes in at capture time - so a captured call
-    // would replay the first token's position forever: `slot = pos % r` never advances, no block completes, and
-    // the indexer keeps pooling cells 0-3 for the whole sequence.
-    //
-    // The test captures ONE call, then replays the SAME graph twice with `pos_dev` and `raw` changed between
-    // them, and requires the second replay to land in a DIFFERENT pooled row with the reference's value.  If the
-    // position were still baked in, both replays would write row 0 and the pooled rows would be identical.
-    //
-    // That is the negative control built into the assertion: "row 1 is correct" alone could also pass for a
-    // graph that reread the position by accident, but "row 0 unchanged AND row 1 correct AND row 1 != row 0"
-    // cannot pass for a baked-in position.
     {
         std::printf("\n-- indexer_key_append under graph capture\n");
         const int R2 = 4;
-        const int64_t NCELL = 8;                       // two complete blocks of r=4
+        const int64_t NCELL = 8;
         const size_t IDXD2 = (size_t) IDXD;
         std::vector<float> raw2((size_t) NCELL * IDXD2);
         for (size_t i = 0; i < raw2.size(); ++i) raw2[i] = (float) std::sin((double) i * 0.013) * 2.0f - 0.3f;
@@ -1361,7 +1176,6 @@ int main(int argc, char** argv) {
         Dev<float> raw2d(IDXD2);
         strata::kernels::QsaIndexerBuffers bufs2{tail2.p, dead2.p, pooled2.p, bpos2.p};
 
-        // capture ONE call, on its own stream
         dpct::queue_ptr cs = &dpct::get_in_order_queue();
         check(DPCT_CHECK_ERROR(
                   cs = dpct::get_current_device().create_queue(true)),
@@ -1386,7 +1200,6 @@ int main(int argc, char** argv) {
                       g2->finalize())),
               "inst");
 
-        // replay A: cells 0..3, which completes block 0
         for (int t = 0; t < 4; ++t) {
             check(DPCT_CHECK_ERROR(
                       (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
@@ -1402,7 +1215,6 @@ int main(int argc, char** argv) {
         }
         const std::vector<float> afterA = pooled2.get((size_t) (nb2 + 2) * IDXD2);
 
-        // replay B: cells 4..7 through the SAME graph, which completes block 1
         for (int t = 4; t < 8; ++t) {
             check(DPCT_CHECK_ERROR(
                       (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
@@ -1423,7 +1235,6 @@ int main(int argc, char** argv) {
 
         std::printf("  %-44s %zu nodes for one call\n", "the pooled kernel is capturable", nodes2);
 
-        // row 0 must be UNTOUCHED by the second block's replays
         int row0_same = 0;
         for (size_t d = 0; d < IDXD2; ++d)
             if (afterA[d] == afterB[d]) ++row0_same;
@@ -1431,7 +1242,6 @@ int main(int argc, char** argv) {
                     IDXD2);
         if (row0_same != (int) IDXD2) ++g_bad;
 
-        // row 1 must now be FILLED by the captured graph - the whole point
         int row1_nonzero = 0;
         for (size_t d = 0; d < IDXD2; ++d)
             if (afterB[IDXD2 + d] != 0.0f) ++row1_nonzero;
@@ -1439,36 +1249,22 @@ int main(int argc, char** argv) {
                     row1_nonzero, IDXD2);
         if (row1_nonzero != (int) IDXD2) ++g_bad;
 
-        // and the two rows must DIFFER, which a baked-in position cannot produce
         int rows_differ = 0;
         for (size_t d = 0; d < IDXD2; ++d)
             if (afterB[d] != afterB[IDXD2 + d]) ++rows_differ;
         std::printf("  %-44s %d of %zu differ\n", "the two pooled rows are different keys", rows_differ,
                     IDXD2);
-        // A baked-in position would have written row 0 a second time and left row 1 at zero, so these two
-        // assertions together are the negative control for the refactor.
         if (rows_differ != (int) IDXD2) ++g_bad;
 
         check(DPCT_CHECK_ERROR(delete (ex2)), "exd");
         check(DPCT_CHECK_ERROR(delete (g2)), "gd");
     }
 
-    // ================= the NATIVE indexer's batched append vs the sequential one =================
-    // The prefill path appends a chunk in one native_qsa_indexer_append_batch call, the decode path appends
-    // token by token - and one cache must never be able to tell which path filled it (rope_scaling.hpp's
-    // one-rotation rule).  So the batch's whole end state must be BIT-IDENTICAL to the sequential appends',
-    // under all three scaling configs: none (today's rotation), linear 2 (pure angle shrink, no correction)
-    // and yarn 2 (corr-dims ramp and the mscale magnitude) - both kernels must take the same RopeScaling.
-    // "Bit-identical" is asserted on the bit representations (memcmp of the state words): float != would
-    // pass a NaN-payload or -0.0 flip that the claim does not cover.  Eight cells: exactly two completed
-    // blocks, so the paths' end states agree on block_pos too (a mid-block chunk end leaves the sequential
-    // path pointing at the open block's base and the batch at the last completed one's - upstream C-2's own
-    // semantics, the same for every scaling; see native_qsa_indexer.hpp's block_pos contract).
     {
         std::printf("\n-- the native indexer's batched append vs the sequential one\n");
-        const int64_t NB = 8;                          // exactly two complete blocks of r=4
-        const int32_t BASE = 100;                      // positions 100..107, not cell indices 0..7
-        const int64_t MC = 1024;                       // the capacity both sides validate against
+        const int64_t NB = 8;
+        const int32_t BASE = 100;
+        const int64_t MC = 1024;
         using RST = strata::kernels::RopeScalingType;
         struct Variant { const char* name; RST type; double factor; double ext; };
         const Variant variants[] = {{"none", RST::None, 1.0, 0.0},
@@ -1512,7 +1308,7 @@ int main(int argc, char** argv) {
             drawAll.put(raws);
             strata::kernels::QsaIndexerBuffers bufsA{tailA.p, deadA.p, pooledA.p, bposA.p};
             strata::kernels::QsaIndexerBuffers bufsB{tailB.p, deadB.p, pooledB.p, bposB.p};
-            for (int64_t t = 0; t < NB; ++t) {         // the sequential side: one cell, its device position
+            for (int64_t t = 0; t < NB; ++t) {
                 check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                            .memcpy(draw.p,
                                                    &raws[(size_t)t * IDXD],
@@ -1525,14 +1321,9 @@ int main(int argc, char** argv) {
                                            .wait()),
                       "pos");
                 strata::kernels::native_qsa_indexer_append(draw.p, dpos.p, BASE, dw_kn.p, EPS, bufsA, S, MC, sc, cs);
-                // SYCL port: cudaMemcpy on the legacy stream waited for this append before the next copy refilled
-                // `draw`; a default-queue copy does not wait for work on `cs`, so without this the next cell's raw
-                // keys could overwrite this one before the kernel reads them
                 check(DPCT_CHECK_ERROR(cs->wait()), "append");
             }
             strata::kernels::native_qsa_indexer_append_batch(drawAll.p, NB, 0, BASE, dw_kn.p, EPS, bufsB, S, MC, sc, cs);
-            // #783 PR-d: native_qsa_indexer_append_steps - the verify window's n cells in one launch (positions at a
-            // stride: kStepCount in a window, 1 in the commit graph) - leaves the same buffers as the sequential calls
             for (const int stride : {1, 5}) {
                 Dev<float> pooledC(prows), deadC(IDXD), tailC(trows);
                 Dev<int32_t> bposC(1), dposC((size_t) NB * stride);
@@ -1554,12 +1345,6 @@ int main(int argc, char** argv) {
                       "zero");
                 std::vector<int32_t> hp((size_t) NB * stride, -1);
                 for (int64_t t = 0; t < NB; ++t) hp[(size_t) t * stride] = (int32_t) t;
-                /*
-                DPCT1114: cudaMemcpy is migrated to asynchronization
-                memcpy, assuming in the original code the source host memory is
-                pageable memory. If the memory is not pageable, call wait() on
-                event return by memcpy API to ensure synchronization behavior.
-                */
                 check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                           dposC.p, hp.data(), hp.size() * 4).wait()),
                       "pos");
@@ -1605,15 +1390,6 @@ int main(int argc, char** argv) {
               "csd");
     }
 
-    // ================= the spare (position 0) under rope scaling: the table indexer vs the native one =========
-    // The spare key (`dead`, and `pooled[0]` until the first block completes) rotates at angle 0.  Its sine is
-    // 0 in every scaling, so the rotation is `v * cos_tab[0][pair]`: exactly `v` unscaled (row 0 is (1, 0), the
-    // bit-exact value section 2 asserts), `v * mscale` under YaRN - the magnitude every other pooled row and
-    // the native kernel's spare carry.  The table kernel used to skip the rotation at position 0, which left
-    // the spare the one unscaled key of a scaled cache.  Asserted per variant: the table spare is BIT-EXACTLY
-    // the unscaled spare times row 0 on the rotated dims and the unscaled spare past them; `pooled[0]` equals
-    // `dead`; the native spare carries the same factor (to f32 rounding: its mscale is formed in float); and
-    // under YaRN the factor is observable (row 0 is not 1).
     {
         std::printf("\n-- the spare key (position 0) under rope scaling: table indexer vs native indexer\n");
         using RST = strata::kernels::RopeScalingType;
@@ -1636,7 +1412,6 @@ int main(int argc, char** argv) {
                   cs = dpct::get_current_device().create_queue(true)),
               "cs");
         const size_t prows = (size_t) (MC / R + 1) * IDXD, trows = (size_t) (R - 1) * IDXD;
-        // one cell at position 0 through either kernel; returns (dead, pooled[0])
         auto spare = [&](bool native, const strata::kernels::RopeScaling &sc,
                          std::vector<float> &dead,
                          std::vector<float> &pooled0) {

@@ -1,7 +1,3 @@
-// The prompt path's MoE kernels at a RUNTIME routes-per-token (`k_top`): the artifact's k (the default argument), 16
-// (--experts 16: its own template) and the other values of 1..32 (the runtime-k kernels), against a host replay of each
-// contract.  The combine sums are an FMA chain in k order, so the replay is bitwise; the shared expert's sigmoid is left
-// out of the comparison (shared = 0, where the kernels add exactly 0).
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
@@ -48,11 +44,10 @@ std::vector<T> down(const T* d, size_t n) {
 
 int g_bad = 0;
 
-// route(): the ids in the host's order (ties to the lower id) and the renormalised softmax weights of the router
 void test_route(hipStream_t st, std::mt19937& rng, int n_expert, int k) {
     const int T = 13;
     std::vector<float> lg((size_t) T * n_expert);
-    for (auto& v : lg) v = (float) ((int) (rng() % 2001) - 1000) * 0.031f;   // coarse: exact ties among the top
+    for (auto& v : lg) v = (float) ((int) (rng() % 2001) - 1000) * 0.031f;
     for (int t = 0; t < T; ++t) lg[(size_t) t * n_expert + (size_t) (rng() % n_expert)] = std::nanf("");
     float* d_l = up(lg);
     int32_t* d_i = nullptr;
@@ -73,8 +68,6 @@ void test_route(hipStream_t st, std::mt19937& rng, int n_expert, int k) {
         for (int i = 0; i < n_expert; ++i) { p[i] = std::exp(row[i] - mx); sum += p[i]; }
         const float rcp = 1.0f / sum;
         for (int i = 0; i < n_expert; ++i) { p[i] *= rcp; if (std::isnan(p[i])) p[i] = -FLT_MAX; }
-        // the picks are ordered by these probabilities (a NaN logit is -FLT_MAX, never picked while k <= 32), ties to
-        // the lower id
         std::vector<int> ord(n_expert);
         for (int i = 0; i < n_expert; ++i) ord[i] = i;
         std::sort(ord.begin(), ord.end(), [&](int a, int b) { return p[a] != p[b] ? p[a] > p[b] : a < b; });
@@ -91,7 +84,7 @@ void test_route(hipStream_t st, std::mt19937& rng, int n_expert, int k) {
 
 struct In {
     int T, k;
-    std::vector<float> d, w, sh, sg, sd;        // D [T*k, N], w [T*k], shared [T, N], sg [T], row_sd [T*k]
+    std::vector<float> d, w, sh, sg, sd;
     std::vector<int32_t> slot, pair;
 };
 In make_in(std::mt19937& rng, int T, int k, bool scaled) {
@@ -105,7 +98,6 @@ In make_in(std::mt19937& rng, int T, int k, bool scaled) {
     for (auto& v : in.w) v = u(rng);
     for (auto& v : in.sg) v = u(rng);
     if (scaled) { in.sd.resize(rows); for (auto& v : in.sd) v = 0.5f + 0.5f * u(rng); }
-    // the slots: each row's own slot (shifted once past the first), the pair p = the routed entry t * k + j
     for (size_t r = 0; r < rows; ++r) {
         in.slot[r] = (int32_t) (r == 0 ? 0 : r - 1);
         in.pair[r] = (int32_t) r;
@@ -148,7 +140,6 @@ void test_combine(hipStream_t st, std::mt19937& rng, int k, bool scaled, const c
         if (std::memcmp(got.data(), want.data(), n * 4) != 0) {
             std::printf("    *** moe_combine %s T=%d differs from the host replay ***\n", label, T); ++bad;
         }
-        // the same sum through an unaligned output (the scalar kernel): bitwise the float4 kernel's
         if (T == 3) {
             std::vector<float> bo2(n + 1, 7.0f);
             float* d_bo2 = up(bo2);
@@ -161,19 +152,17 @@ void test_combine(hipStream_t st, std::mt19937& rng, int k, bool scaled, const c
             hipFree(d_bo2);
         }
 
-        // the peer combines: rows_local cuts the rows [rows_local, T*k), the peer's per-token sums are added
-        // the peer combines and the scatter add take no row_sd (their contract has none), so they run unscaled only
         if (T > 1 && !scaled) {
             const int64_t rows_local = (int64_t) T * k - k - 1;
             const auto want_local = combine_ref(in, rows_local);
             std::vector<float> peer(n), peer16(n);
             for (size_t i = 0; i < n; ++i) {
-                peer[i] = (float) ((int) (rng() % 41) - 20) * 0.25f;                 // exactly representable in FP16
+                peer[i] = (float) ((int) (rng() % 41) - 20) * 0.25f;
                 peer16[i] = peer[i];
             }
             float* d_peer = up(peer);
             std::vector<uint16_t> p16(n);
-            for (size_t i = 0; i < n; ++i) { const __half h = __float2half_rn(peer16[i]); std::memcpy(&p16[i], &h, 2); }   // the FP16 bits, copied as ushort
+            for (size_t i = 0; i < n; ++i) { const __half h = __float2half_rn(peer16[i]); std::memcpy(&p16[i], &h, 2); }
             uint16_t* d_p16 = up(p16);
             std::vector<float> bo3(n, 7.0f);
             float* d_bo3 = up(bo3);
@@ -192,7 +181,6 @@ void test_combine(hipStream_t st, std::mt19937& rng, int k, bool scaled, const c
             if (std::memcmp(got4.data(), want3.data(), n * 4) != 0) {
                 std::printf("    *** moe_combine_peer16 %s T=%d differs from the host replay ***\n", label, T); ++bad;
             }
-            // peer_scatter_add: every routed row adds wk[p] * D[slot[p]] to its token's sum, in row order
             std::vector<float> sum(n, 0.125f);
             float* d_sum = up(sum);
             std::vector<float> gath((size_t) T * kN);
@@ -202,8 +190,7 @@ void test_combine(hipStream_t st, std::mt19937& rng, int k, bool scaled, const c
             HIP_CHECK(hipMalloc(&d_pair_j, (size_t) T * 4));
             for (int j = 0; j < k; ++j) {
                 for (int t = 0; t < T; ++t) pair_j[(size_t) t] = (int32_t) (t * k + j);
-                HIP_CHECK(hipMemcpy(d_pair_j, pair_j.data(), (size_t) T * 4, hipMemcpyHostToDevice));   // the rows of expert rank j of every token, one launch per rank;
-                // `rows` is indexed by the routed row: row i is D[slot[pair[i]]]
+                HIP_CHECK(hipMemcpy(d_pair_j, pair_j.data(), (size_t) T * 4, hipMemcpyHostToDevice));
                 for (int t = 0; t < T; ++t) {
                     const size_t p = (size_t) t * k + j, r = (size_t) in.slot[p];
                     std::memcpy(&gath[(size_t) t * kN], &in.d[r * (size_t) kN], (size_t) kN * 4);
@@ -233,7 +220,7 @@ void test_combine(hipStream_t st, std::mt19937& rng, int k, bool scaled, const c
     g_bad += bad;
 }
 
-}  // namespace
+}
 
 int main() {
     std::mt19937 rng(20261211);
@@ -242,10 +229,8 @@ int main() {
     std::printf("artifact: n_embd %lld, n_expert_used %lld; N of the prompt kernels is the compiled one\n",
                 (long long) kN, (long long) kCompiled);
 
-    // ---- route: both expert counts, every k of 1..32 (the compiled k, 16 and the runtime ones)
     for (int n_expert : {256, 512})
         for (int k = 1; k <= 32; ++k) test_route(st, rng, n_expert, k);
-    // route's default argument is the artifact's k
     {
         const int T = 4;
         std::vector<float> lg((size_t) T * 256);
@@ -270,13 +255,11 @@ int main() {
     }
     std::printf("  route, 256 and 512 experts, k_top = 1..32 + the default   %s\n", g_bad ? "SEE ABOVE" : "match the host reference");
 
-    // ---- the combines: the artifact's k, 16, and the runtime ones (odd, first, last), with and without row scales
     for (int k : {1, 2, 7, 8, 10, 15, 16, 17, 24, 31, 32}) {
         const std::string label = "k_top=" + std::to_string(k);
         test_combine(st, rng, k, false, label.c_str());
         test_combine(st, rng, k, true, (label + ", row_sd").c_str());
     }
-    // moe_combine's default argument is the artifact's k
     {
         const In in = make_in(rng, 3, (int) kCompiled, false);
         const size_t n = (size_t) 3 * kN;
@@ -295,7 +278,6 @@ int main() {
     std::printf("  moe_combine*, peer_scatter_add, k_top = 1..32 + the default   %s\n",
                 g_bad ? "SEE ABOVE" : "bitwise against the host replay");
 
-    // ---- Token Alpha (Eq. 4, arXiv:2612.13386): prefill::route(..., k_top, k_norm) + shared-expert invariance
     {
         int ta_bad = 0;
         auto make_ta_logits = [&](int T, int n_expert, bool with_nan) {
@@ -304,12 +286,12 @@ int main() {
             for (int t = 0; t < T; ++t) {
                 float* row = lg.data() + (size_t) t * n_expert;
                 if (t == 0) {
-                    for (int e = 0; e < n_expert; ++e) row[e] = 0.5f;   // all equal -> exact ties, max alpha
+                    for (int e = 0; e < n_expert; ++e) row[e] = 0.5f;
                 } else if (t == 1) {
                     for (int e = 0; e < n_expert; ++e) row[e] = 0.0f;
-                    row[n_expert / 4] = 20.0f;                          // dominant expert -> alpha = 1
+                    row[n_expert / 4] = 20.0f;
                 } else if (t % 2 == 0) {
-                    for (int e = 0; e < n_expert; ++e) row[e] = (float) ((int) (rng() % 21) - 10) * 0.5f;   // ties
+                    for (int e = 0; e < n_expert; ++e) row[e] = (float) ((int) (rng() % 21) - 10) * 0.5f;
                 } else {
                     for (int e = 0; e < n_expert; ++e) row[e] = gauss(rng);
                 }
@@ -349,7 +331,6 @@ int main() {
             }
         };
 
-        // (1) k_active == k_train matches k_norm = 0 bitwise
         struct EqCase { int NE, K; };
         for (const EqCase& c : {EqCase{256, 8}, EqCase{512, 10}, EqCase{256, 16}, EqCase{512, 16}}) {
             const int T = 13;
@@ -374,7 +355,6 @@ int main() {
             hipFree(d_l); hipFree(d_i0); hipFree(d_i1); hipFree(d_w0); hipFree(d_w1);
         }
 
-        // (2) k_active != k_train (compiled <8,16,8> and <16,16,10>, dynamic k>kn and k<kn, and router_top10 fallback)
         struct TaCase { int NE, K, KN; };
         const TaCase ta_cases[] = {
             {256, 16, 8},
@@ -385,8 +365,8 @@ int main() {
             {256, 1, 8},
             {512, 4, 10},
             {512, 1, 10},
-            {128, 16, 8},   // router_top10 fallback
-            {128, 4, 8},    // router_top10 fallback, k < k_norm
+            {128, 16, 8},
+            {128, 4, 8},
         };
         for (const TaCase& c : ta_cases) {
             const int T = 13;
@@ -451,8 +431,6 @@ int main() {
             hipFree(d_l); hipFree(d_ia); hipFree(d_wa); hipFree(d_isk); hipFree(d_wsk); hipFree(d_iskn); hipFree(d_wskn);
         }
 
-        // (3) Shared-expert invariance in moe_combine and moe_combine_peer:
-        // shared * sigm(sg) is completely unchanged by Token Alpha while the routed sum scales by alpha
         for (const TaCase& c : {TaCase{256, 16, 8}, TaCase{256, 4, 8}}) {
             const int T = 6;
             const size_t n = (size_t) T * (size_t) kN;
@@ -490,10 +468,8 @@ int main() {
             HIP_CHECK(hipMalloc(&d_bo2, n * 4));
             HIP_CHECK(hipMalloc(&d_bo3, n * 4));
 
-            // moe_combine: zero Dm -> shared * sigm(sg) must be bitwise identical under Token Alpha
             strata::prefill::moe_combine(d_zdm, d_slot, d_w_std, d_sh, d_sg, d_bo0, T, st, nullptr, c.K);
             strata::prefill::moe_combine(d_zdm, d_slot, d_w_a, d_sh, d_sg, d_bo1, T, st, nullptr, c.K);
-            // moe_combine: non-zero Dm -> (bo_alpha - bo_shared) == alpha * (bo_std - bo_shared)
             strata::prefill::moe_combine(d_dm, d_slot, d_w_std, d_sh, d_sg, d_bo2, T, st, nullptr, c.K);
             strata::prefill::moe_combine(d_dm, d_slot, d_w_a, d_sh, d_sg, d_bo3, T, st, nullptr, c.K);
             HIP_CHECK(hipStreamSynchronize(st));
@@ -517,7 +493,6 @@ int main() {
                 }
             }
 
-            // moe_combine_peer: same invariance check (local rows [0, rows_local), peer rows [rows_local, rows))
             const int64_t rows_local = (int64_t) rows / 2;
             std::vector<float> h_zero_peer(n, 0.0f), h_peer_std(n, 0.0f), h_peer_a(n, 0.0f);
             for (int t = 0; t < T; ++t)

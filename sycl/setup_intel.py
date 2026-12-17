@@ -32,25 +32,19 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import setup as S  # noqa: E402
+import setup as S
 
 SYCL_WRAPPER = ROOT / "sycl" / "serve" / "strata-sycl.sh"
 SYCL_IMAGE = "strata-sycl-dev"
 SERVER = ROOT / "sycl" / "serve" / "server_intel.py"
-MOUNT = Path(os.environ.get("STRATA_SYCL_ROOT") or ROOT.parent)   # what strata-sycl.sh mounts at /work
+MOUNT = Path(os.environ.get("STRATA_SYCL_ROOT") or ROOT.parent)
 
-# Battlemage / Alchemist PCI device ids -> (name, VRAM GB). lspci's database lags new cards (an Arc Pro B70 reads
-# "Intel Corporation Device [8086:e223]"), so the sysfs id is the reliable signal and the name table is ours.
 INTEL_ARC = {"e223": ("Arc Pro B70", 32.0), "e221": ("Arc Pro B60", 24.0), "e211": ("Arc Pro B60", 24.0),
              "e20b": ("Arc B580", 12.0),
              "e20c": ("Arc B570", 10.0), "e212": ("Arc B50", 16.0),
              "56a0": ("Arc A770", 16.0), "56a1": ("Arc A750", 8.0), "56a2": ("Arc A580", 8.0),
              "56a5": ("Arc A380", 6.0), "56a6": ("Arc A310", 4.0), "5690": ("Arc A770M", 16.0)}
 
-# Alchemist (DG2, the A-series) has no FP64 hardware and carries the driver's FP64 emulation. On i915 (the A750) a
-# single sycl::malloc_host past ~3 GiB also fails, so the experts load into a CPU-computed RAM arena instead of the
-# pinned mirror (--mmap-experts + STRATA_VERIFY_NO_HOST=0 - docs/INTEL.md, "Arc A750"). On xe (the A770) the mirror is
-# built in chunks past that limit and the A-series uses the ordinary streamed path; see to_sycl().
 ALCHEMIST_IDS = frozenset({"56a0", "56a1", "56a2", "56a5", "56a6", "5690"})
 
 
@@ -59,7 +53,7 @@ def intel_gpus():
     from the id table, else from the size of the card's VRAM BAR."""
     found = []
     for card in sorted(Path("/sys/class/drm").glob("card[0-9]*")):
-        if "-" in card.name:                            # connectors (card0-DP-1) share the card's device
+        if "-" in card.name:
             continue
         dev = card / "device"
         try:
@@ -72,10 +66,10 @@ def intel_gpus():
             continue
         name, vram = INTEL_ARC.get(devid, (None, 0.0))
         if name is None:
-            if driver != "xe":                          # i915 without a known Arc id is an integrated GPU
+            if driver != "xe":
                 continue
             name = f"Intel GPU {devid} (xe)"
-        if not vram:                                    # resource line 2 (BAR 2) is the VRAM aperture on xe cards
+        if not vram:
             try:
                 start, end, _ = (dev / "resource").read_text().splitlines()[2].split()
                 vram = (int(end, 16) - int(start, 16) + 1) / 2**30
@@ -121,9 +115,8 @@ def drop(args, name, value=False):
         del args[i:i + 1 + int(value)]
 
 
-SYCL_PROFILE = "expert-profile-sycl.bin"   # data/: the xe cards' expert ranking (to_sycl)
-SMALL_CARD_GB = 12.0       # under this the engine's own advice is --vram-reserve-mib 300 (a 1024 MiB reserve leaves an
-                           # 8 GB card no room for even one expert slot) and the English draft vocabulary
+SYCL_PROFILE = "expert-profile-sycl.bin"
+SMALL_CARD_GB = 12.0
 SMALL_RESERVE_MIB = 300
 
 
@@ -131,10 +124,6 @@ def small_card(vram_gb: float, driver: str) -> bool:
     return 0 < vram_gb < SMALL_CARD_GB or driver == "i915"
 
 
-# #1980: on a layer split the host mirror covers the first stage only, so with STRATA_VERIFY_NO_HOST=1 (strata-sycl.sh's
-# default) a later stage that cannot hold all of its layers' experts is REFUSED at the start.  Measured on 2x Arc Pro B60
-# 24 GB with the trim and a 1024 MiB reserve: IQ3_XXS (42.9 GB of experts, 89% of the 48 GB) stage 1 2230-3731 experts
-# short and refused; NO_HOST=0 runs it at 39-50 tok/s with 0 faults.  IQ2_XS (35.5 GB, 74%) loads 100% resident.
 SPLIT_SHORT_FRACTION = 0.80
 
 
@@ -161,16 +150,10 @@ def to_sycl(cfg: dict, exe: Path, ram: float, keep: dict, vram_gb: float = 0.0, 
     -ze-opt-greater-than-4GB-buffer-required so the prompt path is correct past the cache's 4 GiB (docs/INTEL.md,
     "Kernels misread memory more than 4 GiB into an allocation")."""
     args = list(cfg["args"])
-    for f in ("--resident-experts", "--mmap-experts"):  # setup's low-RAM mode is the CUDA engine's
+    for f in ("--resident-experts", "--mmap-experts"):
         drop(args, f)
-    drop(args, "--kv-resident", True)                   # decided below on the real RAM
+    drop(args, "--kv-resident", True)
     if driver != "i915" and "--expert-profile" in args and (ROOT / "data" / SYCL_PROFILE).is_file():
-        # 0.1.43: a card on xe runs every expert on the GPU (the ones the cache does not hold are read from the pinned mirror
-        # by the same kernels), so WHICH experts the cache holds changes speed and no token: data/expert-profile-sycl.bin
-        # ranks them from the routing of 45 varied prompts (chat, code, maths, six languages) and eight document summaries,
-        # where the shipped profile holds 60% of a chat prompt's experts and 85% of a summary's (B70: +9..25% decode on prompts left
-        # out of it, same tokens).  Another profile the user chose is kept; i915 keeps the shipped one (there the CPU
-        # computes the misses, so the residency moves roundings).
         i = args.index("--expert-profile") + 1
         if args[i].replace("\\", "/").rsplit("/", 1)[-1] == "expert-profile.bin":
             args[i] = args[i][:-len("expert-profile.bin")] + SYCL_PROFILE
@@ -184,35 +167,26 @@ def to_sycl(cfg: dict, exe: Path, ram: float, keep: dict, vram_gb: float = 0.0, 
     kv_ram = ctx * (13 * (576 if kv == "q4_0" else 1056)) / 1e9
     if kv != "k8v4" and ctx >= 65536 and ram >= kv_ram + 6:
         args += ["--kv-resident", "32768"]
-    asked_reserve = flag(args, "--vram-reserve-mib")    # setup writes it only when the user gave it
+    asked_reserve = flag(args, "--vram-reserve-mib")
     drop(args, "--vram-reserve-mib", True)
     reserve = asked_reserve or (str(SMALL_RESERVE_MIB) if small_card(vram_gb, driver) else
                                 "1024" if ctx <= 32768 else "2048")
     alchemist = driver == "i915" or devid in ALCHEMIST_IDS
     if driver == "i915":
-        # Arc A-series on i915 (the A750): the experts load into an ordinary RAM arena and the CPU computes the ones
-        # the card does not hold; the n-gram table is kept in RAM (setup's rotational-disk rule) and no mirror is built.
         if "--ple-io" not in args:
             args += ["--ple-io", "ram"]
         args += ["--vram-reserve-mib", reserve]
     else:
         args += ["--stream-experts", "--vram-reserve-mib", reserve]
-    if ctx > 32768 or vram_gb >= 24:                    # long contexts: 4096-token chunks keep the prompt buffers small; a
-        drop(args, "--prefill", True)                   # 24 GB+ card with part of the experts in the RAM mirror streams those
-        args += ["--prefill", "4096"]                   # over PCIe once per chunk, so fewer, bigger chunks read the prompt
-                                                        # faster (Arc Pro B70, IQ3_S, a 4,095-token prompt: 2,048-token
-                                                        # chunks 618 tok/s, 4,096: 1,002; docs/INTEL.md); it costs ~700 cache slots
+    if ctx > 32768 or vram_gb >= 24:
+        drop(args, "--prefill", True)
+        args += ["--prefill", "4096"]
     out = {k: v for k, v in cfg.items() if k not in ("lib_dirs", "env", "vision", "gpus")}
     out.update({"backend": "sycl", "exe": str(SYCL_WRAPPER), "args": args, "sycl_root": str(MOUNT)})
     env = {}
     if alchemist:
         if driver == "i915":
-            # on i915 the CPU computes the misses and the GPU waits for them at every layer (NO_HOST=0). On xe the
-            # experts are streamed and the mirror is used, so strata-sycl.sh's NO_HOST=1 default stands.
             env["STRATA_VERIFY_NO_HOST"] = "0"
-        # an Alchemist has no FP64 hardware: a kernel that declares double (one is on the sampled path) is refused at its
-        # first launch - "'double' is not supported in ... device", the engine dies on the first request with a
-        # temperature - unless the driver emulates it (docs/INTEL.md)
         env.update({"IGC_EnableDPEmulation": "1", "OverrideDefaultFP64Settings": "1", "NEOReadDebugKeys": "1"})
     if exe != ROOT / "build-sycl-aot" / "strata":
         env["STRATA_SYCL_BIN"] = exe.relative_to(ROOT).as_posix()
@@ -237,14 +211,14 @@ def install(argv) -> None:
             S.fail(f"setup.py has no {name}() any more: sycl/setup_intel.py needs updating for this setup.py")
 
     real_ram = S.ram_gb()
-    keep = {}                                           # hand-set keys setup does not write: kept across a rerun
+    keep = {}
     for p in ROOT.glob("strata-*.json"):
         try:
             c = json.loads(p.read_text(encoding="utf-8-sig"))
             keep[p.name] = {k: c[k] for k in ("model_switcher", "sampling") if k in c}
         except (OSError, ValueError):
             pass
-    stub = Path(tempfile.mkdtemp(prefix="strata-sycl-"))  # setup reads the engine's BUILD.json; the SYCL build has none
+    stub = Path(tempfile.mkdtemp(prefix="strata-sycl-"))
     atexit.register(shutil.rmtree, stub, True)
     (stub / "BUILD.json").write_text(json.dumps({"version": sycl_version(), "source": "local", "lib_dirs": []}))
 
@@ -260,11 +234,11 @@ def install(argv) -> None:
         where = ("the experts the card does not hold are computed on the CPU" if alch
                  else "the experts are streamed into VRAM")
         msg = msg.replace(f"RAM: {fake_ram:.0f} GB", f"RAM: {real_ram:.0f} GB ({where})")
-        if re.match(r"\s+\S+\s+needs ~\d+ GB RAM:", msg):   # --check's CUDA verdicts: replaced by the Intel one
+        if re.match(r"\s+\S+\s+needs ~\d+ GB RAM:", msg):
             m = msg.split()[0]
             d = S.MODELS.get(m, {})
-            shard1 = d.get("download_gb", 0) - 28.8          # all but the per-layer lookup table (read from disk)
-            room = intel[0]["vram_gb"] - 3 + max(0.0, real_ram - 10)   # VRAM, plus a pinned host mirror (or the CPU)
+            shard1 = d.get("download_gb", 0) - 28.8
+            room = intel[0]["vram_gb"] - 3 + max(0.0, real_ram - 10)
             msg = (f"  {m:8s} ~{shard1:.0f} GB of weights: " +
                    ("fits in VRAM" if shard1 <= intel[0]["vram_gb"] - 1.5 else
                     "fits, the experts the card does not hold are computed on the CPU (slower)" if alch and shard1 <= room else
@@ -274,10 +248,10 @@ def install(argv) -> None:
     S.gpus = lambda *a, **k: []
     S.amd_gpus = lambda *a, **k: intel
     S.amd_problem = lambda g: None
-    S.hip_vision = lambda asked: "none"                 # images are not wired on the SYCL port yet
+    S.hip_vision = lambda asked: "none"
     S.build_engine_hip = lambda *a, **k: stub
     S.hipblaslt_table = lambda *a, **k: None
-    S.ram_gb = lambda: fake_ram                         # the experts are in VRAM: setup's RAM rule does not apply
+    S.ram_gb = lambda: fake_ram
 
     bench_tips = S.bench_tips
 
@@ -289,28 +263,19 @@ def install(argv) -> None:
 
     write = S.write_run_script
 
-    def write_run_script(model, cfg_path, port, open_browser=True):   # setup.write_run_script's signature (#870)
+    def write_run_script(model, cfg_path, port, open_browser=True):
         cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8"))
-        # the card setup selected (--gpu / the first usable), not intel[0]: on a PC with two Arcs the config must match
-        # the chosen one (docs/INTEL.md, "Two cards"). intel_gpus() lists them in sysfs card order and cfg["gpu"] is
-        # that index (setup.py's amd path); a layer split writes a list, and then every listed card is used.
         gsel = cfg.get("gpu")
         split = isinstance(gsel, list)
         idx = gsel if isinstance(gsel, int) and 0 <= gsel < len(intel) else 0
         sel = intel[idx]
         cfg = to_sycl(cfg, exe, real_ram, keep.get(Path(cfg_path).name, {}), sel["vram_gb"], sel["driver"],
                       sel.get("devid", ""))
-        if len(intel) > 1:                                  # pin the SYCL device(s)
-            # the Level Zero order followed the sysfs card order on the tested machines; a machine where it does not
-            # needs an explicit ONEAPI_DEVICE_SELECTOR (kept if the user set one)
+        if len(intel) > 1:
             selector = "level_zero:*" if split else f"level_zero:{idx}"
             cfg.setdefault("env", {}).setdefault("ONEAPI_DEVICE_SELECTOR", selector)
         if split:
-            # #1980: without it every card keeps a full copy of the dense weights (1.4 GiB each on Flash-Next IQ2_XS) and the
-            # load stops at 96-97% resident; the later stage's missing experts have no host mirror (STRATA_VERIFY_NO_HOST)
             cfg.setdefault("env", {}).setdefault("STRATA_STAGE_TRIM", "1")
-            # #1980: a later stage short of VRAM is refused under NO_HOST=1; with the host path on it runs (the host
-            # computes those experts).  Only when the experts will likely not fit; a value the user set is kept.
             cards = [intel[i]["vram_gb"] for i in gsel if isinstance(i, int) and 0 <= i < len(intel)]
             arena = S.MODELS.get(model, {}).get("arena_gb", 0)
             if split_likely_short(arena, cards) and "STRATA_VERIFY_NO_HOST" not in cfg["env"]:
@@ -343,9 +308,9 @@ def install(argv) -> None:
     S.start = start_sycl
 
     argv = list(argv)
-    if small_card(intel[0]["vram_gb"], intel[0]["driver"]):   # the engine's own advice for a card this size
+    if small_card(intel[0]["vram_gb"], intel[0]["driver"]):
         if "--draft-vocab" not in argv:
-            argv += ["--draft-vocab", "en"]             # ~110 MiB less VRAM than the default CJK subset
+            argv += ["--draft-vocab", "en"]
         if "--vram-reserve-mib" not in argv:
             argv += ["--vram-reserve-mib", str(SMALL_RESERVE_MIB)]
     sys.argv = [str(ROOT / "setup.py"), *argv]

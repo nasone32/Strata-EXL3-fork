@@ -10,10 +10,6 @@ namespace strata::core {
 
 struct PeerAdaptSwap { float gain; int32_t layer, in, out; };
 
-// The GGUF PeerExperts::adapt selection rule: per-layer hottest non-residents
-// absent from BOTH cards against coldest peer residents, then global gain order.
-// Defaults deliberately match src/core/peer_experts.cpp (minimum 2, margin 1.5).
-// Keep the established GGUF implementation untouched; EXL3 supplies its own snapshots.
 inline std::vector<PeerAdaptSwap> peer_adapt_plan(const float* usage, const int32_t* primary,
                                                  const int32_t* peer, int layers, int experts,
                                                  float margin = 1.5f) {
@@ -39,4 +35,4 @@ inline std::vector<PeerAdaptSwap> peer_adapt_plan(const float* usage, const int3
     std::sort(swaps.begin(), swaps.end(), [](auto& a, auto& b) { return a.gain > b.gain; });
     return swaps;
 }
-} // namespace strata::core
+}

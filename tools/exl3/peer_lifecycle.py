@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench import Engine, load_tokenizer, prompt  # noqa: E402
+from bench import Engine, load_tokenizer, prompt
 
 
 def gen(eng, deadline, ids, max_new, stop=False):
@@ -40,10 +40,10 @@ def run_arm(name, cfg, out, tk, peer, slots, fault=None):
     args = list(cfg["args"])
     if peer:
         arm["env"]["STRATA_EXL3_PEER"] = "1"
-        arm["env"]["HIP_VISIBLE_DEVICES"] = "0,1"   # the peer device must be visible
+        arm["env"]["HIP_VISIBLE_DEVICES"] = "0,1"
         args += ["--peer-device", "1", "--peer-slots", str(slots)]
         if fault is not None:
-            arm["env"]["STRATA_EXL3_PEER_FAULT_LAUNCH"] = str(fault)   # injected LAUNCH failures
+            arm["env"]["STRATA_EXL3_PEER_FAULT_LAUNCH"] = str(fault)
     else:
         arm["env"].pop("STRATA_EXL3_PEER", None)
     d = out / name
@@ -57,11 +57,11 @@ def run_arm(name, cfg, out, tk, peer, slots, fault=None):
         r = {}
         short, _ = prompt(tk, 512, 0, False)
         long_ids, _ = prompt(tk, 2048, 0, False)
-        chunk_ids, _ = prompt(tk, 10000, 0, False)   # CROSSES the 8192-token chunk boundary
+        chunk_ids, _ = prompt(tk, 10000, 0, False)
         r["short"], r["short_done"] = gen(eng, deadline, short, 48)
         r["medium"], r["medium_done"] = gen(eng, deadline, long_ids, 32)
-        r["long"], r["long_done"] = gen(eng, deadline, long_ids, 32)   # prefix-reusing follow-up
-        r["chunk8k"], r["chunk8k_done"] = gen(eng, deadline, chunk_ids, 32)   # multi-chunk read
+        r["long"], r["long_done"] = gen(eng, deadline, long_ids, 32)
+        r["chunk8k"], r["chunk8k_done"] = gen(eng, deadline, chunk_ids, 32)
         r["cancel"], r["cancel_done"] = gen(eng, deadline, long_ids, 64, stop=True)
         r["after"], r["after_done"] = gen(eng, deadline, short, 32)
         eng.send("QUIT")
@@ -90,8 +90,6 @@ def main():
     oracle, olog = run_arm("oracle", cfg, a.out, tk, False, a.slots)
     peer, plog = run_arm("peer", cfg, a.out, tk, True, a.slots)
     checks = {}
-    # every non-cancel request must produce EXACTLY its requested count with finish "length";
-    # the cancel must finish "cancel" - count equality alone is not enough
     for key, n in (("short", 48), ("medium", 32), ("long", 32), ("chunk8k", 32), ("after", 32)):
         checks[f"{key}_identical"] = oracle[key] == peer[key] and len(oracle[key]) == n
         checks[f"{key}_length"] = "length" in oracle[f"{key}_done"] and "length" in peer[f"{key}_done"]
@@ -101,20 +99,16 @@ def main():
     checks["oracle_has_no_tier"] = "EXL3 peer tier on device" not in olog
     checks["no_error_latch"] = all(x not in plog and x not in olog
                                   for x in ("ERR ", "failed to", "stopping the engine", "stall report"))
-    # real peer work, not just a started tier: the shutdown summary must show computed rows and
-    # the mixed/all/zero window categories exercised
     import re as _re
     m = _re.search(r"EXL3 peer summary: (\d+) rows computed by the peer, windows mixed/all/zero (\d+)/(\d+)/(\d+), (\d+) fallbacks", plog)
     if m:
         rows, wm, wa, wz, fb = (int(x) for x in m.groups())
         checks["peer_rows_computed"] = rows > 0
-        checks["peer_categories"] = wm > 0 and wz > 0 and wa >= 0   # mixed and zero-peer seen
+        checks["peer_categories"] = wm > 0 and wz > 0 and wa >= 0
         checks["peer_summary_counters"] = {"rows": rows, "mixed": wm, "all": wa, "zero": wz, "fallbacks": fb}
     else:
         checks["peer_rows_computed"] = False
         checks["peer_categories"] = False
-    # failure injection: a peer whose every launch fails must fall back to the FULL primary
-    # service and still produce oracle-identical streams (nothing partial, no cache poisoning)
     pinj, ilog = run_arm("peer-injected-failure", cfg, a.out, tk, True, a.slots, fault=1)
     checks["injected_failure_streams"] = all(pinj[k] == oracle[k] for k in ("short", "medium", "chunk8k", "after"))
     checks["injected_failure_fallback_logged"] = "full primary fallback" in ilog

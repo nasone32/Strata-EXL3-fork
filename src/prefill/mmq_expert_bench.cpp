@@ -1,13 +1,3 @@
-// src/prefill/mmq_expert_bench.cpp - the prompt path's routed-expert products (MMQ) timed at the engine's shapes.
-//
-//     [STRATA_PREFILL_NVFP4=w4a8|w4a4] mmq_expert_bench [rows per expert ...]
-//
-// One MMQ group as the prompt path launches it: 16 experts, R rows each, in one activation array in expert order.
-// gate/up [1280 x 2560] and down [2560 x 640] in NVFP4, down in Q8_0 (the GPTQ + Q8_0-down pack's 27 layers), and
-// UD-IQ4_XS's IQ3_S gate/up and IQ4_NL down for comparison.
-// Synthetic weights of the right format (valid scales), random activations of row-varying magnitude.  Per product:
-// the median of 25 runs, and the rate in int8-equivalent TOPS (2 x rows x out x in).  Default R: 12 (a 600-token
-// chunk: 600 x 10 / 512), 160 (8K), 626 (32K).
 #include "strata/prefill/moe_mmq.hpp"
 
 #include "ggml.h"
@@ -29,8 +19,6 @@ void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
 }
 
-// valid synthetic weights: NVFP4 blocks are {e4m3 scales, e2m1 codes}; Q8_0 {f16 d, int8 q[32]}.  Random bytes with
-// the scale fields overwritten by small positive values (an e4m3 / f16 in the model's range).
 std::vector<uint8_t> weights(ggml_type t, int64_t rows, int64_t cols, int experts, std::mt19937& rng) {
     const size_t per = mmq::matrix_bytes(t, rows, cols);
     std::vector<uint8_t> w((size_t) experts * per + 4096);
@@ -39,12 +27,12 @@ std::vector<uint8_t> weights(ggml_type t, int64_t rows, int64_t cols, int expert
     const size_t bs = ggml_type_size(t), nblk = (size_t) experts * per / bs;
     for (size_t i = 0; i < nblk; ++i) {
         uint8_t* blk = w.data() + i * bs;
-        if (t != GGML_TYPE_NVFP4) {                                   // Q8_0, IQ3_S, IQ4_NL: an f16 d leads the block
-            const uint16_t d = 0x2000 + (uint16_t) byte(rng);         // f16 ~ 0.0078..0.016
+        if (t != GGML_TYPE_NVFP4) {
+            const uint16_t d = 0x2000 + (uint16_t) byte(rng);
             std::memcpy(blk, &d, 2);
-        } else {                                                      // NVFP4: the scales lead the block
+        } else {
             const int nsc = (int) (bs - (size_t) ggml_blck_size(t) / 2);
-            for (int s = 0; s < nsc; ++s) blk[s] = (uint8_t) (0x30 + byte(rng) % 16);   // e4m3 ~ 0.5..1
+            for (int s = 0; s < nsc; ++s) blk[s] = (uint8_t) (0x30 + byte(rng) % 16);
         }
     }
     return w;
@@ -103,7 +91,7 @@ double run_case(const Case& c, int R, std::mt19937& rng, float* ms_out) {
     return 2.0 * T * (double) c.rows * c.cols / (ms * 1e9);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::vector<int> Rs;

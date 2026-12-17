@@ -1,6 +1,3 @@
-// src/core/mimo_config_test.cpp - MimoGeometry + config.json reader against the real
-// benthecarman/MiMo-V2.6-Flash-RL-exl3 config.json (tests/fixtures/mimo-v2-config.json) and
-// synthetic edge cases.  Run from the repo root: ./build/mimo_config_test
 #include "strata/core/mimo_geometry.hpp"
 #include "strata/mimo/peer_reserve.hpp"
 
@@ -41,14 +38,13 @@ int main() {
         return 1;
     }
 
-    // Scalar geometry verified against the checkpoint's safetensors headers.
     CHECK(g.n_embd == 4096);
     CHECK(g.n_layers == 48);
     CHECK(g.n_vocab == 152576);
     CHECK(g.n_q_head == 64);
     CHECK(g.head_dim_qk == 192);
     CHECK(g.head_dim_v == 128);
-    CHECK(g.n_rot == 64);            // int(192 * 0.334)
+    CHECK(g.n_rot == 64);
     CHECK(g.n_head_kv_full == 4);
     CHECK(g.n_head_kv_swa == 8);
     CHECK(g.sliding_window == 128);
@@ -64,9 +60,6 @@ int main() {
     CHECK(g.sigmoid_scoring);
     CHECK(g.topk_noaux_tc);
 
-    // The layer lists: full attention exactly at {0,5,11,17,23,29,35,41,47} (the config's first
-    // group has FOUR swa layers, not five - this is the gotcha the fixture pins down), MoE
-    // everywhere except layer 0.
     const int full_layers[] = {0, 5, 11, 17, 23, 29, 35, 41, 47};
     for (int l = 0; l < 48; ++l) {
         bool expect_full = false;
@@ -80,8 +73,6 @@ int main() {
     CHECK(g.qk_dim() == 64 * 192);
     CHECK(g.v_dim() == 64 * 128);
 
-    // mimo_detect_config: true for the fixture, false for a foreign config, error text on a
-    // mimo_v2-typed but broken document.
     std::string err;
     CHECK(strata::core::mimo_detect_config(fixture.string(), &err));
     fs::path tmp = fs::temp_directory_path() / "strata_mimo_cfg_test.json";
@@ -92,13 +83,12 @@ int main() {
     CHECK(!strata::core::mimo_detect_config(tmp.string(), &err));
     {
         std::ofstream o(tmp);
-        o << "{\"model_type\": \"mimo_v2\", \"hybrid_layer_pattern\": [0,1]}";  // length != layers
+        o << "{\"model_type\": \"mimo_v2\", \"hybrid_layer_pattern\": [0,1]}";
     }
     CHECK(!strata::core::mimo_detect_config(tmp.string(), &err));
     CHECK(!err.empty());
     std::filesystem::remove(tmp);
 
-    // Parser edges: nested objects, arrays of objects (vision_config), nulls, escapes.
     try {
         auto g2 = strata::core::mimo_geometry_from_config(
             "{\"model_type\":\"mimo_v2\",\"hidden_size\":4096,\"num_hidden_layers\":2,"
@@ -108,13 +98,12 @@ int main() {
         CHECK(g2.n_layers == 2);
         CHECK(g2.is_full(0) && !g2.is_full(1));
         CHECK(!g2.is_moe(0) && g2.is_moe(1));
-        CHECK(g2.routed_scaling_factor == 1.0);  // absent/null keeps the default
+        CHECK(g2.routed_scaling_factor == 1.0);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL nested parse threw: %s\n", e.what());
         ++failures;
     }
 
-    // Wrong model_type must throw (never silently reinterpret another family's config).
     bool threw = false;
     try {
         strata::core::mimo_geometry_from_config("{\"model_type\":\"qwen4_exp\"}");
@@ -123,8 +112,6 @@ int main() {
     }
     CHECK(threw);
 
-    // STRATA_MIMO_PEER_RESERVE_MIB parsing (include/strata/mimo/peer_reserve.hpp): a full,
-    // nonempty base-10 integer in [1024, 16384].  strtol alone would accept "1024garbage".
     {
         using strata::mimo::parse_peer_reserve_mib;
         long long r = 0;

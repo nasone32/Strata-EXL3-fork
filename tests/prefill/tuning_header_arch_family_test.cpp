@@ -1,11 +1,3 @@
-// TuningTable::load header gate, synthetic tables: no model, no GPU.  gfx1200 and gfx1201 are the same RDNA4
-// (gfx12) family and share hipBLASLt solution IDs, so a table calibrated on one must load on the other: a card
-// reporting the sibling architecture - an R9700 under HSA_OVERRIDE_GFX_VERSION=12.0.0 reports gfx1200 - otherwise
-// rejects its own calibration and loses the tuned prefill route entirely.  The per-solution runtime gate
-// (getAlgosFromIndex + matmulIsAlgoSupported, hipBLASEx fallback) is what keeps a wrong solution ID from running,
-// so the header gate can be family-wide over the SIBLING SETS the gate names: RDNA4 (gfx1200/gfx1201) and RDNA3
-// (gfx1100/gfx1101/gfx1102).  Every other pair stays rejected, including architectures that merely share a
-// prefix - gfx1010 (RDNA1) and gfx1030 (RDNA2) are not siblings and must not pass a table to each other.
 #include "hipblaslt_tuning.hpp"
 
 #include <chrono>
@@ -20,9 +12,6 @@ using strata::prefill::hipblaslt::TuningTable;
 
 namespace {
 
-// A portable scratch directory.  This test is host-only but builds on Windows/MSVC too, so it cannot use
-// <unistd.h>/getpid() or a hard-coded /tmp: std::filesystem::temp_directory_path plus a steady-clock token is
-// the shape tests/core/gguf_split_test.cpp uses.
 struct TempDir {
     fs::path path;
     TempDir() {
@@ -47,7 +36,7 @@ bool load(const fs::path& dir, const std::string& file_arch, int file_version, c
             << "STRATA_HIPBLASLT_TUNING_V1 " << file_arch << " " << file_version << "\n"
             << "bf16 1 2560 1 4096 110508\n"
             << "bf16 2560 320 2560 8192 135699\n";
-        if (!out) {   // otherwise a write failure reads as a gate rejection and the case "passes" for the wrong reason
+        if (!out) {
             err = "cannot write the synthetic table at " + path.string();
             rows = 0;
             return false;
@@ -70,7 +59,7 @@ struct Expect {
     const char* why;
 };
 
-}  // namespace
+}
 
 int main() {
     TempDir dir;
@@ -86,7 +75,6 @@ int main() {
         {"gfx1100", 100202, "gfx1101", 100202, true, "RDNA3 siblings share the family rule"},
         {"gfx1102", 100202, "gfx1101", 100202, true, "RDNA3 siblings, the third member of the set"},
         {"gfx1030", 100202, "gfx1201", 100202, false, "RDNA2 table on RDNA4"},
-        // The pair a five-character prefix match would wrongly group: both are "gfx10", neither is a sibling.
         {"gfx1010", 100202, "gfx1030", 100202, false, "RDNA1 table on RDNA2: a shared prefix is not a family"},
         {"gfx1030", 100202, "gfx1010", 100202, false, "RDNA2 table on RDNA1, symmetric direction"},
     };

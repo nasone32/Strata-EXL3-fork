@@ -1,5 +1,3 @@
-// Compare all output bits against the existing router, including ties, NaN
-// tails and the fast kernel's forced serial-sum fallback. Also time decode calls.
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"

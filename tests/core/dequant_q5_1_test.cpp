@@ -1,6 +1,3 @@
-// dequantize_q5_1 (strata/artifact/dequant.hpp: the PLE table of a Q5_1 GGUF) against ggml's dequantize_row_q5_1,
-// on synthetic blocks: random codes, high bits and scales, plus the edge codes 0 and 31 and a negative minimum.
-// No model, no GPU.
 #include "strata/artifact/dequant.hpp"
 #include "ggml.h"
 
@@ -25,8 +22,8 @@ int main() {
         std::memcpy(blk, &d, 2);
         std::memcpy(blk + 2, &m, 2);
         for (int i = 4; i < kBlockBytes; ++i) blk[i] = (uint8_t) byte(rng);
-        if (b == 0) std::memset(blk + 4, 0x00, 20);   // every code 0: the value is m
-        if (b == 1) std::memset(blk + 4, 0xFF, 20);   // every code 31 (all high bits set)
+        if (b == 0) std::memset(blk + 4, 0x00, 20);
+        if (b == 1) std::memset(blk + 4, 0xFF, 20);
     }
     const auto* traits = ggml_get_type_traits(GGML_TYPE_Q5_1);
     std::vector<float> want((size_t) kBlocks * 32), got((size_t) kBlocks * 32);

@@ -1,8 +1,3 @@
-// src/kernels/exl3_gpu_model_check.cpp - run the GPU EXL3 GEMV on REAL expert weights from the model and
-// compare to the CPU reference.  This is the validation that the fused kernel works on the actual file, not
-// just synthetic fixtures.  Needs the downloaded model; not a ctest.
-//
-// Usage: exl3_gpu_model_check <model_dir> <base_name> [base_name2 ...]
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/kernels/exl3.hpp"
 #include "strata/kernels/cpu/exl3.hpp"
@@ -56,12 +51,10 @@ static int check(const Exl3Model& m, const std::string& base, uint32_t seed) {
     for (size_t i = 0; i < what.size(); ++i) { float f = h2f(what[i]); if (!std::isfinite(f)) ++wb; else wmax = std::max(wmax, (double) std::fabs(f)); }
     std::printf("     W_hat nonfinite=%d/%zu maxabs=%.4g\n", wb, what.size(), wmax);
 
-    // CPU reference
     std::vector<float> y_cpu(n);
     cpu::exl3_folded_gemv(L.trellis, L.ki, L.nj, L.bits, (cpu::Exl3Codebook) L.cb, L.suh, L.svh,
                           x.data(), 1, y_cpu.data());
 
-    // GPU
     uint16_t *d_tr = nullptr, *d_suh = nullptr, *d_svh = nullptr, *d_x = nullptr, *d_y = nullptr;
     bool ok = true;
     auto chk = [&](cudaError_t e, const char* w) { if (e != cudaSuccess) { std::printf("CUDA %s: %s\n", w, cudaGetErrorString(e)); ok = false; } };
@@ -79,7 +72,7 @@ static int check(const Exl3Model& m, const std::string& base, uint32_t seed) {
     chk(cudaGetLastError(), "launch");
     std::vector<uint16_t> yg(n);
     chk(cudaMemcpy(yg.data(), d_y, (size_t) n * 2, cudaMemcpyDeviceToHost), "cy");
-    {   // f32 activation path (exl3_gemv_f32), the one gemv_quantized will use
+    {
         std::vector<float> xf(k);
         for (int i = 0; i < k; ++i) xf[i] = h2f(x[i]);
         float* d_x32 = nullptr; float* d_y32 = nullptr;
@@ -122,7 +115,6 @@ static int check_ffn(const Exl3Model& m, const std::string& prefix, uint32_t see
     std::vector<uint16_t> x(k);
     for (auto& v : x) v = to_h(sc(rng) * 0.3f);
 
-    // CPU reference: gate, up, silu*up (fp16), down, weighted.
     std::vector<float> g(ff), u(ff), d(n);
     cpu::exl3_folded_gemv(G.trellis, G.ki, G.nj, G.bits, (cpu::Exl3Codebook) G.cb, G.suh, G.svh, x.data(), 1, g.data());
     cpu::exl3_folded_gemv(U.trellis, U.ki, U.nj, U.bits, (cpu::Exl3Codebook) U.cb, U.suh, U.svh, x.data(), 1, u.data());

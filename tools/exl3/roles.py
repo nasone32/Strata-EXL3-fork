@@ -17,19 +17,15 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class Role:
-    # engine suffix: "{L}" is the layer index.  "exl3" roles carry an EXL3 trellis/suh/svh.
     engine: str
-    hf: str                       # HF tensor base, "{L}" for layer. "" = not in this model.
-    exl3: bool                    # the engine role is an EXL3 linear
-    engine_ndim: int              # 2 = (ne0, ne1), 1 = 1-D
-    # shape transform from HF to engine form: "id", "t", "conv1d", "split_qk"
+    hf: str
+    exl3: bool
+    engine_ndim: int
     xform: str = "id"
-    # for 1-D: the engine element count and whether it must be widened bf16/f16 -> f32
     elems: int = 0
     note: str = ""
 
 
-# Every layer
 LAYER_COMMON = [
     Role("hc_attn_down.weight", "attn_hyper_connection.input_mix_weight_down.weight", False, 2, "t"),
     Role("hc_attn_up.weight", "attn_hyper_connection.input_mix_weight_up.weight", False, 2, "t"),
@@ -120,7 +116,6 @@ def main() -> int:
     model = Path(args.model)
     wm = _load_index(model)
 
-    # EXL3 linears are stored as <base>.{trellis,suh,svh}; non-EXL3 as <base>[.weight].
     def hf_names(r: Role, layer: int) -> list[str]:
         base = r.hf if r.engine in ("token_embd.weight", "output.weight") or r.hf.startswith("model.") \
             else LAYER_PREFIX + str(layer) + "." + r.hf
@@ -163,7 +158,6 @@ def main() -> int:
 
     print(f"\n{total - missing}/{total} engine roles resolved ({missing} missing)")
     if args.check and missing == 0:
-        # spot-check a few shapes to confirm the transpose convention
         for ename, r, hf in [
             ("blk.0.ffn_gate_inp.weight", LAYER_COMMON[6], LAYER_PREFIX + "0.mlp.gate.weight"),
             ("blk.0.attn_qkv.weight", GDN_ONLY[0], LAYER_PREFIX + "0.linear_attn.in_proj_qkv.trellis"),

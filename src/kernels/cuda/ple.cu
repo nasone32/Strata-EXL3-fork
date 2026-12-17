@@ -1,18 +1,3 @@
-// src/kernels/cuda/ple.cu - P2.S4: the PLE block's GPU half.
-//
-// See include/strata/kernels/ple.hpp for the structure and for the `normalized`-is-the-conv-input finding.
-//
-// The legacy arithmetic below follows the captured CPU ggml graph
-// (`bench/micro/ple_in.bin` / `ple_out.bin`, produced by `ple_layer_xcheck.cpp`):
-//
-//   * `rms_norm` accumulates `(double)(x*x)` with the PRODUCT rounded in f32 first - that is literally what
-//     `ggml_compute_forward_rms_norm_f32` does (`sum += (ggml_float)(x[i00]*x[i00])` with `ggml_float` =
-//     double), and it is not the same as accumulating in f32 or as widening before the multiply.
-//   * `silu` is `x / (1 + expf(-x))` in f32, which is `ggml_silu_f32`.
-//   * the gate's `sqrt` and `sigmoid` are f32.
-//
-// The opt-in native BF16 path replaces only ple_value with the pinned CUDA single-token BF16/F32 MMVF.
-// A separate opt-in native postops path follows the pinned CUDA arithmetic after both projections.
 #include "strata/kernels/ple.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -68,10 +53,6 @@ __device__ __forceinline__ float bf16_float(uint16_t h) {
 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x)); }
 
-/// Block-wide sum in double, broadcast to all threads.  The leading `__syncthreads` matters: the result is
-/// read out of `scratch[0]` and a later call reuses the array, so without a barrier a fast thread can
-/// overwrite it before a slow one has read it - invisible in most runs and a slightly different norm when it
-/// fires.
 __device__ double block_sum(double v, double* scratch) {
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -87,9 +68,6 @@ __device__ double block_sum(double v, double* scratch) {
     return scratch[0];
 }
 
-/// `grouped_norm`, ONE BLOCK PER STREAM.  The ggml form is `reshape_3d(x, n_embd, hc, T)` then
-/// `rms_norm(..., eps) * w`, so ne0 = n_embd is the reduction axis and each hc stream is normalised on its
-/// own.  In the flat ggml layout (ne0 fastest) stream c occupies [c*n_embd, (c+1)*n_embd).
 __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                              float* __restrict__ y, int n_embd, float eps) {
     __shared__ double scratch[8];
@@ -100,7 +78,6 @@ __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restric
 
     double acc = 0.0;
     for (int d = threadIdx.x; d < n_embd; d += blockDim.x) {
-        // The PRODUCT is rounded in f32 before it is widened - `(ggml_float)(x[i00]*x[i00])`.
         const float sq = xc[d] * xc[d];
         acc += (double) sq;
     }
@@ -109,10 +86,6 @@ __global__ void gnorm_kernel(const float* __restrict__ x, const float* __restric
     for (int d = threadIdx.x; d < n_embd; d += blockDim.x) yc[d] = xc[d] * scale * wc[d];
 }
 
-/// `s[c] = sum_d key[c][d]*query[c][d] / sqrt(n_embd)`, then the signed square root and the sigmoid.
-///
-/// `mag = sqrt(clamp(|s|, 1e-6, inf))` and `gate = sigmoid(sgn(s) * mag)`.  The clamp is a floor on |s|, so
-/// it only bites near zero; the SIGN is carried separately, which is what keeps the gate symmetric about 0.5.
 __global__ void gate_kernel(const float* __restrict__ key, const float* __restrict__ query,
                             float* __restrict__ gate, int n_embd, float inv_sqrt_n) {
     __shared__ double scratch[8];
@@ -127,7 +100,6 @@ __global__ void gate_kernel(const float* __restrict__ key, const float* __restri
     if (threadIdx.x == 0) gate[c] = 1.0f / (1.0f + expf(-(sgn * mag)));
 }
 
-/// `gated[c][d] = value[d] * gate[c]` - the value broadcast across the hc streams.
 __global__ void bcast_kernel(const float* __restrict__ value, const float* __restrict__ gate,
                              float* __restrict__ gated, int n_embd, int hc) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -135,16 +107,6 @@ __global__ void bcast_kernel(const float* __restrict__ value, const float* __res
     gated[i] = value[i % n_embd] * gate[i / n_embd];
 }
 
-/// The depthwise causal dilated conv, then SiLU.  One thread per channel.
-///
-/// `out[c] = sum_k kW[k][c] * terms[t - (kern-1-k)*dil][c]` with `t = hist` (the first new position), so tap k
-/// reads row `hist - (kern-1-k)*dil` of `[history | new]`.  For the real geometry (kern 4, dil 3, hist 9) the
-/// four taps read rows 0, 3, 6 and 9 - and row 9 is the NEW row, which is the only one beyond the history.
-/// That is why no `terms` buffer is built: three taps come from the caller's history and one from `norm`.
-///
-/// `kW` IS GGML-NATIVE: `kW[k + kern*c]`.  The manifest's shape is [4, 10240] with ne0 = 4 fast, and
-/// `ref/ngram.py`'s (4, 10240) numpy `kernel[k][c]` is the TRANSPOSE of that.  The source's own view
-/// (`ggml_view_2d(model.layers[il].ple_conv1d, 1, hc_dim, nb[1], k*nb[0])`) settles which one is meant.
 __global__ void conv_kernel(const float* __restrict__ hist, const float* __restrict__ norm,
                             const uint16_t* __restrict__ kW, float* __restrict__ out, int hc_dim, int kern,
                             int dil, int nhist) {
@@ -152,27 +114,19 @@ __global__ void conv_kernel(const float* __restrict__ hist, const float* __restr
     if (c >= hc_dim) return;
     float acc = 0.0f;
     for (int k = 0; k < kern; ++k) {
-        const int row = nhist - (kern - 1 - k) * dil;      // tap 0 reads the FURTHEST back
-        // ROW-FASTEST: `hist[row + nhist*c]`.  The conv state is `ggml_reshape_3d(state, d_conv-1,
-        // conv_channels, n_seqs)`, so ne0 = hist varies fastest and the flat index is row + hist*channel.
-        // Channel-slowest (`row*hc_dim + c`) is the natural thing to write and would read a transposed state -
-        // `ple_layer_xcheck.cpp` L79-83 records getting this wrong once already.
+        const int row = nhist - (kern - 1 - k) * dil;
         const float v = (row == nhist) ? norm[c] : hist[(size_t) row + (size_t) nhist * c];
         acc += f32_from_f16(kW[k + kern * c]) * v;
     }
     out[c] = silu_f(acc);
 }
 
-/// `result = hidden + gated + conv`, elementwise over hc_dim.
 __global__ void add3_kernel(const float* __restrict__ hidden, const float* __restrict__ gated,
                             const float* __restrict__ conv, float* __restrict__ result, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) result[i] = hidden[i] + gated[i] + conv[i];
 }
 
-/// `y[o] = sum_i bf16(x[i]) * bf16(w[o*n_in + i])`.  The weight is BF16 and so is the ACTIVATION, which is
-/// the contract for a BF16 tensor (`docs/activation-contract.md`); with both sides bf16 the products are
-/// exact in f32 and only the summation order differs from ggml's.
 __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                  float* __restrict__ y, int n_in, int n_out) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
@@ -195,7 +149,7 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-}  // namespace
+}
 
 void ple_set_native_bf16(bool enabled) { native_bf16 = enabled; }
 bool ple_native_bf16_enabled() { return native_bf16; }
@@ -218,8 +172,6 @@ bool ple_block_available() {
 }
 
 uint64_t ple_block_scratch_bytes() {
-    // five hc_dim floats + n_embd + hc, then the Q8 activation image, then the BF16 embedding copy, each
-    // 16-byte aligned because `d_scratch` is cast to `float*` and `d_act` to `uint8_t*` at those offsets.
     const size_t f = (size_t) (5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
     const size_t q = (size_t) (NG_N_EMBD / 32) * 34;
     const size_t e = (size_t) NG_N_EMBD * sizeof(uint16_t);
@@ -241,22 +193,6 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
     cudaStream_t st = (cudaStream_t) stream;
 
-    // One allocation for every intermediate.
-    //
-    // THE ENGINE WILL NOT DO THIS.  P2.T10 requires zero token-path allocations, and the fix is the same one
-    // `gr_read` already uses: a caller-owned workspace carved once at startup.  It is done this way here
-    // because this function's job in P2.S4 is to be CORRECT and comparable against the oracle, and matching
-    // `shared_expert.cu`'s existing shape keeps the diff small.  Recorded rather than hidden.
-    //
-    // FIVE SEPARATE hc_dim BUFFERS, deliberately.  `key` and `normalized` are both needed at the end for the
-    // oracle comparison, so aliasing one onto the other - which the first version did - silently returns the
-    // WRONG `key`.  Two buffers of the same size look like an obvious saving and the only thing it saves is
-    // 40 KB.
-    // **THE WORKSPACE IS CARVED FROM THE CALLER'S, NOT ALLOCATED.**  Three `cudaMalloc`s and a
-    // `cudaStreamSynchronize` used to live here, and inside a stream capture both are errors: the engine
-    // reported `ple_block: scratch: operation not permitted when stream is capturing`, and a token-path
-    // allocation is a P2.T10 violation besides.  The comment this replaces already said the right shape was
-    // "a caller-owned workspace carved once at startup"; this is that.
     const size_t q8_bytes = (size_t) (n_embd / 32) * 34;
     if (scratch == nullptr) {
         std::fprintf(stderr, "ple_block: scratch is null; the caller owns it (see ple_block_scratch_bytes)\n");
@@ -304,8 +240,6 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     float* d_value = d_conv + hc_dim;
     float* d_gate = d_value + n_embd;
 
-    // ---- key = grouped_norm(ple_key @ emb). The optional native projection
-    // follows pinned CUDA Q8_1 MMVQ; the default retains its canonical Q8_0 path.
     if (w.pre_key != nullptr) {
         cudaMemcpyAsync(d_key, w.pre_key, (size_t) hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st);
     } else if (w.key_bf16 != nullptr) {
@@ -323,7 +257,6 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         gnorm_kernel<<<hc, THREADS, 0, st>>>(hidden, w.norm_query, d_query, n_embd, NG_RMS_EPS);
     }
 
-    // The value projection's independent option leaves the nonlinear PLE operations unchanged.
     if (w.pre_value != nullptr) {
         cudaMemcpyAsync(d_value, w.pre_value, (size_t) n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st);
     } else if (native_bf16) {
@@ -336,8 +269,6 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
 
     const float* normalized_key = d_key;
     if (native_postops) {
-        // The key norm has a distinct destination; temporary query storage can
-        // be reused for normalized gated values after the gate consumes it.
         NativePlePostopsBuffers buffers{d_query,d_norm,d_gate,d_gated,d_norm,d_conv,out.result};
         native_ple_postops(d_key,hidden,d_value,hist_rows,w,buffers,stream);
         normalized_key = d_query;
@@ -352,9 +283,6 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                                                                          hc_dim);
     }
 
-    // ---- the intermediates the oracle comparison needs.  `key` is the NORMALISED key, because the source's
-    //      `cb(key, ...)` capture is after `gnorm`; `value` is the projection before the gate.  Each stage the
-    //      oracle records is reproduced here so a mismatch can be attributed instead of guessed at.
     if (out.key) ck(cudaMemcpyAsync(out.key, normalized_key, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "key");
     if (out.value)
         ck(cudaMemcpyAsync(out.value, d_value, n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st), "value");
@@ -367,9 +295,6 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         ck(cudaMemcpyAsync(out.conv, d_conv, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "conv");
 
     ck(cudaGetLastError(), "launch");
-    // **NO `cudaStreamSynchronize` HERE.**  It was there to make the function self-contained for the parity
-    // test, and inside a capture it is an error - a caller that wants the result immediately synchronises
-    // itself, and the engine's caller does not want that at all.
 }
 
 void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
@@ -389,4 +314,4 @@ void ple_block_projected(const float* projected_key, const float* projected_valu
     native_ple_postops(projected_key, hidden, projected_value, hist_rows, w, buffers, stream);
 }
 
-}  // namespace strata::kernels
+}

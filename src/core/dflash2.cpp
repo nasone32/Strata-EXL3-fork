@@ -1,15 +1,7 @@
-// src/core/dflash2.cpp - see include/strata/core/dflash2.hpp.
-//
-// Ported from upstream Strata v0.2.13 (engine 0.1.59, src/core/dflash2.cpp; Apache-2.0, Niko1221's DFlash2
-// work) and adapted for this fork's direct-compressed EXL3 drafter: the DF2P pack reader, the Q8/Q4 weight
-// tiling and the planar-quantized activation chain are gone; the loader reads the HF model directory
-// (config.json + model.safetensors, the fork's own safetensors reader), the 36 quantized linears run through
-// the EXL3 trellis GEMV with f32 activations, the raw F16 projections through the direct F16 GEMV, and the
-// head is whichever form the target already holds (the borrowed Q8_0 native head or the trellis head).
 #include "strata/core/dflash2.hpp"
 
 #include "strata/artifact/safetensors.hpp"
-#include "strata/core/mimo_geometry.hpp"   // mimo_json, the tiny config reader
+#include "strata/core/mimo_geometry.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
@@ -34,8 +26,6 @@ namespace {
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 
-// STRATA_DF2_SKIP=attn,head,ctx,mlp,qkvo,tiny,sel (diagnostics): leaves those parts out of the round, the
-// upstream debugging switch - a crash or nonsense isolates to the stage that was left in
 static bool skip_part(const char* what) {
     static const std::string list = [] { const char* e = std::getenv("STRATA_DF2_SKIP"); return std::string(e ? e : ""); }();
     return !list.empty() && list.find(what) != std::string::npos;
@@ -49,7 +39,6 @@ bool mapped(size_t bytes, void** h, void** d) {
 
 float bf16_to_f32(uint16_t h) { uint32_t u = (uint32_t) h << 16; float f; std::memcpy(&f, &u, 4); return f; }
 float f16_to_f32(uint16_t h) {
-    // the exact widening (round to nearest even cannot occur: f16 -> f32 is exact)
     uint32_t sign = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 0x1F, m = h & 0x3FF, u;
     if (e == 0) {
         if (m == 0) { u = sign; }
@@ -69,7 +58,6 @@ float f16_to_f32(uint16_t h) {
     return f;
 }
 
-/// The whole dflash_config block + the model dims the drafter needs, from the directory's config.json.
 struct Cfg {
     int hidden = 0, layers = 0, heads = 0, kv_heads = 0, head_dim = 0, inter = 0, window = 0, vocab = 0;
     int conv_group = 0, conv_kernel = 0, mask_token = 0, rank = 0, top_k = 0, block = 0;
@@ -82,7 +70,7 @@ Cfg read_cfg(const std::string& dir) {
     if (!in) throw std::runtime_error("dflash2: cannot open " + dir + "/config.json");
     std::ostringstream ss;
     ss << in.rdbuf();
-    const std::string text = ss.str();   // Parser holds a reference: the string must outlive it
+    const std::string text = ss.str();
     mimo_json::Parser p(text);
     std::shared_ptr<mimo_json::Value> doc = p.document();
     if (!doc || doc->type != mimo_json::Value::Type::Object) throw std::runtime_error("dflash2: config.json is not an object");
@@ -121,7 +109,7 @@ Cfg read_cfg(const std::string& dir) {
 
 std::string layer_tensor(int l, const char* suffix) { return "layers." + std::to_string(l) + "." + suffix; }
 
-}  // namespace
+}
 
 Dflash2Drafter::~Dflash2Drafter() {
     if (device_ < 0) return;
@@ -154,14 +142,12 @@ const Dflash2Drafter::Raw16& Dflash2Drafter::raw16(const std::string& name) cons
 }
 
 const float* Dflash2Drafter::f32(const std::string& name) const {
-    // every widened (f32) tensor sits in the blob at its recorded offset
     for (size_t i = 0; i < raw_names_.size(); ++i)
         if (raw_names_[i] == name) return reinterpret_cast<const float*>(raws_[i].w);
     throw std::runtime_error("dflash2: tensor " + name + " is missing from the drafter");
 }
 
 bool Dflash2Drafter::make_streams(std::string& err) {
-    // upstream's HIP choice: the default priority (its measured win), a non-blocking stream of our own
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "dflash2: stream";
         return false;
@@ -179,10 +165,10 @@ bool Dflash2Drafter::alloc(std::string& err) {
     const size_t B = kRows;
     bool ok = dev(&d_meta_, 32) && dev(&rt_ctx_, 2 * B * 128) && dev(&rope_inv_, 64) &&
               dev(&fcy_, B * N_) && dev(&hctx_, B * N_) && dev(&kc_, B * NKV_ * HD_) && dev(&vc_, B * NKV_ * HD_) &&
-              dev(&h_, B * N_) && dev(&xn_, B * N_) && dev(&xc_, B * N_) && dev(&dyn_, B * 640) &&
+              dev(&h_, B * N_) && dev(&xn_, B * N_) && dev(&xc_, B * N_) && dev(&dyn_, B * (size_t) dyn_cols_) &&
               dev(&q_, B * NH_ * HD_) && dev(&qn_, B * NH_ * HD_) && dev(&k_, B * NKV_ * HD_) && dev(&v_, B * NKV_ * HD_) &&
               dev(&kblk_, B * NKV_ * HD_) && dev(&ao_, B * NH_ * HD_) && dev(&o_, B * N_) && dev(&gate_, B * I_) && dev(&up_, B * I_) &&
-              dev(&mlp_, B * N_) && dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * 32 * 130) && dev(&fn_, B * N_) &&
+              dev(&mlp_, B * N_) && dev(&part_, (size_t) kernels::kDf2MaxChunks * 8 * (size_t) NH_ * 130) && dev(&fn_, B * N_) &&
               dev(&topval_, kDrafts * kernels::kDf2TopK) && dev(&toptok_, kDrafts * kernels::kDf2TopK) &&
               dev(&hsel_, kDrafts * rank_) && dev(&topscratch_, (size_t) kDrafts * kernels::kDf2TopBlocks * kernels::kDf2TopK * 2);
     ok = ok && dev(&tag_, (size_t) kRing);
@@ -195,20 +181,22 @@ bool Dflash2Drafter::alloc(std::string& err) {
     m_meta_ = (int32_t*) dd;
     if (!mapped(64 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
-    out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
-    out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
+    out_tok_ = (int32_t*) dd;
+    out_prob_ = (float*) dd + 16;
     rt_blk_ = rt_ctx_ + B * 128;
     cudaMemset(rt_ctx_, 0, 2 * B * 128 * 4);
     kernels::df2_rope_inv(theta_, rope_inv_, nullptr);
-    cudaMemset(tag_, 0xff, (size_t) kRing * 8);   // -1: no slot holds a context row yet
-    for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); cudaMemset(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * 4); }
+    cudaMemset(tag_, 0xff, (size_t) kRing * 8);
+    for (int l = 0; l < L_; ++l) {
+        cudaMemset(kring_[l], 0, (size_t) kRing * NKV_ * HD_ * sizeof(uint16_t));
+        cudaMemset(vring_[l], 0, (size_t) kRing * NKV_ * HD_ * sizeof(uint16_t));
+    }
     return cudaDeviceSynchronize() == cudaSuccess;
 }
 
 bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) {
     device_ = device;
     const OnDevice on_device(device_);
-    // the geometry and the DFlash2 block config
     Cfg cfg;
     try {
         cfg = read_cfg(dir);
@@ -219,17 +207,19 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
     N_ = cfg.hidden; L_ = cfg.layers; NH_ = cfg.heads; NKV_ = cfg.kv_heads; HD_ = cfg.head_dim; I_ = cfg.inter;
     window_ = cfg.window; group_ = cfg.conv_group; rank_ = cfg.rank; mask_token_ = cfg.mask_token;
     theta_ = cfg.theta; eps_ = cfg.eps; vocab_ = cfg.vocab; taps_ = cfg.taps;
-    if (NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560 || L_ != 5 || I_ != 7680 ||
+    const bool is_qwen38 = (N_ == 2560 && L_ == 5 && NH_ == 32 && NKV_ == 8 && HD_ == 128 && I_ == 7680);
+    const bool is_qwen4  = (N_ == 2048 && L_ == 5 && NH_ == 16 && NKV_ == 2 && HD_ == 128 && I_ == 6144);
+    if ((!is_qwen38 && !is_qwen4) || rank_ != 256 || group_ <= 0 || (N_ % group_) != 0 ||
         cfg.conv_kernel != 2 || cfg.block != 8 || cfg.top_k != kernels::kDf2TopK || taps_.size() != 5 ||
         window_ + 16 > kRing) {
-        err = "dflash2: the checkpoint's shape is not the Flash-Next drafter this engine was written for";
+        err = "dflash2: the checkpoint's shape is not a supported Qwen DFlash2 drafter (Qwen3.8-Flash-Next or Qwen4-35B-A3B)";
         return false;
     }
+    dyn_cols_ = 2 * 2 * (N_ / group_);
     if (!strata::kernels::exl3_dense_mr_available()) {
         err = "dflash2: this build has no gfx11 EXL3 dense GEMV (the compressed drafter needs it; build for gfx1100-class HIP)";
         return false;
     }
-    // the weights: one safetensors file, three storage forms
     std::unique_ptr<strata::SafetensorsFile> st;
     try {
         st = std::make_unique<strata::SafetensorsFile>(dir + "/model.safetensors");
@@ -239,7 +229,7 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
     }
     struct Want {
         std::string name;
-        int kind;   // 0 = EXL3 group, 1 = raw F16 kept native, 2 = widened to f32 (norms, conv base kernels)
+        int kind;
     };
     std::vector<Want> wants;
     wants.push_back({"fc", 0});
@@ -261,10 +251,6 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
     wants.push_back({"hidden_norm.weight", 2});
     wants.push_back({"norm.weight", 2});
 
-    // ---- the checkpoint contract, checked BEFORE anything is uploaded: this engine runs exactly the
-    // Flash-Next DFlash2 drafter's shapes (the geometry asserts above fix the model dims, so the per-tensor
-    // expectations below are numbers, not guesses).  A tensor that exists but does not match its role's
-    // shape/dtype is refused - a name match alone would stage bytes the kernels would read wrongly.
     {
         auto want_shape = [&](const std::string& name, const std::vector<int64_t>& dims, const char* dtype,
                               std::string& why) -> bool {
@@ -284,16 +270,18 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
             }
             return true;
         };
-        // the config's own facts: the exact tap set, the exact window and group, a mask token inside the
-        // vocabulary and the Flash-Next vocabulary size
-        const std::vector<int> want_taps = {5, 15, 25, 35, 45};
-        if (taps_ != want_taps) { err = "dflash2: dflash_config.target_layer_ids must be 5,15,25,35,45 (the Flash-Next drafter's taps)"; return false; }
+        const std::vector<int> want_taps = is_qwen4 ? std::vector<int>{19, 23, 27, 31, 35}
+                                                    : std::vector<int>{5, 15, 25, 35, 45};
+        if (taps_ != want_taps) {
+            err = is_qwen4
+                ? "dflash2: dflash_config.target_layer_ids must be 19,23,27,31,35 (the Qwen4-35B drafter's taps)"
+                : "dflash2: dflash_config.target_layer_ids must be 5,15,25,35,45 (the Flash-Next drafter's taps)";
+            return false;
+        }
         if (window_ != 2048) { err = "dflash2: sliding_window must be 2048"; return false; }
         if (group_ != 16) { err = "dflash2: dflash_config.conv_group_size must be 16"; return false; }
         if (mask_token_ < 0 || (int64_t) mask_token_ >= vocab_) { err = "dflash2: dflash_config.mask_token_id is outside the vocabulary"; return false; }
-        if (vocab_ != 248320) { err = "dflash2: vocab_size must be 248320 (Qwen3.8-Flash-Next)"; return false; }
-        // every linear's trellis must be exactly its role's [in/16, out/16, 16*K] with integer K = 1..8 and
-        // F16 suh[in] / svh[out]; the mul1 marker selects the codebook the kernels hard-code
+        if (vocab_ != 248320) { err = "dflash2: vocab_size must be 248320 (Qwen3.8 / Qwen4)"; return false; }
         auto want_linear = [&](const std::string& base, int64_t n_in, int64_t n_out) -> bool {
             const strata::StTensor* tr = st->find(base + ".trellis");
             if (tr == nullptr || tr->shape.size() != 3 || tr->dtype != "I16" || tr->shape[0] != n_in / 16 ||
@@ -321,8 +309,6 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
                 !want_linear(p + "mlp.gate_proj", N_, I_) || !want_linear(p + "mlp.up_proj", N_, I_) ||
                 !want_linear(p + "mlp.down_proj", I_, N_))
                 return false;
-            // the raw tensors: the convs' dynamic-kernel projections (640 = 2 convs x 2 taps x 160 groups),
-            // the base kernels ([prepare|finish][tap][channel]), the norms
             if (!want_shape(p + "attention_conv.kernel_projection.weight", {2 * 2 * (N_ / group_), N_}, "F16", err) ||
                 !want_shape(p + "mlp_conv.kernel_projection.weight", {2 * 2 * (N_ / group_), N_}, "F16", err))
                 return false;
@@ -342,7 +328,6 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
         if (!want_shape("hidden_norm.weight", {N_}, "BF16", err) || !want_shape("norm.weight", {N_}, "BF16", err)) return false;
     }
 
-    // the arena layout: every piece 256-byte aligned
     struct Piece {
         const strata::StTensor* t;
         int kind;
@@ -375,8 +360,6 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
     }
     vram_ += total;
     blob_bytes_ = total;
-    // upload: EXL3 and raw F16 straight through, the f32 tensors widened on the host first (bf16 by the exact
-    // shift, f16 by the exact widening - the checkpoint's values, only wider storage)
     std::vector<float> widen;
     for (const Piece& p : pieces) {
         if (p.kind == 2) {
@@ -394,7 +377,6 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
             return false;
         }
     }
-    // record the tensors in the lookup form the forward uses
     auto piece_off = [&](const std::string& name) -> const Piece* {
         for (const Piece& p : pieces)
             if (p.name == name) return &p;
@@ -438,7 +420,7 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
         raws_.push_back(r);
         raw_names_.push_back(w.name);
     }
-    if (std::getenv("STRATA_DF2_DEBUG") != nullptr) {   // diagnostics: the staged pointers, against the blob's bounds
+    if (std::getenv("STRATA_DF2_DEBUG") != nullptr) {
         for (size_t i = 0; i < raw_names_.size(); ++i)
             std::fprintf(stderr, "df2 raw %-52s w=%p rows %lld cols %lld (end %p, blob %p..%p)\n", raw_names_[i].c_str(),
                          (void*) raws_[i].w, (long long) raws_[i].rows, (long long) raws_[i].cols,
@@ -448,8 +430,6 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
             std::fprintf(stderr, "df2 lin %-52s trellis=%p ki %d nj %d bits %d\n", names_[i].c_str(), (void*) linears_[i].trellis,
                          linears_[i].ki, linears_[i].nj, lin_bits_[i]);
     }
-    // the EXL3 workspaces this drafter's shapes need, BEFORE any graph capture (a lazy cudaMalloc inside a
-    // capture is fatal; generate.cpp does the same for the target's shapes)
     for (size_t i = 0; i < linears_.size(); ++i) {
         strata::kernels::exl3_gemv_reserve((int64_t) linears_[i].ki * 16, (int64_t) linears_[i].nj * 16);
         strata::kernels::exl3_dense_mr_reserve_pair_shape(head_exl3_slot_, linears_[i].ki, linears_[i].nj, 64);
@@ -465,7 +445,6 @@ bool Dflash2Drafter::load(const std::string& dir, int device, std::string& err) 
 
 bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, std::string& err) {
     const OnDevice on_device(device_);
-    // the embedding: the target's own table, gathered row by row (the EXL3 target stages it dense 16-bit)
     const WeightRef* we = wt.find("token_embd.weight");
     if (we == nullptr || we->data == nullptr || (we->kind != WeightKind::Bf16InF32 && we->kind != WeightKind::F16InF32)) {
         err = "dflash2: the target's token_embd.weight is missing or not a 16-bit table";
@@ -475,36 +454,60 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, std::st
     embd_vocab_ = we->ne1;
     embd_bf16_ = we->kind == WeightKind::Bf16InF32;
     if ((int64_t) we->ne0 != N_) { err = "dflash2: the target's embedding width differs from the drafter's"; return false; }
-    // the embedding must cover everything the drafter gathers: the block's anchor rows (any committed
-    // token the engine feeds) and the 7 mask rows (mask_token_).  The top-k's head rows cover the rest.
     if (embd_vocab_ < vocab_ || (int64_t) mask_token_ >= embd_vocab_) {
         err = "dflash2: the target's embedding covers " + std::to_string(embd_vocab_) + " rows, the drafter needs " +
               std::to_string(vocab_) + " (including its mask token)";
         return false;
     }
-    // the head, exactly as the engine already holds it: the borrowed Q8_0 native head, or the trellis head
-    if (head != nullptr && head->loaded()) {
-        head_ = head;
-        n_dvocab_ = (int64_t) (head->weight_bytes() / (uint64_t) head->row_bytes());
-    } else {
-        const WeightRef* wo = wt.find("output.weight");
-        if (wo == nullptr || wo->exl3 == nullptr) {
-            err = "dflash2: the target has neither a native output head nor an EXL3 output.weight to share";
-            return false;
-        }
+    static const bool prefer_trellis_head = [] {
+        const char* e = std::getenv("STRATA_DF2_TRELLIS_HEAD");
+        return !e || !*e || std::atoi(e) != 0;
+    }();
+    static const int64_t want_dvocab = [] {
+        const char* e = std::getenv("STRATA_DF2_DVOCAB");
+        return (e && e[0]) ? (int64_t) std::atoll(e) : (int64_t) 0;
+    }();
+    const WeightRef* wo = wt.find("output.weight");
+    const auto* wo_m = (wo != nullptr && wo->exl3 != nullptr)
+                           ? static_cast<const strata::kernels::Exl3Mat*>(wo->exl3)
+                           : nullptr;
+    const bool trellis_head_ok = wo_m != nullptr && wo_m->ki * 16 == N_ &&
+                                 (wo_m->ki * 16) % 128 == 0 && (wo_m->nj * 16) % 128 == 0 &&
+                                 strata::kernels::exl3_dense_mr_available();
+    const bool use_native_for_dvocab = want_dvocab > 0 && want_dvocab < vocab_ && head != nullptr && head->loaded();
+    if (!use_native_for_dvocab && prefer_trellis_head && trellis_head_ok) {
+        head_ = nullptr;
         head_exl3_ = wo->exl3;
-        const auto* m = (const strata::kernels::Exl3Mat*) head_exl3_;
-        n_dvocab_ = (int64_t) m->nj * 16;
-        strata::kernels::exl3_gemv_reserve((int64_t) m->ki * 16, (int64_t) m->nj * 16);
-        strata::kernels::exl3_dense_mr_reserve_shape(head_exl3_slot_, m->ki, m->nj);
+        n_dvocab_ = (int64_t) wo_m->nj * 16;
+        strata::kernels::exl3_gemv_reserve((int64_t) wo_m->ki * 16, (int64_t) wo_m->nj * 16);
+        strata::kernels::exl3_dense_mr_reserve_shape(head_exl3_slot_, wo_m->ki, wo_m->nj);
+    } else if (head != nullptr && head->loaded()) {
+        head_ = head;
+        head_exl3_ = nullptr;
+        n_dvocab_ = (int64_t) (head->weight_bytes() / (uint64_t) head->row_bytes());
+    } else if (trellis_head_ok) {
+        head_ = nullptr;
+        head_exl3_ = wo->exl3;
+        n_dvocab_ = (int64_t) wo_m->nj * 16;
+        strata::kernels::exl3_gemv_reserve((int64_t) wo_m->ki * 16, (int64_t) wo_m->nj * 16);
+        strata::kernels::exl3_dense_mr_reserve_shape(head_exl3_slot_, wo_m->ki, wo_m->nj);
+    } else {
+        err = "dflash2: the target has neither a native output head nor a compatible EXL3 output.weight to share";
+        return false;
     }
     if (n_dvocab_ != vocab_) {
         err = "dflash2: the target's head has " + std::to_string(n_dvocab_) + " rows, the drafter expects " + std::to_string(vocab_);
         return false;
     }
+    if (head_ != nullptr && want_dvocab > 0 && want_dvocab < vocab_) {
+        const int64_t rounded = ((std::max<int64_t>(256, want_dvocab) + 255) & ~255ll);
+        n_dvocab_ = std::min<int64_t>(vocab_, rounded);
+    }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
-    if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
-    vram_ += (uint64_t) kDrafts * (uint64_t) n_dvocab_ * 4;
+    const size_t min_ctx64 = (size_t) 64 * (2 * (size_t) N_ + 2 * (size_t) (NKV_ * HD_) + 128);
+    const size_t logits_floats = std::max<size_t>((size_t) kDrafts * (size_t) n_dvocab_, min_ctx64);
+    if (cudaMalloc((void**) &logits_, logits_floats * 4) != cudaSuccess) { err = "dflash2: the draft logits do not fit"; return false; }
+    vram_ += (uint64_t) logits_floats * 4;
     if (head_ != nullptr) {
         if (cudaMalloc((void**) &xq_, strata::kernels::native_q8_1_bytes(N_, kDrafts) + 4096) != cudaSuccess ||
             cudaMalloc((void**) &xil_, strata::kernels::native_q8_1_il_bytes(N_, kDrafts) + 4096) != cudaSuccess) {
@@ -523,7 +526,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, std::st
 void Dflash2Drafter::gemv_exl3(const Linear& m, const float* x, float* y, int rows, cudaStream_t cs) {
     const int bits = lin_bits_[&m - linears_.data()];
     strata::kernels::exl3_dense_gemv_multi(head_exl3_slot_, x, (long) m.ki * 16, m.trellis, m.suh, m.svh, m.ki, m.nj,
-                                           bits, 2 /* mul1 */, rows, y, (long) m.nj * 16, cs, 0);
+                                           bits, 2 , rows, y, (long) m.nj * 16, cs, 0);
 }
 
 void Dflash2Drafter::gemv_exl3_pair(const Linear& a, const Linear& b, const float* x, float* ya, float* yb,
@@ -534,7 +537,7 @@ void Dflash2Drafter::gemv_exl3_pair(const Linear& a, const Linear& b, const floa
         strata::kernels::exl3_dense_gemv_pair_multi(
             head_exl3_slot_, x, (long) a.ki * 16,
             a.trellis, a.suh, a.svh, b.trellis, b.suh, b.svh,
-            a.ki, a.nj, bits_a, 2 /* mul1 */, rows,
+            a.ki, a.nj, bits_a, 2 , rows,
             ya, (long) a.nj * 16, yb, (long) b.nj * 16, cs, fuse_swiglu, 0);
         return;
     }
@@ -559,13 +562,13 @@ bool Dflash2Drafter::record_kv(int n, cudaStream_t cs, const float* hctx, const 
     return true;
 }
 
-bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, std::string& err) {
+bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope_ready) {
     using namespace kernels;
     if (skip_part("ctx")) return true;
     try {
         const int tap_n = (int) taps_.size() * N_;
-        df2_rope_table_inv(d_meta_ + 0, n, rope_inv_, rt_ctx_, cs);
-        gemv_exl3(lin("fc"), taps, fcy_, n, cs);   // taps rows are 5 * n_embd wide, fc's input width
+        if (!rope_ready) df2_rope_table_inv(d_meta_ + 0, n, rope_inv_, rt_ctx_, cs);
+        gemv_exl3(lin("fc"), taps, fcy_, n, cs);
         df2_rms(fcy_, f32("hidden_norm.weight"), hctx_, n, N_, eps_, cs);
         if (!record_kv(n, cs, hctx_, d_meta_ + 0, err)) return false;
         (void) tap_n;
@@ -576,55 +579,62 @@ bool Dflash2Drafter::record_context(const float* taps, int n, cudaStream_t cs, s
     return true;
 }
 
-bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
+bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope_ready) {
     using namespace kernels;
     try {
         const int B = kRows;
-        df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
-        strata::kernels::exl3_embed_gather_rows(embd_, N_, embd_vocab_, embd_bf16_, d_meta_ + 24, B, h_, cs);
-        df2_rms(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, cs);
+        if (!rope_ready) df2_rope_table_inv(d_meta_ + 8, B, rope_inv_, rt_blk_, cs);
+        static const bool fuse_emb_rms = [] {
+            const char* e = std::getenv("STRATA_DF2_FUSE_EMBED");
+            return !e || !*e || std::atoi(e) != 0;
+        }();
+        if (fuse_emb_rms) {
+            df2_embed_rms(embd_, N_, embd_vocab_, embd_bf16_, d_meta_ + 24, B, h_,
+                          f32("layers.0.input_layernorm.weight"), xn_, eps_, cs);
+        } else {
+            strata::kernels::exl3_embed_gather_rows(embd_, N_, embd_vocab_, embd_bf16_, d_meta_ + 24, B, h_, cs);
+            df2_rms(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, cs);
+        }
         for (int l = 0; l < L_; ++l) {
             const std::string p = "layers." + std::to_string(l) + ".";
             const float* base_a = f32(p + "attention_conv.base_kernel");
             const float* base_m = f32(p + "mlp_conv.base_kernel");
             const Raw16& akp = raw16(p + "attention_conv.kernel_projection.weight");
             const Raw16& mkp = raw16(p + "mlp_conv.kernel_projection.weight");
-            if (!skip_part("tiny")) df2_f16_gemv(xn_, N_, akp.w, dyn_, 640, (int) akp.cols, (int) akp.rows, B, cs);   // the attention convs' dynamic kernels (rows = the 640 outputs)
-            if (!skip_part("small")) df2_conv(xn_, dyn_, 640, base_a, nullptr, xc_, B, N_, group_, cs);
+            const int dyn_half = dyn_cols_ / 2;
+            if (!skip_part("tiny")) df2_f16_gemv(xn_, N_, akp.w, dyn_, dyn_cols_, (int) akp.cols, (int) akp.rows, B, cs);
+            if (!skip_part("small")) df2_conv(xn_, dyn_, dyn_cols_, base_a, nullptr, xc_, B, N_, group_, cs);
             if (!skip_part("qkvo")) {
                 gemv_exl3(lin(p + "self_attn.q_proj"), xc_, q_, B, cs);
                 gemv_exl3_pair(lin(p + "self_attn.k_proj"), lin(p + "self_attn.v_proj"), xc_, k_, v_, B, cs);
             }
             if (!skip_part("small")) df2_norm_rope_qk(q_, k_, f32(p + "self_attn.q_norm.weight"), f32(p + "self_attn.k_norm.weight"), rt_blk_, qn_, kblk_, B,
                              NH_, NKV_, eps_, cs);
-            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, ao_, cs, tag_, d_meta_ + 18);
+            if (!skip_part("attn")) df2_attention(qn_, kring_[l], vring_[l], kblk_, v_, d_meta_ + 17, kRing, window_, part_, ao_, cs, tag_, d_meta_ + 18, NH_, NKV_);
             if (!skip_part("qkvo")) gemv_exl3(lin(p + "self_attn.o_proj"), ao_, o_, B, cs);
-            if (!skip_part("small")) df2_conv_rms(o_, dyn_ + 320, 640, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_,
+            if (!skip_part("small")) df2_conv_rms(o_, dyn_ + dyn_half, dyn_cols_, base_a + 2 * N_, h_, f32(p + "post_attention_layernorm.weight"), xn_, B, N_, group_,
                          eps_, cs);
-            if (!skip_part("tiny")) df2_f16_gemv(xn_, N_, mkp.w, dyn_, 640, (int) mkp.cols, (int) mkp.rows, B, cs);   // the mlp convs' dynamic kernels
-            if (!skip_part("small")) df2_conv(xn_, dyn_, 640, base_m, nullptr, xc_, B, N_, group_, cs);
+            if (!skip_part("tiny")) df2_f16_gemv(xn_, N_, mkp.w, dyn_, dyn_cols_, (int) mkp.cols, (int) mkp.rows, B, cs);
+            if (!skip_part("small")) df2_conv(xn_, dyn_, dyn_cols_, base_m, nullptr, xc_, B, N_, group_, cs);
             if (!skip_part("mlp")) {
                 if (!skip_part("small")) {
-                    gemv_exl3_pair(lin(p + "mlp.gate_proj"), lin(p + "mlp.up_proj"), xc_, gate_, up_, B, cs, /*fuse_swiglu=*/true);
+                    gemv_exl3_pair(lin(p + "mlp.gate_proj"), lin(p + "mlp.up_proj"), xc_, gate_, up_, B, cs, true);
                 } else {
                     gemv_exl3_pair(lin(p + "mlp.gate_proj"), lin(p + "mlp.up_proj"), xc_, gate_, up_, B, cs, false);
                 }
             } else if (!skip_part("small")) {
-                df2_swiglu(gate_, up_, gate_, B, I_, cs);   // elementwise: safe in place
+                df2_swiglu(gate_, up_, gate_, B, I_, cs);
             }
             if (!skip_part("mlp")) gemv_exl3(lin(p + "mlp.down_proj"), gate_, mlp_, B, cs);
-            // the next layer's input norm, or after the last layer the final norm (-> fn_, the head and selector read rows 1..7)
             const std::string next_gamma = l + 1 < L_ ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
-            df2_conv_rms(mlp_, dyn_ + 320, 640, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, cs);
+            df2_conv_rms(mlp_, dyn_ + dyn_half, dyn_cols_, base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, cs);
         }
-        // the selector's projection (raw F16) and the head over the whole vocabulary, both on rows 1..7
         if (!skip_part("sel")) {
             const Raw16& hp = raw16("candidate_selector.hidden_projection.weight");
             df2_f16_gemv(fn_ + N_, N_, hp.w, hsel_, rank_, (int) hp.cols, (int) hp.rows, ndraft_, cs);
         }
         if (skip_part("headgemv")) {
         } else if (head_ != nullptr) {
-            // upstream's head path: the target's own native head, q8_1 activations of the drafter's rows
             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
             strata::kernels::native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);
             if (il_on && strata::kernels::native_mmvq_il_supported(head_->type(), ndraft_, (int) n_dvocab_)) {
@@ -641,7 +651,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err) {
         if (!skip_part("head")) {
             df2_topk(logits_, (int) n_dvocab_, nullptr, ndraft_, topscratch_, topval_, toptok_, cs);
             df2_select(hsel_, topval_, toptok_, raw16("candidate_selector.predecessor_codebook.weight").w,
-                       raw16("candidate_selector.successor_codebook.weight").w, rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs);
+                       raw16("candidate_selector.successor_codebook.weight").w, rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs,
+                       d_meta_ + 17);
         }
     } catch (const std::exception& e) {
         err = e.what();
@@ -654,9 +665,9 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     if (exec_[n]) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
     kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
-    kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);   // the context rows' and the block rows' tables in one launch
-    bool ok = record_context(taps, n, cs_, err);
-    if (ok) ok = record_block(cs_, err);
+    kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);
+    bool ok = record_context(taps, n, cs_, err, true);
+    if (ok) ok = record_block(cs_, err, true);
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
@@ -705,19 +716,6 @@ void Dflash2Drafter::reset() {
 }
 
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
-    // upstream's pre-log rule, EXTENDED one line for the no-ring-log first cut: the ring starts over
-    // whenever THIS request does not continue exactly where the recorded history ends - a new
-    // unrelated conversation (an empty or divergent prefix over a nonempty ring), a rewind, or a
-    // resumed prefix the history no longer covers.  The drafts are then poor until the window
-    // refills, never wrong (the target's verify window decides every token).
-    //
-    // Why an invalidated ring cannot leak a row of another conversation: invalidate_ring() bumps the
-    // epoch, and the attention's tag check masks every slot whose stamp is not (current epoch,
-    // expected position).  The prompt path feeds taps for [max(0, n - 2047), n) (the on_taps filter
-    // in generate.cpp; a short new part read through windows instead is fed row by row by each
-    // draft round's context update), so every window position the first drafts read is either
-    // written this request or masked; rows at positions >= s are never read as context (the block's
-    // own keys live outside the ring).
     resume = std::max<int64_t>(0, std::min(resume, n));
     if (cold) *cold = false;
     int64_t lcp = 0;
@@ -733,7 +731,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
 void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
     if (pos0 < 0) return;
     if ((int64_t) hist_.size() > pos0) hist_.resize((size_t) pos0);
-    if ((int64_t) hist_.size() < pos0) return;   // a gap: the history stops being a prefix (begin_request starts over)
+    if ((int64_t) hist_.size() < pos0) return;
     hist_.insert(hist_.end(), toks, toks + n);
 }
 
@@ -745,11 +743,9 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
         ring_hi_ = std::max<int64_t>(ring_hi_, pos0 + n);
         return true;
     }
-    // Alias idle `logits_` ([kDrafts * n_dvocab_] >= 1.73M floats) as a 64-row WMMA context scratch
-    // (0 extra VRAM bytes) and enqueue all batches asynchronously with a single stream sync at the end.
-    const size_t logits_cap = (size_t) kDrafts * (size_t) n_dvocab_;
     constexpr int kCtxBatch = 64;
     const size_t need_64 = (size_t) kCtxBatch * (2 * (size_t) N_ + 2 * (size_t) (NKV_ * HD_) + 128);
+    const size_t logits_cap = std::max<size_t>((size_t) kDrafts * (size_t) n_dvocab_, need_64);
     if (logits_ != nullptr && logits_cap >= need_64) {
         float* fcy_b = logits_;
         float* hctx_b = fcy_b + (size_t) kCtxBatch * N_;
@@ -802,25 +798,33 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     const Clock::time_point t0 = Clock::now();
     if (graph_taps_ != nullptr && graph_taps_ != taps) { err = "dflash2: the taps buffer moved after capture"; return false; }
     if (!exec_[n_new]) {
-        // the staging must hold valid positions while the capture runs the (empty) kernels' parameter checks
         for (int i = 0; i < 8; ++i) h_meta_[i] = (int32_t) (pos0 + i);
         if (!capture(n_new, taps, err)) return false;
         graph_taps_ = taps;
     }
-    static const bool no_graph = std::getenv("STRATA_DF2_NOGRAPH") != nullptr;   // diagnostics: the round without its graph
+    static const bool no_graph = std::getenv("STRATA_DF2_NOGRAPH") != nullptr;
     if (!no_graph && !exec_[n_new]) { err = "dflash2: the round graph is missing"; return false; }
     const int64_t s = pos0 + n_new;
     for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + std::min(i, n_new - 1)); h_meta_[8 + i] = (int32_t) (s + i); }
     h_meta_[16] = anchor;
     h_meta_[18] = epoch_;
     h_meta_[17] = (int32_t) s;
+    h_meta_[19] = (int32_t) (sample_seed_ & 0xffffffffull);
+    h_meta_[20] = (int32_t) (sample_seed_ >> 32);
+    {
+        uint32_t invt_bits = 0;
+        std::memcpy(&invt_bits, &sample_inv_temp_, 4);
+        h_meta_[21] = (int32_t) invt_bits;
+    }
     h_meta_[24] = anchor;
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (no_graph) {
         kernels::copy_i32_from_mapped(d_meta_, m_meta_, 32, cs_);
-        if (!record_context(taps, n_new, cs_, err) || !record_block(cs_, err)) return false;
+        kernels::df2_rope_table_inv(d_meta_, 16, rope_inv_, rt_ctx_, cs_);
+        if (!record_context(taps, n_new, cs_, err, true) ||
+            !record_block(cs_, err, true)) return false;
     } else if (cudaGraphLaunch(exec_[n_new], cs_) != cudaSuccess) {
         err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError());
         return false;
@@ -833,7 +837,7 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
         drafts[i] = ((volatile int32_t*) h_out_)[i];
         if (probs) probs[i] = ((volatile float*) h_out_)[16 + i];
     }
-    static const bool dbg = std::getenv("STRATA_DF2_DEBUG") != nullptr;   // diagnostics: the round's pieces
+    static const bool dbg = std::getenv("STRATA_DF2_DEBUG") != nullptr;
     if (dbg) {
         std::vector<float> tap((size_t) n_new * taps_.size() * N_);
         cudaMemcpy(tap.data(), taps, tap.size() * 4, cudaMemcpyDeviceToHost);
@@ -861,4 +865,4 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     return true;
 }
 
-}  // namespace strata::core
+}

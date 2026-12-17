@@ -1,5 +1,3 @@
-// Native text-only Hy4 Flash path. Weight and Engram storage stay in the original split GGUF, or in
-// the EXL3 checkpoint directory that a DIRECTORY selects instead (opt-in; hy4_exl3.hpp).
 #include "hy4_weights.hpp"
 #ifdef STRATA_HY4_EXL3
 #include "hy4_exl3.hpp"
@@ -66,39 +64,32 @@ struct Placement {
     bool fast_experts = false;
     bool fast_prefill = false;
     bool split_host = false;
-    bool bundle_attn = false;  // one round trip for the shared-input Q/KV/gate projections
-    bool bundle_moe = false;   // ditto for the MoE latent/router projections (F32 router moves to the GPU)
-    bool fused_ffn = false;    // GPU-resident shared-FFN chain: gate|up, SwiGLU, Q8_0 quantizer, down
-    bool bucket_report = false;  // non-overlapping wall bucket report per phase
-    std::string draft;         // --draft PATH: the official DFly2 sidecar (opt-in speculation)
-    int spec_block = 4;        // --spec-block N|auto: draft block width incl. the anchor (2..8, or -1 for auto)
-    int spec_threads = 0;      // --spec-threads N: drafter OpenMP threads (0: engine default)
+    bool bundle_attn = false;
+    bool bundle_moe = false;
+    bool fused_ffn = false;
+    bool bucket_report = false;
+    std::string draft;
+    int spec_block = 4;
+    int spec_threads = 0;
     std::string profile, record;
-    bool verify_exl3 = false;  // --verify-exl3: the EXL3 pack through its kernels (EXL3 builds)
-    bool exl3_cpu = false;      // --exl3-cpu: accept the scalar CPU reference for the EXL3 dense weights
-    int expert_ram_mib = 0;     // --expert-ram-mib N: repacked (banded) copy of hot EXL3 experts, host RAM
-    bool expert_arena = false;  // --expert-arena: every routed expert staged in owned RAM (default on for EXL3 GPU runs)
-    int expert_arena_mode = -1; // -1: auto (default on for EXL3 GPU runs), 0: --no-expert-arena, 1: --expert-arena
-    bool arena_keep_pages = false;  // --expert-arena-keep-pages: leave the staged tensors' file pages cached
-    bool no_band8 = false;      // --no-band8: keep Native tile order in --expert-arena instead of Band-8
-    bool expert_adapt = false;  // --expert-adapt: the GPU expert caches fill and replace at run time (default on with arena+caches)
-    int expert_adapt_mode = -1; // -1: auto (default on with --expert-arena + GPU caches), 0: --no-expert-adapt, 1: --expert-adapt
-    std::string adapt_log;      // --adapt-log FILE: every fill and replacement of the runtime placement
-    // ---- the EXL3 checkpoint on a HIP device ----
-    // HY4_GPU_RESIDENT=0 keeps the older path (a host round trip per dense product, the attention on
-    // the CPU); otherwise every layer runs on the GPU with the activations in VRAM (hy4_gpu.hpp).
+    bool verify_exl3 = false;
+    bool exl3_cpu = false;
+    int expert_ram_mib = 0;
+    bool expert_arena = false;
+    int expert_arena_mode = -1;
+    bool arena_keep_pages = false;
+    bool no_band8 = false;
+    bool expert_adapt = false;
+    int expert_adapt_mode = -1;
+    std::string adapt_log;
     bool gpu_resident = true;
-    int vram_reserve_mib = 512;   // --vram-reserve-mib N: free VRAM the main GPU keeps (the GPU-resident path)
-    int peer_reserve_mib = 1792;  // --peer-reserve-mib N: the peer's reserve (the display card's desktop)
-    int sparse_cap = 16384;       // pre-sized sparse KV capacity before auto expert cache probing
-    bool kv_q8 = false;           // rotated Q8_0 latent KV on the resident HIP path
-    int peer_p2p_mode = -1;       // -1: default auto (or HY4_P2P), 0: off, 1: auto, 2: on
+    int vram_reserve_mib = 512;
+    int peer_reserve_mib = 1792;
+    int sparse_cap = 16384;
+    bool kv_q8 = false;
+    int peer_p2p_mode = -1;
 };
 
-// Non-overlapping wall buckets. GPU round trips time themselves inside the
-// HIP layer (dispatch = enqueue wall, wait = stream sync wall); CPU scopes
-// subtract any GPU time that landed inside them, so every bucket is a
-// disjoint slice of the phase wall clock and they add up to it.
 struct Profiler {
     struct Bank {
         std::atomic<int64_t> attn{0}, engram{0}, moe{0}, head{0}, draft{0}, wall{0};
@@ -131,9 +122,7 @@ struct Profiler {
     static int64_t gpu_span(const Snapshot&, const Snapshot&) { return 0; }
     void next_phase() { phase = &decode; }
 #endif
-    int wall_depth = 0;  // only the outermost wall scope accumulates (spec rounds nest evals)
-    // The GPU-resident forward's wall time (the engine's single sync a step included), prefill and
-    // decode: the CPU buckets are empty on that path, so this is where the step's time goes.
+    int wall_depth = 0;
     std::array<std::atomic<int64_t>, 2> resident{};
 };
 Profiler profiler;
@@ -171,13 +160,6 @@ void require(bool good, const std::string& what) {
     if (!good) throw std::runtime_error("Hy4 Flash: " + what);
 }
 
-// Diagnostic (HY4_LOGITS_JOURNAL=FILE): every full logits row the runner computes for one decode
-// position - a serial decode step, or a row of a speculative window - is appended as int64 position,
-// int64 token, int64 vocabulary, uint64 context, then the floats.  The context is an FNV-1a over
-// history[0..position], the row's token included, so a row is keyed by what it was conditioned on: a
-// rejected draft's row and the same token at the same position under the accepted context are two
-// rows.  tools/hy4_spec_parity.py matches the rows of a serial run and a speculative run by that key
-// and compares them bit for bit.
 uint64_t context_hash(const std::vector<int>& history, int pos) {
     uint64_t h = 1469598103934665603ull;
     for (int i = 0; i <= pos; ++i)
@@ -188,7 +170,6 @@ uint64_t context_hash(const std::vector<int>& history, int pos) {
     return h;
 }
 
-// Whether every full logits row is journaled (the GPU-resident forward then copies them back).
 [[maybe_unused]] bool journal_active() {
     const char* path = getenv("HY4_LOGITS_JOURNAL");
     return path && *path;
@@ -207,9 +188,6 @@ void journal_logits(int pos, int token, const float* logits, int n, uint64_t con
 }
 
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
-// ---- storage, for the expert arena's report ----
-// One "key: N" line of a /proc file, as bytes (the unit is the key's: /proc/meminfo and VmSwap count
-// KiB, /proc/self/io bytes).
 uint64_t proc_value(const char* path, const char* key, uint64_t unit) {
     std::ifstream in(path);
     for (std::string line; std::getline(in, line);)
@@ -219,11 +197,8 @@ uint64_t proc_value(const char* path, const char* key, uint64_t unit) {
         }
     return 0;
 }
-// Bytes this process fetched from storage since it started (/proc/self/io read_bytes: what the block
-// layer delivered for its reads and page faults; a page-cache hit fetches nothing).
 uint64_t storage_read_bytes() { return proc_value("/proc/self/io", "read_bytes:", 1); }
 uint64_t process_swap_bytes() { return proc_value("/proc/self/status", "VmSwap:", 1024); }
-// Cumulative microseconds the whole system spent stalled on memory (PSI's total=), for the report.
 uint64_t memory_pressure_us(const char* which) {
     std::ifstream in("/proc/pressure/memory");
     for (std::string line; std::getline(in, line);) {
@@ -235,7 +210,6 @@ uint64_t memory_pressure_us(const char* which) {
     return 0;
 }
 #if !defined(_WIN32)
-// How much of a byte range of a file mapping is in RAM (mincore): what a later read would NOT fetch.
 size_t resident_bytes(const void* data, size_t bytes) {
     const long page_size = sysconf(_SC_PAGESIZE);
     if (!data || !bytes || page_size <= 0) return 0;
@@ -319,10 +293,6 @@ void rows(const Tensor& w, const float* x, float* y, int begin, int end, const v
 }
 
 #ifdef STRATA_HY4_EXL3
-// One EXL3 trellis linear for `tokens` rows of w.cols floats, `rows` outputs a row: the device
-// copy when the weights were uploaded, else the scalar CPU reference, which decodes the whole
-// matrix per call (slow on purpose: it is the GPU-independent oracle) and takes the activation in
-// fp16, the precision the trellis itself is decoded to.
 void exl3_gemv(const Tensor& w, const float* x, float* y, int tokens
 #ifdef STRATA_HY4_HIP
                , hy4::GemvStats* stats
@@ -394,7 +364,6 @@ Vec mul(const Tensor& w, const Vec& x
 }
 
 
-// One traversal of the weights for a tile of independent token columns.
 Batch mul_batch(const Tensor& w, const Batch& input, int heads = 1, int head_stride = 0) {
     const int n = int(input.size()), rows_per_head = w.rows / heads;
     Batch output(n, Vec(w.rows));
@@ -428,7 +397,6 @@ Batch mul_batch(const Tensor& w, const Batch& input, int heads = 1, int head_str
     if (w.device) {
         Vec x, y(size_t(n)*w.rows);
         if (w.type != 8) {
-            // Every head's row is packed at its own stride, as the Q8_0 branch below does for its blocks.
             x.reserve(size_t(n)*heads*w.cols);
             for (const auto& row : input)
                 for (int h = 0; h < heads; ++h)
@@ -519,10 +487,6 @@ void project_heads(const Tensor& w, const float* x, int x_stride, float* y, int 
     const int rows = w.rows / heads;
 #ifdef STRATA_HY4_HIP
     if (w.device) {
-        // The GGUF's Q8_0 per-head matrices take quantized activations; a BF16 matrix (the EXL3
-        // checkpoint's kv_b halves) takes the floats.  Either way each head's row is gathered into
-        // one packed array: a head's input may be wider than the matrix (attn_k_b reads the first
-        // NoR of a NoR+R query row).
         const bool quantized = w.type == 8;
         const int n = quantized ? w.cols / 32 : 0;
         std::vector<block_q8_0> q(quantized ? n * heads : 0);
@@ -543,24 +507,17 @@ void project_heads(const Tensor& w, const float* x, int x_stride, float* y, int 
 }
 
 #ifdef STRATA_HY4_EXL3
-// Known-answer values for the Engram hash and ring decode of the audited 3.08 bpw pack, computed
-// from its own files with plain numpy int64 by an independent audit: the rows of the first six
-// positions of `prompt` in each table, and the first eight values of the first position's sixteen
-// rows in engram.layers.1.
 constexpr int kKnownPrompt[] = {120000, 3462, 341, 220, 17, 10, 17, 30, 6144, 30361, 13};
 constexpr int kKnownPositions = 6;
-constexpr uint64_t kKnownRows1[] = {4258903, 16210259, 27260810, 31206235, 46090317, 56488174, 70058412, 75384515, 91716212, 103088154, 112241750, 118054132, 125718195, 134064584, 150441785, 156008176, 7489391, 19262037, 25211497, 37694485, 47933110, 56810961, 69280330, 75884118, 86399415, 93615862, 105789782, 114216956, 126839314, 141434532, 149187250, 159231583, 4660980, 11483685, 23564852, 41169864, 49301046, 58559253, 71591326, 73687405, 89361551, 94400200, 106444091, 114280959, 125195772, 142836023, 150995683, 164878858, 2155776, 18286742, 22846755, 33946103, 47634653, 58868325, 68557164, 81728882, 92104526, 98861751, 112567881, 116729556, 127939804, 136454830, 152494875, 159712130, 2121418, 12905357, 20921956, 30955888, 46651386, 56924274, 65863732, 80375929, 85897372, 102251526, 104036513, 122106205, 125613570, 141141796, 148060069, 164446077, 7917145, 12697844, 29157342, 39405267, 46922106, 57174651, 68170371, 76374471, 91629446, 100871675, 109066526, 122874283, 125334173, 142660082, 154216720, 163513173};  // table 1, position-major
-constexpr uint64_t kKnownRows11[] = {8690649, 18892679, 27991400, 32040606, 51142787, 57587973, 70239854, 81037381, 88966790, 97868202, 106174224, 122701595, 132715616, 137355672, 149999284, 161327323, 9632212, 16663849, 23406535, 32759637, 41337212, 56702884, 70657635, 75480087, 85022159, 100543636, 103593821, 117260872, 131482688, 134116452, 147699928, 159826595, 3566643, 13330577, 22236943, 40975934, 51136972, 51733240, 62582883, 76229018, 83024762, 93915273, 103606445, 119301862, 126054690, 143351626, 148840563, 159732571, 2188630, 18076210, 24542000, 33058266, 51187698, 53472900, 64980062, 79970804, 87781724, 100414079, 106753563, 118804691, 124389536, 138732797, 147532233, 162844563, 4881082, 15903766, 28377006, 33592657, 47779145, 61280042, 62904028, 72465689, 85032893, 100765242, 108410343, 123251606, 126619789, 135818961, 154406209, 160966094, 5252233, 15824566, 26919321, 39070830, 50708413, 51775493, 62623734, 78351530, 90861249, 101035073, 112170103, 120133706, 133768630, 139468253, 150980731, 159789202};  // table 11, position-major
-constexpr uint64_t kKnownRows21[] = {2399484, 12318022, 21541842, 35918609, 44294674, 58884830, 61915011, 79568820, 85505079, 102982219, 112948416, 120469004, 132121191, 136207943, 154161885, 157196059, 8218130, 12494716, 24029285, 35022066, 45933701, 54708630, 70634270, 76165645, 86313560, 100896091, 108751871, 121875761, 129347006, 134741551, 147248322, 157590731, 1657301, 17736971, 24391928, 37513299, 50937382, 58625922, 62267016, 76523521, 91990020, 97573038, 107357330, 120189949, 124548013, 135865271, 145212454, 162051453, 8661979, 16980902, 29562773, 32129878, 45199384, 60282396, 63371279, 76962629, 85790439, 97553393, 106111912, 117563969, 126513860, 137740952, 147244854, 163523019, 9247954, 12729117, 27733952, 31380947, 45369543, 55879998, 69919282, 73674787, 84446856, 100713483, 110696561, 115245988, 125303465, 143112397, 145949702, 160077212, 4186813, 11959421, 23223297, 33702735, 44193957, 57226454, 67738304, 78261938, 82579314, 102283983, 112711544, 116560824, 127458123, 139752650, 148506253, 160070649};  // table 21, position-major
-constexpr uint64_t kKnownRows31[] = {6924139, 15313191, 22610185, 40860391, 48354844, 52970721, 66219453, 73209443, 89573798, 100807042, 104989603, 121676427, 130796421, 136243386, 151228204, 162805593, 4294081, 14851742, 23300655, 37817816, 45620943, 52691128, 71882025, 80153662, 87921852, 96030844, 110716756, 115554725, 132024966, 136146409, 148266461, 158328242, 3919412, 11680812, 28233523, 31249619, 48830699, 54145189, 62341029, 81885688, 89759026, 99997497, 107049283, 115513079, 126059428, 141262314, 154053553, 162204517, 6736620, 16579025, 24465109, 33508310, 45049284, 56356782, 66371467, 81938115, 87066720, 98239394, 112206431, 115884489, 129033091, 140598385, 153992891, 161904271, 463864, 13524517, 28102767, 36399063, 50769525, 57663454, 70788651, 74776980, 88251908, 98514823, 108846008, 119181927, 126258765, 136744324, 150609396, 161076921, 9402919, 19320367, 21066590, 40506235, 47886824, 54872244, 64789996, 77805473, 91769613, 96061108, 104572286, 123399203, 131035330, 136007804, 146801791, 163889427};  // table 31, position-major
+constexpr uint64_t kKnownRows1[] = {4258903, 16210259, 27260810, 31206235, 46090317, 56488174, 70058412, 75384515, 91716212, 103088154, 112241750, 118054132, 125718195, 134064584, 150441785, 156008176, 7489391, 19262037, 25211497, 37694485, 47933110, 56810961, 69280330, 75884118, 86399415, 93615862, 105789782, 114216956, 126839314, 141434532, 149187250, 159231583, 4660980, 11483685, 23564852, 41169864, 49301046, 58559253, 71591326, 73687405, 89361551, 94400200, 106444091, 114280959, 125195772, 142836023, 150995683, 164878858, 2155776, 18286742, 22846755, 33946103, 47634653, 58868325, 68557164, 81728882, 92104526, 98861751, 112567881, 116729556, 127939804, 136454830, 152494875, 159712130, 2121418, 12905357, 20921956, 30955888, 46651386, 56924274, 65863732, 80375929, 85897372, 102251526, 104036513, 122106205, 125613570, 141141796, 148060069, 164446077, 7917145, 12697844, 29157342, 39405267, 46922106, 57174651, 68170371, 76374471, 91629446, 100871675, 109066526, 122874283, 125334173, 142660082, 154216720, 163513173};
+constexpr uint64_t kKnownRows11[] = {8690649, 18892679, 27991400, 32040606, 51142787, 57587973, 70239854, 81037381, 88966790, 97868202, 106174224, 122701595, 132715616, 137355672, 149999284, 161327323, 9632212, 16663849, 23406535, 32759637, 41337212, 56702884, 70657635, 75480087, 85022159, 100543636, 103593821, 117260872, 131482688, 134116452, 147699928, 159826595, 3566643, 13330577, 22236943, 40975934, 51136972, 51733240, 62582883, 76229018, 83024762, 93915273, 103606445, 119301862, 126054690, 143351626, 148840563, 159732571, 2188630, 18076210, 24542000, 33058266, 51187698, 53472900, 64980062, 79970804, 87781724, 100414079, 106753563, 118804691, 124389536, 138732797, 147532233, 162844563, 4881082, 15903766, 28377006, 33592657, 47779145, 61280042, 62904028, 72465689, 85032893, 100765242, 108410343, 123251606, 126619789, 135818961, 154406209, 160966094, 5252233, 15824566, 26919321, 39070830, 50708413, 51775493, 62623734, 78351530, 90861249, 101035073, 112170103, 120133706, 133768630, 139468253, 150980731, 159789202};
+constexpr uint64_t kKnownRows21[] = {2399484, 12318022, 21541842, 35918609, 44294674, 58884830, 61915011, 79568820, 85505079, 102982219, 112948416, 120469004, 132121191, 136207943, 154161885, 157196059, 8218130, 12494716, 24029285, 35022066, 45933701, 54708630, 70634270, 76165645, 86313560, 100896091, 108751871, 121875761, 129347006, 134741551, 147248322, 157590731, 1657301, 17736971, 24391928, 37513299, 50937382, 58625922, 62267016, 76523521, 91990020, 97573038, 107357330, 120189949, 124548013, 135865271, 145212454, 162051453, 8661979, 16980902, 29562773, 32129878, 45199384, 60282396, 63371279, 76962629, 85790439, 97553393, 106111912, 117563969, 126513860, 137740952, 147244854, 163523019, 9247954, 12729117, 27733952, 31380947, 45369543, 55879998, 69919282, 73674787, 84446856, 100713483, 110696561, 115245988, 125303465, 143112397, 145949702, 160077212, 4186813, 11959421, 23223297, 33702735, 44193957, 57226454, 67738304, 78261938, 82579314, 102283983, 112711544, 116560824, 127458123, 139752650, 148506253, 160070649};
+constexpr uint64_t kKnownRows31[] = {6924139, 15313191, 22610185, 40860391, 48354844, 52970721, 66219453, 73209443, 89573798, 100807042, 104989603, 121676427, 130796421, 136243386, 151228204, 162805593, 4294081, 14851742, 23300655, 37817816, 45620943, 52691128, 71882025, 80153662, 87921852, 96030844, 110716756, 115554725, 132024966, 136146409, 148266461, 158328242, 3919412, 11680812, 28233523, 31249619, 48830699, 54145189, 62341029, 81885688, 89759026, 99997497, 107049283, 115513079, 126059428, 141262314, 154053553, 162204517, 6736620, 16579025, 24465109, 33508310, 45049284, 56356782, 66371467, 81938115, 87066720, 98239394, 112206431, 115884489, 129033091, 140598385, 153992891, 161904271, 463864, 13524517, 28102767, 36399063, 50769525, 57663454, 70788651, 74776980, 88251908, 98514823, 108846008, 119181927, 126258765, 136744324, 150609396, 161076921, 9402919, 19320367, 21066590, 40506235, 47886824, 54872244, 64789996, 77805473, 91769613, 96061108, 104572286, 123399203, 131035330, 136007804, 146801791, 163889427};
 constexpr uint64_t kKnownDecodedRows[] = {4258903, 16210259, 27260810, 31206235, 46090317, 56488174, 70058412, 75384515, 91716212, 103088154, 112241750, 118054132, 125718195, 134064584, 150441785, 156008176};
-constexpr float kKnownDecoded[] = {0.1507490873336792, -0.8649625778198242, -0.03881162405014038, 1.0710654258728027, 0.23015975952148438, -0.24344006180763245, -1.916275978088379, 0.34444379806518555, -1.1639518737792969, -0.009388640522956848, 0.8946938514709473, -0.28063666820526123, 0.5909245014190674, -1.171553611755371, 1.1939973831176758, 0.8896374702453613, -0.3789710998535156, 0.866236686706543, -0.17367935180664062, 0.2627596855163574, 1.4648723602294922, 0.517033576965332, -0.02978229522705078, 1.210317611694336, -0.6486063003540039, 2.939544677734375, -1.886404037475586, 0.058703064918518066, -0.5398893356323242, 3.2840957641601562, -0.349198579788208, 0.08082032203674316, -0.35679709911346436, 0.6892232894897461, -0.21867483854293823, 0.6981806755065918, 1.7259416580200195, 0.533820390701294, 0.18738436698913574, 0.41373491287231445, 1.07586669921875, -0.5674152374267578, -1.1180362701416016, -0.42948436737060547, 1.1211433410644531, -2.5150222778320312, -0.4887580871582031, 0.31097412109375, 0.14304691553115845, -0.047785043716430664, 0.010326385498046875, 0.3769817352294922, 0.41612720489501953, -0.015048503875732422, -0.10290324687957764, -0.26922014355659485, -1.1061325073242188, -1.3970232009887695, 0.3276127576828003, -0.3164682388305664, -0.40880441665649414, -0.1461612582206726, -0.6801090240478516, 0.16726982593536377, 1.1752023696899414, 0.994837760925293, -0.025518417358398438, -0.4573292136192322, -1.1831483840942383, 0.36014795303344727, -0.14932399988174438, -1.648594856262207, 0.6135134696960449, 1.2313241958618164, 0.6072139739990234, -0.2856590747833252, -0.022317305207252502, 0.8403134346008301, 1.133218765258789, 0.0474315881729126, 1.2952466011047363, 0.9057068824768066, -1.1654577255249023, -0.1310492753982544, -0.5037872791290283, -0.11375951766967773, 1.2688140869140625, -2.2544965744018555, -1.3393430709838867, -0.3107988238334656, -0.1157224178314209, 1.0712931156158447, 0.8268728256225586, -0.7481710910797119, -0.3858153820037842, 0.2685890197753906, 0.2337195873260498, -0.5649619102478027, 1.5849018096923828, 0.8788886070251465, -0.7984509468078613, -1.7921924591064453, 1.2575736045837402, -0.9521694183349609, -0.6862843036651611, -1.3196959495544434, 0.8855447769165039, -0.228787362575531, -0.28510570526123047, 0.10875821113586426, 0.9063167572021484, 1.1629152297973633, 1.0078868865966797, -1.5871849060058594, -1.0172405242919922, 0.5265979766845703, -1.4482192993164062, -1.095346450805664, -1.0121650695800781, -1.3552398681640625, 0.991607666015625, -0.8547496795654297, 1.4817485809326172, -0.6947187185287476, -0.9478893280029297, -0.6815705299377441, 1.355142593383789, 0.31003236770629883};  // sixteen rows, first eight values each
+constexpr float kKnownDecoded[] = {0.1507490873336792, -0.8649625778198242, -0.03881162405014038, 1.0710654258728027, 0.23015975952148438, -0.24344006180763245, -1.916275978088379, 0.34444379806518555, -1.1639518737792969, -0.009388640522956848, 0.8946938514709473, -0.28063666820526123, 0.5909245014190674, -1.171553611755371, 1.1939973831176758, 0.8896374702453613, -0.3789710998535156, 0.866236686706543, -0.17367935180664062, 0.2627596855163574, 1.4648723602294922, 0.517033576965332, -0.02978229522705078, 1.210317611694336, -0.6486063003540039, 2.939544677734375, -1.886404037475586, 0.058703064918518066, -0.5398893356323242, 3.2840957641601562, -0.349198579788208, 0.08082032203674316, -0.35679709911346436, 0.6892232894897461, -0.21867483854293823, 0.6981806755065918, 1.7259416580200195, 0.533820390701294, 0.18738436698913574, 0.41373491287231445, 1.07586669921875, -0.5674152374267578, -1.1180362701416016, -0.42948436737060547, 1.1211433410644531, -2.5150222778320312, -0.4887580871582031, 0.31097412109375, 0.14304691553115845, -0.047785043716430664, 0.010326385498046875, 0.3769817352294922, 0.41612720489501953, -0.015048503875732422, -0.10290324687957764, -0.26922014355659485, -1.1061325073242188, -1.3970232009887695, 0.3276127576828003, -0.3164682388305664, -0.40880441665649414, -0.1461612582206726, -0.6801090240478516, 0.16726982593536377, 1.1752023696899414, 0.994837760925293, -0.025518417358398438, -0.4573292136192322, -1.1831483840942383, 0.36014795303344727, -0.14932399988174438, -1.648594856262207, 0.6135134696960449, 1.2313241958618164, 0.6072139739990234, -0.2856590747833252, -0.022317305207252502, 0.8403134346008301, 1.133218765258789, 0.0474315881729126, 1.2952466011047363, 0.9057068824768066, -1.1654577255249023, -0.1310492753982544, -0.5037872791290283, -0.11375951766967773, 1.2688140869140625, -2.2544965744018555, -1.3393430709838867, -0.3107988238334656, -0.1157224178314209, 1.0712931156158447, 0.8268728256225586, -0.7481710910797119, -0.3858153820037842, 0.2685890197753906, 0.2337195873260498, -0.5649619102478027, 1.5849018096923828, 0.8788886070251465, -0.7984509468078613, -1.7921924591064453, 1.2575736045837402, -0.9521694183349609, -0.6862843036651611, -1.3196959495544434, 0.8855447769165039, -0.228787362575531, -0.28510570526123047, 0.10875821113586426, 0.9063167572021484, 1.1629152297973633, 1.0078868865966797, -1.5871849060058594, -1.0172405242919922, 0.5265979766845703, -1.4482192993164062, -1.095346450805664, -1.0121650695800781, -1.3552398681640625, 0.991607666015625, -0.8547496795654297, 1.4817485809326172, -0.6947187185287476, -0.9478893280029297, -0.6815705299377441, 1.355142593383789, 0.31003236770629883};
 #endif
 
 #ifdef STRATA_HY4_EXL3
-// FNV-1a over the fp16 bytes (little-endian, [in][out]) of a trellis linear reconstructed by the CPU
-// reference, the hash an independent audit computed from this pack with the numpy specification
-// (tools/exl3/reconstruct.py).
 std::string reconstruction_hash(const TrellisLinear& L) {
     std::vector<uint16_t> what(size_t(L.in()) * L.nj * 16);
     hy4x::reconstruct(L, what.data());
@@ -577,10 +534,7 @@ std::string reconstruction_hash(const TrellisLinear& L) {
 #endif
 
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
-// ---- the routed-expert caches of the EXL3 checkpoint (opt-in) ----
 
-// A route profile as --record-routes wrote it: "strata-hy4-routes-v1", then the 512 experts' counts
-// of every MoE layer (1..41).  A layer without an observation cannot be ranked and is refused.
 void read_route_profile(const std::string& path, Frequencies& profile) {
     std::ifstream in(path);
     std::string header;
@@ -599,17 +553,12 @@ void read_route_profile(const std::string& path, Frequencies& profile) {
     require(!(in >> extra), "unexpected data at end of route profile");
 }
 
-// The experts of one layer by profile frequency, the lower id first on a tie.
 void rank_experts(const std::array<uint64_t,E>& counts, std::vector<int>& order) {
     order.resize(E);
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return counts[size_t(a)] > counts[size_t(b)]; });
 }
 
-// A cached route's row against the CPU tier's row for the same expert and activation, as a relative
-// L2 distance.  The two never agree bit for bit: the tier quantizes each Hadamard'd activation row
-// to int8 with one scale, the device chain keeps fp32 from the activation to the row.  This bound is
-// what --verify-experts holds every GPU route to while it runs.
 constexpr double kExpertTierTolerance = 0.1;
 
 double norm2(const float* a, size_t n) {
@@ -626,8 +575,6 @@ double l2_distance(const float* a, const float* b, size_t n) {
     return std::sqrt(s);
 }
 
-// One expert's FFN chain through the scalar CPU reference, the oracle of --verify-exl3: fp16
-// activations, the tier's clamped or plain SwiGLU in fp32, the down product of its fp16 rounding.
 std::array<float,F> scalar_expert_chain(const hy4x::Checkpoint::Expert& e, const float* x, float limit) {
     std::vector<uint16_t> act(F), half(F);
     for (int j = 0; j < F; ++j) act[j] = kernels::f16_from_f32(x[j]);
@@ -648,11 +595,6 @@ std::array<float,F> scalar_expert_chain(const hy4x::Checkpoint::Expert& e, const
     return y;
 }
 
-// The expert cache's kernels on uploaded experts, real or synthetic: the device chain against the
-// scalar CPU chain, against the CPU tier, and against itself under another route order, another
-// token count and another row mapping.  `routes` are the uploaded linears, `host` the same experts
-// as the pack holds them, and `tier_ids` their expert ids on the CPU tier's `tier_layer`.  Prints
-// each measurement and throws when one fails.
 void check_expert_chain(hy4x::HipExl3Experts& device, kernels::cpu::Exl3CpuMoe& tier, int tier_layer,
                         const std::vector<int>& tier_ids, float clamp,
                         const std::vector<hy4x::DeviceExpert>& routes, const std::vector<hy4x::Checkpoint::Expert>& host,
@@ -663,10 +605,6 @@ void check_expert_chain(hy4x::HipExl3Experts& device, kernels::cpu::Exl3CpuMoe& 
             "the expert chain check needs 3..8 experts");
     uint64_t seed = 0x243F6A8885A308D3ull;
     const auto next = [&] { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return int(seed >> 33); };
-    // Two activations per token row: fp16-exact values in [-1, 1], and values in [-wide, wide] that
-    // send most gate and up pre-activations past the clamp, so the clamped and the plain chains differ
-    // widely.  The real experts take the wide set at 64, the existing CPU tier check's amplitude; the
-    // synthetic ones at 2, where the plain chain's intermediate still fits fp16.
     require(wide_amplitude > 0.f, "the wide activation amplitude");
     std::vector<float> narrow(size_t(count) * F), wide(size_t(count) * F);
     const float unit = wide_amplitude / 64.f;
@@ -682,7 +620,6 @@ void check_expert_chain(hy4x::HipExl3Experts& device, kernels::cpu::Exl3CpuMoe& 
     std::iota(forward.begin(), forward.end(), 0);
     forward_rows = forward;
     for (int i = 0; i < count; ++i) { reversed[size_t(i)] = count - 1 - i; reversed_rows[size_t(i)] = count - 1 - i; }
-    // Row i of the result belongs to expert routes[order[i]] and token row which[i] of x.
     const auto gpu = [&](const float* x, int token_count, const int* order, const int* which, float limit) {
         std::array<hy4x::DeviceExpert,hy4x::HipExl3Experts::kMaxTokens> picked;
         for (int i = 0; i < count; ++i) picked[size_t(i)] = routes[size_t(order[i])];
@@ -702,7 +639,6 @@ void check_expert_chain(hy4x::HipExl3Experts& device, kernels::cpu::Exl3CpuMoe& 
         tier.run_rows(tier_layer, x, F, tier_ids.data(), tokens.data(), rows.data(), count, out.data(), F);
         return out;
     };
-    // How far the gate and up pre-activations of the wide activations leave the clamp's range.
     {
         size_t outside = 0, total = 0;
         std::vector<uint16_t> act(F);
@@ -731,7 +667,7 @@ void check_expert_chain(hy4x::HipExl3Experts& device, kernels::cpu::Exl3CpuMoe& 
         }
         const auto from_device = gpu(set.second, count, forward.data(), forward_rows.data(), clamp);
         const auto from_tier = tier_rows(set.second, clamp);
-        tier.set_activation_limit(tier_layer, clamp);   // the layer's setting again
+        tier.set_activation_limit(tier_layer, clamp);
         double worst_scalar = 0, worst_tier = 0, tier_from_scalar = 0, cross = 0;
         for (int i = 0; i < count; ++i) {
             const float* got = from_device.data() + size_t(i) * F;
@@ -745,7 +681,6 @@ void check_expert_chain(hy4x::HipExl3Experts& device, kernels::cpu::Exl3CpuMoe& 
             const double to_scalar = l2_distance(got, reference, F) / base;
             const double to_tier = l2_distance(got, cpu, F) / base;
             const double tier_scalar = l2_distance(cpu, reference, F) / base;
-            // The device row is within the tier's own distance from the oracle, to rounding.
             require(to_tier <= to_scalar + tier_scalar + 1e-9, "a device expert row lies outside the triangle of the scalar chain and the CPU tier");
             worst_scalar = std::max(worst_scalar, to_scalar);
             worst_tier = std::max(worst_tier, l2_distance(got, cpu, F) / std::max(norm2(cpu, F), 1e-30));
@@ -762,8 +697,6 @@ void check_expert_chain(hy4x::HipExl3Experts& device, kernels::cpu::Exl3CpuMoe& 
         require(worst_tier < kExpertTierTolerance, "a device expert row is further from the CPU tier than its tolerance");
         if (set.second == wide.data()) require(cross > 0.2, "the clamp check does not reach the clamp");
     }
-    // A route's row is the same bits whatever shares the call with it: the reversed order, one token
-    // at a time, and two token rows spread over the routes.
     const auto base = gpu(wide.data(), count, forward.data(), forward_rows.data(), clamp);
     int differing = 0;
     const auto same = [&](const float* a, const float* b) {
@@ -787,8 +720,6 @@ void check_expert_chain(hy4x::HipExl3Experts& device, kernels::cpu::Exl3CpuMoe& 
     require(differing == 0, "an expert row depends on the routes or token rows that share its call");
 }
 
-// --self-test-hip in an EXL3 build: the expert cache's kernels on four synthetic K3 mul1 experts,
-// against the scalar CPU chain and a CPU tier that holds the same experts.  No checkpoint needed.
 bool exl3_expert_self_test(int device) {
     try {
         require(kernels::cpu::Exl3CpuMoe::supported(), "this CPU cannot run the EXL3 expert kernels");
@@ -798,11 +729,11 @@ bool exl3_expert_self_test(int device) {
         uint64_t seed = 0x243F6A8885A308D3ull;
         const auto next = [&] { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return seed >> 11; };
         const auto fill = [&](Raw& m) {
-            m.trellis.resize(size_t(N) * N * 48);   // K3: 16 * 3 words a tile
+            m.trellis.resize(size_t(N) * N * 48);
             for (auto& w : m.trellis) w = uint16_t(next());
             m.suh.resize(F);
             m.svh.resize(F);
-            for (auto& v : m.suh) v = kernels::f16_from_f32(float(int(next() % 49) + 8) / 32.f);   // 0.25 .. 1.75
+            for (auto& v : m.suh) v = kernels::f16_from_f32(float(int(next() % 49) + 8) / 32.f);
             for (auto& v : m.svh) v = kernels::f16_from_f32(float(int(next() % 49) + 8) / 32.f);
         };
         for (int i = 0; i < Count; ++i) fill(gate[size_t(i)]), fill(up[size_t(i)]), fill(down[size_t(i)]);
@@ -829,9 +760,6 @@ bool exl3_expert_self_test(int device) {
         cache.upload(0, ids, Count, bytes.data(), 3);
         require(cache.verify_bytes(0, ids[0], bytes.data()), "an uploaded expert differs from its bytes");
         require(cache.verify_bytes(0, ids[3], bytes.data() + 3 * one), "an uploaded expert differs from its bytes");
-        // The runtime placement's primitives on the same experts: a withdrawn slot is free again and
-        // receives an asynchronous fill, which is named only once it has landed; and the structural
-        // guards: nothing moves a slot under a chain in flight, nothing is read back on a busy cache.
         {
             require(cache.holds(0, ids[1]) && cache.slot_of(0, ids[1]) == 1 && cache.owner(0, 1) == ids[1] &&
                         cache.free_slot(0, Count) < 0, "the slot tables do not describe the upload");
@@ -842,7 +770,7 @@ bool exl3_expert_self_test(int device) {
             };
             const int row = 0;
             const float x[F] = {};
-            cache.begin(&cache.expert(0, ids[0]), &row, x, F, 1, 1, 7.5f);   // a chain is now in flight
+            cache.begin(&cache.expert(0, ids[0]), &row, x, F, 1, 1, 7.5f);
             refused("begin() while a chain is in flight", [&] { cache.begin(&cache.expert(0, ids[0]), &row, x, F, 1, 1, 7.5f); });
             refused("submit_fill() while a chain is in flight", [&] { cache.submit_fill(0, 2, ids[2], bytes.data() + 2 * one); });
             refused("withdraw() while a chain is in flight", [&] { (void)cache.withdraw(0, ids[1]); });
@@ -866,7 +794,6 @@ bool exl3_expert_self_test(int device) {
             }
             require(landed.size() == 1 && landed[0].first == 0 && landed[0].second == ids[1] &&
                         cache.verify_bytes(0, ids[1], bytes.data() + one), "a landed fill is not the expert it carried");
-            // A second fill and the blocking drain.
             (void)cache.withdraw(0, ids[2]);
             cache.submit_fill(0, 2, ids[2], bytes.data() + 2 * one);
             landed.clear();
@@ -874,7 +801,6 @@ bool exl3_expert_self_test(int device) {
             require(landed.size() == 1 && cache.holds(0, ids[2]) && cache.fills_in_flight() == 0 &&
                         cache.verify_bytes(0, ids[2], bytes.data() + 2 * one), "the drain did not land the fill");
 
-            // Rank-major lend_tail() and restore_tail() check across 2 layers x 4 slots.
             hy4x::HipExl3Experts lm_cache(device, 2048u << 20);
             lm_cache.reserve_cache(2 * size_t(Count) * one);
             lm_cache.configure_slots(2, Count, one, 3);
@@ -907,11 +833,8 @@ bool exl3_expert_self_test(int device) {
             routes.push_back(cache.expert(0, ids[i]));
             host.push_back({gates[size_t(i)], ups[size_t(i)], downs[size_t(i)]});
         }
-        // The cache knows the four experts by ids; the tier registered them in its arrays' order.
         check_expert_chain(cache, tier, 0, {0, 1, 2, 3}, 7.5f, routes, host, "four synthetic K3 experts", 2.f);
 
-        // Band-8 tile permutation check: pure tile permutation changes zero bits on device (begin/finish
-        // and enqueue_device across 1..4 grouped rows) and on the AVX-512 Band-8 CPU tier.
         {
             std::array<Raw, Count> bg = gate, bu = up, bd = down;
             std::array<hy4x::TrellisLinear, Count> b_gates, b_ups, b_downs;
@@ -934,7 +857,6 @@ bool exl3_expert_self_test(int device) {
             b8_cache.upload(0, ids, Count, b8_bytes.data(), 3);
             require(b8_cache.verify_bytes(0, ids[0], b8_bytes.data()), "Band-8 uploaded expert differs from its bytes");
 
-            // 6 routes across 3 tokens (with repeated experts so max_grows > 1 is exercised)
             constexpr int RCount = 6, TCount = 3;
             std::vector<float> xin(size_t(TCount) * F);
             for (float& v : xin) v = float(int(next() % 1025) - 512) / 128.f;
@@ -981,8 +903,6 @@ bool exl3_expert_self_test(int device) {
             std::cerr << "Hy4 EXL3 check: Band-8 tile layout on four synthetic K3 experts (grouped multi-row): "
                       << "0 differing bits from Native on device and CPU tier\n";
 
-            // Avx2Swz2 arena layout check: gather_expert and submit_fill unpermute back to exact Native
-            // bytes on GPU, and under Isa::Avx2 the CPU tier streams Avx2Swz2 directly with 0 MiB repack cache.
             std::array<Raw, Count> ag = gate, au = up, ad = down;
             std::array<hy4x::TrellisLinear, Count> a_gates, a_ups, a_downs;
             for (int i = 0; i < Count; ++i) {
@@ -1025,7 +945,6 @@ bool exl3_expert_self_test(int device) {
 }
 #endif
 
-// Tag selecting the EXL3 checkpoint constructor of Model.
 struct Exl3Checkpoint {};
 
 class Model {
@@ -1097,8 +1016,6 @@ public:
         require(placement.gpu < 0, "this build has no HIP support");
 #endif
         engram_table = tensor("per_layer_token_embd.weight", {EH, erows}, {20});
-        // Engram hashes hit isolated rows; filesystem readahead around each
-        // bucket doesn't help and displaces useful expert pages.
 #if !defined(_WIN32)
         const size_t page = size_t(sysconf(_SC_PAGESIZE));
         if (page && page != size_t(-1)) {
@@ -1128,7 +1045,6 @@ public:
             require(l.clamp > 0, "invalid routed SwiGLU clamp");
             load_layer(i);
         }
-        // The DFly drafter attaches to the target's sparse indexer at these layers.
         draft_of_.fill(-1);
         for (int i = 0; i < 5; ++i) {
             const int L = hy4dfly::kTargetLayers[i];
@@ -1142,8 +1058,6 @@ public:
         if (placement.warm_all) warm_arena();
     }
 
-    // The EXL3 checkpoint directory (hy4_exl3.hpp): the same arithmetic over the pack's tensors,
-    // decoded where they are.  Opt-in: a FILE keeps selecting the GGUF constructor above.
     explicit Model(const std::string& dir, const Exl3Checkpoint&, const Placement& options) : placement(options) {
 #ifdef STRATA_HY4_EXL3
         load_exl3(dir);
@@ -1199,7 +1113,7 @@ public:
             ProfileScope scope(profiler, profiler.phase->head);
             auto y = output_mix.reduce(x, eps, hc_eps, hc_mag, nullptr);
             norm(y, output_norm, eps);
-            if (spec_active_) anchor_hidden_ = y;  // the anchor row's final-normed head input
+            if (spec_active_) anchor_hidden_ = y;
 #ifdef STRATA_HY4_HIP
             result = mul(output, y, &profiler.head);
 #else
@@ -1235,8 +1149,6 @@ public:
         return result;
     }
 
-    // Clears per-conversation KV / sparse-indexer / DFly2 state while keeping all weights, the
-    // 52 GiB Band-8 RAM arena, and GPU expert caches resident across `--serve` requests.
     void reset_session() {
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
         flush_pending_adapt();
@@ -1261,8 +1173,6 @@ public:
         spec_ctrl_ = SpecBlockController{};
     }
 
-    // Exact prefix match against the currently resident KV state (only when the entire resident
-    // `history` is a strict prefix of `prompt`, preserving causal SWA ring & indexer invariants).
     size_t match_resident_prefix(const std::vector<int>& prompt) const {
         if (history.empty() || history.size() >= prompt.size()) return 0;
         if (std::equal(history.begin(), history.end(), prompt.begin())) return history.size();
@@ -1295,7 +1205,6 @@ public:
     }
 
     int eos_id = -1;
-    // --dump-logits: the GPU-resident forward copies every logits row back instead of the argmax.
     void dump_logits_to_file(bool on) {
         want_window_logits_ = on;
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
@@ -1332,10 +1241,6 @@ public:
 #endif
     }
 
-    // ---- speculative decoding (--draft; opt-in) ----
-    // Loads the DFly2 drafter from the official BF16 sidecar file or from the EXL3 checkpoint
-    // directory that holds the same weights (Drafter::load_auto), and checks the target geometry
-    // the drafter assumes (sparse indexer layers 25/29/33/37/41).
     bool load_drafter(const std::string& path, int block, int threads, std::string& err);
     bool spec_ready() const { return (drafter_ && drafter_->loaded()) || gpu_dfly_active_; }
     bool gpu_dfly_active() const { return gpu_dfly_active_; }
@@ -1343,13 +1248,6 @@ public:
         uint64_t rounds = 0, proposals = 0, accepted = 0, bonus = 0, perfect = 0;
         double draft_ms = 0, verify_ms = 0;
     };
-    // One anchor-inclusive round (hy4_verify.hpp: Pending, open_round, plan_round).  The pending
-    // anchor is window row 0 at position history.size(): emitted, not yet evaluated.  The drafter
-    // reads the published row before it; one eval_batch scores [anchor, drafts]; the verdict keeps
-    // window rows 0..keep-1, which is what serial decode leaves, and the rows past keep are
-    // uncounted; the accepted drafts, then the bonus, are emitted and the bonus is the next
-    // anchor, with no serial eval of its own.  Returns the ids the round emits (none when the
-    // anchor is the final token); sets stop, and why, when the loop ends.
     using WindowChoiceFn = std::function<void(int n_drafts, const int* draft,
                                               const float* row_logits, int* choice_out)>;
     std::vector<int> spec_round(const hy4v::Pending& pending, int64_t cap, bool& stop, hy4v::Pending& next,
@@ -1416,10 +1314,7 @@ public:
         }
     }
 
-    // ---- EXL3 checkpoint directory ----
 #ifdef STRATA_HY4_EXL3
-    // The CPU reconstruction of real tensors against the hashes an independent audit computed from
-    // the same tensors with the numpy specification: bit level, both bitrates, the padded kv_a.
     std::string verify_exl3_reconstruction() const {
         const auto e0 = exl3->expert(1, 0), e511 = exl3->expert(1, 511);
         const TrellisLinear kv_b_trellis = exl3->find_linear("model.layers.0.self_attn.kv_b_proj");
@@ -1462,9 +1357,6 @@ public:
         require(bad == 0, "the CPU reconstruction does not match the audit's hashes");
         return out.str();
     }
-    // The rows the runner's Engram hash gives for the first six positions of a fixed prompt in
-    // every table, against the audit's values (the constants above), then sixteen of those rows
-    // decoded from the real file against the audit's decoded values.
     std::string verify_exl3_engram() const {
         require(exl3 && exl3->engram().size() == 4 && mult.size() == 4 * 3 && primes.size() == 4 * EN,
                 "the Engram known-answer values are for a pack with four Engram modules");
@@ -1504,7 +1396,6 @@ public:
             << " tables and " << EN * 8 << " decoded values of engram.layers.1 match the independent audit\n";
         return out.str();
     }
-    // What served the token, for the final report.
     std::string exl3_report() const {
         if (!exl3) return {};
         const auto s = exl3->experts().stats();
@@ -1589,14 +1480,10 @@ public:
 #endif
     }
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
-    // --verify-experts at the end of a run: land every fill, check ownership and counters, read back.
     void final_slot_check();
-    // The end of a run with the runtime placement: land every fill, then the summary line that closes
-    // --adapt-log.  Nothing to do without --expert-adapt.
     void settle_placement();
 #endif
 #endif
-    // One line for --check: what the pack holds, as the loader validated it.
     std::string summary() const {
 #ifdef STRATA_HY4_EXL3
         if (exl3) {
@@ -1613,13 +1500,7 @@ public:
         return {};
     }
 #ifdef STRATA_HY4_EXL3
-    // --verify-exl3: the pack through what serves it.  First the Engram known-answer values (the
-    // rows the hash must give and sixteen of them decoded from the file; an independent audit's
-    // numbers, above), then with a GPU the real tensors through the kernels against the scalar CPU
-    // reference.  Prints each measurement; throws when one fails.
     bool verify_exl3() {
-        // The reconstruction hashes and the Engram values are those of the audited 3.08 bpw pack;
-        // another pack is checked through the kernels only.
         if (exl3->audited_pack()) {
             std::cerr << verify_exl3_reconstruction();
             std::cerr << verify_exl3_engram();
@@ -1630,7 +1511,6 @@ public:
 #ifdef STRATA_HY4_HIP
         if (exl_gpu) {
             verify_exl3_gpu();
-            // With the expert caches on, the kernels of each device on its own cached experts.
             if (expert_dev[0] || expert_dev[1]) verify_exl3_expert_caches();
             return true;
         }
@@ -1643,9 +1523,6 @@ public:
     }
 #endif
 #ifdef STRATA_HY4_HIP
-    // The kernel checks: real trellis linears through the device GEMV (eight rows against one at a
-    // time, and both against the scalar decode), kv_b's BF16 halves through the per-head GEMV
-    // against the host rows, and four routed experts through the CPU tier against the scalar chain.
     void verify_exl3_gpu() {
 #ifdef STRATA_HY4_EXL3
         require(exl3_gpu_loaded(), "the EXL3 GPU checks need --gpu");
@@ -1665,7 +1542,6 @@ public:
             require(t.type == kExl3 && t.exl_device, std::string("not an uploaded trellis linear: ") + spec.name);
             const auto& L = *t.exl;
             const int in = L.in(), out = L.out, stored = L.nj * 16;
-            // fp16-exact activations: the scalar reference takes fp16, so both start from the same numbers.
             Vec x(size_t(MaxBatch) * in), one(size_t(MaxBatch) * out), many(size_t(MaxBatch) * out);
             for (float& v : x) v = float(next() % 513 - 256) / 16.f;
             for (int r = 0; r < MaxBatch; ++r)
@@ -1694,11 +1570,9 @@ public:
                          << MaxBatch << " rows one at a time, " << mismatches << " differing outputs of " << one.size()
                          << "; GPU against the scalar CPU decode: relative error " << rel << " (reference peak "
                          << peak << ")\n";
-            // Strata's own parity tests hold this kernel class to 1e-2 against the scalar decode; on this
-            // pack every tensor measured 2.1e-4, so a tenfold margin is kept.
             require(finite && mismatches == 0 && rel < 1e-3, std::string("EXL3 GPU product failed its check: ") + spec.name);
         }
-        {   // kv_b's halves through project_heads: the per-head device GEMV against the host BF16 rows
+        {
             const int heads = l0.heads;
             const auto check = [&](const char* name, const Tensor& t, int stride, int out) {
                 Tensor host = t;
@@ -1722,10 +1596,7 @@ public:
             check("attn_k_b", l0.k_b, NoR + R, Kr);
             check("attn_v_b", l0.v_b, Kr, V);
         }
-        {   // Eight routed experts of layer 1 through the CPU tier against the scalar chain.  The
-            // activations are scaled so that most gate and up pre-activations leave the SwiGLU
-            // clamp's range: the clamped and the unclamped chains then differ widely, and the tier
-            // has to follow whichever it is set to.
+        {
             constexpr int Count = 8;
             const int ids[Count] = {0, 1, 250, 511, 7, 100, 300, 400}, tokens[Count]{}, rows[Count] = {0, 1, 2, 3, 4, 5, 6, 7};
             Vec x(F);
@@ -1743,7 +1614,6 @@ public:
                 Vec g(F), u(F);
                 product(e.gate, act, g.data());
                 product(e.up, act, u.data());
-                // The unclamped chain, silu(g) * u, and the clamped one, Hy4's swiglu_limit.
                 for (int j = 0; j < F; ++j) {
                     outside += g[j] > layer[1].clamp || std::abs(u[j]) > layer[1].clamp;
                     clamped[size_t(i)][size_t(j)] = g[j];
@@ -1777,8 +1647,7 @@ public:
             };
             const float clamp = layer[1].clamp;
             const auto tier_clamped = run(clamp), tier_plain = run(0.f);
-            exl3->experts().set_activation_limit(1, clamp);   // the runner's setting again
-            // The two chains' down products: what the clamp is worth after the down projection.
+            exl3->experts().set_activation_limit(1, clamp);
             const auto down = [&](const std::vector<std::array<float,F>>& act) {
                 std::vector<std::array<float,F>> out(Count);
                 for (int i = 0; i < Count; ++i) {
@@ -1811,16 +1680,15 @@ public:
 #endif
 
 private:
-    // One routed selection in rank order: the expert and its router weight.
     struct Route {
         int expert;
         float weight;
     };
-    std::optional<GgufModel> gg;   // the split GGUF; empty for an EXL3 checkpoint directory
+    std::optional<GgufModel> gg;
 #ifdef STRATA_HY4_EXL3
     std::unique_ptr<hy4x::Checkpoint> exl3;
 #if defined(STRATA_HY4_HIP)
-    std::unique_ptr<hy4x::HipExl3> exl_gpu;   // the dense trellis weights on the device (--gpu)
+    std::unique_ptr<hy4x::HipExl3> exl_gpu;
 #endif
 #endif
     Placement placement;
@@ -1837,64 +1705,41 @@ private:
     }
 #endif
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
-    // ---- the routed-expert caches of the EXL3 checkpoint (opt-in: --expert-cache, --peer-cache) ----
-    std::unique_ptr<hy4x::HipExl3Experts> expert_dev[2];    // [0] the main GPU's cache, [1] the peer's
-    std::array<int,2> expert_slots{};                       // cached experts per MoE layer on each
-    std::array<std::array<uint8_t,E>,NL> expert_tier{};     // per layer and expert: 0 the CPU tier, 1 main, 2 peer
-    std::array<std::vector<int>,NL> expert_order;           // per layer: the experts by profile frequency
+    std::unique_ptr<hy4x::HipExl3Experts> expert_dev[2];
+    std::array<int,2> expert_slots{};
+    std::array<std::array<uint8_t,E>,NL> expert_tier{};
+    std::array<std::vector<int>,NL> expert_order;
     bool expert_cache = false;
-    // Where one routed selection ran: the CPU tier (device -1), or route `index` of device `device`'s chain.
     struct ExpertSite { int8_t device; int16_t index; };
     struct ExpertUse { uint64_t chains = 0, routes = 0, shared = 0; };
     std::array<ExpertUse,2> expert_use{};
-    // --verify-experts while generating: every GPU route against the CPU tier's row for the same
-    // expert and activation, and each token's combined output against the all-CPU output.
-    // `host` counts the CPU tier's rows in the split jobs that were the same bits as in the all-route
-    // job: the tier's result for an expert and an activation may not depend on the job it is in, which
-    // is what lets a prompt tile, or a speculative verify window, equal serial decode.
     struct ExpertParity { uint64_t routes = 0, calls = 0, host = 0; double worst = 0, output = 0; };
     ExpertParity expert_parity;
-    // ---- the runtime placement (opt-in: --expert-adapt) ----
-    std::vector<int> moe_layers;                 // MoE-layer index -> decoder layer
-    std::array<int,NL> moe_index{};              // decoder layer -> its index among the MoE layers (-1: dense)
+    std::vector<int> moe_layers;
+    std::array<int,NL> moe_index{};
     bool expert_adapt = false;
-    // Strata's peer adaptation rule (peer_adapt_plan.hpp; expert_frequency.hpp's aging), per layer:
-    // `usage` counts a route of every committed token and ages by `decay` once per adaptation round,
-    // every `every` calls of its layer (ExpertFrequency ages once per cadence, not per observation);
-    // a routed expert without a slot takes an empty one once it has been routed `min_usage` times;
-    // in a round a non-resident with at least `min_usage` counts replaces the coldest resident when
-    // it beats it by `margin`.  The decisions
-    // are a deterministic function of the routes and of the fills that have landed; when a fill
-    // lands is the device's timing, so the placement a run passes through is not reproducible.
-    // With --draft a verify window sees one placement and only its committed rows are counted
-    // (hy4_adapt.hpp; spec_round).
     struct Adapt {
         struct Victim { float usage; int expert, slot; };
-        std::vector<float> usage;                // [MoE index][expert]
-        std::vector<uint8_t> incoming;           // [layer][expert]: a fill is on its way
-        std::vector<uint64_t> windows;           // [MoE index]: layer calls seen
-        std::vector<uint8_t> swap_due;           // [MoE index]: deferred swap/decay pending ring room
+        std::vector<float> usage;
+        std::vector<uint8_t> incoming;
+        std::vector<uint64_t> windows;
+        std::vector<uint8_t> swap_due;
         std::vector<std::pair<float, int>> cand_buf;
         std::array<std::vector<Victim>, 2> vic_buf;
         uint64_t rounds = 0, compulsory = 0, swaps = 0, published = 0;
         double submit_ms = 0;
-        int every = 8, max_swaps = 1;            // link-friendly replacement cadence across staggered layers
+        int every = 8, max_swaps = 1;
         float decay = 0.80f, margin = 2.5f, min_usage = 3.5f;
-        std::array<std::array<uint64_t,3>,2> routes{};   // [0 prefill, 1 decode][tier 0 CPU, 1 main, 2 peer]: selections
-        uint64_t spec_windows = 0, spec_fed = 0, spec_unfed = 0;   // --draft: verify windows, their rows fed and not fed
+        std::array<std::array<uint64_t,3>,2> routes{};
+        uint64_t spec_windows = 0, spec_fed = 0, spec_unfed = 0;
         std::ofstream log;
     } adapt;
-    // Bytes fetched from storage at the end of setup and of the prompt, for the arena's report.
     uint64_t io_at_setup = 0, io_at_prefill = 0;
 #endif
 #ifdef STRATA_HY4_EXL3
-    // The EXL3 checkpoint: scalars from config.json, the hash layout and token map from the Engram
-    // files, then every layer through hy4_exl3's mapping onto the same weights the GGUF loads.
     void load_exl3(const std::string& dir) {
         const auto opened = std::chrono::steady_clock::now();
         auto pack = std::make_unique<hy4x::Checkpoint>(dir);
-        // Every routed expert as one owned record in RAM, before any layer registers its experts with
-        // the CPU tier: the tier and every device fill read the arena from here on.
         if (placement.expert_arena) {
             pack->stage_arena(!placement.arena_keep_pages, !placement.verify_exl3 && !placement.no_band8);
             std::cerr << "Hy4 EXL3 expert arena: " << pack->arena_report() << '\n';
@@ -1941,8 +1786,6 @@ private:
             if (placement.gpu_resident) upload_gpu_engine(*pack);
             else upload_exl3(*pack);
         }
-        // The profile-ranked hot experts onto the main and the peer GPU; the rest of every layer
-        // stays on the CPU tier below, reading the files (or streaming to GPU0 scratch from the arena).
         if (placement.main_slots || placement.peer_slots) cache_exl3_experts(*pack);
 #endif
         pack->experts().set_threads(omp_get_max_threads());
@@ -1979,9 +1822,6 @@ private:
     }
 
 #ifdef STRATA_HY4_HIP
-    // What the dense products read when HY4_GPU_RESIDENT=0 (or --verify-exl3): the trellis linears
-    // exactly as stored and the BF16 matrices.  Norms, mixers, the router and the embedding stay on
-    // the host, as in the GGUF path.
     void upload_exl3(hy4x::Checkpoint& pack) {
         hip = std::make_unique<hy4::HipDense>(placement.gpu, pack.dense_bytes());
         hip->set_expert_stats(&profiler.experts);
@@ -2001,8 +1841,6 @@ private:
                               &l.dense.gate, &l.dense.up, &l.dense.down, &l.latent_down, &l.latent_up})
                 upload(*t);
         upload(output);
-        // A trellis linear left on the host would silently run the scalar reference, minutes a
-        // product: nothing dense may stay behind.
         for (auto& l : layer)
             for (const Tensor* t : {&l.q_a, &l.q_b, &l.kv_a, &l.gate, &l.out, &l.iq, &l.dense.gate, &l.dense.up,
                                     &l.dense.down, &l.latent_down, &l.latent_up})
@@ -2010,15 +1848,10 @@ private:
         require(output.exl_device, "lm_head was not uploaded");
     }
 
-    // The expert caches of the two devices.  With a route profile each layer's first `slots` ranks go
-    // up at start (the static placement); with --expert-adapt the caches also fill and replace at
-    // run time, from the arena.  Each device's cache is one reserved block of `slots` records per MoE
-    // layer; its VRAM reserve (--vram-reserve-mib / --peer-reserve-mib) and a setup allowance are
-    // checked before it is reserved, and `auto` (-1) picks the most slots per layer that fit.
     void cache_exl3_experts(hy4x::Checkpoint& pack) {
         const auto started = std::chrono::steady_clock::now();
         Frequencies profile{};
-        const bool seed = !placement.profile.empty();   // the static preload needs a ranking
+        const bool seed = !placement.profile.empty();
         if (seed) {
             read_route_profile(placement.profile, profile);
             for (int l = 1; l < NL; ++l) rank_experts(profile[size_t(l)], expert_order[size_t(l)]);
@@ -2026,7 +1859,7 @@ private:
         const auto sample = pack.expert(moe_layers.front(), 0);
         const size_t one = hy4x::HipExl3Experts::expert_bytes(sample.gate, sample.up, sample.down);
         const std::array<size_t, 2> reserves = {main_reserve_bytes(), peer_reserve_bytes()};
-        const size_t allowance = 32u << 20;   // what setup (fill stream/events) may still take above the reserve
+        const size_t allowance = 32u << 20;
         expert_slots = {placement.main_slots, placement.peer_slots};
         std::array<size_t, 2> free_at_admission{};
         for (int d = 0; d < 2; ++d) {
@@ -2099,7 +1932,6 @@ private:
                     std::to_string(allowance >> 20) + " MiB for setup (at most " +
                     std::to_string(fit) + " per layer fit)");
             }
-            // The whole cache is one device block, reserved here, so the reserve is settled up front.
             expert_dev[size_t(d)]->reserve_cache(need);
             expert_dev[size_t(d)]->configure_slots(int(moe_layers.size()), expert_slots[size_t(d)], one,
                                                   sample.gate.bits, sample.gate.frac);
@@ -2111,8 +1943,6 @@ private:
             std::vector<hy4x::Checkpoint::Expert> experts(size_t(Chunk), hy4x::Checkpoint::Expert{});
             std::vector<uint8_t> staged(size_t(Chunk) * one);
             const char* env_interleave = std::getenv("HY4_INTERLEAVE_CACHES");
-            // With GPU-resident forward, main GPU runs cached hits in-VRAM with zero host round trips,
-            // so rank-ordered placement (main gets the hottest ranks) is faster by default.
             const bool default_interleave = !placement.gpu_resident;
             const bool interleave = expert_slots[0] > 0 && expert_slots[1] > 0 &&
                                     (env_interleave ? std::strcmp(env_interleave, "0") != 0 : default_interleave);
@@ -2149,7 +1979,6 @@ private:
                             require(hy4x::HipExl3Experts::expert_bytes(h.gate, h.up, h.down) == one,
                                     "the routed experts of this pack are not all the same trellis geometry");
                         }
-                        // The records are read from the arena, or the files without one, on every thread at once.
                         #pragma omp parallel for schedule(static)
                         for (int j = 0; j < n; ++j)
                             hy4x::HipExl3Experts::gather_expert(staged.data() + size_t(j) * one, experts[size_t(j)].gate,
@@ -2171,7 +2000,6 @@ private:
             expert_adapt = false;
         }
         if (expert_adapt) {
-            // (the model's own pointer is set after the caches: the pack is the parameter here)
             require(pack.arena_staged(), "--expert-adapt fills the caches from the arena: pass --expert-arena");
             require(expert_slots[0] > 0 || expert_slots[1] > 0,
                     "--expert-adapt needs at least one cached expert slot in VRAM");
@@ -2182,8 +2010,6 @@ private:
             adapt.cand_buf.reserve(E);
             adapt.vic_buf[0].reserve(size_t(std::max(0, expert_slots[0])));
             adapt.vic_buf[1].reserve(size_t(std::max(0, expert_slots[1])));
-            // On 1 GPU (~33% of experts fit in VRAM vs ~76% on 2 GPUs), slightly higher hysteresis
-            // prevents cold flukes from churning warm residents while adapting sustained hot experts.
             if (expert_slots[1] <= 0) {
                 adapt.min_usage = 4.0f;
                 adapt.margin = 3.0f;
@@ -2229,8 +2055,6 @@ private:
                                            : "static placement") << '\n';
     }
 
-    // --verify-exl3 with the caches on: one expert per MoE layer and device read back byte for byte,
-    // then each device's kernels on its eight top-ranked cached experts of the first MoE layer.
     void verify_exl3_expert_caches() {
         std::vector<uint8_t> bytes;
         for (int d = 0; d < 2; ++d) {
@@ -2277,27 +2101,11 @@ private:
         }
     }
 
-    // The routed selections of `n` tokens (a decode token, or a prompt tile) in one MoE layer of the
-    // EXL3 checkpoint with the expert caches on.  `plans[t]` is token t's routes in rank order and
-    // its activation the row at x + t * x_stride.  A cached expert runs its whole FFN chain on the
-    // device that holds it (both devices' chains are enqueued before either is waited for); the rest
-    // run on the CPU tier - from the arena when it is staged, else from the files - in the
-    // background while the devices work; the router weights are applied in rank order, exactly as
-    // without the caches.  With the runtime placement on, the fills that landed are published first
-    // and this call's decisions are taken last, when no chain is in flight.  A verify window
-    // (hy4_adapt.hpp) is the exception: its rows are evaluated with the placement frozen and the
-    // committed ones are fed to it after the window.
     std::vector<Vec> exl3_experts_multi(Layer& l, const std::array<Route,Top>* plans, int n, const float* x,
                                         size_t x_stride) {
         const size_t il = size_t(&l - layer.data());
         constexpr int MaxRoutes = hy4x::HipExl3Experts::kMaxRoutes, MaxTokens = hy4x::HipExl3Experts::kMaxTokens;
         require(n >= 1 && n <= MaxTokens, "EXL3 expert caches: token tile out of range");
-        // With the runtime placement on, a call outside a verify window is one of the placement's
-        // layer calls: the fills that landed are published at its start (nothing in flight) and its
-        // routes are counted and decided at its end.  Inside a verify window the placement is frozen:
-        // nothing is published and nothing moves, so every row of every layer sees one residency.  The
-        // journal then holds each row's routes with the tier that serves them here, and spec_round
-        // feeds the committed rows to the placement once the window is over (hy4_adapt.hpp).
         const bool live = expert_adapt && !window_;
         if (live) publish_landed();
         std::array<std::array<ExpertSite,Top>,MaxTokens> site{};
@@ -2305,7 +2113,7 @@ private:
         std::array<hy4x::DeviceExpert,MaxRoutes> routes[2];
         std::array<int,MaxRoutes> rows[2]{};
         int host_count = 0, gpu[2] = {0, 0};
-        std::vector<int> misses;   // this call's routed experts without a slot, first seen first
+        std::vector<int> misses;
         std::array<uint8_t,E> seen{};
         const int phase = profiler.phase == &profiler.decode ? 1 : 0;
         for (int t = 0; t < n; ++t)
@@ -2321,7 +2129,6 @@ private:
                                         },
                                         [&](int missed) { misses.push_back(missed); });
                 else if (window_)
-                    // This layer's rows are the journal's last n entries: rank() ran for all of them.
                     require(route_log_ && route_log_->size() >= size_t(n) &&
                                 route_log_->at(route_log_->size() - size_t(n - t)).tiers[size_t(i)] == tier,
                             "the route journal of a verify window names another tier than the one serving a route "
@@ -2342,10 +2149,6 @@ private:
         require(gpu[0] <= MaxRoutes && gpu[1] <= MaxRoutes && host_count <= Top * MaxTokens,
                 "EXL3 expert caches: a token tile routes more experts than a chain holds");
         std::vector<float> host_values(size_t(host_count) * F);
-        // The CPU tier's workers read this frame's arrays (x, the id tables, host_values) until the
-        // join, and a device chain begun here is waited for by finish().  Whatever throws below, the
-        // join and the waits happen before the frame goes away, and the exception that started the
-        // unwinding is the one that propagates; a failure met while cleaning up is reported, not thrown.
         struct Cleanup {
             kernels::cpu::Exl3CpuMoe* tier;
             bool joined = true;
@@ -2362,13 +2165,11 @@ private:
                     }
             }
         } cleanup{l.experts_cpu};
-        const bool shared = host_count > 0 && (gpu[0] || gpu[1]);   // the tier works while the devices do
+        const bool shared = host_count > 0 && (gpu[0] || gpu[1]);
         if (host_count > 0 && !shared)
-            // No cached expert in this call: the tier alone, as the uncached path runs it.
             l.experts_cpu->run_rows(l.experts_layer, x, x_stride, host_id.data(), host_token.data(), host_row.data(),
                                     host_count, host_values.data(), F);
         else if (shared) {
-            // Throws before it dispatches anything, so there is nothing to join until it returns.
             l.experts_cpu->run_rows_bg(l.experts_layer, x, x_stride, host_id.data(), host_token.data(),
                                        host_row.data(), host_count, host_values.data(), F);
             cleanup.joined = false;
@@ -2377,7 +2178,7 @@ private:
             if (gpu[d]) {
                 expert_dev[size_t(d)]->begin(routes[size_t(d)].data(), rows[size_t(d)].data(), x, x_stride,
                                              n, gpu[d], l.clamp);
-                cleanup.pending[size_t(d)] = expert_dev[size_t(d)].get();   // a failed begin() leaves nothing in flight
+                cleanup.pending[size_t(d)] = expert_dev[size_t(d)].get();
             }
         const float* result[2] = {nullptr, nullptr};
         for (int d = 0; d < 2; ++d)
@@ -2395,8 +2196,6 @@ private:
             use.routes += size_t(gpu[d]);
             use.shared += gpu[d] && host_count ? 1 : 0;
         }
-        // The placement decisions of this call, with nothing in flight: the CPU tier's job is joined
-        // and both devices' chains are finished.  Never inside a verify window (see above).
         if (live) adapt_step(int(il), moe_index[il], misses);
         if (placement.verify_experts && (gpu[0] || gpu[1]))
             verify_expert_routes(l, plans, n, x, x_stride, site, result, host_values.data());
@@ -2412,13 +2211,9 @@ private:
         return out;
     }
 
-    // The fills of `device` that landed: resident from here on.  The tier table names them, their
-    // incoming mark goes, and each is counted published once.
     void publish(int device, const std::vector<std::pair<int,int>>& landed) {
         for (const auto& [m, e] : landed) {
             const size_t layer_index = size_t(moe_layers[size_t(m)]);
-            // One owner per expert: a fill landing for an expert another device holds would give
-            // its routes two different arithmetics.
             require(expert_tier[layer_index][size_t(e)] == 0,
                     "two devices hold expert " + std::to_string(e) + " of layer " +
                         std::to_string(moe_layers[size_t(m)]));
@@ -2428,10 +2223,6 @@ private:
         }
     }
 
-    // Test hook (HY4_ADAPT_SYNC=1): every safe point waits for the fills in flight instead of
-    // publishing what has landed.  The placement is then a function of the committed routes alone -
-    // no decision depends on when a copy landed, and the staging ring never fills - which is what
-    // lets a speculative run's --adapt-log be compared with serial decode's (docs/HY4_FLASH_EXL3.md).
     static bool adapt_sync_fills() {
         static const bool sync = [] {
             const char* value = getenv("HY4_ADAPT_SYNC");
@@ -2440,11 +2231,6 @@ private:
         return sync;
     }
 
-    // A safe point of the runtime placement, and the only way a landed fill becomes visible: the
-    // fills that landed on either device are published, and nothing is waited for.  A safe point
-    // lies outside every verify window with no chain in flight and no CPU-tier job running: the
-    // start of a layer call, the start of a round, and every replayed call of a committed row.
-    // Inside a window nothing is published, so its rows all see one placement (hy4_adapt.hpp).
     void publish_landed() {
         if (adapt_sync_fills()) {
             land_everything();
@@ -2453,20 +2239,15 @@ private:
         std::vector<std::pair<int,int>> landed;
         for (int d = 0; d < 2; ++d)
             if (expert_dev[size_t(d)]) {
-                // On device 0 (where Engine::forward runs a persistent doorbell wait kernel across
-                // multiple streams that may share ROCm's 4 hardware AQL queues), ensure fill_stream
-                // is completely quiet before forward() begins (~0.0 ms after propose_dfly on x16).
                 if (d == 0 && gpu != nullptr)
                     expert_dev[0]->drain_fills(landed);
                 else
                     (void)expert_dev[size_t(d)]->poll_fills(landed);
                 publish(d, landed);
-                landed.clear();   // the next device's landed fills are checked against the table as it stands now
+                landed.clear();
             }
     }
 
-    // Every fill in flight is waited for and published: the complete, quiet placement the end of a
-    // run reports and reads back.
     void land_everything() {
         std::vector<std::pair<int,int>> landed;
         for (int d = 0; d < 2; ++d)
@@ -2477,7 +2258,6 @@ private:
             }
     }
 
-    // FNV-1a over bytes, for the summary digests of --adapt-log.
     static uint64_t digest(const void* data, size_t bytes) {
         const auto* p = static_cast<const uint8_t*>(data);
         uint64_t h = 1469598103934665603ull;
@@ -2488,12 +2268,6 @@ private:
         return h;
     }
 
-    // The end of a run with the runtime placement: every fill in flight lands and is published, and
-    // --adapt-log closes with one summary line - the counters, and two digests (the usage counts'
-    // float bits, the MoE layers' tier table) - so that two runs' logs can be compared whole: every
-    // decision, every counter and the final residency.  The line holds placement state only, nothing
-    // of how the rows arrived: a serial run and a speculative one that fed it the same rows, and saw
-    // the same fills land, close with the same line.
     void placement_summary() {
         if (!expert_adapt) return;
         land_everything();
@@ -2521,19 +2295,6 @@ private:
         adapt.log << line << std::flush;
     }
 
-    // One layer call's placement decisions.  A routed expert without a slot that has now been routed
-    // min_usage times takes the first empty one of this layer, the main GPU's before the peer's - an
-    // expert routed once never gets a slot, which keeps one-off routes from churning the caches;
-    // every `every` calls of the layer the coldest residents give way to hotter non-residents
-    // (plan_swaps) and the layer's usage ages by `decay` once per such round (ExpertFrequency's
-    // rule: once per cadence, not per observation).  A fill
-    // copies the arena's record into pinned staging and enqueues the device copy: nothing waits, the
-    // expert is named once poll_fills() sees it land, and until then its routes stay on the CPU tier.
-    // When a fill lands is the device's timing, so the placement a run passes through - and with
-    // slightly different expert arithmetics on the two tiers, its exact logits - is not reproducible.
-    // `misses` are this call's routed experts the CPU tier served when the row was routed, first seen
-    // first; a replayed row's miss may have had its fill land since, and one that is resident now is
-    // not admitted a second time.
     void adapt_step(int il, int m, const std::vector<int>& misses) {
         const auto started = std::chrono::steady_clock::now();
         uint8_t* incoming = adapt.incoming.data() + size_t(il) * E;
@@ -2576,13 +2337,6 @@ private:
         adapt.submit_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     }
 
-    // Strata's peer rule (peer_adapt_plan.hpp) over one layer: the hottest non-residents, each with
-    // at least min_usage counts, against the coldest resident of either device; a replacement needs
-    // the candidate to beat the victim by `margin`.  Deterministic: candidates by usage then id,
-    // victims by usage then coldest profile rank (slot descending), the colder device (peer) first on
-    // ties so startup profile ranks on Main GPU 0 stay intact until genuinely cold.  The victim is
-    // withdrawn now - its routes go to the CPU tier until it is cached again - and its slot receives
-    // the candidate.
     void plan_swaps(int il, int m) {
         const float* usage = adapt.usage.data() + size_t(m) * E;
         const uint8_t* incoming = adapt.incoming.data() + size_t(il) * E;
@@ -2637,8 +2391,6 @@ private:
             }
             if (best < 0) break;
             const Victim& victim = victims[size_t(best)][taken[size_t(best)]];
-            // Candidates follow in descending order: when the hottest no longer beats the coldest
-            // resident by the margin, none does.
             if (heat < victim.usage + adapt.margin) break;
             const int slot = expert_dev[size_t(best)]->withdraw(m, victim.expert);
             require(slot == victim.slot, "a resident expert's slot moved under the placement");
@@ -2655,10 +2407,6 @@ private:
         ++adapt.rounds;
     }
 
-    // --verify-experts at the end of a run.  Every fill in flight is landed first, so the cache is
-    // quiet; each expert is held by at most one device and exactly when the tier table says so; the
-    // placement's counters add up; then every resident slot of both devices is read back and
-    // compared with its expert's record, so a wrong slot would not hide behind a plausible row.
     void verify_resident_slots() {
         land_everything();
         size_t held = 0;
@@ -2685,7 +2433,6 @@ private:
                     submitted += expert_dev[size_t(d)]->fills_submitted();
                     require(expert_dev[size_t(d)]->fills_in_flight() == 0, "a fill is still in flight after the drain");
                 }
-            // Each decision submitted exactly one fill, and each fill published exactly once.
             require(submitted == adapt.compulsory + adapt.swaps,
                     "fills submitted (" + std::to_string(submitted) + ") do not match the decisions (" +
                         std::to_string(adapt.compulsory) + " compulsory + " + std::to_string(adapt.swaps) + " replacements)");
@@ -2720,11 +2467,6 @@ private:
                   << '\n';
     }
 
-    // What the process fetched from storage, and what of the model's files is in the page cache now.
-    // read_bytes counts every page the block layer delivered for this process; the Engram rows and
-    // the embedding are read from their files at every token, so a decode figure is theirs unless the
-    // expert file pages moved too.  The page-cache figures are measured (mincore over the tensors'
-    // pages) at report time; the arena's staging line only reports what it advised away.
     void storage_report() const {
 #if !defined(_WIN32)
         size_t expert_present = 0, expert_total = 0, engram_present = 0, engram_total = 0;
@@ -2754,11 +2496,6 @@ private:
 #endif
     }
 
-    // --verify-experts while generating: every selection of the call through the CPU tier again, as
-    // one blocking job over all tokens.  Each GPU row is held to kExpertTierTolerance of its CPU
-    // row, and each token's combined output to the all-CPU one: within the sum of its routes'
-    // weighted deviations from the CPU rows, a bound a swapped row or a wrong router weight exceeds
-    // many times over.
     void verify_expert_routes(Layer& l, const std::array<Route,Top>* plans, int n, const float* x, size_t x_stride,
                               const std::array<std::array<ExpertSite,Top>,hy4x::HipExl3Experts::kMaxTokens>& site,
                               const float* const* result, const float* host_values) {
@@ -2775,7 +2512,7 @@ private:
                                 reference.data(), F);
         std::vector<Vec> got(size_t(n), Vec(F, 0.f)), want(size_t(n), Vec(F, 0.f));
         std::array<double,MaxTokens> bound{};
-        std::ostringstream detail;   // the routes of a failing token, for the diagnosis
+        std::ostringstream detail;
         for (int t = 0; t < n; ++t) {
             detail << " token " << t << ':';
             for (int i = 0; i < Top; ++i) {
@@ -2791,7 +2528,6 @@ private:
                 detail << ' ' << ids[size_t(t * Top + i)] << (where.device < 0 ? "@cpu" : where.device ? "@peer" : "@main")
                        << std::setprecision(2) << '(' << rel << ')';
                 if (where.device < 0) {
-                    // Two CPU-tier computations of one expert and activation: the same bits.
                     ++expert_parity.host;
                     require(std::memcmp(row, cpu, F * sizeof(float)) == 0,
                             "the CPU tier gave two different rows for one expert and activation (layer " +
@@ -2814,9 +2550,6 @@ private:
             const double d = l2_distance(got[size_t(t)].data(), want[size_t(t)].data(), F);
             const double norm_want = norm2(want[size_t(t)].data(), F);
             expert_parity.output = std::max(expert_parity.output, d / std::max(norm_want, 1e-30));
-            // The triangle inequality, plus what rounding the two fp32 sums of Top terms may add
-            // (1e-4 of the output's norm: a misplaced row or weight shows as a deviation of the
-            // order of the row itself).
             require(d <= bound[size_t(t)] + 1e-4 * norm_want + 1e-7,
                     "a token's combined expert output is outside what its rows' deviations allow (layer " +
                         std::to_string(il) + ", token " + std::to_string(t) + ": deviation " + std::to_string(d) +
@@ -2824,11 +2557,9 @@ private:
                         detail.str());
         }
     }
-    // ---- the GPU-resident forward (hy4_gpu.hpp): every layer on the device ----
     std::unique_ptr<hy4g::Engine> gpu;
-    std::vector<int> gpu_sparse;              // the sparse layers in decoder order: the engine's tap order
-    std::array<int, NL> gpu_sparse_index_{};  // a sparse layer's index among them (-1: sliding)
-    // One MoE layer's routes while the engine runs: what ran where, for the combine and the checks.
+    std::vector<int> gpu_sparse;
+    std::array<int, NL> gpu_sparse_index_{};
     struct GpuMoe {
         int n = 0, host_count = 0, scratch_count = 0, streamed = 0;
         bool cpu_bg = false;
@@ -2843,13 +2574,13 @@ private:
         std::vector<float> host_values;
         const float* xr = nullptr;
     } gmoe;
-    bool dump_logits = false;   // --dump-logits: the forward copies every logits row back
+    bool dump_logits = false;
     bool peer_p2p_active_ = false;
 
     int resolve_p2p_mode() const {
         if (placement.peer_p2p_mode >= 0) return placement.peer_p2p_mode;
         const char* env = std::getenv("HY4_P2P");
-        if (!env || !*env || std::strcmp(env, "auto") == 0) return 1; // auto by default
+        if (!env || !*env || std::strcmp(env, "auto") == 0) return 1;
         if (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0 || std::strcmp(env, "false") == 0) return 0;
         if (std::strcmp(env, "1") == 0 || std::strcmp(env, "on") == 0 || std::strcmp(env, "true") == 0) return 2;
         return 1;
@@ -2865,8 +2596,6 @@ private:
 
     static bool full_logits_wanted() { return journal_active(); }
 
-    // The free VRAM the main GPU keeps: the reserve, and 512 MiB more under --draft for the drafter
-    // that is to move to the device.
     size_t main_reserve_bytes() const {
         return (size_t(std::max(0, placement.vram_reserve_mib)) + (placement.draft.empty() ? 0 : 512)) << 20;
     }
@@ -2874,9 +2603,6 @@ private:
         return size_t(std::max(0, placement.peer_reserve_mib)) << 20;
     }
 
-    // Every matrix of a BF16 tensor [matrices][rows][cols] (rows `row_elems` elements apart) as
-    // planar Q8_0 matrices back to back: the codes of all rows, then the fp16 scales, a matrix at
-    // a time; a row at a time on the OpenMP threads.
     std::vector<uint8_t> quantize_q8(const uint16_t* src, int matrices, int rows, int cols, size_t row_elems) {
         const size_t one = hy4g::Engine::q8_bytes(rows, cols);
         std::vector<uint8_t> out(size_t(matrices) * one);
@@ -2893,14 +2619,10 @@ private:
         return out;
     }
 
-    // The GPU-resident engine: uploads every dense trellis linear directly into the engine's own
-    // device blocks (avoiding duplicate BF16/workspace allocations in HipDense/HipExl3), kv_b's
-    // halves and the Engram projections as planar Q8_0, the routers in FP16, the indexer's key and
-    // head projections as their BF16, and every norm, mixer, bias and scale as F32.
     void upload_gpu_engine(hy4x::Checkpoint& pack) {
         hy4g::Engine::Params params;
         params.device = placement.gpu;
-        params.reserve_bytes = main_reserve_bytes() + (32u << 20);   // the reserve, plus what setup may still take
+        params.reserve_bytes = main_reserve_bytes() + (32u << 20);
         params.eps = eps;
         params.hc_eps = hc_eps;
         params.hc_mag = hc_mag;
@@ -2998,7 +2720,6 @@ private:
             if (L.moe) {
                 lin(l.latent_down, L.latent_down);
                 lin(l.latent_up, L.latent_up);
-                // the router in FP16, the precision the pack keeps it in (the loader widened it)
                 std::vector<uint16_t> f16(size_t(E) * H);
                 const float* src = l.router.as_f32();
                 #pragma omp parallel for schedule(static)
@@ -3015,7 +2736,6 @@ private:
         head_in.mix_scale = f32(output_mix.scale);
         head_in.norm = f32(output_norm);
         gpu->set_layers(in, head_in);
-        // the scratch experts on GPU0: opt-in (HY4_STREAM_MISSES=1) cold-expert streaming from the arena
         if (stream_misses_enabled() && pack.arena_staged() && !moe_layers.empty()) {
             const int moe_layer = moe_layers.front();
             const auto sample = pack.expert(moe_layer, 0);
@@ -3026,7 +2746,6 @@ private:
                                     {layout.svh[0], layout.svh[1], layout.svh[2]},
                                     sample.gate.bits, sample.gate.frac, pack.arena_avx2_swz2()});
         }
-        // Main GPU's expert runner (for cached experts and/or scratch-streamed cold misses).
         expert_dev[0] = std::make_unique<hy4x::HipExl3Experts>(placement.gpu, main_reserve_bytes());
         expert_dev[0]->set_stats(&profiler.experts);
         expert_dev[0]->set_band8(pack.arena_band8());
@@ -3038,7 +2757,6 @@ private:
                   << (main_reserve_bytes() >> 20) << " MiB, free VRAM " << (gpu->free_bytes() >> 20) << " MiB\n";
     }
 
-    // The Engram lookup of one token for the pre-gather: false when the token owns no n-gram.
     bool gpu_engram(const Layer& l, int e, int token, int pos, float* out) const {
         if (no_ngram[size_t(token)]) return false;
         const auto id = [&](int p) { return p >= 0 ? token_map[history[size_t(p)]] : pad; };
@@ -3056,8 +2774,6 @@ private:
         return true;
     }
 
-    // The sparse selection of row t at position p in the sparse layer of index si: every position
-    // while the indexer's window covers the context, else what the device selected.
     std::vector<int> gpu_pick(int si, int t, int p, const hy4g::Results& r) const {
         if (p / Group <= max_groups) {
             std::vector<int> sel(size_t(p) + 1);
@@ -3070,8 +2786,6 @@ private:
         return std::vector<int>(r.sel + at * hy4g::kMaxSelected, r.sel + (at + 1) * hy4g::kMaxSelected);
     }
 
-    // After a verify window on the GPU-resident forward: history and the sparse layers' host mirrors
-    // keep rows [0, pos0 + keep).  The device needs nothing rolled back: every cache is addressed by position.
     void gpu_window_commit(int pos0, int keep) {
         if (!gpu || !spec_active_) return;
         history.resize(size_t(pos0 + keep));
@@ -3079,9 +2793,6 @@ private:
             for (const int il : gpu_sparse) layer[size_t(il)].kv.resize(size_t(pos0 + keep) * (Kr + R));
     }
 
-    // One step on the device: the pre-gather (embeddings, RoPE tables, Engram lookups) into one
-    // pinned buffer, the forward, the readback.  The result is the greedy pick as a 1-hot row
-    // (4 bytes cross the PCIe bus for it), or the full logits when a dump or the journal wants them.
     Vec gpu_eval(const int* tokens, int n, int pos, bool logits, int* row_argmax) {
         hy4g::Engine& engine = *gpu;
         hy4g::Input& in = engine.input();
@@ -3174,7 +2885,6 @@ private:
         if (req.head_all)
             for (int t = 0; t < n; ++t) row_argmax[t] = r.row_argmax[t];
         if (host_spec_taps_) {
-            // the drafter's captures: the final-normed hidden and the sparse selections of every row
             const auto pick_of = [&](int i, int t) {
                 const int target = hy4dfly::kTargetLayers[i];
                 return gpu_pick(gpu_sparse_index_[size_t(target)], t, pos + t, r);
@@ -3190,7 +2900,6 @@ private:
                     for (int t = 0; t < n; ++t) row_pick_[i].push_back(pick_of(i, t));
                 }
             }
-            // the sparse layers' KV rows of this step, as the drafter gathers them
             for (size_t si = 0; si < gpu_sparse.size(); ++si) {
                 auto& kv = layer[size_t(gpu_sparse[si])].kv;
                 kv.resize(size_t(pos + n) * (Kr + R));
@@ -3218,7 +2927,6 @@ private:
 
     bool can_batched_prefill(size_t prompt_len, int width) const {
         if (!gpu || prompt_len <= 64 || width <= MaxBatch) return false;
-        // Stage 5's routed-expert kernels accept homogeneous K3 or K3.5.
         if (!moe_layers.empty()) {
             const auto gate = exl3->expert(moe_layers.front(), 0).gate;
             if (gate.bits != 3) return false;
@@ -3461,7 +3169,7 @@ private:
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_chunks0).count();
         const size_t main_extra = pf->main_extra_bytes();
         const size_t peer_ws = pf->peer_bytes();
-        pf.reset(); // synchronize & release prefill workspaces BEFORE restoring lent ranks!
+        pf.reset();
         const double restore_ms = loan_guard.restore();
         if (expert_adapt) {
             const auto t_ad0 = std::chrono::steady_clock::now();
@@ -3471,7 +3179,6 @@ private:
                 const uint8_t* tier = expert_tier[size_t(il)].data();
                 const float* usage = adapt.usage.data() + m * E;
                 const uint64_t window = adapt.windows[m];
-                // Fill any empty slots first (e.g. when started with --no-expert-profile)
                 for (int d = 0; d < 2; ++d) {
                     auto* dev = expert_dev[size_t(d)].get();
                     if (!dev || expert_slots[size_t(d)] <= 0) continue;
@@ -3542,13 +3249,6 @@ private:
         return result;
     }
 
-    // The engine's call once the router's picks `ids` [n][Top] and the latent rows `xr` [n][F] of
-    // MoE layer `il` are on the host: the route accounting of exl3_experts_multi (the counters, the
-    // route profile, the verify window's journal, the runtime placement's observation), then the
-    // dispatch.  The main GPU's cached experts run from VRAM on the engine's stream; the peer's
-    // through its own chain; the CPU tier's rows either stream to GPU0's scratch experts - with
-    // --expert-arena, a slot a distinct miss, when they all fit, and never under --verify-experts -
-    // or run on the CPU tier in the background.  Nothing waits here.
     static void gpu_moe_dispatch(void* ctx, int il, int n, const int32_t* ids, const float* xr) {
         static_cast<Model*>(ctx)->gpu_moe_dispatch_(il, n, ids, xr);
     }
@@ -3652,10 +3352,6 @@ private:
         streamed_routes += stream ? size_t(gmoe.host_count) : 0;
     }
 
-    // The engine's call for the rows its own stream will not produce: the peer's chain is finished
-    // and the CPU tier's job joined, their rows go to the engine as they are.  The runtime
-    // placement's decisions of the call are taken here, its fills ordered behind the main GPU's
-    // chains; under --verify-experts every route is checked against the CPU tier.
     static int gpu_moe_collect(void* ctx, int il, float* ext_rows, int32_t* ext_slots) {
         return static_cast<Model*>(ctx)->gpu_moe_collect_(il, ext_rows, ext_slots);
     }
@@ -3685,9 +3381,6 @@ private:
         return count;
     }
 
-    // --verify-experts on the GPU-resident forward: every route of the call through the CPU tier
-    // again, as one job; each GPU row against its CPU row, and each token's combine against the
-    // all-CPU one (the bounds are verify_expert_routes').
     void verify_expert_routes_gpu(Layer& l, int il, const float* ext_rows, const int32_t* ext_slots, int ext_count) {
         const int n = gmoe.n, routes = n * Top;
         std::vector<int> ids(size_t(routes), 0), tokens(size_t(routes), 0), rows(size_t(routes), 0);
@@ -3756,7 +3449,7 @@ private:
 #endif
     std::array<Layer, NL> layer{};
     std::vector<uint64_t> mult, primes, offs, token_map;
-    std::vector<uint8_t> no_ngram = std::vector<uint8_t>(Vocab);   // EXL3: tokens that own no n-gram
+    std::vector<uint8_t> no_ngram = std::vector<uint8_t>(Vocab);
     uint64_t pad = 0;
     std::vector<int> history;
     Tensor engram_table, tok, output, output_norm;
@@ -3764,17 +3457,14 @@ private:
     float eps = 0, hc_eps = 0, hc_mag = 0, freq = 0, freq_swa = 0, route_scale = 0;
     int dense_ff = 0, max_groups = 0;
 
-    // ---- speculative decoding state ----
     std::unique_ptr<hy4dfly::Drafter> drafter_;
     SpecMetrics spec_metrics_;
-    std::array<int, NL> draft_of_{};      // target layer -> draft layer index, or -1
+    std::array<int, NL> draft_of_{};
     int spec_block_ = 0;
     bool spec_block_auto_ = false;
     struct SpecBlockController {
         int cur_block = 4;
         bool calibrated = false;
-        // Hardware-calibrated RDNA3 cost ratios: b2..b4 share MAX_ROWS=4 weight reads (tiny marginal cost),
-        // while b5..b6 cross into MAX_ROWS=8 (+18%..32% round cost).
         std::array<double, 5> p_cond{0.75, 0.65, 0.55, 0.45, 0.38};
         std::array<double, 7> round_ms{0.0, 0.0, 41.5, 44.2, 47.0, 55.5, 62.0};
         std::array<uint64_t, 7> hist{};
@@ -3818,30 +3508,30 @@ private:
             cur_block = std::clamp(best_w, std::max(3, cur_block - 1), std::min(6, cur_block + 1));
         }
     } spec_ctrl_{};
-    bool spec_active_ = false;            // speculative mode enabled
-    bool gpu_dfly_active_ = false;        // GPU-resident DFly2 drafter active in Engine
-    bool host_spec_taps_ = false;         // host hidden/KV tap readback active (CPU drafter or parity check)
-    bool verify_dfly_gpu_ = false;        // HY4_VERIFY_DFLY_GPU=1 side-by-side GPU vs CPU DFly2 check
+    bool spec_active_ = false;
+    bool gpu_dfly_active_ = false;
+    bool host_spec_taps_ = false;
+    bool verify_dfly_gpu_ = false;
     Vec cpu_step0_hidden_;
     struct DflyParityStats {
         uint64_t rounds = 0, step0_match = 0, all_proposals = 0, all_match = 0;
         double cos_sum = 0.0, max_rel_l2 = 0.0;
     } dfly_parity_{};
-    bool window_ = false;                 // a verify window is being evaluated
-    std::array<std::vector<int>, 5> pick_;     // anchor row's selected sparse indices per draft layer
-    Vec anchor_hidden_;                        // anchor row's final-normed head input
-    std::vector<Vec> row_hidden_;              // per verify row: same quantity
+    bool window_ = false;
+    std::array<std::vector<int>, 5> pick_;
+    Vec anchor_hidden_;
+    std::vector<Vec> row_hidden_;
     bool want_window_logits_ = false;
-    Vec cpu_window_logits_;                    // flat [rows * Vocab] logits on CPU verify windows when dump_logits is set
-    std::array<std::vector<std::vector<int>>, 5> row_pick_;  // per draft layer, per verify row
+    Vec cpu_window_logits_;
+    std::array<std::vector<std::vector<int>>, 5> row_pick_;
     hy4v::WindowRollback<Layer>* window_guard_ = nullptr;
-    struct RouteEntry {                       // one rank() call's expert picks (one window row)
+    struct RouteEntry {
         int layer;
         std::array<int, Top> experts;
         std::array<uint8_t, Top> tiers;
     };
-    std::vector<RouteEntry>* route_log_ = nullptr;  // active inside a verify window or deferred step
-    bool defer_step_adapt_ = false;                 // defers non-window forward() adapt past doorbell completion
+    std::vector<RouteEntry>* route_log_ = nullptr;
+    bool defer_step_adapt_ = false;
 
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
     struct PendingAdapt {
@@ -3872,12 +3562,6 @@ private:
         pending_adapt_.log.clear();
     }
 
-    // One committed row's call of one MoE layer of a verify window, fed to the runtime placement
-    // after the window and its rollback, in the place the serial layer call it stands for has
-    // (spec_round; hy4_adapt.hpp).  The row's routes count under the tiers that served them in the
-    // window - the journal's - and the experts the CPU tier served then are this call's misses; one
-    // that has become resident since is left alone by adapt_step.  Nothing of the window is in
-    // flight here.
     void replay_call(const RouteEntry& entry, int phase = 1) {
         const size_t il = size_t(entry.layer);
         const int m = moe_index[il];
@@ -3897,8 +3581,6 @@ private:
     static void spec_embed(void* ctx, int64_t token, float* out) {
         static_cast<Model*>(ctx)->tok.row(size_t(token), out);
     }
-    // The GPU-resident forward serves this model (an EXL3 checkpoint on a HIP device, unless
-    // HY4_GPU_RESIDENT=0 or --verify-exl3); else the CPU path and its rollback journal.
     bool resident() const {
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
         return gpu != nullptr;
@@ -3911,7 +3593,6 @@ private:
         if (m.verify_dfly_gpu_ && m.cpu_step0_hidden_.empty())
             m.cpu_step0_hidden_.assign(hidden, hidden + H);
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
-        // The head in VRAM: the 120,832 logits never leave the device, 4 bytes come back.
         if (m.gpu) return m.gpu->head_argmax(hidden);
 #endif
         Vec y(hidden, hidden + H), logits(m.output.rows);
@@ -3967,8 +3648,6 @@ private:
         {
             ProfileScope scope(profiler, profiler.phase->head);
             if (row_argmax) {
-                // Verify window: every row's greedy pick from one batched head
-                // pass, plus each row's final-normed hidden for diagnosis.
                 Batch ys(n);
                 for (int t = 0; t < n; ++t) {
                     auto y = output_mix.reduce(x[t],eps,hc_eps,hc_mag,nullptr);
@@ -3994,7 +3673,7 @@ private:
             } else {
                 auto y = output_mix.reduce(x.back(),eps,hc_eps,hc_mag,nullptr);
                 norm(y,output_norm,eps);
-                if (spec_active_) anchor_hidden_ = y;  // last prompt row / serial rows
+                if (spec_active_) anchor_hidden_ = y;
 #ifdef STRATA_HY4_HIP
                 result = mul(output,y,&profiler.head);
 #else
@@ -4023,7 +3702,6 @@ private:
         std::vector<Range> spans;
 #ifdef STRATA_HY4_EXL3
         if (exl3) {
-            // The pack keeps every expert's trellis and scales in tensors of their own.
             for (const auto& s : exl3->expert_spans()) {
                 if (!s.bytes) continue;
                 const auto a = reinterpret_cast<uintptr_t>(s.data);
@@ -4045,7 +3723,6 @@ private:
         std::sort(spans.begin(), spans.end(), [](const Range& a, const Range& b) {
             return uintptr_t(a.data) < uintptr_t(b.data);
         });
-        // Merge shared boundary pages, but never bridge a gap between tensors.
         size_t merged = 0;
         for (const auto s : spans) {
             if (merged && uintptr_t(s.data) < uintptr_t(spans[merged-1].data)+spans[merged-1].pages*page) {
@@ -4055,9 +3732,6 @@ private:
             } else spans[merged++] = s;
         }
         spans.resize(merged);
-        // The arena is the actual GGUF file-backed mapping: do not copy the
-        // same pages into a second anonymous allocation or lock out reclaim.
-        // Populate in bounded chunks; the kernel may trim these pages later.
         constexpr size_t Chunk = 64u << 20;
         std::cerr << "Hy4 expert arena: warming all routed matrices from the GGUF into system RAM\n";
         const auto started = std::chrono::steady_clock::now();
@@ -4096,8 +3770,6 @@ private:
             return present;
         };
         resident = scan(false);
-        // If only a small tail was reclaimed during the first pass, try it
-        // once. Don't repeatedly thrash a machine too small for the arena.
         if (resident != pages && (pages-resident)*page <= (512u << 20)) {
             scan(true);
             resident = scan(false);
@@ -4137,8 +3809,6 @@ private:
         }
         std::string extra;
         require(!(in >> extra), "unexpected data at end of route profile");
-        // Pack per-layer, per-projection into one bulk allocation/upload; do
-        // not ask the driver for thousands of 1.27 MiB hipMalloc allocations.
         constexpr size_t ExpertMatrix = F*(F/256)*144;
         const auto upload = [&](Layer& l, const auto& order, int first, int count, hy4::HipDense& device,
                                 uint8_t tier) {
@@ -4192,7 +3862,6 @@ private:
         Tensor result{gg->shard(shard).tensor_data(*t), int(shape[0]), int(t->elements() / shape[0]), int(t->type),
                       size_t(shape[0] / uint64_t(block) * uint64_t(bytes))};
 #ifdef STRATA_HY4_HIP
-        // --bundle-moe also moves the F32 router rows onto the GPU.
         const bool to_device = hip && (dense_gpu(*t) || (placement.bundle_moe && t->type == 0 &&
                                                           t->name.size() >= 19 &&
                                                           t->name.compare(t->name.size() - 19, 19,
@@ -4274,12 +3943,9 @@ private:
     void engram(const Layer& l, Vec& x, int pos) const {
         constexpr float e_eps = std::numeric_limits<float>::epsilon();
         const int e = l.engram;
-        // The GGUF keeps one IQ4_NL table for the four modules; the EXL3 checkpoint one ring table each.
         const Tensor& table = l.engram_table.ring ? l.engram_table : engram_table;
         const auto id = [&](int p) { return p >= 0 ? token_map[history[p]] : pad; };
 #ifdef STRATA_HY4_EXL3
-        // The pack's reference gives the pad, image and video tokens no n-gram of their own; they
-        // still count as context under their own vocabulary ids.
         if (no_ngram[history[pos]]) return;
 #endif
         if (id(pos) == UINT64_MAX) return;
@@ -4310,8 +3976,6 @@ private:
         }
     }
 
-    // Journal the selection the drafter will gather: the anchor row's pick
-    // (last call per layer wins) or, inside a verify window, every row's pick.
     void note_pick(Layer& l, const std::vector<int>& selected) {
         if (!spec_active_) return;
         const int i = draft_of_[&l - layer.data()];
@@ -4382,8 +4046,6 @@ private:
         #pragma omp parallel for schedule(static)
         for (int h = 0; h < l.heads; ++h) {
             const float* qh = q.data() + h*(NoR+R);
-            // First write the unrotated projection packed at stride Kr; the
-            // rotary tail is scored separately against the latent KV row.
             const float* q_nope = qa.data() + h*Kr;
             std::array<float, R> q_rope{};
             std::copy_n(qh + NoR, R, q_rope.data());
@@ -4412,8 +4074,6 @@ private:
     Vec attention(Layer& l, const Vec& x, int pos) {
         Vec qr, kv, gate;
 #ifdef STRATA_HY4_HIP
-        // q_a, kv_a and gate all read x: one H2D, one launch per matrix and a
-        // single sync instead of three round trips.
         if (placement.bundle_attn && l.q_a.device) {
             const int n = H / 32;
             std::vector<block_q8_0> q(n);
@@ -4454,9 +4114,6 @@ private:
         Batch accum(x.size());
         for (size_t t = 0; t < x.size(); ++t) {
             accum[t] = attend(l,x[t],qr[t],q[t],kv[t],qa[t],pos+int(t));
-            // Layer-major rollback tap: this layer's row for window token t is
-            // complete; journal its partial-group slot before token t+Group
-            // rewrites it.
             if (window_guard_) window_guard_->tap_layer(&l - layer.data(), int(t));
         }
         auto v = mul_batch(l.v_b,accum,l.heads);
@@ -4476,8 +4133,6 @@ private:
         Batch y(x.size());
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
         if (expert_cache && l.experts.gate.type == kExl3) {
-            // The prompt tile's routes together: one chain per device and one CPU-tier job.  The
-            // routes are ranked token by token, in the order the loop below would rank them.
             std::vector<std::array<Route,Top>> plans(x.size());
             Vec flat(size_t(x.size()) * F);
             for (size_t t = 0; t < x.size(); ++t) {
@@ -4493,9 +4148,6 @@ private:
 
     Vec moe(Layer& l, const Vec& x) {
 #ifdef STRATA_HY4_HIP
-        // latent_down and the router share cur; the F32 router rows run on
-        // the GPU for this path, so its dot order (and with it the last bits
-        // of the routing scores) can differ from the host reference.
         if (placement.bundle_moe && l.latent_down.device) {
             std::vector<block_q8_0> q(H/32);
             Quant<block_q8_0,32>::run(x.data(), H, q.data());
@@ -4534,16 +4186,10 @@ private:
             if (!placement.record.empty()) ++counts[size_t(&l-layer.data())][ids[i]];
         }
         if (route_log_) {
-            // Speculative windows advance the route counters for every
-            // evaluated row; the journal lets the rejected tail be subtracted
-            // after commit so profiles count committed tokens only.
             RouteEntry e;
             e.layer = int(&l-layer.data());
             for (int i = 0; i < Top; ++i) {
                 e.experts[i] = ids[i];
-                // The tier that serves the route: the rollback after a verify window decrements routed[]
-                // by it.  On the EXL3 checkpoint that is its expert cache's tier (or the CPU tier's
-                // without caches); on the GGUF it is the GGUF cache's, as before.
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
                 e.tiers[i] = exl3 ? (expert_cache ? expert_tier[size_t(&l - layer.data())][size_t(ids[i])] : uint8_t(0))
                                   : l.cache[ids[i]].tier;
@@ -4593,8 +4239,6 @@ private:
         }
         for (int g = 0; g < 2; ++g) if (!jobs[g].empty())
             devices[g]->fast_experts_begin(jobs[g].data(),int(jobs[g].size()),flat.data(),n,l.clamp);
-        // Same row kernels as Strata's native CPU tier. Group all prompt
-        // columns that hit an expert so the Q4_K decode is shared.
         #pragma omp parallel for schedule(dynamic,1) if(cpu.size() > 1)
         for (size_t j = 0; j < cpu.size(); ++j) {
             const auto e = cpu[j];
@@ -4637,8 +4281,6 @@ private:
 #endif
 
 #ifdef STRATA_HY4_EXL3
-    // Every routed selection of one token through the EXL3 CPU tier: unweighted rows, then the
-    // router weights in the GGUF path's order.  The tier applies the layer's SwiGLU clamp itself.
     Vec exl3_experts(Layer& l, const std::array<Route,Top>& plan, const Vec& xr) {
         std::array<int,Top> ids, tokens{}, rows;
         for (int i = 0; i < Top; ++i) {
@@ -4661,7 +4303,6 @@ private:
 #ifdef STRATA_HY4_EXL3
 #if defined(STRATA_HY4_HIP)
         if (l.experts.gate.type == kExl3) {
-            // With the expert caches on, the token's routes split over the devices and the CPU tier.
             if (expert_cache) return exl3_experts_multi(l, &plan, 1, xr.data(), F).front();
             return exl3_experts(l, plan, xr);
         }
@@ -4711,8 +4352,6 @@ private:
             rows(w.down.slice(offset, F), nullptr, dest, 0, F, mid.data());
         };
         if (placement.split_host && host_count > 0 && host_count < omp_get_max_threads()) {
-            // As in the GGUF expert pool's row phases, use more cores than
-            // there are CPU routes. Hy4's clamp sits between those phases.
             constexpr int Tiles = 8, TileRows = F/Tiles;
             std::array<std::array<float,F>,Top> a, b;
             std::array<std::array<block_q8_K,F/256>,Top> middle{};
@@ -4746,9 +4385,6 @@ private:
             }
         }
 #ifdef STRATA_HY4_HIP
-        // Using one host SwiGLU and quantizer for every tier preserves its
-        // rounding at Q8_K thresholds. All three weight projections for a
-        // resident expert still execute on the owning GPU.
         for (int loc = 0; loc < 2; ++loc) if (num[loc]) {
             const auto* gu = devices[loc]->experts_gate_up();
             std::array<block_q8_K,Top*(F/256)> middle;
@@ -4801,9 +4437,6 @@ void Model::settle_placement() { flush_pending_adapt(); placement_summary(); }
 #endif
 
 bool Model::load_drafter(const std::string& path, int block, int threads, std::string& err) {
-    // The drafter attaches to the target's sparse indexer at these layers, and the capture hooks
-    // (note_pick) read this table: it is set here for the GGUF and the EXL3 checkpoint alike,
-    // whichever constructor built the layers.
     draft_of_.fill(-1);
     for (int i = 0; i < 5; ++i) {
         const int L = hy4dfly::kTargetLayers[i];
@@ -4892,7 +4525,7 @@ bool Model::load_drafter(const std::string& path, int block, int threads, std::s
                 kb_off[size_t(il)] = push_blob(kb_buf.data(), kb_buf.size());
                 vb_off[size_t(il)] = push_blob(vb_buf.data(), vb_buf.size());
             }
-            nw.kv_b_arena.reset(); // free 70 MiB temporary kv_b FP16 buffer immediately
+            nw.kv_b_arena.reset();
 
             auto push_f32 = [&](const std::vector<float>& v) { return push_blob(v.data(), v.size() * sizeof(float)); };
             std::array<std::array<size_t, 6>, 5> lvec_off{};
@@ -5020,14 +4653,13 @@ bool Model::load_drafter(const std::string& path, int block, int threads, std::s
 std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bool& stop, hy4v::Pending& next,
                                    hy4v::Stop& why, const WindowChoiceFn* sample_fn) {
     using Clock = std::chrono::steady_clock;
-    WallScope round_wall(profiler);  // the whole round is decode wall; nested evals do not double count
+    WallScope round_wall(profiler);
     const auto ms = [](Clock::time_point a, Clock::time_point b) {
         return std::chrono::duration<double,std::milli>(b-a).count();
     };
     next = {-1, 0};
     stop = false;
     why = hy4v::Stop::none;
-    // No round when the anchor is the final token: eos, or the output budget is full.
     const int req_block = spec_block_auto_ ? spec_ctrl_.cur_block : spec_block_;
     const hy4v::RoundStart start = hy4v::open_round(pending, req_block, eos_id, cap);
     if (!start.drafts) {
@@ -5039,10 +4671,9 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
         return {};
     }
     const int n = start.drafts, rows = start.rows;
-    const int pos0 = int(history.size());   // the anchor's own position: nothing after it is committed
+    const int pos0 = int(history.size());
     std::array<int64_t,MaxBatch> proposed{};
 
-    // ---- draft: the block starts at the anchor and reads row pos0-1, the row whose pick became it
     const auto g0 = Clock::now();
     {
         ProfileScope scope(profiler, profiler.phase->draft);
@@ -5144,8 +4775,6 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
         require(proposed[size_t(t)] >= 0 && proposed[size_t(t)] < Vocab, "drafter proposed an out-of-range token");
         draft[size_t(t)] = int(proposed[size_t(t)]);
     }
-    // Test hook (HY4_SPEC_DRAFT_TOKEN=ID): every draft becomes ID, so the window's drafts are all
-    // but rejected and a round commits its anchor alone: the rollback path, end to end.
     if (const char* forced = getenv("HY4_SPEC_DRAFT_TOKEN"); forced && *forced) {
         const std::string text(forced);
         int id = -1;
@@ -5157,24 +4786,16 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
     std::array<int,MaxBatch + 1> window{};
     hy4v::window_tokens(window.data(), pending.token, draft.data(), n);
 
-    // ---- verify: one eval_batch window [anchor, drafts], layer-major rollback taps, every row scored
     const auto v0 = Clock::now();
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
-    // The runtime placement's safe point before a window: what landed is resident for all of its rows
-    // alike, and nothing is published again until the window is over (hy4_adapt.hpp).
     if (expert_adapt) publish_landed();
 #endif
     std::array<int,MaxBatch + 1> choice{};
-    // The CPU path journals every layer's mutable state per row (the KV rings, the indexer's slots)
-    // and writes the rejected tail back at commit.  The GPU-resident forward needs none of it: its
-    // sliding rings hold 2560 rows (512 + 2048: kSwaRing in hy4_gpu.hpp) and its indexer slots 16, a window never overwrites a live row,
-    // and the sparse KV block is addressed by position, so a commit only trims the host's mirrors.
     std::optional<hy4v::WindowRollback<Layer>> guard;
     if (!resident()) guard.emplace(layer.data(), int(layer.size()), &history, hy4v::kModel, pos0, rows);
 
     std::vector<RouteEntry> log;
     {
-        // The window's hooks live exactly as long as eval_batch does, whatever it does.
         struct Hooks {
             Model& m;
             ~Hooks() { m.window_ = false; m.route_log_ = nullptr; m.window_guard_ = nullptr; }
@@ -5203,16 +4824,12 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
         for (int t = 0; t <= n; ++t) std::cerr << ' ' << choice[size_t(t)];
         std::cerr << " ; accepted " << plan.correct << " bonus " << plan.bonus << " keep " << plan.keep << '\n';
     }
-    // The accepted rows are the target's own work and stay; the rest of the window is rolled back.
     if (guard)
         guard->commit(plan.keep);
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
     else
-        gpu_window_commit(pos0, plan.keep);   // the GPU-resident forward's mirrors
+        gpu_window_commit(pos0, plan.keep);
 #endif
-    // The journal holds `rows` entries per MoE layer, row 0 first.  Window rows keep..rows-1 were
-    // evaluated and do not count, in a route profile nor in the tier counters.  (The final row of a
-    // full-cap win or of an accepted eos draft is among them: plan.keep stops short of it.)
     const std::vector<hy4a::LayerRows<RouteEntry>> journal = hy4a::layer_rows(log, rows);
     for (const hy4a::LayerRows<RouteEntry>& layer : journal)
         for (int t = plan.keep; t < rows; ++t) {
@@ -5225,11 +4842,6 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
     stop = plan.stop != hy4v::Stop::none;
     why = plan.stop;
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
-    // With the runtime placement on, the committed rows - the anchor and the accepted drafts, row 0
-    // to keep - 1 - become the layer calls they stand for: fed row by row, each row's MoE layers in
-    // decoder order, every call with its journaled tiers.  The rows past keep are never fed
-    // (hy4_adapt.hpp).  When another GPU DFly2 round follows immediately, defer the host replay into
-    // `propose_dfly` so it overlaps GPU0 drafting with zero critical-path verify latency.
     if (expert_adapt) {
         pending_adapt_ = {std::move(log), rows, plan.keep, true};
         if (stop || !gpu_dfly_active_ || verify_dfly_gpu_ || adapt_sync_fills()) {
@@ -5249,8 +4861,6 @@ std::vector<int> Model::spec_round(const hy4v::Pending& pending, int64_t cap, bo
     const int emitted = hy4v::emitted_tokens(plan, draft.data(), out.data());
     if (!stop) {
         next = hy4v::advance(pending, plan);
-        // The next block drafts from the row whose pick became the bonus: its final-normed hidden
-        // and its sparse selection, latched directly in VRAM on GPU DFly2 and/or on host.
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
         if (gpu_dfly_active_) gpu->commit_draft_source(pos0, plan.source_row);
 #endif
@@ -5363,11 +4973,8 @@ void self_test() {
     std::cout << "Hy4 Flash: sparse selection, Engram row and Q8_0 pack tests passed\n";
 }
 
-} // namespace
+}
 
-// ---- members of the weight containers that use the helpers above ----
-
-// One row as F32: the embedding (Q8_0 or BF16), the GGUF Engram table (IQ4_NL), or an EXL3 ring.
 void Tensor::row(size_t r, float* out) const {
 #ifdef STRATA_HY4_EXL3
     if (type == kExl3Ring) return hy4x::decode_ring(*ring, r, out);
@@ -5413,8 +5020,6 @@ Batch Ffn::run_batch(const Batch& x) const {
 }
 
 #ifdef STRATA_HY4_HIP
-// gate|up in one launch, SwiGLU and the Q8_0 quantizer on device, then
-// down reading the device-resident codes: one H2D and one D2H.
 Vec Ffn::run_fused(const Vec& x, float clamp) const {
     std::vector<block_q8_0> q(gate.cols/32);
     Quant<block_q8_0,32>::run(x.data(), gate.cols, q.data());
@@ -5425,7 +5030,7 @@ Vec Ffn::run_fused(const Vec& x, float clamp) const {
 }
 #endif
 
-} // namespace strata::hy4
+}
 
 using namespace strata::hy4;
 
@@ -5443,7 +5048,6 @@ struct ServeSampling {
     bool has_seed = false;
 };
 
-// Fast normalized target distribution builder over `n_vocab` logits (~15 us/row in L2 cache).
 void build_target_dist(const float* logits_row, int n_vocab, const std::vector<int>& recent,
                        const ServeSampling& sp, std::vector<int>& cand_ids, std::vector<double>& cand_probs) {
     cand_ids.clear();
@@ -5492,7 +5096,7 @@ void build_target_dist(const float* logits_row, int n_vocab, const std::vector<i
     }
 
     const float inv_t = 1.0f / std::max(sp.temperature, 1e-5f);
-    const float min_logit = max_l - (20.0f / inv_t); // exp(-20) ~ 2e-9: negligible mass
+    const float min_logit = max_l - (20.0f / inv_t);
     for (int i = 0; i < n_vocab; ++i) {
         if (work[size_t(i)] >= min_logit) cand_ids.push_back(i);
     }
@@ -5775,7 +5379,7 @@ int run_serve_loop(Model& model, int max_context, int width, const std::unordere
                     if (!pure_greedy) {
                         sample_window_fn = [&](int n_drafts, const int* draft,
                                                const float* row_logits, int* choice_out) {
-                            seq_win = seq; // ends with current anchor (`cur.token`)
+                            seq_win = seq;
                             for (int t = 0; t < n_drafts; ++t) {
                                 build_target_dist(row_logits + size_t(t) * Vocab, Vocab,
                                                   seq_win, sp, cand_ids, cand_probs);
@@ -5790,7 +5394,6 @@ int run_serve_loop(Model& model, int max_context, int width, const std::unordere
                                     choice_out[t] = draft[t];
                                     seq_win.push_back(draft[t]);
                                 } else {
-                                    // Exact Leviathan/Chen residual distribution: p'(x) = p(x) / (1 - p(draft)) for x != draft
                                     double rem_sum = 0.0;
                                     for (size_t k = 0; k < cand_ids.size(); ++k) {
                                         if (cand_ids[k] == draft[t]) cand_probs[k] = 0.0;
@@ -5818,7 +5421,6 @@ int run_serve_loop(Model& model, int max_context, int width, const std::unordere
                                     return;
                                 }
                             }
-                            // All `n_drafts` accepted: draw bonus token from row `n_drafts`'s target distribution
                             build_target_dist(row_logits + size_t(n_drafts) * Vocab, Vocab,
                                               seq_win, sp, cand_ids, cand_probs);
                             choice_out[n_drafts] = draw_from_dist(cand_ids, cand_probs, rng);
@@ -5933,7 +5535,7 @@ int run_serve_loop(Model& model, int max_context, int width, const std::unordere
     return 0;
 }
 
-} // namespace
+}
 
 int main(int argc, char** argv) {
     try {
@@ -5941,8 +5543,6 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--self-test-hip") {
 #ifdef STRATA_HY4_HIP
 #if defined(STRATA_HY4_EXL3)
-            // The dense kernels, then the EXL3 expert cache's kernels on synthetic experts, then the
-            // GPU-resident forward's own kernels against scalar references.
             if (!hy4::hip_self_test(0)) return 1;
             if (!exl3_expert_self_test(0)) return 1;
             if (!hy4g::self_test(0)) return 1;
@@ -6114,7 +5714,6 @@ int main(int argc, char** argv) {
         }
         require(threads > 0 && threads <= 256 && generate > 0, "invalid thread count or generation length");
         require(width > 0 && width <= MaxPrefillBatch, "--prefill-batch must be 1..2048");
-        // -1 is `auto`: the most experts per MoE layer that fit above the VRAM reserves.
         require(placement.main_slots >= -1 && placement.main_slots <= E && placement.peer_slots >= -1 &&
                     placement.peer_slots <= E &&
                     (placement.main_slots < 0 || placement.peer_slots < 0 || placement.peer_slots <= E-placement.main_slots),
@@ -6126,8 +5725,6 @@ int main(int argc, char** argv) {
         require(placement.vram_reserve_mib >= 0 && placement.peer_reserve_mib >= 0, "the VRAM reserves must be >= 0 MiB");
         if (const char* resident = getenv("HY4_GPU_RESIDENT"); resident && *resident && std::strcmp(resident, "0") == 0)
             placement.gpu_resident = false;
-        // --verify-exl3 checks the pack through the older path's kernels (HipExl3::gemv, the per-head
-        // BF16 GEMV); the GPU-resident forward has its own kernel checks in --self-test-hip.
         if (placement.verify_exl3) placement.gpu_resident = false;
         if (placement.expert_arena_mode < 0) {
             const char* env_ar = std::getenv("HY4_EXPERT_ARAPT_ARENA");
@@ -6175,40 +5772,29 @@ int main(int argc, char** argv) {
         const size_t want_ctx = serve_mode ? size_t(max_context) : (prompt.size() + size_t(generate) + 64);
         placement.sparse_cap = int(std::max<size_t>(16384, (want_ctx + 255) & ~size_t(255)));
 #ifdef STRATA_HY4_EXL3
-        // A directory selects the EXL3 checkpoint path; a file stays the GGUF.
         const bool checkpoint = hy4x::is_checkpoint(model_arg);
         require(!placement.kv_q8 || (checkpoint && placement.gpu >= 0 && placement.gpu_resident && !check),
                 "--kv q8_0 requires a GPU-resident Hy4 EXL3 run");
         if (!checkpoint) {
-            // `auto` sizes the caches from the free VRAM after the EXL3 checkpoint's upload.
             require(placement.main_slots >= 0 && placement.peer_slots >= 0,
                     "--expert-cache auto is for the EXL3 checkpoint; a GGUF shard takes explicit counts");
             require(placement.expert_adapt_mode != 1, "--expert-adapt is for the EXL3 checkpoint directory");
         }
         if (checkpoint && !check) {
-            // --draft takes the official BF16 sidecar file or this checkpoint directory itself
-            // (Drafter::load_auto); the rounds run the same target arithmetic as serial decode.
             require(!placement.fast_experts && !placement.fast_prefill && !placement.split_host &&
                         !placement.bundle_attn && !placement.bundle_moe && !placement.fused_ffn,
                     "--fast-experts/--fast-prefill, --split-host and the Q8_0 fusion flags are GGUF-path options");
-            // The expert caches: --expert-profile with --expert-cache and --peer/--peer-cache.  Each
-            // cached expert runs its FFN chain on its device, the tier serves the rest from the files.
             require(placement.peer < 0 || placement.gpu >= 0, "--peer on the EXL3 checkpoint needs --gpu");
             require(!(placement.peer_slots > 0) || placement.peer >= 0, "--peer-cache needs --peer");
             require(!placement.verify_experts || placement.main_slots || placement.peer_slots,
                     "--verify-experts on the EXL3 checkpoint needs a GPU expert cache");
             require(placement.expert_ram_mib >= 0, "--expert-ram-mib must be >= 0");
-            // The arena is the host copy of every expert; the tier's repack cache would be a second.
             require(!placement.expert_arena || placement.expert_ram_mib == 0,
                     "--expert-arena holds every expert in RAM: --expert-ram-mib would add a second host copy (drop it)");
             require(!placement.expert_adapt || placement.main_slots || placement.peer_slots,
                     "--expert-adapt needs GPU expert cache slots: --expert-cache N and/or --peer P --peer-cache M");
             require(!placement.expert_adapt || placement.expert_arena,
                     "--expert-adapt fills the caches from the arena: pass --expert-arena");
-            // --draft and --expert-adapt combine: a verify window sees one placement, and only its
-            // committed rows are fed to the runtime placement (hy4_adapt.hpp).  What that does not
-            // give is the placement adaptive serial decode would pass through - see
-            // docs/HY4_FLASH_EXL3.md.
 #ifndef STRATA_HY4_HIP
             require(placement.gpu < 0, "--gpu needs a HIP build");
 #endif
@@ -6217,7 +5803,6 @@ int main(int argc, char** argv) {
                     "matrix per product (minutes a token); pass --exl3-cpu to accept that");
         }
 #else
-        // A build without the EXL3 loader says so for a directory instead of failing as a GGUF read.
         const bool checkpoint = false;
         {
             if (hy4_platform::is_directory(model_arg.c_str()))
@@ -6261,17 +5846,12 @@ int main(int argc, char** argv) {
         int64_t emitted = 0;
         hy4v::Stop why = hy4v::Stop::none;
         if (model->spec_ready()) {
-            // Anchor-inclusive rounds (hy4_verify.hpp): the target's first pick is emitted, not
-            // evaluated; every later token comes out of a round, each one the target's own greedy
-            // pick, so the emitted sequence is plain decode's.
             require(std::all_of(logits.begin(), logits.end(),
                                 [](float v) { return std::isfinite(v); }),
                     "non-finite logits");
             hy4v::Pending cur{int(std::max_element(logits.begin(), logits.end()) - logits.begin()), 1};
             std::cout << cur.token << '\n' << std::flush;
             emitted = 1;
-            // A round that does not stop emits at least one token (hy4v::advance checks it), so the
-            // loop cannot outlive the budget; the bound only turns a bug into an error.
             for (int64_t round = 0; round <= int64_t(generate) + 64; ++round) {
                 hy4v::Pending next{-1, 0};
                 bool stop = false;
@@ -6308,7 +5888,6 @@ int main(int argc, char** argv) {
 #ifdef STRATA_HY4_EXL3
         if (checkpoint) {
 #if defined(STRATA_HY4_EXL3) && defined(STRATA_HY4_HIP)
-            // The runtime placement lands its last fills and closes --adapt-log; then the readback.
             model->settle_placement();
             if (placement.verify_experts) model->final_slot_check();
 #endif

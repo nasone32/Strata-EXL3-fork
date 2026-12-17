@@ -14,11 +14,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import responses  # noqa: E402
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.responses import (ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,  # noqa: E402
+from serve import responses
+from serve.frontend import ChatTemplate
+from serve.responses import (ENCRYPTED_PREFIX, ResponsesError, collect, input_messages, prompt_made,
                              prompt_tools, request_tools, template_kwargs, text_format, thread_title_events)
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 TEMPLATE = ChatTemplate(ROOT / "serve/chat_template.jinja")
@@ -30,7 +30,6 @@ TOOLS = [{"type": "function", "name": "exec_command", "description": "Runs a com
           "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}]
 
 
-# ------------------------------------------------------------------------------------------------ parsing
 class Parsing(unittest.TestCase):
     def test_a_string_input_is_one_user_message(self):
         self.assertEqual(input_messages({"input": "hi", "instructions": "Be brief."}),
@@ -54,7 +53,6 @@ class Parsing(unittest.TestCase):
                   "arguments": "{\"cmd\":\"cat a\"}"},
                  {"type": "function_call", "id": "fc_2", "call_id": "c2", "name": "spawn_agent",
                   "namespace": "multi_agent_v1", "arguments": "{}"},
-                 # results in the order they finished, not the order of the calls
                  {"type": "function_call_output", "call_id": "c2", "output": "agent"},
                  {"type": "function_call_output", "call_id": "c1",
                   "output": [{"type": "input_text", "text": "before"}]},
@@ -130,7 +128,7 @@ class Parsing(unittest.TestCase):
     def test_effort_and_text_format(self):
         self.assertEqual(template_kwargs({"reasoning": {"effort": "minimal"}}, {}), {"enable_thinking": False})
         self.assertEqual(template_kwargs({"reasoning": {"effort": "high"}}, {}), {"reasoning_effort": "xhigh"})
-        self.assertEqual(template_kwargs({"reasoning": {"summary": "auto"}}, {}), {})      # Codex: the default
+        self.assertEqual(template_kwargs({"reasoning": {"summary": "auto"}}, {}), {})
         self.assertEqual(template_kwargs({}, {"reasoning_effort": "low"}), {"reasoning_effort": "low"})
         with self.assertRaises(ResponsesError):
             template_kwargs({"reasoning": {"effort": "huge"}}, {})
@@ -139,14 +137,13 @@ class Parsing(unittest.TestCase):
         self.assertIsNone(text_format({"text": {"format": {"type": "text"}}}))
 
 
-# ------------------------------------------------------------------------------------------------ Codex compaction
 HISTORY = [{"role": "user", "content": "hi"},
            {"type": "function_call", "name": "exec_command", "arguments": "{}", "call_id": "c1"},
            {"type": "function_call_output", "call_id": "c1", "output": "ok"}]
-COMPACT_PROMPT = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary."   # Codex's default
+COMPACT_PROMPT = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary."
 OTHER_TOOLS = [{"type": "function", "name": "read_file", "description": "Reads a file.",
                 "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}]
-A, B = ("019a-a", "019a-a"), ("019a-b", "019a-b")    # (session_id, thread_id) of two root conversations
+A, B = ("019a-a", "019a-a"), ("019a-b", "019a-b")
 
 
 def codex_meta(kind, conversation=A):
@@ -183,25 +180,25 @@ class CodexCompaction(unittest.TestCase):
         before = TEMPLATE.render(input_messages(turn), tools=tools_of(turn)[1], add_generation_prompt=False)
         req = codex_request("compaction")
         own, shown = tools_of(req)
-        self.assertIsNone(own)                           # the request's tools: still none
+        self.assertIsNone(own)
         self.assertEqual(shown, request_tools(turn)[0])
         self.assertTrue(TEMPLATE.render(input_messages(req), tools=shown).startswith(before))
-        self.assertFalse(TEMPLATE.render(input_messages(req), tools=own).startswith(before))   # what it was
-        shown.clear()                                    # the kept list is nobody's to change
+        self.assertFalse(TEMPLATE.render(input_messages(req), tools=own).startswith(before))
+        shown.clear()
         self.assertEqual(tools_of(req)[1], request_tools(turn)[0])
-        self.assertEqual(tools_of(req)[1], request_tools(turn)[0])   # a compaction leaves the entry as it was
+        self.assertEqual(tools_of(req)[1], request_tools(turn)[0])
 
     def test_another_conversation_never_gets_these_tools(self):
         tools_of(codex_request("turn", A, TOOLS))
         b = tools_of(codex_request("turn", B, OTHER_TOOLS))[1]
-        self.assertIsNone(tools_of(codex_request("compaction", A))[1])    # one entry, B's: A reads again
+        self.assertIsNone(tools_of(codex_request("compaction", A))[1])
         self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
-        for other in (("019a-b", "019a-sub"),            # a sub-agent: the root's session, its own thread
-                      ("019a-fork", "019a-fork")):        # a fork, or an ephemeral fork (same prompt_cache_key)
+        for other in (("019a-b", "019a-sub"),
+                      ("019a-fork", "019a-fork")):
             self.assertIsNone(tools_of(codex_request("compaction", other))[1])
-        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)  # and they changed nothing
+        self.assertEqual(tools_of(codex_request("compaction", B))[1], b)
         tools_of(codex_request("turn", A, TOOLS))
-        self.assertIsNone(tools_of(codex_request("compaction", B))[1])    # A's turn came last: B reads again
+        self.assertIsNone(tools_of(codex_request("compaction", B))[1])
         self.assertEqual(tools_of(codex_request("compaction", A))[1], request_tools({"tools": TOOLS})[0])
 
     def test_requests_that_are_not_a_codex_compaction_are_rendered_as_sent(self):
@@ -210,16 +207,16 @@ class CodexCompaction(unittest.TestCase):
         self.assertEqual(tools_of({"input": COMPACT_PROMPT, "prompt_cache_key": "same"}), (None, None))
         self.assertEqual(tools_of(codex_request("compaction", meta={})), (None, None))
         self.assertEqual(tools_of(codex_request("compaction"))[1], request_tools({"tools": TOOLS})[0])
-        self.assertEqual(tools_of(codex_request("turn")), (None, None))   # a turn of A without tools ...
-        self.assertIsNone(tools_of(codex_request("compaction"))[1])        # ... is what its compaction follows
+        self.assertEqual(tools_of(codex_request("turn")), (None, None))
+        self.assertIsNone(tools_of(codex_request("compaction"))[1])
 
     def test_the_compact_prompt_in_a_message_is_not_a_compaction(self):
         tools_of(codex_request("turn", tools=TOOLS))
         quoted = {"input": HISTORY + [{"role": "user", "content": COMPACT_PROMPT}], "tools": []}
-        self.assertEqual(tools_of(quoted), (None, None))  # the compact prompt's words, without Codex saying so
+        self.assertEqual(tools_of(quoted), (None, None))
         turn = codex_request("turn", last=COMPACT_PROMPT)
         turn["input"] = HISTORY + [{"role": "user", "content": "Explain this: " + COMPACT_PROMPT}]
-        self.assertEqual(tools_of(turn), (None, None))   # Codex says it is a turn: as sent
+        self.assertEqual(tools_of(turn), (None, None))
 
     def test_a_thread_title_turn_does_not_replace_the_kept_tools(self):
         tools_of(codex_request("turn", tools=TOOLS))
@@ -242,7 +239,7 @@ class CodexCompaction(unittest.TestCase):
         self.assertEqual(shown, own)
 
     def test_without_its_conversation_nothing_is_kept_or_used(self):
-        for meta in ({}, {"session_id": "019a-a", "thread_id": "019a-a"},     # only the flat keys
+        for meta in ({}, {"session_id": "019a-a", "thread_id": "019a-a"},
                      {"x-codex-turn-metadata": json.dumps({"request_kind": "turn"})},
                      {"x-codex-turn-metadata": json.dumps({"request_kind": "turn", "session_id": "019a-a"})},
                      {"x-codex-turn-metadata": json.dumps({"request_kind": "turn", "thread_id": "019a-a"})}):
@@ -259,16 +256,16 @@ class CodexCompaction(unittest.TestCase):
         for meta in ("x", ["x"], {"x-codex-turn-metadata": None}, {"x-codex-turn-metadata": "{not json"},
                      {"x-codex-turn-metadata": "[]"}, {"x-codex-turn-metadata": "\"compaction\""},
                      {"x-codex-turn-metadata": {"request_kind": "compaction", "session_id": "019a-a",
-                                                "thread_id": "019a-a"}},          # an object: not what Codex sends
+                                                "thread_id": "019a-a"}},
                      {"x-codex-turn-metadata": json.dumps({"request_kind": "compaction", "session_id": 1,
                                                            "thread_id": 1})},
                      {"x-codex-turn-metadata": json.dumps({"request_kind": "compaction", "session_id": "",
                                                            "thread_id": ""})}):
             self.assertEqual(tools_of(codex_request("compaction", meta=meta)), (None, None), meta)
-        self.assertEqual(tools_of(codex_request("compaction"))[1], first)   # A's entry was not touched
+        self.assertEqual(tools_of(codex_request("compaction"))[1], first)
         odd = {"x-codex-turn-metadata": json.dumps({"request_kind": ["compaction"], "session_id": "019a-a",
                                                     "thread_id": "019a-a"})}
-        self.assertEqual(tools_of(codex_request("compaction", meta=odd)), (None, None))   # not a compaction: as sent
+        self.assertEqual(tools_of(codex_request("compaction", meta=odd)), (None, None))
 
 
 class NoLeakedSampler(unittest.TestCase):
@@ -291,7 +288,6 @@ class NoLeakedSampler(unittest.TestCase):
         self.assertEqual(sum(1 for t in threading.enumerate() if t.name.endswith("(_loop)")), before)
 
 
-# ------------------------------------------------------------------------------------------------ over HTTP
 class Server(unittest.TestCase):
     script = ANSWER
 
@@ -330,8 +326,6 @@ class Server(unittest.TestCase):
         finally:
             c.close()
 
-
-
 class OverHttp(Server):
     def test_non_streaming_text_with_reasoning(self):
         code, r = self.post({"model": "m", "input": "hi", "store": False})
@@ -345,7 +339,7 @@ class OverHttp(Server):
         self.assertEqual(msg["type"], "message")
         self.assertEqual(msg["content"][0]["text"], "The file says before.")
         u = r["usage"]
-        self.assertEqual(u["output_tokens"], len(self.tok.encode(ANSWER)) + 1)        # + the end-of-turn token
+        self.assertEqual(u["output_tokens"], len(self.tok.encode(ANSWER)) + 1)
         self.assertEqual(u["output_tokens_details"]["reasoning_tokens"], len("Read it.\n</think>"))
         self.assertEqual(u["total_tokens"], u["input_tokens"] + u["output_tokens"])
         self.assertEqual(r["store"], False)
@@ -375,7 +369,6 @@ class OverHttp(Server):
         self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"),
                          msg["content"][0]["text"])
         self.assertTrue(rs["encrypted_content"].startswith(ENCRYPTED_PREFIX))
-        # the encrypted_content alone brings the thinking back into the prompt
         replay = input_messages({"input": [{"role": "user", "content": "hi"},
                                            {"type": "reasoning", "summary": [], "encrypted_content":
                                             rs["encrypted_content"]}, msg]})
@@ -433,13 +426,12 @@ class OverHttp(Server):
         def body(src):
             return {"model": "m", "input": [{"role": "user", "content": [
                 {"type": "input_text", "text": "what is it?"}, {"type": "input_image", "image_url": src}]}]}
-        self.svc.cors_origins = ["*"]                  # a page cors_origins lets in may send JSON, not name a file
+        self.svc.cors_origins = ["*"]
         for src in (r"\\host\share\x.png", "/etc/passwd", "file:///C:/x.png"):
             with self.subTest(src=src):
                 code, r = self.post(body(src), headers={"Origin": "https://evil.example.com"})
                 self.assertEqual(code, 400, r)
                 self.assertIn("another origin", r["error"]["message"])
-        # data: and http(s) are the page's own to send: not refused by this check (no vision here, so a 400 of another kind)
         for src in ("data:image/png;base64,iVBORw0KGgo=", "https://example.com/x.png"):
             code, r = self.post(body(src), headers={"Origin": "https://evil.example.com"})
             self.assertNotIn("another origin", json.dumps(r))
@@ -455,10 +447,8 @@ class OverHttp(Server):
         code, events = self.post({"model": "m", "input": "a number", "text": {"format": fmt}, "stream": True})
         self.assertEqual([e["delta"] for e in events if e["type"] == "response.output_text.delta"], ["{\"n\":3}"])
         self.assertEqual(events[-1]["type"], "response.completed")
-        # an answer that fails the schema - only jsonschema can tell: it is optional (serve/structured.py), and
-        # without it a json_schema answer is checked to be one JSON object, which {"n": 3} is
         try:
-            import jsonschema  # noqa: F401
+            import jsonschema
         except ImportError:
             return
         bad = {**fmt, "schema": {**fmt["schema"], "properties": {"n": {"type": "string"}}}}
@@ -507,7 +497,6 @@ class ToolRoundTrip(Server):
         added = next(e for e in events if e["type"] == "response.output_item.added"
                      and e["item"]["type"] == "function_call")
         self.assertEqual((added["item"]["call_id"], added["item"]["arguments"]), (fc["call_id"], ""))
-        # Codex sends everything back, plus the result: the prompt continues exactly where the model stopped
         code, r = self.post({"model": "m", "instructions": "You are a coding agent.", "tools": TOOLS, "store": False,
                              "input": [user, *output, {"type": "function_call_output", "call_id": fc["call_id"],
                                                        "output": "before"}]})
@@ -518,8 +507,6 @@ class ToolRoundTrip(Server):
         self.assertEqual(r["output"][-1]["content"][0]["text"], "The file says before.")
 
     def test_namespace_call_written_with_double_underscore(self):
-        # Qwen writes Codex's MCP tools in their flat `mcp__server__tool` form; Codex only
-        # runs the call when it comes back with its namespace.
         self.engine.scripts = [self.tok.encode(
             "</think>\n\n<tool_call>\n<function=mcp__websearch__web_search>\n<parameter=query>\nstrata\n"
             "</parameter>\n</function>\n</tool_call><|im_end|>", parse_special=True)]
@@ -588,7 +575,6 @@ class JsonFormatWithTools(Server):
             call, = [o for o in final["output"] if o["type"] == "function_call"]
             self.assertEqual((call["type"], call["name"], json.loads(call["arguments"])),
                              ("function_call", "exec_command", {"cmd": "cat a.txt"}))
-        # the model is told the schema is for its final answer, not for a turn that calls a tool
         self.assertIn("applies only to your final answer", self.tok.decode(self.engine.last_prompt))
 
     def test_the_final_text_answer_is_the_schema_object(self):
@@ -603,7 +589,7 @@ class JsonFormatWithTools(Server):
 
     def test_a_text_answer_that_breaks_the_schema_fails_as_without_tools(self):
         try:
-            import jsonschema  # noqa: F401
+            import jsonschema
         except ImportError:
             self.skipTest("the schema check needs jsonschema")
         self.script_with('</think>\n\n{"outcome": 3}<|im_end|>')
@@ -613,7 +599,7 @@ class JsonFormatWithTools(Server):
 
 class ThreadTitle(Server):
     def test_a_thread_title_is_answered_without_the_engine(self):
-        self.svc.codex_thread_titles = True                      # opt-in: "codex_thread_titles": true in the config
+        self.svc.codex_thread_titles = True
         user = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "what is in a.txt?"}]}
         code, r = self.post({"model": "m", "instructions": "You are a coding agent.", "input": [user], "tools": TOOLS})
         self.assertEqual(code, 200, r)
@@ -641,12 +627,11 @@ class ThreadTitle(Server):
                              "client_metadata": {"x-codex-turn-metadata": json.dumps(meta)},
                              "input": "User prompt:" + chr(10) + "hello"})
         self.assertEqual(code, 200, r)
-        self.assertTrue(self.engine.last_prompt)                  # it ran on the engine
+        self.assertTrue(self.engine.last_prompt)
         self.assertNotIn('"title"', json.dumps(r["output"]))
 
 
 class CodexCompactionOverHttp(Server):
-    # the compaction answer is tool calls the conversation's tools would make a namespace call and a custom call
     script = [CALL, "</think>\n\n<tool_call>\n<function=multi_agent_v1.spawn_agent>\n<parameter=message>\nhi\n"
                     "</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=apply_patch>\n<parameter=input>\n"
                     "*** Begin Patch\n</parameter>\n</function>\n</tool_call>"]
@@ -657,7 +642,7 @@ class CodexCompactionOverHttp(Server):
     def setUp(self):
         super().setUp()
         responses._kept_prompt_tools = (None, None)
-        self.svc.codex_compaction_cache = True       # opt-in (#924)
+        self.svc.codex_compaction_cache = True
         self.parser_tools = []
         run = self.svc.run
 
@@ -687,16 +672,13 @@ class CodexCompactionOverHttp(Server):
     def test_the_kept_tools_shape_only_the_prompt(self):
         prompt, code, r = self.compaction(codex_meta("compaction"))
         self.assertEqual(code, 200, r)
-        self.assertTrue(prompt.startswith(self.first_prompt + CALL + "<|im_end|>"))   # the cached conversation
+        self.assertTrue(prompt.startswith(self.first_prompt + CALL + "<|im_end|>"))
         self.assertIn("multi_agent_v1.spawn_agent", prompt[:prompt.index("<|im_end|>")])
-        self.assertEqual(self.parser_tools[-1], None)    # the parser gets the request's tools: none
+        self.assertEqual(self.parser_tools[-1], None)
         self.assertEqual(r["tools"], [])
-        # the calls come back as for any request without tools: no namespace, no custom tool
         outputs = [(o["type"], o["name"], o.get("namespace")) for o in r["output"]]
         self.assertEqual(outputs, [("function_call", "multi_agent_v1.spawn_agent", None),
                                    ("function_call", "apply_patch", None)])
-        # the same request without Codex's metadata (upstream's behaviour): the same answer, but its prompt starts
-        # differently, so the engine reads it from the start
         plain, code, r2 = self.compaction({})
         self.assertEqual(code, 200, r2)
         self.assertFalse(plain.startswith(self.first_prompt))
@@ -705,15 +687,15 @@ class CodexCompactionOverHttp(Server):
         self.assertEqual([(o["type"], o["name"], o.get("namespace")) for o in r2["output"]], outputs)
 
     def test_a_compaction_too_long_with_the_kept_tools_is_rendered_as_sent(self):
-        long = "before\n" * 300                         # a long tool output: the turn fits, its compaction barely
+        long = "before\n" * 300
         plain, code, r = self.compaction({}, long, max_output_tokens=64)
         self.assertEqual(code, 200, r)
-        fits = len(self.engine.last_prompt) + 64 + 8     # the request as sent, its output, CTX_SLACK
+        fits = len(self.engine.last_prompt) + 64 + 8
         shown, code, r = self.compaction(codex_meta("compaction"), long, max_output_tokens=64)
-        self.assertGreater(len(self.engine.last_prompt) + 64 + 8, fits)   # with the kept tools it would not fit
+        self.assertGreater(len(self.engine.last_prompt) + 64 + 8, fits)
         self.engine.max_context = fits
         again, code, r = self.compaction(codex_meta("compaction"), long, max_output_tokens=64)
-        self.assertEqual(code, 200, r)                   # as without the kept tools, not a context error
+        self.assertEqual(code, 200, r)
         self.assertEqual(again, plain)
         self.assertEqual(self.parser_tools[-1], None)
 
@@ -722,13 +704,13 @@ class CodexCompactionOverHttp(Server):
         before, code, r = self.compaction(codex_meta("compaction"))
         self.assertEqual(code, 200, r)
 
-        def fails():                                     # B's turn is too long: its prompt never reaches the engine
+        def fails():
             code, r = self.post({"model": "m", "input": "x" * 20000, "tools": TOOLS,
                                  "client_metadata": codex_meta("turn", B)})
             self.assertEqual((code, r["error"]["code"]), (400, "context_length_exceeded"))
         again, code, r = self.compaction(codex_meta("compaction"), between=fails)
         self.assertEqual(code, 200, r)
-        self.assertEqual(again, before)                  # so A's compaction still starts as A's turn
+        self.assertEqual(again, before)
 
 
 if __name__ == "__main__":

@@ -19,19 +19,18 @@
 #include <unistd.h>
 #else
 #include "strata/platform/windows_file.hpp"
-// ---- Windows: the few POSIX calls this file makes (this file only) ----
 namespace {
 constexpr int PROT_NONE = 0, PROT_READ = 1, PROT_WRITE = 2;
 inline int mprotect(void* q, size_t n, int prot) {
     if (prot == PROT_NONE) return VirtualFree(q, n, MEM_DECOMMIT) ? 0 : -1;
     return VirtualAlloc(q, n, MEM_COMMIT, PAGE_READWRITE) == q ? 0 : -1;
 }
-inline int mlock(const void*, size_t) { return -1; }      // the GPU registration (options.lock) pins what must stay
+inline int mlock(const void*, size_t) { return -1; }
 inline int munlock(const void*, size_t) { return 0; }
 inline int posix_memalign(void** out, size_t, size_t n) { *out = std::malloc(n); return *out != nullptr ? 0 : ENOMEM; }
 inline int exl3_open(const char* path, int) { return strata::platform::open_read_only(path); }
 inline int exl3_close(int fd) { return ::_close(fd); }
-}  // namespace
+}
 #define ssize_t int64_t
 #define off_t long long
 #define pread strata::platform::read_at
@@ -49,9 +48,6 @@ size_t add(size_t a, size_t b) {
     return a + b;
 }
 size_t round_page(size_t n) { return add(n, 4095) & ~size_t(4095); }
-// The runtime repack's bounded per-projection budget, deliberately the offline store's
-// default (Exl3Band8BuildOptions::max_projection_bytes): one native trellis plane plus
-// its packed twin must fit beside the arena without a second expert-sized allocation.
 constexpr size_t kRepackMaxProjectionBytes = 32ull << 20;
 struct Plane { std::string path; size_t source = 0, bytes = 0, target = 0; };
 struct Expert {
@@ -71,7 +67,7 @@ struct Exl3ResidentBacking::Impl {
     std::map<std::string, std::pair<std::pair<int,int>, int>> names;
     Exl3TrellisLayout layout = Exl3TrellisLayout::Native;
     Exl3ResidentRepack repack = Exl3ResidentRepack::None;
-    size_t swz2_planes = 0, swz2_experts = 0;   // planes / whole experts converted to Avx2Swz2
+    size_t swz2_planes = 0, swz2_experts = 0;
     uint8_t* base = nullptr;
     size_t bytes = 0;
 #if defined(_WIN32)
@@ -83,21 +79,11 @@ struct Exl3ResidentBacking::Impl {
     Options options;
     uint64_t reads = 0, read_bytes = 0, returned = 0, released = 0;
     uint64_t registered_bytes = 0;
-    // R1 prototype (STRATA_EXL3_RESIDENT_DIRECT_DMA) eligibility state - the backing's OWN
-    // answer for bytes it committed, never a pointer-shape guess by a caller:
-    //   * `spans` are the GPU-registered ranges sorted by arena offset;
-    //   * `gpu_registered` is the registrar's own declaration (a trusted-caller assertion,
-    //     see Options) - only the production CUDA registrar sets it;
-    //   * `immutable_all` says the arena is the FULL, fully-committed, never-mutated set:
-    //     activated with no GPU-only expert and untouched since.  The peer-complement
-    //     exchange mutates (prepare_return/release_to_gpu between drained windows), so it
-    //     never qualifies; any mutation clears the flag and disarms eligibility for every
-    //     LATER question.
     bool gpu_registered = false;
     bool immutable_all = false;
-    std::vector<std::pair<uint64_t,uint64_t>> spans;   // (offset, bytes) of GPU-registered spans
-    std::vector<std::pair<size_t,size_t>> bulk_locks;  // batched GPU-registered chunks when fast_coalesced_load is used
-    std::vector<std::pair<size_t,size_t>> mlock_chunks; // best-effort mlock chunks when GPU userptr registration is capped
+    std::vector<std::pair<uint64_t,uint64_t>> spans;
+    std::vector<std::pair<size_t,size_t>> bulk_locks;
+    std::vector<std::pair<size_t,size_t>> mlock_chunks;
 
     void lock(Expert& e) {
         std::string error;
@@ -117,7 +103,7 @@ struct Exl3ResidentBacking::Impl {
     void drop(Expert& e) {
         if (!bulk_locks.empty() || !mlock_chunks.empty())
             throw std::runtime_error("resident EXL3: per-expert drop unsupported on bulk-locked full arena");
-        immutable_all = false;   // an exchange mutation: direct DMA is disarmed from here on
+        immutable_all = false;
         if (e.gpu_pinned) {
             options.unlock(base + e.offset, e.span);
             e.gpu_pinned = false;
@@ -161,8 +147,6 @@ std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
         Exl3ResidentRepack repack) {
     if (groups.empty()) throw std::runtime_error("resident EXL3: empty expert list");
     if (repack != Exl3ResidentRepack::None) {
-        // The runtime repack reads the NATIVE shards and produces the packed bytes in RAM;
-        // a source backing would either duplicate a packed copy or mix two sources.
         if (source && source->layout() != Exl3TrellisLayout::Native)
             throw std::runtime_error("resident EXL3: runtime repack needs the native shards - "
                                      "a packed source backing is already canonical (pass no "
@@ -187,10 +171,6 @@ std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
             if (e.mats[p].layout != m.layout || !m.names.emplace(g.projections[p], std::make_pair(key,p)).second)
                 throw std::runtime_error("resident EXL3: duplicate projection or mixed layout");
             if (repack == Exl3ResidentRepack::ToBand8) {
-                // The SAME packability rules the offline store enforces per projection,
-                // checked here (before any arena byte exists): mul1 codebook, one of the
-                // four feasibility-verified rates, H128-aligned dims (Exl3Model::linear
-                // already proved those), and a bounded trellis plane for the scratch.
                 const Exl3Linear& L = e.mats[p];
                 if (L.cb != 2)
                     throw std::runtime_error("resident EXL3: runtime repack is mul1-only - " +
@@ -207,14 +187,8 @@ std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
                                              "bounded budget " +
                                              std::to_string(kRepackMaxProjectionBytes >> 20) +
                                              " MiB (" + g.projections[p] + ")");
-                // Final tag from the start: the arena WILL hold permuted bytes. Between
-                // create() and activate() linear()/locate() throw (below), so the tag can
-                // never label bytes that were not converted yet.
                 e.mats[p].layout = Exl3TrellisLayout::Band8;
             } else if (repack == Exl3ResidentRepack::ToAvx2Swz2) {
-                // Avx2Swz2 is decided EXPERT-WISE below (all three projections or none: the
-                // CPU tier refuses a mixed-layout expert).  Here only the hard refusals -
-                // the planes must be readable as uint32 dwords and fit the bounded scratch.
                 const Exl3Linear& L = e.mats[p];
                 const size_t trellis = (size_t)L.ki * (size_t)L.nj * (size_t)L.words() * 2;
                 if (trellis > kRepackMaxProjectionBytes)
@@ -237,11 +211,6 @@ std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
             }
         }
         if (repack == Exl3ResidentRepack::ToAvx2Swz2) {
-            // EXPERT-WISE tolerance: every integer-rate mul1 projection with an even nj is
-            // convertible; convert the trio only when ALL THREE are (Exl3CpuMoe::add_layer
-            // refuses a mixed-layout expert).  A half rate (frac != 0, e.g. K4.5), another
-            // codebook or an odd nj leaves the whole expert Native - `avx2_tiles` on the
-            // CPU tier, a plain GPU copy - never an exception, never a half-converted expert.
             bool all = true;
             for (int p = 0; p < 3 && all; ++p) {
                 const Exl3Linear& L = e.mats[p];
@@ -259,7 +228,7 @@ std::shared_ptr<Exl3ResidentBacking> Exl3ResidentBacking::create(
     }
     if (repack == Exl3ResidentRepack::ToBand8) m.layout = Exl3TrellisLayout::Band8;
     if (repack == Exl3ResidentRepack::ToAvx2Swz2 && m.swz2_experts != 0)
-        m.layout = Exl3TrellisLayout::Avx2Swz2;   // the mode probe; each plane carries its own tag
+        m.layout = Exl3TrellisLayout::Avx2Swz2;
     return result;
 }
 
@@ -323,8 +292,6 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                                  "only - a peer-complement activation would stage unconverted "
                                  "native bytes before conversion (refused, not guessed)");
     const uint64_t need = required_bytes(gpu);
-    // Reserve one maximum-batch worth of return targets (256 MiB) beside the live
-    // complement, so a copy-back cannot overcommit before incoming RAM is freed.
     if (need > options.available_bytes || options.headroom_bytes > options.available_bytes - need ||
             (256ull << 20) > options.available_bytes - need - options.headroom_bytes)
         throw std::runtime_error("resident EXL3: insufficient available RAM for resident weights + headroom + exchange");
@@ -363,17 +330,11 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
     m.mapped_bytes = map_len;
 #endif
     std::set<std::pair<int,int>> skip(gpu.begin(),gpu.end());
-    // Read via bounded, aligned O_DIRECT requests: no second 60–80 GiB file-cache
-    // population beside pinned RAM. Never evict another process's file pages.
     size_t max_span = 0;
     for (const auto& [key,e] : m.experts) max_span = std::max(max_span,e.span);
     if (max_span > (256u << 20)) throw std::runtime_error("resident EXL3: expert exceeds 256 MiB load bound");
     const bool repack = m.repack != Exl3ResidentRepack::None;
 
-    // Fast parallel pipelined loader for full-arena production startups (both Native and in-RAM ToBand8):
-    // - Retires the source mmap first,
-    // - Registers ~512-expert (~1 GiB) contiguous chunks on the main thread (48 calls instead of 24,576),
-    // - Overlaps `load_threads` worker threads performing 1 coalesced pread + L2 Band-8 permutation per expert.
     if (m.options.fast_coalesced_load && m.options.load_threads > 1 && gpu.empty()) {
         m.source.reset();
         std::vector<Expert*> exp_list;
@@ -493,8 +454,6 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                                                    static_cast<size_t>(e.mats[p].words()));
                             } else if (repack && q == 0 &&
                                        e.mats[p].layout == Exl3TrellisLayout::Avx2Swz2) {
-                                // integer-rate plane -> Avx2Swz2 for the CPU tier; the scales
-                                // (q != 0) stay verbatim copies either way
                                 exl3_avx2_swz2_permute(reinterpret_cast<const uint16_t*>(src),
                                                        reinterpret_cast<uint16_t*>(dst),
                                                        static_cast<uint32_t>(e.mats[p].ki),
@@ -551,9 +510,6 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
             size_t chunk_bytes = 0;
             for (size_t i = b0; i < b1; ++i) chunk_bytes = add(chunk_bytes, exp_list[i]->span);
             std::string lerr;
-            // All physical pages in [chunk_off, chunk_off + chunk_bytes) are now populated with
-            // immutable expert bytes: MemAvailable reflects real committed RAM and GPU userptr
-            // registration binds the final pages instead of unpopulated zero-page PTEs.
             if (m.registered_bytes <= m.options.max_gpu_register_bytes &&
                 chunk_bytes <= m.options.max_gpu_register_bytes - m.registered_bytes) {
                 if (!m.options.lock(m.base + chunk_off, chunk_bytes, lerr)) {
@@ -609,12 +565,6 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
     void* raw = nullptr;
     if (posix_memalign(&raw,4096,add(max_span,8192)) != 0) throw std::bad_alloc();
     std::unique_ptr<void,decltype(&std::free)> scratch(raw,&std::free);
-    // Initial GPU fills are drained before activation. All source ranges and
-    // matrix metadata were captured in create(); direct loading needs no mapped
-    // pointers. Retire the mmap BEFORE committing the new arena, not afterward:
-    // a GPU runtime can retain pins on pageable source pages until unmapping.
-    // Keeping those pages alongside the full RAM pool can defeat MemAvailable's
-    // reclaimable-file estimate. No fallback is permitted after this point.
     m.source.reset();
     struct Files { std::map<std::string,int> fd; ~Files() { for (auto [p,f] : fd) close(f); } } files;
     auto read = [&](const std::string& path, size_t offset, size_t n) {
@@ -659,10 +609,6 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                 } else for (const auto& p : e.planes)
                     std::memcpy(m.base+e.offset+p.target,read(p.path,p.source,p.bytes),p.bytes);
             } else {
-                // Runtime repack: bounded native read + the ONE shared Band8 permutation
-                // straight into the final registered RAM (one projection's trellis is in
-                // the scratch at a time - no second expert-sized allocation); the scale
-                // planes are verbatim copies. No file anywhere is written.
                 for (int p = 0; p < 3; ++p)
                     for (int q = 0; q < 3; ++q) {
                         const Plane& pl = e.planes[p*3+q];
@@ -679,7 +625,7 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
                             std::memcpy(dst,src,pl.bytes);
                     }
             }
-            m.lock(e); // commit/pin bounded expert after its physical RAM pages are populated
+            m.lock(e);
             e.state = Expert::RAM;
 #if !defined(_WIN32)
         } else if (mprotect(m.base+e.offset,e.span,PROT_NONE) != 0) {
@@ -690,10 +636,6 @@ void Exl3ResidentBacking::activate(const std::vector<std::pair<int,int>>& gpu, O
             m.options.progress(done,m.experts.size());
     }
     m.active = true;
-    // R1 eligibility: publish the GPU-registered spans (sorted by offset) and arm the answer
-    // only for the FULL, fully-committed arena whose registrar really GPU-registered them.
-    // A peer-complement activation keeps gpu_only non-empty and never arms it; a later exchange
-    // mutation clears `immutable_all` in drop().
     for (const auto& [key,e] : m.experts)
         if (e.gpu_pinned) m.spans.emplace_back((uint64_t) e.offset,(uint64_t) e.span);
     std::sort(m.spans.begin(), m.spans.end());
@@ -704,19 +646,11 @@ bool Exl3ResidentBacking::direct_dma_pinned(const void* ptr, size_t bytes) const
     const auto& m = *impl_;
     if (!m.active || !m.immutable_all || !m.gpu_registered || ptr == nullptr || bytes == 0)
         return false;
-    // INTEGER range validation only: the API accepts FOREIGN pointers (callers probe, tests
-    // pass stack/heap/other-mapping addresses), and comparing or subtracting unrelated
-    // POINTERS is unspecified/undefined - so both sides go through uintptr_t first.  Every
-    // arithmetic step is bounded below by the arena's own size, so nothing wraps.
     const uintptr_t base = (uintptr_t) m.base;
     const uintptr_t p = (uintptr_t) ptr;
-    if (p < base) return false;                       // below the arena
+    if (p < base) return false;
     const uint64_t off = (uint64_t) (p - base);
-    if (off >= m.bytes || bytes > (size_t) (m.bytes - off)) return false;   // the whole range is arena bytes
-    // One DMA reads from ONE registration: the span containing the start must also contain
-    // the end, so a range straddling two experts' committed spans is refused even though
-    // every byte of it is pinned (a caller's nine planes never straddle - this guards the
-    // contract, not an expected shape).  off + bytes <= m.bytes bounds the addition.
+    if (off >= m.bytes || bytes > (size_t) (m.bytes - off)) return false;
     const auto it = std::upper_bound(m.spans.begin(), m.spans.end(), off,
         [](uint64_t value, const std::pair<uint64_t,uint64_t>& s) { return value < s.first; });
     if (it == m.spans.begin()) return false;
@@ -773,4 +707,4 @@ uint64_t Exl3ResidentBacking::gpu_registered_bytes() const noexcept {
 std::string Exl3ResidentBacking::gpu_register_note() const {
     return impl_->options.gpu_register_note;
 }
-} // namespace strata
+}

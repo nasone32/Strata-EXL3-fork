@@ -1,4 +1,3 @@
-// metal/src/engine/stream.cpp - see stream.h.
 #include "stream.h"
 
 #include "ref_quant.h"
@@ -28,16 +27,12 @@ int env_int(const char* n, int d) {
     const char* e = std::getenv(n);
     return e && *e ? std::atoi(e) : d;
 }
-}  // namespace
+}
 
 bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
     const char* e = std::getenv("STRATA_METAL_STREAM");
     if (e && std::string(e) == "1") return true;
     if (e && std::string(e) == "0") return false;
-    // auto: stream when the mapped weights (experts and dense) and ~12 GiB beside them (the prompt buffers, KV, the
-    // draft layer, macOS) do not fit the resident footprint cap: the GPU working set, or on a big Mac the RAM less the
-    // 30% macOS and its file cache keep (arena_budget.h: footprint_cap).  M5 Max (115.4 GB working set, 96.2 GB cap):
-    // GSQ packs, IQ3_S and UD-Q4_K_XL stay resident, UD-Q5/Q6_K_XL stream; M4 32 GB (26.8 GB): every pack streams.
     uint64_t all = 0;
     for (const auto& kv : f.tensors)
         if (kv.first != "per_layer_token_embd.weight") all += kv.second.bytes;
@@ -71,8 +66,6 @@ bool ExpertStream::open(const gguf::File& f, std::string& err) {
         if (!g || !u || !d) { err = "metal stream: layer " + std::to_string(l) + " has no routed experts"; return false; }
         lay_[(size_t) l] = {g->offset, g->bytes / NE, u->offset, u->bytes / NE, d->offset, d->bytes / NE, -1};
     }
-    // the expert-contiguous copy beside the GGUF, when it is this GGUF's (sizes in its header) and its first and
-    // last experts match the GGUF's bytes
     if (env_int("STRATA_METAL_CONTIG", 1) != 0) {
         const std::string cp = f.path + ".experts";
         const int cfd = ::open(cp.c_str(), O_RDONLY);
@@ -94,7 +87,7 @@ bool ExpertStream::open(const gguf::File& f, std::string& err) {
                 ok = t[(size_t) l * 4 + 1] == x.gs && t[(size_t) l * 4 + 2] == x.us && t[(size_t) l * 4 + 3] == x.ds;
                 off[(size_t) l] = t[(size_t) l * 4];
             }
-            if (ok) {   // spot check: layer 0's first and layer 47's last expert, every slice
+            if (ok) {
                 for (const int l : {0, NL - 1}) {
                     const Lay& x = lay_[(size_t) l];
                     const int e = l == 0 ? 0 : NE - 1;
@@ -119,10 +112,6 @@ bool ExpertStream::open(const gguf::File& f, std::string& err) {
                          cp.c_str());
         }
     }
-    // size classes: one LRU pool per class.  The layers' slot sizes (9 in the IQ3_XXS mix) are merged into a few
-    // classes, each as big as its largest member, so that no member wastes more than STRATA_METAL_CLASS_WASTE (default
-    // 0.15) of its slot: every class must hold a whole layer's experts for a prompt chunk, so fewer classes = less
-    // memory tied up in those minimums.
     {
         const char* ew = std::getenv("STRATA_METAL_CLASS_WASTE");
         const double waste = ew ? std::atof(ew) : 0.15;
@@ -135,12 +124,12 @@ bool ExpertStream::open(const gguf::File& f, std::string& err) {
         }
         std::sort(sizes.begin(), sizes.end());
         sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
-        std::vector<uint64_t> tops;   // each class's slot pages, largest first
+        std::vector<uint64_t> tops;
         for (auto it = sizes.rbegin(); it != sizes.rend(); ++it)
             if (tops.empty() || (double) *it < (1.0 - waste) * (double) tops.back()) tops.push_back(*it);
         for (uint64_t t : tops) { Cls c; c.pages = t; cls_.push_back(c); }
         for (int l = 0; l < NL; ++l) {
-            int best = 0;   // the smallest class that holds the layer's slot
+            int best = 0;
             for (int c = 0; c < (int) cls_.size(); ++c)
                 if (cls_[(size_t) c].pages >= pages_of[(size_t) l]) best = c;
             lay_[(size_t) l].cls = best;
@@ -148,9 +137,6 @@ bool ExpertStream::open(const gguf::File& f, std::string& err) {
     }
     nio_ = std::max(1, env_int("STRATA_METAL_IO_THREADS", 6));
     split_ = std::max(1, std::min(8, env_int("STRATA_METAL_READ_SPLIT", 1)));
-    // The read-ahead's depth and where its experts wait in the LRU, measured on the M4 (notes-mac-ssd.md, 3 interleaved
-    // pairs each): Q2_0 (1.38 MB experts) top 10 at the LRU front 12.2 tok/s vs top 6 at the tail 11.3; the IQ3_XXS
-    // mix (1.75 MB, the SSD is the limit) top 6 at the tail 8.06 vs top 10 at the front 7.43.
     uint64_t eb = 0;
     for (const auto& x : lay_) eb += x.gs + x.us + x.ds;
     const bool big = (double) eb / NL > 1.5e6;
@@ -158,7 +144,6 @@ bool ExpertStream::open(const gguf::File& f, std::string& err) {
     pre_k2_ = env_int("STRATA_METAL_PREFETCH2", 0);
     prefetch_ = pre_k_ > 0;
     pre_mru_ = env_int("STRATA_METAL_PREFETCH_MRU", big ? 0 : 1) != 0;
-    // timing only (WRONG answers): every missing expert is pointed at slot 0, nothing is read
     fake_ = env_int("STRATA_METAL_STREAM_FAKE", 0) != 0;
     return true;
 }
@@ -214,7 +199,7 @@ bool ExpertStream::load_dense(gguf::File& f, mtl::Context& cx, const std::vector
     return true;
 }
 
-int ExpertStream::cls_of(int s) const {   // the class ranges are contiguous
+int ExpertStream::cls_of(int s) const {
     int ci = 0;
     while (!(s >= cls_[(size_t) ci].base && s < cls_[(size_t) ci].base + cls_[(size_t) ci].n)) ++ci;
     return ci;
@@ -266,12 +251,9 @@ int ExpertStream::victim(int ci) {
     return -1;
 }
 
-// One piece of an expert: slice part / split_ (gate, up, down), piece part % split_ of it.  The pieces of one expert
-// go to several I/O threads, so a single miss is read with several requests in flight (its latency, not only the
-// SSD's throughput, is what a layer waits for).
 void ExpertStream::read_part(int s, int l, int e, int part) {
     const Lay& x = lay_[(size_t) l];
-    if (cfd_ >= 0) {   // the contiguous copy: the whole expert, piece part of split_ (the slot keeps gate | up | down)
+    if (cfd_ >= 0) {
         const uint64_t len = x.gs + x.us + x.ds, src = coff_[(size_t) l] + (uint64_t) e * len;
         const uint64_t a = len * (uint64_t) part / (uint64_t) split_ / 4096 * 4096;
         const uint64_t b = part + 1 == split_ ? len : len * (uint64_t) (part + 1) / (uint64_t) split_ / 4096 * 4096;
@@ -342,7 +324,6 @@ void ExpertStream::submit(int s, int l, int e, bool urgent) {
     for (int p = 0; p < parts; ++p) (urgent ? urgent_q_ : pre_q_).push_back({s, l, e, p});
 }
 
-// a queued read-ahead nobody wants: its pieces dropped, the slot freed (only before any piece has started)
 void ExpertStream::cancel_slot(int s) {
     Slot& x = slots_[(size_t) s];
     for (auto it = pre_q_.begin(); it != pre_q_.end();) it = it->slot == s ? pre_q_.erase(it) : it + 1;
@@ -356,7 +337,6 @@ void ExpertStream::cancel_slot(int s) {
     lru_back(s);
 }
 
-// a read-ahead that is wanted now: its queued pieces go first
 void ExpertStream::promote_slot(int s) {
     std::vector<Job> mine;
     for (auto it = pre_q_.begin(); it != pre_q_.end();)
@@ -369,8 +349,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
                               const std::function<uint64_t()>& recheck, const std::function<bool(uint64_t)>& grow) {
     const double t0 = now_ms();
     shrink_to_ = 0;
-    for (auto& k : cls_) k.n = 0;   // a second try (after a shrink) lays the arena out again
-    // the ranking: the profile's pairs, then every pair it misses, layer-interleaved
+    for (auto& k : cls_) k.n = 0;
     std::vector<std::pair<int, int>> rank;
     std::vector<uint8_t> seen((size_t) NL * NE, 0);
     if (FILE* f = std::fopen(profile.c_str(), "rb")) {
@@ -395,8 +374,6 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     for (int e = 0; e < NE; ++e)
         for (int l = 0; l < NL; ++l)
             if (!seen[(size_t) l * NE + e]) rank.push_back({l, e});
-    // the pool of each size class: at least min_slots (a prompt chunk's layer needs up to 512 at once), then the
-    // top-ranked pairs that fit in the budget
     uint64_t used = 0;
     for (const auto& k : cls_) used += (uint64_t) min_slots * k.pages * PAGE;
     std::vector<std::pair<int, int>> fill;
@@ -414,9 +391,6 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         k.base = base;
         base += k.n;
     }
-    // the slots placed in chunks of at most maxBufferLength (and 8 GB), up to 4 (the kernels' buffers 0, 7, 8, 9)
-    // (8 GB each unless the arena needs bigger ones to fit 4: the M4 refused one 20.6 GB buffer, the M5 Max takes an
-    // 89 GB arena for UD-Q5_K_XL in 4 of ~23 GB; STRATA_METAL_ARENA_CHUNK_GB sets it)
     uint64_t total = 0, biggest = 0;
     for (const auto& k : cls_) {
         total += (uint64_t) k.n * k.pages * PAGE;
@@ -442,7 +416,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         }
     if (!csize.empty()) csize.back() = cur;
     if (csize.size() > 4) { err = "metal stream: the arena needs more than 4 buffers (lower STRATA_METAL_ARENA_GB)"; return false; }
-    if (recheck) {   // the memory macOS can give, asked again just before the arena is committed
+    if (recheck) {
         uint64_t total = 0;
         for (uint64_t b : csize) total += b;
         const uint64_t allowed = recheck();
@@ -452,7 +426,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
             return false;
         }
     }
-    for (uint64_t b : csize) {   // anonymous memory wrapped no-copy: a prompt's buffers can alias a region of it
+    for (uint64_t b : csize) {
         void* m = mmap(nullptr, (size_t) b, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
         if (m == MAP_FAILED) { err = "metal stream: cannot map the arena"; return false; }
         chunks_.push_back(cx.wrap(m, (size_t) b));
@@ -476,8 +450,6 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         k.tail = k.n ? k.base + k.n - 1 : -1;
     }
     for (int i = 0; i < nio_; ++i) io_.emplace_back([this] { io_main(); });
-    // the fill: the ranked pairs in steps (best first; each step in file order) on the I/O threads; before each step
-    // grow() asks whether macOS still has the memory for it (arena_grow); the best-ranked ends at the LRU front
     uint64_t step = 1536ull << 20;
     if (const char* e = std::getenv("STRATA_METAL_ARENA_STEP_GB")) step = std::max<uint64_t>(64ull << 20, (uint64_t) (std::atof(e) * 1e9));
     std::vector<int> next_free(cls_.size());
@@ -514,7 +486,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     size_t nretired = 0;
     {
         std::unique_lock<std::mutex> g(mu_);
-        if (stopped)   // the slots not filled stay unused (their pages never touched), all but min_slots of each class
+        if (stopped)
             for (size_t c = 0; c < cls_.size(); ++c) {
                 const Cls& k = cls_[c];
                 for (int s = std::max(next_free[c], k.base + std::min(min_slots, k.n)); s < k.base + k.n; ++s) {
@@ -524,7 +496,6 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
                     ++nretired;
                 }
             }
-        // the LRU order = the rank order (best at the front)
         for (size_t i = done; i-- > 0;) lru_front(where_[(size_t) (fill[i].first * NE + fill[i].second)]);
     }
     if (stopped)
@@ -539,12 +510,6 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
                          "profile's top (%zu ranked) in %.1f s (%.2f GB/s); %d I/O threads, read-ahead top %d; %zu buffers\n",
                  (arena_bytes_ - retired_bytes) / 1e9, (unsigned long long) (pairs - nretired), cls_.size(), done, from_profile, fill_s_,
                  fill_bytes_ / 1e9 / std::max(1e-9, fill_s_), nio_, prefetch_ ? pre_k_ : 0, chunks_.size());
-    // Wire the filled arena (mlock).  Unwired, the arena is ordinary anonymous memory whenever the GPU is not running a command buffer
-    // (the GPU's own wiring ends a few seconds after the last one; a Metal residency set did not hold it either, measured), and
-    // macOS compresses it when anything else wants memory: a 20 GB file written beside the idle engine took tens of GB of the arena
-    // into the compressor in seconds and froze the 128 GB M5 Max (watchdog panic, 2026-10-13).  Wired, a file write can only
-    // shrink the file cache.  STRATA_METAL_WIRE_ARENA=0/1; the default is on for a Mac of 64 GB or more (the M4 32 GB was measured
-    // unwired).  Not when the fill stopped early for lack of memory (the unused slots would be wired too).
     {
         uint64_t phys = 0;
         size_t plen = sizeof phys;
@@ -568,7 +533,6 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     return true;
 }
 
-// the experts a predicted routing names, most likely first (by the best logit over the window's tokens)
 void ExpertStream::ahead(int ln, int T, const float* pred, int K) {
     K = std::min(K, 32);
     std::pair<float, int> pw[8 * 32];
@@ -613,9 +577,9 @@ void ExpertStream::ahead(int ln, int T, const float* pred, int K) {
 
 void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2) {
     const double t0 = now_ms();
-    const bool prompt = T > 8;   // a prompt chunk (the GEMM path): nearly every expert of the layer is used
+    const bool prompt = T > 8;
     if (l == 0) { if (prompt) ++p_chunks_; else ++windows_; }
-    ++stamp_;                    // the slots this layer uses are pinned until the next handshake
+    ++stamp_;
     bool used[NE] = {};
     int want[NE];
     int nw = 0;
@@ -634,7 +598,6 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
     std::vector<int> wait;
     {
         std::lock_guard<std::mutex> g(mu_);
-        // read-aheads of this layer (or older) that were not started and are not wanted: dropped (the slot goes free)
         {
             std::vector<int> drop;
             for (const Job& j : pre_q_) {
@@ -643,7 +606,7 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
             }
             for (int s : drop) cancel_slot(s);
         }
-        for (int j = 0; j < nw; ++j)   // pass 1: pin what is resident (or on its way), so no miss below evicts it
+        for (int j = 0; j < nw; ++j)
             if (where_[(size_t) (l * NE + want[j])] >= 0) slots_[(size_t) where_[(size_t) (l * NE + want[j])]].pin = stamp_;
         for (int j = 0; j < nw; ++j) {
             const int e = want[j], key = l * NE + e;
@@ -658,10 +621,10 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
                 else {
                     ++(prompt ? p_pre_ : pre_hits_);
                     if (!prompt) ++late_;
-                    promote_slot(s);   // a queued read-ahead becomes urgent
+                    promote_slot(s);
                     wait.push_back(s);
                 }
-                if (!(prompt && x.pre)) lru_front(s);   // a prompt's streamed experts stay at the LRU tail
+                if (!(prompt && x.pre)) lru_front(s);
                 x.pre = false;
                 continue;
             }
@@ -685,8 +648,6 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
         (prompt ? p_wait_ms_ : wait_ms_) += now_ms() - tw;
     }
     if (prompt) {
-        // a chunk uses nearly all of the next layer's experts: every one not in the arena is streamed in behind this
-        // layer's compute, into the LRU tail (the decode-hot experts stay)
         if (l + 1 < NL) {
             bool any = false;
             std::lock_guard<std::mutex> g(mu_);
@@ -705,14 +666,11 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
         (prompt ? p_host_ms_ : host_ms_) += now_ms() - t0;
         return;
     }
-    // read-ahead: layer l + 1 (each token's top pre_k_ of the predicted router logits), then layer l + 2 (top pre_k2_)
     if (prefetch_ && pred && l + 1 < NL) ahead(l + 1, T, pred, pre_k_);
     if (pre_k2_ > 0 && pred2 && l + 2 < NL) ahead(l + 2, T, pred2, pre_k2_);
     host_ms_ += now_ms() - t0;
 }
 
-// A region of `bytes` at the end of one arena buffer, for a prompt's scratch buffers: its slots are emptied and held
-// (state 3) while a prompt runs (hold_region), and are ordinary slots again for decoding.
 uint8_t* ExpertStream::region(uint64_t bytes) {
     for (int c = (int) chunks_.size() - 1; c >= 0; --c) {
         if (chunks_[(size_t) c].bytes < bytes + (64ull << 20)) continue;
@@ -725,8 +683,7 @@ uint8_t* ExpertStream::region(uint64_t bytes) {
             const uint64_t sz = cls_[(size_t) cls_of(s)].pages * PAGE;
             if (h + sz > lo && h < end) { region_slots_.push_back(s); first = std::min(first, (uint8_t*) h); }
         }
-        {   // a class left with fewer slots than a prompt chunk's layer can use (NE) would stop with "no free slot": a small
-            // arena (a Mac with little free memory at start) gets the prompt's buffers as their own allocation instead
+        {
             std::vector<int> stolen(cls_.size(), 0);
             for (int s : region_slots_) ++stolen[(size_t) cls_of(s)];
             bool tight = false;
@@ -737,7 +694,7 @@ uint8_t* ExpertStream::region(uint64_t bytes) {
                 if (m == MAP_FAILED) return nullptr;
                 region_slots_.clear();
                 region_ = (uint8_t*) m;
-                region_bytes_ = 0;   // fresh zero pages; nothing in the arena to empty
+                region_bytes_ = 0;
                 std::fprintf(stderr, "strata metal stream: the arena is small: the prompt's %.2f GB of buffers are their own "
                                      "allocation, not a region of its slots\n", bytes / 1e9);
                 return region_;
@@ -755,7 +712,6 @@ uint8_t* ExpertStream::region(uint64_t bytes) {
 void ExpertStream::hold_region(bool hold) {
     std::unique_lock<std::mutex> g(mu_);
     if (hold) {
-        // nothing may be reading into those slots: the queued read-aheads are dropped, the running ones waited for
         std::vector<int> drop;
         for (const Job& j : pre_q_)
             if (slots_[(size_t) j.slot].state.load() == 1 && std::find(drop.begin(), drop.end(), j.slot) == drop.end())
@@ -777,7 +733,7 @@ void ExpertStream::hold_region(bool hold) {
     } else {
         for (int s : region_slots_) {
             slots_[(size_t) s].state = 0;
-            if (!retired_[(size_t) s]) lru_back(s);   // a retired slot's memory serves the prompt only
+            if (!retired_[(size_t) s]) lru_back(s);
         }
     }
 }
@@ -812,4 +768,4 @@ void ExpertStream::report(FILE* f) const {
                  (bytes_read_.load() - 0) / 1e6 / w, (unsigned long long) reads_.load(), host_ms_ / w, wait_ms_ / w);
 }
 
-}  // namespace strata::metal_engine
+}

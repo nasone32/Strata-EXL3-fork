@@ -1,21 +1,3 @@
-// src/kernels/decode_cluster_parity.cpp - S19: the decode kernels on thread-block clusters (sm_90+) against the ones
-// they replace, bit for bit (GPU, synthetic, no model).
-//
-//   QSA top-k : qsa_block_topk_cluster vs qsa_block_topk's one-CTA dispatch (the register kernel up to 33,792 blocks,
-//               block_topk_kernel above) and vs qsa_block_topk_ref - every id of every row of the `cap`-wide buffer,
-//               including the entries past the width that neither may write.
-//   argmax    : sample_greedy_cluster vs sample_tokens' one-block greedy kernel.
-//
-// Inputs: random scores like a real indexer's, and adversarial ones - all equal, a few distinct values (ties at the
-// threshold across the CTAs of a cluster), NaN, +-inf, -0.0 against +0.0, denormals, monotone rows, all NaN; contexts
-// from below the selection width (the identity) to 262,144 cells, every tail weight (n_kv mod 4), 1-16 queries; and
-// one CUDA graph that captures both cluster launches, replayed with new inputs.
-//
-//   decode_cluster_parity --selftest     parity (exit 0 = identical everywhere); skipped (exit 0) below sm_90
-//   decode_cluster_parity --bench        per-call times, old vs new, at 32K / 128K / 262K
-//
-// The old paths are reached through the public dispatchers with STRATA_QSA_CLUSTER=0 / STRATA_ARGMAX_MULTI=0, set
-// here before their first call (they read the variables once).
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/sampler.hpp"
@@ -58,8 +40,6 @@ template <typename T> struct Dev {
     ~Dev() { cudaFree(p); }
     void put(const std::vector<T>& h) {
         ck(cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "up");
-        // #548 #536: a pageable cudaMemcpy can return before its DMA lands, and the graph replays and the timing
-        // cases run on a cudaStreamNonBlocking stream that does not wait for the legacy stream - so wait here
         ck(cudaDeviceSynchronize(), "up landed");
     }
     std::vector<T> get() const {
@@ -71,7 +51,6 @@ template <typename T> struct Dev {
 
 const float kNaN = std::numeric_limits<float>::quiet_NaN(), kInf = std::numeric_limits<float>::infinity();
 
-// ---- QSA top-k fixtures
 enum Pattern { kRandom, kAllEqual, kFewValues, kNaNs, kInfs, kSignedZero, kDenormal, kAscending, kDescending, kAllNaN,
                kQuantized, kPatterns };
 const char* pattern_name(int p) {
@@ -80,7 +59,6 @@ const char* pattern_name(int p) {
     return n[p];
 }
 
-// one query's row of block scores (blocks 0..n_bid); the tail block gets the +1e9 the score kernel gives it
 void fill_row(float* row, int64_t n_kv, int64_t n_bid, int pattern, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.f, 1.f);
     std::uniform_int_distribution<int> pick(0, 99);
@@ -88,7 +66,7 @@ void fill_row(float* row, int64_t n_kv, int64_t n_bid, int pattern, std::mt19937
         float v = 0.f;
         const float g = nd(rng);
         switch (pattern) {
-            case kRandom: v = std::fmax(0.f, g) * 3.f + std::fmax(0.f, nd(rng)); break;   // relu sums: exact zeros too
+            case kRandom: v = std::fmax(0.f, g) * 3.f + std::fmax(0.f, nd(rng)); break;
             case kAllEqual: v = 1.f; break;
             case kFewValues: v = (float) (pick(rng) % 4) * 0.5f; break;
             case kNaNs: v = pick(rng) < 15 ? kNaN : std::fabs(g); break;
@@ -110,8 +88,8 @@ void fill_row(float* row, int64_t n_kv, int64_t n_bid, int pattern, std::mt19937
 }
 
 struct TopkCase {
-    int64_t ctx;         // the last query's n_kv
-    int64_t capacity;    // --max-context: max_blocks = capacity / 4 + 2 (the engine's rule)
+    int64_t ctx;
+    int64_t capacity;
     int nq;
     int pattern;
 };
@@ -122,7 +100,7 @@ int run_topk_case(const TopkCase& c, std::mt19937& rng, bool verbose) {
     std::vector<float> sc((size_t) (c.nq * max_blocks), 0.f);
     std::vector<int32_t> steps((size_t) c.nq * k::kStepCount);
     for (int i = 0; i < c.nq; ++i) {
-        const int64_t n_kv = c.ctx - (c.nq - 1 - i);   // the window's queries, one cell apart, the last at ctx
+        const int64_t n_kv = c.ctx - (c.nq - 1 - i);
         int32_t* st = steps.data() + (size_t) i * k::kStepCount;
         st[k::kStepPos] = (int32_t) (n_kv - 1);
         st[k::kStepNKv] = (int32_t) n_kv;
@@ -161,7 +139,6 @@ int run_topk_case(const TopkCase& c, std::mt19937& rng, bool verbose) {
     return ok ? 0 : 1;
 }
 
-// ---- argmax fixtures
 enum AmPattern { aRandom, aTies, aAllEqual, aAllNegInf, aAllNaN, aNaNMax, aPosInf, aSignedZero, aLast, aFirst,
                  aDenormal, aTiesAcross, aPatterns };
 const char* am_name(int p) {
@@ -193,7 +170,7 @@ void fill_logits(float* l, int nv, int pattern, std::mt19937& rng) {
         case aLast: l[nv - 1] = 1e30f; break;
         case aFirst: l[0] = 1e30f; if (nv > 1) l[nv - 1] = 1e30f; break;
         case aDenormal: for (int v = 0; v < nv; ++v) l[v] = (float) (at(rng) % 5) * 1e-42f - 1e-30f * (v & 1); break;
-        case aTiesAcross:   // the same maximum in several CTAs' and threads' ranges (8 x 1024 stride), plus -inf, NaN
+        case aTiesAcross:
             for (int v = 0; v < nv; v += 1 + at(rng) % 9000) l[v] = 7.f;
             for (int v = 3; v < nv; v += 11) l[v] = kNaN;
             for (int v = 5; v < nv; v += 13) l[v] = -kInf;
@@ -219,7 +196,6 @@ int run_argmax_case(int nv, int T, int pattern, std::mt19937& rng, bool verbose)
     k::sample_tokens(d_l.p, T, nv, nullptr, 0, sp, d_old.p, nullptr);
     ck(cudaDeviceSynchronize(), "argmax sync");
     const std::vector<int> a = d_new.get(), b = d_old.get();
-    // and an independent host answer: the lowest index of the largest non-NaN value above -inf, else 0
     int bad = 0;
     for (int t = 0; t < T; ++t) {
         const float* r = l.data() + (size_t) t * nv;
@@ -235,7 +211,6 @@ int run_argmax_case(int nv, int T, int pattern, std::mt19937& rng, bool verbose)
     return bad ? 1 : 0;
 }
 
-// both cluster launches captured in one graph, replayed over new inputs written into the same buffers
 int run_graph_case(std::mt19937& rng) {
     const k::QsaShapes s = k::qsa_real_shapes();
     const int nq = 5, nv = 248320;
@@ -244,7 +219,7 @@ int run_graph_case(std::mt19937& rng) {
     Dev<float> d_sc((size_t) (nq * max_blocks)), d_l((size_t) nv * nq);
     Dev<int32_t> d_st((size_t) nq * k::kStepCount), d_new((size_t) (nq * cap)), d_old((size_t) (nq * cap));
     Dev<int> a_new((size_t) nq), a_old((size_t) nq);
-    ck(cudaMemset(d_new.p, 0, d_new.n * 4), "memset");   // the entries past a row's width: written by neither
+    ck(cudaMemset(d_new.p, 0, d_new.n * 4), "memset");
     ck(cudaMemset(d_old.p, 0, d_old.n * 4), "memset");
     cudaStream_t cs;
     ck(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream");
@@ -254,7 +229,7 @@ int run_graph_case(std::mt19937& rng) {
     const bool l1 = k::qsa_block_topk_cluster(d_sc.p, d_st.p, nq, max_blocks, cap, s, d_new.p, cs);
     const bool l2 = k::sample_greedy_cluster(d_l.p, nq, nv, a_new.p, cs);
     ck(cudaStreamEndCapture(cs, &g), "end capture");
-    if (!l1 && !l2) {   // no cluster code here (a card or a build below sm_90): nothing to compare
+    if (!l1 && !l2) {
         if (g) cudaGraphDestroy(g);
         cudaStreamDestroy(cs);
         return -1;
@@ -300,7 +275,6 @@ int run_graph_case(std::mt19937& rng) {
     return fails;
 }
 
-// back-to-back launches on `cs` (the engine's are too: one stream, inside a graph)
 template <typename F> float time_us(cudaStream_t cs, F&& f, int reps = 300) {
     cudaEvent_t a, b;
     cudaEventCreate(&a);
@@ -372,10 +346,10 @@ int bench() {
     return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
-    set_env("STRATA_QSA_CLUSTER", "0");     // the dispatchers: the one-CTA kernels (the cluster ones called directly)
+    set_env("STRATA_QSA_CLUSTER", "0");
     set_env("STRATA_ARGMAX_MULTI", "0");
     const bool do_bench = argc > 1 && std::strcmp(argv[1], "--bench") == 0;
     const bool verbose = argc > 2 && std::strcmp(argv[2], "-v") == 0;
@@ -383,8 +357,6 @@ int main(int argc, char** argv) {
     ck(cudaGetDevice(&dev), "device");
     ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
     std::mt19937 rng(20261002);
-    // first, so that both kernels' first calls (their per-device checks and opt-ins) happen inside a stream capture,
-    // as in the engine's decode graphs
     const int gfails = run_graph_case(rng);
     if (gfails < 0) {
         std::printf("SKIP: no thread-block clusters on this card / build (compute capability %d)\n", major);
@@ -392,8 +364,6 @@ int main(int argc, char** argv) {
     }
     if (do_bench) return bench();
     int fails = 0, cases = 0;
-    // contexts: below the width (identity), at it, just past it, odd tails, the register kernel's range, past it
-    // (block_topk_kernel), up to 262,144; capacities: tight (the speed runs) and 262,144 (a long --max-context)
     const int64_t ctxs[] = {7, 2050, 2051, 2052, 2053, 2054, 2055, 3001, 9000, 32768, 32769, 65538, 100003,
                             131072, 135170, 135171, 200001, 262142, 262143, 262144};
     for (const int64_t ctx : ctxs) {

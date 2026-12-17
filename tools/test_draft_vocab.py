@@ -12,12 +12,12 @@ from collections import Counter
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import draft_vocab as DV  # noqa: E402
+import draft_vocab as DV
 
 
 class Coverage(unittest.TestCase):
     def test_most_frequent_first_until_the_share_is_covered(self):
-        c = Counter({7: 50, 3: 30, 9: 15, 4: 5})              # 100 occurrences
+        c = Counter({7: 50, 3: 30, 9: 15, 4: 5})
         self.assertEqual(DV.covering(c, 0.5), [7])
         self.assertEqual(DV.covering(c, 0.8), [7, 3])
         self.assertEqual(DV.covering(c, 0.81), [7, 3, 9])
@@ -33,7 +33,7 @@ class Coverage(unittest.TestCase):
         self.assertEqual(DV.outside(Counter(), [1]), 0.0)
 
     def test_corpus_counts_reads_every_file(self):
-        class Tok:                                            # one id per character
+        class Tok:
             def encode(self, text):
                 return [ord(ch) for ch in text]
         with tempfile.TemporaryDirectory() as d:

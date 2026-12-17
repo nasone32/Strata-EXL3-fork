@@ -83,7 +83,7 @@ class Command(unittest.TestCase):
         cfg = {"exe": "sd-cli", "diffusion_model": "d", "vae": "v", "llm": "l"}
         cmd = images_api.sd_cli_args(cfg, {"prompt": "p", "width": 512, "height": 512, "n": 3, "steps": 4,
                                            "seed": 1}, "x")
-        self.assertNotIn("--sigmas", cmd)          # Turbo's sigmas are an 8-step schedule
+        self.assertNotIn("--sigmas", cmd)
         self.assertEqual(cmd[cmd.index("-b") + 1], "3")
 
     def test_native_switch(self):
@@ -171,7 +171,7 @@ class Policy(unittest.TestCase):
                 gen.cfg["uma"] = False
                 gen.policy = "unload"
                 self.assertEqual(images_api.resolve_policy(svc, gen, 15000), "unload")
-                svc.engine.up = False                   # nothing loaded: nothing to give back
+                svc.engine.up = False
                 self.assertEqual(images_api.resolve_policy(svc, gen, 15000), "keep")
             self.assertEqual(images_api.resolve_policy(self.svc(MockEngine(ByteTokenizer(), "x")), gen, 1), "keep")
 
@@ -183,7 +183,7 @@ class Policy(unittest.TestCase):
             job = {"width": 1024, "height": 1024}
             with images_api.gpu_turn(svc, gen, job) as policy:
                 self.assertEqual(policy, "unload")
-                self.assertTrue(svc.fifo.locked())          # no chat turn meanwhile
+                self.assertTrue(svc.fifo.locked())
                 self.assertFalse(eng.up)
                 self.assertTrue(svc.status["busy"])
             self.assertFalse(svc.fifo.locked())
@@ -191,7 +191,7 @@ class Policy(unittest.TestCase):
             self.assertEqual([c if isinstance(c, str) else c[0] for c in eng.calls], ["save", "unload"])
             self.assertTrue(svc.restore_after_load)
             with svc.fifo:
-                svc.ensure_loaded()                          # the next request: start, then the conversation back
+                svc.ensure_loaded()
             self.assertEqual([c if isinstance(c, str) else c[0] for c in eng.calls],
                              ["save", "unload", "restart", "restore"])
             self.assertIsNone(svc.restore_after_load)
@@ -216,7 +216,7 @@ class Policy(unittest.TestCase):
             svc.vram_reserve = 512
             with images_api.gpu_turn(svc, gen, {"width": 1024, "height": 1024}):
                 self.assertEqual(eng.calls[0][0], "vram")
-                self.assertEqual(eng.calls[0][1], 6 * 1024)     # 2 GiB + 4 GiB per megapixel (+ 3 KiB of files)
+                self.assertEqual(eng.calls[0][1], 6 * 1024)
             self.assertEqual(eng.calls[-1], ("vram", 512))
             self.assertTrue(eng.up)
 
@@ -278,7 +278,7 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(body["strata"]["sampling_s"], 0.08)
         self.assertEqual(body["strata"]["gpu_policy"], "keep")
         self.assertEqual(self.svc.images.totals["images"], 2)
-        self.assertEqual([p.name for p in Path(self.svc.images.dir).iterdir()], [])   # nothing left behind
+        self.assertEqual([p.name for p in Path(self.svc.images.dir).iterdir()], [])
 
     def test_url(self):
         names = []
@@ -291,7 +291,7 @@ class OverHttp(unittest.TestCase):
             code, data, ctype = self.get(url[len(self.base):])
             self.assertEqual((code, ctype), (200, "image/png"))
             self.assertTrue(data.startswith(b"\x89PNG"))
-        self.assertEqual(self.get("/v1/images/files/" + names[0])[0], 404)   # keep_files 3: the oldest went
+        self.assertEqual(self.get("/v1/images/files/" + names[0])[0], 404)
         self.assertEqual(self.get("/v1/images/files/../../setup.py")[0], 404)
         self.assertEqual(self.get("/v1/images/files/" + "0" * 32 + ".png")[0], 404)
 

@@ -1,6 +1,3 @@
-// src/kernels/ngram.cpp - P2.S4: the PLE n-gram hash and the IQ4_NL table read.
-//
-// See include/strata/kernels/ngram.hpp for the semantics, the rival readings, and the note on MADV_RANDOM.
 #include "strata/kernels/ngram.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/artifact/safetensors.hpp"
@@ -30,7 +27,6 @@
 #include <stdexcept>
 
 #if defined(_WIN32)
-// `PrefetchVirtualMemory` (memoryapi.h, Windows 8+) is the whole point of the change in `gather` below.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -39,17 +35,13 @@
 namespace strata::kernels {
 
 namespace {
-/// The A/B arm.  Host-token-path only, so it needs no atomics; see the note on `ple_prefetch_enable`.
 bool g_ple_prefetch = true;
-}  // namespace
+}
 
 void ple_prefetch_enable(bool on) { g_ple_prefetch = on; }
 bool ple_prefetch_enabled() { return g_ple_prefetch; }
 
 PleConsts ple_artifact_consts() {
-    // docs/gguf-dump-shard1.txt, verbatim.  Written once here rather than derived, because `head_offsets` is
-    // ALSO in the metadata as its own array - and deriving one from the other would hide a mismatch between
-    // them instead of surfacing it.  The parity test checks the two agree.
     PleConsts c{};
     c.mult[0] = 23703573157769ull;
     c.mult[1] = 20109073645365ull;
@@ -68,9 +60,6 @@ PleConsts ple_artifact_consts() {
 }
 
 uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
-    // The first term is an ASSIGNMENT and the rest are XORed into it, which is how the source writes it
-    // (`uint64_t mixed = ctx[0]*m[0]; for j=1.. mixed ^= ctx[j]*m[j];`).  Every product wraps mod 2^64,
-    // which is what the `(uint64_t)` casts in the source make explicit.
     uint64_t mixed = (uint64_t) ctx[0] * mult[0];
     for (int j = 1; j < n; ++j) mixed ^= (uint64_t) ctx[j] * mult[j];
     return mixed;
@@ -83,13 +72,7 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
         ctx[0] = tokens[i];
         bool cut = false;
         for (int s = 1; s < NGRAM_SIZE; ++s) {
-            // `prev` is OLDEST FIRST, so predecessor `s` positions back is entry (n_prev - s): s=1 reads the
-            // NEWEST.  Reading index (s-1) instead walks the window backwards, which still produces indices
-            // in range and so cannot be caught by a range check - only by an oracle.
             const int32_t t = cut ? TOKEN_NULL : prev[i * n_prev + (n_prev - s)];
-            // The cut is evaluated BEFORE the value is stored, so the position whose predecessor was EOS is
-            // itself EOS.  Storing first and then cutting would leave position s holding the real token while
-            // position s+1 became EOS - one token of history too much.
             cut = cut || t < 0 || t == PLE_EOS_TOKEN_ID;
             ctx[s] = cut ? PLE_EOS_TOKEN_ID : t;
         }
@@ -117,7 +100,6 @@ void iq4nl_dequant_row(const uint8_t* row, float* out160) {
         std::memcpy(&dbits, blk, 2);
         const float d = f32_from_f16(dbits);
         const uint8_t* qs = blk + 2;
-        // SPLIT HALVES: qs[j] holds elements j and j+16, not 2j and 2j+1.
         for (int j = 0; j < 16; ++j) {
             out160[b * 32 + j] = d * (float) kIq4Nl[qs[j] & 0x0F];
             out160[b * 32 + j + 16] = d * (float) kIq4Nl[qs[j] >> 4];
@@ -132,7 +114,7 @@ struct Fp8Table {
         for (int x = 0; x < 256; ++x) {
             const int s = x >> 7, e = (x >> 3) & 15, m = x & 7;
             float f;
-            if (e == 15 && m == 7) f = 0.0f;                     // NaN in e4m3fn; never in a real table, read as 0
+            if (e == 15 && m == 7) f = 0.0f;
             else if (e == 0) f = std::ldexp((float) m / 8.0f, -6);
             else f = std::ldexp(1.0f + (float) m / 8.0f, e - 7);
             v[x] = s ? -f : f;
@@ -140,16 +122,13 @@ struct Fp8Table {
     }
 };
 const Fp8Table kFp8;
-}  // namespace
+}
 
 void fp8_e4m3_dequant_row(const uint8_t* row, float scale, float* out160) {
     for (int j = 0; j < PLE_HEAD_DIM; ++j) out160[j] = kFp8.v[row[j]] * scale;
 }
 
 void bf16_dequant_row(const uint8_t* row, float* out160) {
-    // bfloat16 IS the top 16 bits of a float32, so widening is exact for every value, normal or not - no rounding,
-    // no clamp, no scale. Bytes are assembled little-endian explicitly rather than reinterpreted, so this is the
-    // same on a big-endian host.
     for (int j = 0; j < PLE_HEAD_DIM; ++j) {
         const uint32_t bits = (uint32_t) row[2 * j] | ((uint32_t) row[2 * j + 1] << 8);
         const uint32_t wide = bits << 16;
@@ -159,11 +138,9 @@ void bf16_dequant_row(const uint8_t* row, float* out160) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------
-// THE FORMAT TABLE (see PleFormatInfo). One entry per table type; the block formats decode 5 blocks of 32.
 namespace {
 template <void (*Block)(const uint8_t*, float*), int BlockBytes>
-void dequant_blocks(const uint8_t* row, float /*scale*/, float* out160) {
+void dequant_blocks(const uint8_t* row, float , float* out160) {
     for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) Block(row + (size_t) b * BlockBytes, out160 + b * 32);
 }
 void dequant_iq4_nl(const uint8_t* row, float, float* out160) { iq4nl_dequant_row(row, out160); }
@@ -174,17 +151,13 @@ const PleFormatInfo kPleFormats[] = {
     {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl},
     {PleFormat::Q5_0, "Q5_0", "Q5_0", (PLE_HEAD_DIM / 32) * 22, false, dequant_blocks<strata::dequantize_q5_0, 22>},
     {PleFormat::F8_E4M3, "F8_E4M3", "I8", PLE_ROW_BYTES_FP8, true, dequant_fp8},
-    // Ordinary GGUFs ship the table in other types: Unsloth's UD-Q6_K_XL and Swift-1.5 Q4_K_L as Q8_0, a Q5_K_M finetune as Q5_1
     {PleFormat::Q5_1, "Q5_1", "Q5_1", PLE_ROW_BYTES_Q5_1, false, dequant_blocks<strata::dequantize_q5_1, 24>},
     {PleFormat::Q8_0, "Q8_0", "Q8_0", PLE_ROW_BYTES_Q8_0, false, dequant_blocks<strata::dequantize_q8_0, 34>},
-    // Q4_0 (plain llama-quantize Q4_0 files, #599): 90-byte rows like IQ4_NL (18-byte blocks), a linear 4-bit grid
     {PleFormat::Q4_0, "Q4_0", "Q4_0", PLE_ROW_BYTES, false, dequant_blocks<strata::dequantize_q4_0, 18>},
-    // BF16 (#586): the checkpoint's own table at full precision, 320-byte rows; self-describing, so no scale and no
-    // metadata to trust (tools/ple_fp8_pack.py writes the FP8 form of the same table)
     {PleFormat::BF16, "BF16", "BF16", PLE_ROW_BYTES_BF16, false, dequant_bf16},
 };
 constexpr int kPleFormatCount = (int) (sizeof kPleFormats / sizeof kPleFormats[0]);
-}  // namespace
+}
 
 const PleFormatInfo* ple_formats() { return kPleFormats; }
 int ple_format_count() { return kPleFormatCount; }
@@ -210,10 +183,8 @@ struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
     uint64_t n_rows = 0;
-    const PleFormatInfo* fmt = &ple_format_info(PleFormat::IQ4_NL);   // the table's format (#296: Q5_0 is one of them)
+    const PleFormatInfo* fmt = &ple_format_info(PleFormat::IQ4_NL);
     mutable uint64_t bytes_read = 0;
-    // Direct mode (plan v0.3 P2): the mapping above is released after the header parse and every row comes
-    // from an unbuffered SSD read into `raw`.
     PleIo mode = PleIo::Mmap;
     strata::ngram::PleReader reader;
     strata::ngram::PleReader::Ticket ticket;
@@ -227,20 +198,18 @@ struct PleTable::Impl {
     strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
-    float scale = 1.0f;               // the FP8 table's one scale
-    uint32_t rb = PLE_ROW_BYTES;      // bytes per row
-    // EXL3 n-gram table (`exl3_ngram_trellis`): rows are `1 + PLE_HEAD_DIM*K/16` uint16 ring words (word 0 = fp16
-    // scale), decoded with the mul1 codebook plus a per-head bias (docs/EXL3.md).
+    float scale = 1.0f;
+    uint32_t rb = PLE_ROW_BYTES;
     bool exl3 = false;
     int ng_K = 0;
     uint32_t ng_dim = PLE_HEAD_DIM;
     PleConsts consts = ple_artifact_consts();
     std::vector<uint16_t> mul1_lut;
-    std::vector<float> head_bias;          // [n_heads * ng_dim]
-    std::vector<int64_t> head_offsets;     // [n_heads], the running sums of the head vocab sizes
-    const uint8_t* map_base = nullptr;     // EXL3 Mmap mode only
+    std::vector<float> head_bias;
+    std::vector<int64_t> head_offsets;
+    const uint8_t* map_base = nullptr;
     size_t map_size = 0;
-    std::vector<uint8_t> batch_raw;        // reusable Direct gather_batch buffer
+    std::vector<uint8_t> batch_raw;
     void decode(const uint8_t* row, uint32_t row_index, float* out160) const {
         if (exl3) {
             int head = 0;
@@ -276,15 +245,11 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         close();
         return false;
     }
-    // [160, 320001536]: ne0 = 160 is the FAST axis, so the ROW index is shape[1] and a row is contiguous.
     if (t->shape.size() != 2 || t->shape[0] != (uint64_t) PLE_HEAD_DIM) {
         err = "per_layer_token_embd.weight has an unexpected shape";
         close();
         return false;
     }
-    // The table's type is looked up in the format list (ple_formats()): IQ4_NL (ISTA-DASLab's shard 2, the original's
-    // own GGUF), Q5_0 (#296: OrcaRouter's GGUF), or the FP8 table as shipped: I8 bytes marked strata.ple.format =
-    // f8_e4m3 with strata.ple.scale (tools/ple_fp8_pack.py)
     const PleFormatInfo* fmt = ple_format_for_type(t->type_name());
     if (fmt == nullptr) {
         err = std::string("per_layer_token_embd.weight is ") + t->type_name() + ", not " + ple_format_list();
@@ -303,21 +268,8 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     }
     impl_->fmt = fmt;
     impl_->rb = fmt->row_bytes;
-    // PleReader's row_bytes has been a runtime parameter since the FP8 table (160 B rows) needed it; Q5_0's
-    // 110 B rows go through the exact same generic path (ple_reader_test --selftest covers both 90 and 110 B
-    // rows: straddling, caching, in-flight tickets, keep-alive). This refusal was stale.
     impl_->n_rows = t->shape[1];
 
-    // THE CHECK THAT MAKES THE OFFSET FALSIFIABLE.  The manifest's `shard2_tensor.offset` is 0, but that is
-    // the offset within the GGUF's DATA SECTION: the file's first 192 bytes are a header, and reading at 0
-    // would decode the header plus 192 bytes of shifted rows - still plausible IQ4_NL, and wrong for every
-    // row.  `GgufFile` parses the header, so `tensor_data` is already correct; this asserts the tensor
-    // exactly fills the file from there, which is what makes the whole arrangement checkable rather than
-    // assumed.  A wrong data offset would leave a different remainder.
-    // A shard may hold other tensors too (Swift 1.5's shard 1 holds layers 0-12 and the table): the table must
-    // then fit inside the file at its own offset; alone in its shard (the original's shard 2) it fills it exactly.
-    // The size arithmetic is checked before it is used (#865): a header that claims enough rows to wrap the 64-bit
-    // product, or a data section that starts past the end of the file, must be refused, not compared after wrapping.
     if (impl_->n_rows > std::numeric_limits<uint64_t>::max() / impl_->rb ||
         impl_->file->data_start() > impl_->file->file_size()) {
         err = "PLE table size overflow or invalid data offset in " + gguf_path;
@@ -336,15 +288,13 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                       (unsigned long long) t->offset, (unsigned long long) have,
                       (unsigned long long) impl_->file->data_start());
         err = buf;
-        if (alone && have > need)   // #657: extra bytes after the table: a damaged or wrong file, not a format question
+        if (alone && have > need)
             err += "; the file is longer than its table - delete it and its .done mark and run setup again";
         close();
         return false;
     }
-    impl_->data = impl_->file->tensor_data(*t);        // only a table that fits the file is mapped
+    impl_->data = impl_->file->tensor_data(*t);
     if (io.mode == PleIo::Direct) {
-        // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
-        // the table can enter this process's working set or the file cache through it.
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
         const uint64_t n_rows = impl_->n_rows;
         delete impl_->file;
@@ -360,11 +310,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
 #if defined(_WIN32)
-        // Windows has no mlock: the platform helper raises the process's minimum working set and
-        // VirtualLocks the mapped table instead (ordinary accounts hold the privilege). A failure
-        // falls back to touching the pages, i.e. plain mmap behaviour, with a warning - same as POSIX.
-        // A table that is more than half of the RAM leaves the rest of the process little (the locked pages cannot be
-        // paged out): say so, and go on (recommend, never force).
         MEMORYSTATUSEX ms;
         ms.dwLength = sizeof(ms);
         if (GlobalMemoryStatusEx(&ms) && need > ms.ullTotalPhys / 2)
@@ -375,7 +320,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         if (lr.ok && lr.locked_bytes >= need) {
             impl_->locked = true;
         } else {
-            // a partial lock is not a lock: the unlocked rest would fault on the token path, so give it back
             if (lr.locked_bytes > 0) strata::platform::unlock_resident((void*) impl_->data, lr.locked_bytes);
             std::fprintf(stderr, "strata: PLE table lock failed (%s): touching its pages instead\n",
                          lr.note.c_str());
@@ -388,9 +332,6 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
         madvise((void*) a0, a1 - a0, MADV_WILLNEED);
-        // Fault the table in with several threads first: mlock (and a single toucher) brings it in one page at a time
-        // from one thread, ~0.5 GB/s from a cold file - 106 s for a 54 GB Q8_0 table.  The pages are then resident
-        // and mlock only pins them.
         {
             constexpr uintptr_t kPiece = 64ull << 20;
             const uintptr_t pieces = (a1 - a0 + kPiece - 1) / kPiece;
@@ -449,9 +390,6 @@ bool PleTable::open_exl3(const std::string& path, std::string& err, const PleIoO
         if (kv.first.rfind(prefix + ".shard_", 0) == 0 && kv.first.size() > 8 &&
             kv.first.compare(kv.first.size() - 8, 8, ".trellis") == 0)
             shards.push_back(&kv.second);
-    // The 3.05 turboderp upload splits the rings into 128 shard_N.trellis tensors; later uploads merge
-    // them into one prefix.trellis of the same [rows, words] shape. One tensor is the one-shard case of
-    // the same contiguity check below.
     if (shards.empty()) {
         auto single = tensors.find(prefix + ".trellis");
         if (single != tensors.end() && single->second.shape.size() == 2) shards.push_back(&single->second);
@@ -614,7 +552,7 @@ void PleTable::close() {
     wait_prefetches();
     impl_->reader.close();
     impl_->pending = false;
-    impl_->locked = false;   // the unmap below releases the lock
+    impl_->locked = false;
     impl_->ram_loaded = false;
     impl_->mode = PleIo::Mmap;
     delete impl_->file;
@@ -673,7 +611,7 @@ bool PleTable::issue(const uint32_t* rows16) {
     wait_prefetches();
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
-        if (impl_->pending) return false;              // one token in flight per table
+        if (impl_->pending) return false;
         impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
         impl_->pending = true;
         return true;
@@ -713,8 +651,6 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
-        // Fast path: if all requested tokens match our in-flight/completed prefetch slots, collect them directly
-        // without issuing a second PleReader ticket or copying through RowCache.
         if (impl_->n_prefetch >= n_tokens && n_tokens <= Impl::kMaxPrefetch) {
             bool exact_match = true;
             for (size_t t = 0; t < n_tokens; ++t) {
@@ -767,12 +703,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         return true;
     }
     wait_prefetches();
-    // #1984 #1971: a mapped table that is not in the file cache served this loop as serial demand faults, one random
-    // 4 KiB page at a time (16 rows a token, 16 x the chunk's tokens for a prompt), and the first chunk of a prompt has
-    // only layer 0 to hide it behind: a cold 27 GB table at ~0.2-1 ms a fault is minutes with no progress mark, which
-    // is what the stall watchdog stops.  Ask the OS for the next window's pages in one go (PrefetchVirtualMemory /
-    // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
-    constexpr size_t kWin = 4096;   // rows a window
+    constexpr size_t kWin = 4096;
     auto hint = [&](size_t a, size_t b) {
         if (impl_->data == nullptr || !g_ple_prefetch || impl_->ram_loaded) return;
 #if defined(_WIN32)
@@ -862,7 +793,6 @@ std::string PleTable::io_report() const {
 
 void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     if (impl_->mode == PleIo::Direct) {
-        // `gather` stays const for its existing callers; the reader's state is the table's I/O state.
         PleTable* self = const_cast<PleTable*>(this);
         std::string err;
         if (!self->issue(rows16) || !self->collect(out2560, err)) {
@@ -871,25 +801,11 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
         }
         return;
     }
-    // ================================ SIXTEEN SERIAL PAGE FAULTS, MEASURED ================================
-    //
-    // **THIS COST 2.10-2.61 ms PER TOKEN AND HAD NEVER BEEN IN THE PLAN'S BUDGET AT ALL.**  The round-309
-    // `token host phases` line put it second behind the layer loop among avoidable terms, and the arithmetic
-    // says why: the table is 320,001,536 rows of `PLE_ROW_BYTES` = 90 B in a 26.8 GB mapping, so the sixteen
-    // rows a token needs are 1,440 B - **0.5 MB/s**.  That is not bandwidth, it is latency: sixteen reads into
-    // sixteen different 4 KB pages scattered across 26.8 GB, taken ONE AT A TIME, and on this machine the PLE
-    // shard is 26.8 GB against 63 GB of RAM that the 31.6 GB expert arena is also competing for, so they are
-    // not in the OS cache.  Sixteen serial NVMe reads at ~150 us is 2.4 ms, which is the measurement.
-    //
-    // `PrefetchVirtualMemory` issues all sixteen in ONE call and lets them complete in parallel.  It is a hint
-    // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
-    // so the only risk is that it does nothing.
 #if defined(_WIN32)
     if (impl_->data != nullptr && g_ple_prefetch) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
-            // Out-of-range rows are handled by `read_row` as zeros and have no address to prefetch.
             if (rows16[h] >= impl_->n_rows) continue;
             ranges[n].VirtualAddress = (PVOID) (impl_->data + (size_t) rows16[h] * impl_->rb);
             ranges[n].NumberOfBytes = impl_->rb;
@@ -898,10 +814,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
     }
 #endif
-    // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160
-    // values occupy [h*160, (h+1)*160).  A head-fastest layout would put element (d, h) at d*16 + h and needs
-    // a real transpose - a reshape of the same flat buffer compares equal and would make the check vacuous.
     for (int h = 0; h < PLE_N_HEADS; ++h) read_row(rows16[h], out2560 + (size_t) h * PLE_HEAD_DIM);
 }
 
-}  // namespace strata::kernels
+}

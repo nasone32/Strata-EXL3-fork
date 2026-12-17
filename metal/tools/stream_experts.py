@@ -21,7 +21,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import metal_repack as R  # noqa: E402
+import metal_repack as R
 
 NL, NE = 48, 512
 ALIGN = 16384

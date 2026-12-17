@@ -1,24 +1,3 @@
-// src/mimo/mimo_mtp.cu - see include/strata/mimo/mtp.hpp (the contract) and notes/MIMO-V2-PORT.md §2
-// ("MTP drafter").
-//
-// Correctness first, like src/kernels/cuda/mimo_attn.cu: plain SIMT kernels for the pieces the tree
-// does not already have, the shared kernels everywhere else -
-//
-//   norms        kernels::rms_norm_weighted (square, in place) and prefill::rms_rows (the eh halves,
-//                ld = 2*n_embd), both F32, mean-form, eps from the geometry;
-//   projections  prefill::Gemm::f16 (F16 weights x F16 activation image, F32 out) for rows > 1 and a
-//                one-block-per-output-row F16 gemv at rows == 1 (the q36 driver's decode shape);
-//   attention    kernels::mimo_rope_f16 on q and k (theta = rope_theta_swa, absolute positions from a
-//                device buffer) and mimo_attn_decode / mimo_attn_prefill over the head's flat cache
-//                (window INCLUDES the query, sink RAW, sm_scale = head_dim_qk^-0.5);
-//   swiglu       a private kernel (prefill::swiglu_pair hardcodes its 640-wide shared-expert shape);
-//   argmax       kernels::sample_tokens with greedy parameters over the shared lm_head's logits -
-//                the tree's cross-backend pick (argmax_rows is a CUDA-only shape), ties to the
-//                lowest id.
-//
-// The eh input kernel packs [f32(embed(tok)); hidden] rows so both RMSNorm halves sit in one buffer;
-// the K/V append kernel writes k rows whole (192 lanes) and v rows trimmed to 128, at the rows'
-// absolute positions.  Every launch is on the drafter's stream; the only sync is draft()'s readback.
 #include "strata/mimo/mtp.hpp"
 
 #include "strata/kernels/elementwise.hpp"
@@ -43,8 +22,6 @@ using strata::kernels::f32_from_f16;
 
 constexpr int kThreads = 128;
 
-/// dst[r] = [f32(embed(tokens[r])); hidden[r]] - the eh_proj input with both halves in place for the
-/// two rms_rows calls (the halves are strided by 2*n_embd, which rms_rows' ld exists for).
 __global__ void mtp_eh_input_k(const uint16_t* __restrict__ embed, const int32_t* __restrict__ tokens,
                                const float* __restrict__ hidden, float* __restrict__ dst, int64_t n) {
     const int r = blockIdx.x;
@@ -56,8 +33,6 @@ __global__ void mtp_eh_input_k(const uint16_t* __restrict__ embed, const int32_t
     }
 }
 
-/// pos[r] = pos0 + r, len[r] = pos0 + r + 1: the absolute positions of this window's rows and each
-/// row's own history length (mimo_attn_decode's device arrays; the rope kernel reads pos too).
 __global__ void mtp_pos_len_k(int64_t* __restrict__ pos, int* __restrict__ len, int64_t pos0, int rows) {
     for (int r = threadIdx.x; r < rows; r += blockDim.x) {
         pos[r] = pos0 + r;
@@ -65,13 +40,10 @@ __global__ void mtp_pos_len_k(int64_t* __restrict__ pos, int* __restrict__ len, 
     }
 }
 
-/// Appends one window's k/v rows to a head's flat cache at the rows' absolute positions: k whole
-/// ([n_kv][hd_qk], rope already applied), v trimmed to its first hd_v lanes per head (the checkpoint
-/// pads v to 192; the pack keeps the zeros and the cache stores the real 128).
 __global__ void mtp_kv_append_k(const uint16_t* __restrict__ k16, const uint16_t* __restrict__ v16,
                                 uint16_t* __restrict__ k_cache, uint16_t* __restrict__ v_cache,
                                 const int64_t* __restrict__ pos, int rows, int n_kv, int hd_qk, int hd_v) {
-    const int64_t per = (int64_t) n_kv * hd_qk;   // lanes per row (the v rows are 192-wide too)
+    const int64_t per = (int64_t) n_kv * hd_qk;
     const int64_t g = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= (int64_t) rows * per) return;
     const int r = (int) (g / per), lane = (int) (g % per);
@@ -81,10 +53,6 @@ __global__ void mtp_kv_append_k(const uint16_t* __restrict__ k16, const uint16_t
     if (d < hd_v) v_cache[p * n_kv * hd_v + (int64_t) kvh * hd_v + d] = v16[g];
 }
 
-/// y[o] = sum_i f32(w[o][i]) * f32(x[i]) - the 1-row projection (F16 weight, F16 activation image,
-/// F32 accumulate, one block per output row, the block's lanes striding the row).  The four warp
-/// partials combine through shared memory, not a partial-mask shuffle: a 4-lane `__shfl_down_sync`
-/// reads inactive lanes (undefined, and a hardware exception on gfx1100).
 __global__ void mtp_gemv_k(const uint16_t* __restrict__ w_in, const uint16_t* __restrict__ x, float* __restrict__ y,
                            int n_in) {
     __shared__ float sh[kThreads / 32];
@@ -103,8 +71,6 @@ __global__ void mtp_gemv_k(const uint16_t* __restrict__ w_in, const uint16_t* __
     }
 }
 
-/// y[i] = f16(silu(g[i]) * u[i]), saturated at the F16 max (what a value past 65504 must become to
-/// stay a finite activation; prefill::swiglu_pair's hf_sat arithmetic at a runtime width).
 __global__ void mtp_swiglu_k(const float* __restrict__ g, const float* __restrict__ u, uint16_t* __restrict__ y,
                              int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -125,9 +91,7 @@ bool launch_ok(const char* what, std::string& err) {
     return true;
 }
 
-}  // namespace
-
-// --------------------------------------------------------------------------- lifecycle
+}
 
 MimoMtp::~MimoMtp() {
     if (device_ >= 0) {
@@ -135,7 +99,7 @@ MimoMtp::~MimoMtp() {
         (void) cudaGetDevice(&cur);
         if (cur != device_) (void) cudaSetDevice(device_);
     }
-    if (gemm_) delete gemm_;   // its destructor frees its own buffers on the drafter's device
+    if (gemm_) delete gemm_;
     for (void* p : owned_) (void) cudaFree(p);
     owned_.clear();
 }
@@ -186,7 +150,7 @@ bool MimoMtp::init(const core::MimoGeometry& g, const MimoPack* pack, int device
     stream_ = stream;
     pack_ = pack;
 
-    head_kv_stride_ = capacity_ * n_kv_ * hd_qk_;   // the V plane's rows are shorter; sized by K
+    head_kv_stride_ = capacity_ * n_kv_ * hd_qk_;
     plane_kv_stride_ = head_kv_stride_ * n_heads_;
 
     auto alloc = [&](void** p, size_t bytes) -> bool {
@@ -201,7 +165,7 @@ bool MimoMtp::init(const core::MimoGeometry& g, const MimoPack* pack, int device
     };
 
     const int64_t n = n_embd_, R = max_rows_;
-    if (!alloc((void**) &kv_, (size_t) 2 * plane_kv_stride_ * 2) ||                                             // F16
+    if (!alloc((void**) &kv_, (size_t) 2 * plane_kv_stride_ * 2) ||
         !alloc((void**) &eh32_, (size_t) R * 2 * n * 4) || !alloc((void**) &eh16_, (size_t) R * 2 * n * 2) ||
         !alloc((void**) &x32_, (size_t) R * n * 4) || !alloc((void**) &t32_, (size_t) R * n * 4) ||
         !alloc((void**) &t16_, (size_t) R * n * 2) ||
@@ -228,8 +192,6 @@ void MimoMtp::rewind(int64_t len) {
     if (len > capacity_) len = capacity_;
     committed_ = len;
 }
-
-// --------------------------------------------------------------------------- forward
 
 bool MimoMtp::proj(const void* w, const uint16_t* x16, float* y32, int rows, int n_out, int n_in,
                    std::string& err) {
@@ -258,14 +220,11 @@ bool MimoMtp::head_forward(int head, const int32_t* tokens, const float* hidden_
     const int64_t elems = (int64_t) rows * n;
 
     uint16_t* k_cache = kv_ + (size_t) head * head_kv_stride_;
-    uint16_t* v_cache = kv_ + plane_kv_stride_ + (size_t) head * head_kv_stride_;   // V plane, K-sized stride
+    uint16_t* v_cache = kv_ + plane_kv_stride_ + (size_t) head * head_kv_stride_;
 
-    // positions first (rope, the append and the decode attention all read them from the device)
     mtp_pos_len_k<<<1, kThreads, 0, st>>>(d_pos_, d_len_, pos0, rows);
     if (!launch_ok("pos/len", err)) return false;
 
-    // x = eh_proj([enorm(embed(tok)); hnorm(hidden)]) - embedding FIRST, each half RMSNorm'd with the
-    // geometry eps, concat width 2*n_embd
     mtp_eh_input_k<<<(unsigned) rows, kThreads, 0, st>>>((const uint16_t*) pack_->embed, tokens, hidden_rows, eh32_,
                                                          (int) n);
     prefill::rms_rows(eh32_, (const float*) H.enorm, rows, n, 2 * n, (float) eps_, stream_);
@@ -273,7 +232,6 @@ bool MimoMtp::head_forward(int head, const int32_t* tokens, const float* hidden_
     kernels::f32_to_f16_bulk(eh32_, eh16_, 2 * elems, stream_);
     if (!proj(H.eh, eh16_, x32_, rows, (int) n, (int) (2 * n), err)) return false;
 
-    // h = norm_attn(x); k/v from h, rope k at the absolute positions, append to the head's cache
     if (cudaMemcpyAsync(t32_, x32_, (size_t) elems * 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
         !launch_ok("residual copy", err))
         return false;
@@ -301,8 +259,6 @@ bool MimoMtp::head_forward(int head, const int32_t* tokens, const float* hidden_
     }
     if (kv_only) return true;
 
-    // attention over the head's own cache: decode (1 row, its own position/length) or prefill
-    // (consecutive rows, causal inside the chunk); sink raw when the head has one
     if (rows == 1)
         kernels::mimo_attn_decode(q16_, k_cache, v_cache, attn32_, d_pos_, d_len_, 1, n_q_, n_kv_, hd_qk_, hd_v_,
                                   (int) capacity_, window_, H.sink, sm_scale_, stream_);
@@ -311,7 +267,6 @@ bool MimoMtp::head_forward(int head, const int32_t* tokens, const float* hidden_
                                    (int) capacity_, window_, H.sink, sm_scale_, stream_);
     if (!launch_ok("attention", err)) return false;
 
-    // x += o_proj(attn) and the dense SwiGLU MLP, F32 residuals throughout
     kernels::f32_to_f16_bulk(attn32_, attn16_, (int64_t) rows * n_q_ * hd_v_, stream_);
     if (!proj(H.o, attn16_, t32_, rows, (int) n, n_q_ * hd_v_, err)) return false;
     kernels::add_inplace(x32_, t32_, elems, stream_);
@@ -332,7 +287,6 @@ bool MimoMtp::head_forward(int head, const int32_t* tokens, const float* hidden_
     if (!proj(H.mlp_down, act16_, t32_, rows, (int) n, (int) inter_, err)) return false;
     kernels::add_inplace(x32_, t32_, elems, stream_);
 
-    // the head's output state: final_layernorm(x), kept per head for the lm_head
     float* out = head_out_ + (size_t) head * max_rows_ * n;
     if (cudaMemcpyAsync(out, x32_, (size_t) elems * 4, cudaMemcpyDeviceToDevice, st) != cudaSuccess ||
         !launch_ok("state copy", err))
@@ -340,8 +294,6 @@ bool MimoMtp::head_forward(int head, const int32_t* tokens, const float* hidden_
     kernels::rms_norm_weighted(out, (const float*) H.norm_final, rows, n, (float) eps_, stream_);
     return true;
 }
-
-// --------------------------------------------------------------------------- the protocol
 
 bool MimoMtp::catch_up(const int32_t* tokens, const float* hidden_rows, int n, int64_t pos0, std::string& err) {
     if (n == 0) return true;
@@ -358,7 +310,7 @@ bool MimoMtp::catch_up(const int32_t* tokens, const float* hidden_rows, int n, i
         for (int64_t off = 0; off < n; off += max_rows_) {
             const int rows = (int) std::min<int64_t>(max_rows_, n - off);
             if (!head_forward(h, tokens + off, hidden_rows + (size_t) off * n_embd_, rows, pos0 + off,
-                              /*kv_only =*/true, err))
+                              true, err))
                 return false;
         }
     committed_ = pos0 + n;
@@ -382,12 +334,8 @@ bool MimoMtp::draft(const int32_t* anchor_token, const float* anchor_hidden, int
     }
     const int32_t* tok = anchor_token;
     for (int k = 0; k < n_heads_; ++k) {
-        // step k: heads k..2 run the token; head k fully (its pick feeds the next step), the deeper
-        // ones K/V-only so every head's cache keeps the whole chain
         for (int h = k; h < n_heads_; ++h)
             if (!head_forward(h, tok, anchor_hidden, 1, anchor_pos + k, h != k, err)) return false;
-        // the shared lm_head over head k's state, argmax (ties to the lowest id): sample_tokens with
-        // greedy parameters is the tree's cross-backend pick (argmax_rows is a CUDA-only shape)
         kernels::f32_to_f16_bulk(head_state(k), t16_, n_embd_, stream_);
         if (!proj(pack_->lm_head, t16_, logits_, 1, (int) n_vocab_, (int) n_embd_, err)) return false;
         kernels::SamplerParams sp;
@@ -405,4 +353,4 @@ bool MimoMtp::draft(const int32_t* anchor_token, const float* anchor_hidden, int
     return true;
 }
 
-}  // namespace strata::mimo
+}

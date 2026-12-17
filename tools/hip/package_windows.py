@@ -36,9 +36,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ASSET = "strata-windows-x64-hip.zip"
 PROGRAMS = ("strata.exe", "strata-device.exe")
-DYNAMIC = ("amd_comgr.dll",)                     # LoadLibrary'd by amdhip64_7.dll: not in any import table
+DYNAMIC = ("amd_comgr.dll",)
 CRT = ("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "vcruntime140.dll", "vcruntime140_1.dll")
-KPACKS = ("blas_lib",)       # rocblas.dll's own device code; rocSOLVER's (27 MB per arch) is never launched by Strata
+KPACKS = ("blas_lib",)
 LICENSES = ("rocblas", "rocsolver", "hipblas", "hipblas-common", "hipblaslt", "amd_comgr", "rocm-core")
 NOTICE = """Strata's Windows HIP engine ships these AMD ROCm components unmodified, from AMD's TheRock Python wheels
 (ROCm {rocm}, https://nightly.repo.amd.com/rocm/whl-next/, built from https://github.com/ROCm/TheRock):
@@ -85,7 +85,6 @@ def main() -> int:
     for p in PROGRAMS:
         shutil.copy2(a.build / p, stage / p)
 
-    # the ROCm DLLs: the programs' imports, followed through the ROCm DLLs themselves
     rocm_dlls = {p.name.lower(): p for p in rbin.glob("*.dll")}
     need, todo, crt = [], [stage / p for p in PROGRAMS] + [rbin / d for d in DYNAMIC], set()
     while todo:
@@ -107,30 +106,24 @@ def main() -> int:
         sys.exit("VCToolsRedistDir is not set: run this from a Visual Studio x64 developer prompt (vcvars64.bat)")
     for d in sorted(crt):
         shutil.copy2(cdir / d, stage / "rocm" / "bin" / d)
-    # #468 #461: the HIP runtime (and the compiler it loads by name) next to the exes as well - Windows searches the
-    # exe's folder before System32, where an AMD driver may install its own amdhip64_7.dll (found before PATH's
-    # rocm/bin); rocBLAS/hipBLASLt stay in rocm/bin, which they resolve their kernel libraries and ../.kpack from
-    # #461: and everything those two import (amdhip64_7.dll needs rocm_kpack.dll and the C++ runtime, or its full-path
-    # load fails with error 126 and Windows falls back to System32's copy): the closure of their PE import tables
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from dll_closure import dll_closure
     roots = sorted(f.name for pat in ("amdhip64_*.dll", "amd_comgr*.dll") for f in (stage / "rocm" / "bin").glob(pat))
     for name in dll_closure(stage / "rocm" / "bin", roots):
         shutil.copy2(stage / "rocm" / "bin" / name, stage / name)
 
-    # the GEMM kernels and the libraries' own device code, for these archs
     lib = stage / "rocm" / "bin" / "rocblas" / "library"
     lib.mkdir(parents=True)
     for f in (rbin / "rocblas" / "library").iterdir():
         m = re.search(r"gfx[0-9a-f]+", f.name)
         if m is None or m.group() in archs:
-            if f.is_dir():                                # the gfx1151 wheel keeps its rocBLAS kernels in library/gfx1151/
+            if f.is_dir():
                 shutil.copytree(f, lib / f.name)
             else:
                 shutil.copy2(f, lib / f.name)
     for arch in archs:
         src = rbin / "hipblaslt" / "library" / arch
-        if src.is_dir():                                  # hipBLASLt has no RDNA2 (gfx1030) kernels
+        if src.is_dir():
             shutil.copytree(src, stage / "rocm" / "bin" / "hipblaslt" / "library" / arch)
     kp = stage / "rocm" / ".kpack"
     kp.mkdir()

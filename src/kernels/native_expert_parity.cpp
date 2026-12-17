@@ -1,15 +1,3 @@
-// src/kernels/native_expert_parity.cpp - plan v0.3 P6: one native expert three ways.
-//
-//     build/native_expert_parity <shard.gguf> [layer ...]     real rows (a split model's shards are found by name)
-//     build/native_expert_parity --synthetic GU/DOWN ...      random weights quantized by ggml (e.g. q4_K/q5_1)
-//     build/native_expert_parity --q5_1-min                   the Q5_1 min term on crafted activations
-//
-// (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
-// (ggml-cpu vec_dot with its quantized activations), (c) the GPU path (`native_expert_grouped`, q8_1
-// activations).  (b) and (c) each differ from (a) by their activation rounding only (a few 1e-3 relative).  (c) runs
-// twice, with the kernels that decode a weight part once for all entries and with the per-entry ones: bitwise equal.
-// (d) the GPU dequantizers of the prompt path and the embedding against `to_float` (Q8_0: bit for bit).
-// The synthetic mode and (d) follow eddoursul/Strata 8029fa9.
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -48,11 +36,9 @@ namespace {
 constexpr int NT = 3, E = 7;
 constexpr int64_t H = 2560, FF = 640;
 
-// The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
                cudaStream_t s) {
     int failures = 0;
-    // (a) the float reference
     const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);
     const auto* td = ggml_get_type_traits((ggml_type) f.d_type);
     std::vector<float> G((size_t) FF * H), U((size_t) FF * H), D((size_t) H * FF);
@@ -61,7 +47,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         tg->to_float(blob.data() + f.up_off + r * f.gu_row, U.data() + r * H, H);
     }
     for (int64_t r = 0; r < H; ++r) td->to_float(blob.data() + f.down_off + r * f.d_row, D.data() + r * FF, FF);
-    if (f.tail_off) {   // the blob's scales, as the engine applies them (gate and up as read, down on its output)
+    if (f.tail_off) {
         float tail[4];
         std::memcpy(tail, blob.data() + f.tail_off, sizeof tail);
         for (auto& v : G) v *= tail[0];
@@ -86,7 +72,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             ref[k * H + r] = (float) o;
         }
     }
-    // (b) the CPU
     {
         std::vector<std::vector<uint8_t>> act(NT, std::vector<uint8_t>(cpu::kNativeActBytes));
         std::vector<std::vector<uint8_t>> hq(NT, std::vector<uint8_t>(cpu::kNativeHBytes));
@@ -101,18 +86,14 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             ffp[k] = ff[k].data();
         }
         cpu::native_gu_rows(f, blob.data(), a, NT, ffp, 0, (int) FF);
-        // either multi-token kernel: IQ4_XS has an AVX-2 one and no AVX-512 one, so the gate cannot be
-        // iq512_supported alone - that would leave the format untested on every CPU.
         if (cpu::iq512_supported(f.gu_type) || cpu::iq256_supported(f.gu_type)) {
-            // ggml's own vec_dot, same Q8_K activations: the reference for both multi-token kernels
-            // (float-order differences only)
             const auto* tc = ggml_get_type_traits_cpu((ggml_type) f.gu_type);
             std::vector<float> gref((size_t) NT * FF);
             for (int k = 0; k < NT; ++k)
                 for (int64_t r = 0; r < FF; ++r)
                     tc->vec_dot((int) H, &gref[k * FF + r], 0, blob.data() + r * f.gu_row, 0, a[k], 0, 1);
             double usg = 0.0;
-            {   // ggml single-token throughput, the weights cache-resident (compute bound)
+            {
                 const int it = 50;
                 auto t0 = std::chrono::steady_clock::now();
                 for (int i = 0; i < it; ++i)
@@ -124,7 +105,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 auto t1 = std::chrono::steady_clock::now();
                 usg = std::chrono::duration<double, std::micro>(t1 - t0).count() / it;
             }
-            // one multi-token kernel: parity against ggml's vec_dot, then one-token and NT-token throughput
             auto check = [&](const char* tag, bool is512) {
                 std::vector<float> g((size_t) NT * FF);
                 float* gp[NT];
@@ -133,9 +113,9 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                 const double rg = rel(g, gref);
                 std::printf("          %s %s gate rows vs ggml vec_dot: rel %.2e\n",
                             ggml_type_name((ggml_type) f.gu_type), tag, rg);
-                if (rg > 1e-5) {   // ggml's own vec_dot is the reference: above 1e-5 it is a real mismatch,
+                if (rg > 1e-5) {
                     std::printf("          %s %s gate rows MISMATCH (rel %.2e > 1e-5)\n",
-                                ggml_type_name((ggml_type) f.gu_type), tag, rg);   // not rounding (measured 3e-8)
+                                ggml_type_name((ggml_type) f.gu_type), tag, rg);
                     ++failures;
                 }
                 float* f1[1] = {ffp[0]};
@@ -152,9 +132,8 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                             tag, us1, 2.0 * f.up_off / us1 / 1e3, usg, 2.0 * f.up_off / usg / 1e3);
                 std::printf("          gate+up %d tokens one thread: %s %.0f us vs ggml %d x %.0f us\n", NT, tag, usn, NT, usg);
             };
-            // guarded: the binary runs on AVX-2 CPUs too, and IQ4_XS has no AVX-512 kernel (an empty switch)
             if (cpu::cpu_avx512_ok() && cpu::iq512_supported(f.gu_type)) check("avx512", true);
-            if (cpu::cpu_avx2_ok() && cpu::iq256_supported(f.gu_type)) check("avx2", false);   // no AVX2: ggml-cpu only
+            if (cpu::cpu_avx2_ok() && cpu::iq256_supported(f.gu_type)) check("avx2", false);
         }
         for (int k = 0; k < NT; ++k) {
             cpu::native_quant_h(f, ff[k].data(), hq[k].data());
@@ -162,11 +141,9 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             op[k] = got_c.data() + k * H;
         }
         cpu::native_down_rows(f, blob.data(), hp, NT, op, 0, (int) H);
-        {   // #152: a token's rows must not depend on how many tokens share the call - each token alone (nt = 1)
-            // against its row of the NT-token call above, bit for bit, gate/up and down
+        {
             size_t gu_diff = 0, dn_diff = 0;
             std::vector<float> one_ff(FF), one_out(H);
-            // the NT-token gate/up rows again: the throughput loops above overwrote ff with other kernels' rows
             for (int k = 0; k < NT; ++k) ffp[k] = ff[k].data();
             cpu::native_gu_rows(f, blob.data(), a, NT, ffp, 0, (int) FF);
             for (int k = 0; k < NT; ++k) {
@@ -183,8 +160,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                         gu_diff, dn_diff);
             if (gu_diff || dn_diff) ++failures;
         }
-        // UD-Q4_K_XL's formats: the multi-token AVX2 kernels (kq_avx2.cpp) against ggml-cpu's vec_dot per token,
-        // BIT FOR BIT, for 1..8 tokens; then the time of 4 tokens (a verify window) both ways
         for (int role = 0; role < 2; ++role) {
             const int type = role == 0 ? f.gu_type : f.d_type;
             if (!cpu::cpu_avx2_ok() || !cpu::kq256_supported(type) || (role == 0 && type != 12)) continue;
@@ -231,15 +206,12 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             if (differ) ++failures;
         }
         if (cpu::q2_native_kernels(f.d_type)) {
-            // (b2) the GGUF-layout Q2_0 kernel the pool uses for Q2_0 down projections - the AVX-512 one
-            // where the CPU has it, the AVX-2 one (q2_avx2.cpp) where it does not.  Calling the AVX-512
-            // kernel unconditionally faults on a Zen 2/3 CPU.
             std::vector<cpu::ActQ> a2(NT);
             const cpu::ActQ* ap[NT];
             std::vector<float> alt((size_t) NT * H);
             float* altp[NT];
             for (int k = 0; k < NT; ++k) {
-                cpu::act_quant_any(ff[k].data(), (int) FF, a2[k]);   // gated: AVX-512 or AVX-2 per CPU
+                cpu::act_quant_any(ff[k].data(), (int) FF, a2[k]);
                 ap[k] = &a2[k];
                 altp[k] = alt.data() + k * H;
             }
@@ -248,8 +220,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                         cpu::cpu_avx512_ok() ? "AVX-512" : "AVX-2", rel(alt, got_c));
         }
         if (f.d_type == 20 && cpu::cpu_avx2_ok()) {
-            // (b3) the IQ4_NL multi-token AVX-2 kernel the pool now uses for IQ4_NL down projections,
-            // against ggml-cpu's single-token vec_dot on the SAME Q8_0 activations (h), plus timing.
             std::vector<float> alt((size_t) NT * H), refd((size_t) NT * H);
             float* altp[NT];
             for (int k = 0; k < NT; ++k) altp[k] = alt.data() + k * H;
@@ -261,7 +231,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                                  blob.data() + f.down_off + (size_t) r * f.d_row, 0, hp[k], 0, 1);
             const double rdn = rel(alt, refd);
             std::printf("          iq4_nl AVX-2 multi-token down vs ggml down: rel %.2e\n", rdn);
-            if (rdn > 1e-5) {   // measured 1e-7; same reasoning as the gate/up rows above
+            if (rdn > 1e-5) {
                 std::printf("          iq4_nl down MISMATCH (rel %.2e > 1e-5)\n", rdn);
                 ++failures;
             }
@@ -283,7 +253,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                         (double) (f.bytes - f.down_off) / usg / 1e3);
         }
     }
-    // (c) the GPU: one group holding the NT entries
     {
         const auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
         void *dblob, *dx, *dxq, *dscr;
@@ -313,8 +282,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         strata::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, dscr, dout, s);
         cudaStreamSynchronize(s);
         cudaMemcpy(got_g.data(), dout, got_g.size() * 4, cudaMemcpyDeviceToHost);
-        {   // the kernels that decode a weight part once for the NT entries, bitwise vs the per-entry ones (#242;
-            // the formats without a decode-once split take the per-entry kernels either way)
+        {
             std::vector<float> old_g(got_g.size());
             const bool was = strata::kernels::iq_old_kernels();
             strata::kernels::iq_set_old_kernels(!was);
@@ -326,7 +294,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             std::printf("          gpu decode-once vs per-entry kernels: %s\n", same ? "bitwise equal" : "MISMATCH");
             if (!same) ++failures;
         }
-        {   // (d) the GPU dequantizers (prompt path: iq_dequant_f32/_f16; embedding: iq_embed_rows) against to_float
+        {
             float* dq = nullptr;
             uint16_t* dh = nullptr;
             int32_t* dtk = nullptr;
@@ -336,7 +304,7 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             std::vector<float> got_dq((size_t) FF * H);
             std::vector<uint16_t> got_h((size_t) FF * H);
             std::vector<int32_t> tk((size_t) FF);
-            for (int64_t r = 0; r < FF; ++r) tk[(size_t) r] = (int32_t) (FF - 1 - r);   // rows in reverse order
+            for (int64_t r = 0; r < FF; ++r) tk[(size_t) r] = (int32_t) (FF - 1 - r);
             cudaMemcpy(dtk, tk.data(), tk.size() * 4, cudaMemcpyHostToDevice);
             double dq_err = 0.0;
             size_t differ = 0, h_differ = 0;
@@ -355,7 +323,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
                     h_differ += got_h[i] != ggml_fp32_to_fp16(got_dq[i]);
                 }
             }
-            // the gate matrix as an embedding table of FF rows of H values
             strata::kernels::iq_embed_rows(f.gu_type, dblob, f.gu_row, dtk, FF, H, dq, s);
             cudaStreamSynchronize(s);
             cudaMemcpy(got_dq.data(), dq, got_dq.size() * 4, cudaMemcpyDeviceToHost);
@@ -366,7 +333,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
             std::printf("          GPU dequant vs ggml to_float: rel %.2e, %zu of %lld values differ in any bit; fp16 of "
                         "it: %zu differ; embedding rows: %zu of %lld differ\n", dq_err, differ, (long long) (3 * FF * H),
                         h_differ, emb_differ, (long long) FF);
-            // exact where there is one product (Q8_0), a rounding at most elsewhere (fused multiply-adds)
             const bool exact = f.gu_type == 8 && f.d_type == 8;
             if (!(dq_err < 1e-6) || h_differ || (exact && (differ || emb_differ))) ++failures;
         }
@@ -393,7 +359,6 @@ int type_of(std::string name) {
     return -1;
 }
 
-// Random weights (rows of different magnitudes) quantized by ggml into the blob layout.
 std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     std::vector<uint8_t> blob(f.bytes);
     std::mt19937 rng(seed);
@@ -411,7 +376,7 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     quant(f.gu_type, FF, H, blob.data());
     quant(f.gu_type, FF, H, blob.data() + f.up_off);
     quant(f.d_type, H, FF, blob.data() + f.down_off);
-    if (f.tail_off) {   // NVFP4's {s_gate, s_up, s_down, 0}: non-unit for an NVFP4 projection, 1.0 for another format
+    if (f.tail_off) {
         const bool g4 = f.gu_type == 40, d4 = f.d_type == 40;
         const float tail[4] = {g4 ? 0.75f : 1.f, g4 ? 1.25f : 1.f, d4 ? 0.5f : 1.f, 0.f};
         std::memcpy(blob.data() + f.tail_off, tail, sizeof tail);
@@ -419,24 +384,19 @@ std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed) {
     return blob;
 }
 
-// The Q5_1 min term.  Activations x = d * (q + 0.45) round to q, so each q8_1 block's sum of the ORIGINAL values
-// (`ds.y`, what llama.cpp CUDA multiplies the min by) exceeds d * sum(q) by 0.45 * 32 * d.  The GPU dot must take
-// the quantized sum, as ggml-cpu's vec_dot does: equal to ggml-cpu on the same blocks with s = d * sum(q), and far
-// from the ds.y variant.  Weights with large mins make the difference visible.
 int check_q5_1_min(cudaStream_t s) {
     constexpr int n = 640, rows = 64;
-    ggml_cpu_init();   // the fp16 tables vec_dot uses (the other modes get this through native_fmt)
+    ggml_cpu_init();
     std::mt19937 rng(5);
     std::uniform_int_distribution<int> qd(-100, 100);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> w((size_t) rows * n), x(n);
-    for (auto& v : w) v = 0.3f + 0.05f * nd(rng);        // positive weights: a large min per block
+    for (auto& v : w) v = 0.3f + 0.05f * nd(rng);
     const float d = 0.01f;
     for (auto& v : x) v = d * ((float) qd(rng) + 0.45f);
     const size_t row_bytes = ggml_row_size(GGML_TYPE_Q5_1, n);
     std::vector<uint8_t> wq((size_t) rows * row_bytes);
     ggml_quantize_chunk(GGML_TYPE_Q5_1, w.data(), wq.data(), 0, rows, n, nullptr);
-    // the GPU: its own q8_1 quantizer, then iq_mmvq on Q5_1
     void *dw, *dx, *dxq;
     float* dy;
     cudaMalloc(&dw, wq.size());
@@ -453,8 +413,7 @@ int check_q5_1_min(cudaStream_t s) {
     cudaMemcpy(gpu.data(), dy, rows * 4, cudaMemcpyDeviceToHost);
     cudaMemcpy(xq.data(), dxq, xq.size(), cudaMemcpyDeviceToHost);
     cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
-    // ggml-cpu on the GPU's own blocks: once with s = d * sum(q) (the quantized sum), once with s = ds.y as stored
-    struct Q81 { ggml_fp16_t d, s; int8_t qs[32]; };   // ggml's block_q8_1: {d, s} halves, 32 codes
+    struct Q81 { ggml_fp16_t d, s; int8_t qs[32]; };
     static_assert(sizeof(Q81) == 36, "block_q8_1 layout");
     auto* blocks = (Q81*) xq.data();
     std::vector<Q81> qsum(blocks, blocks + n / 32);
@@ -474,7 +433,6 @@ int check_q5_1_min(cudaStream_t s) {
         tc->vec_dot(n, &stored[r], 0, row, 0, blocks, 0, 1);
     }
     const double e_q = rel(gpu, want), e_s = rel(gpu, stored);
-    // the quantized sum goes through fp16 in ggml-cpu's block (s is a half), so 1e-3 rather than bitwise
     const bool ok = e_q < 1e-3 && e_s > 10 * e_q && shift > 0.0;
     std::printf("q5_1 min   row 0: GPU %.6g, ggml-cpu (quantized sum) %.6g, (stored sum) %.6g\n", gpu[0], want[0],
                 stored[0]);
@@ -482,8 +440,6 @@ int check_q5_1_min(cudaStream_t s) {
                 "(largest per-block sum shift %.3g)  %s\n", e_q, e_s, shift, ok ? "ok" : "FAIL");
     return ok ? 0 : 1;
 }
-// #290: the BF16 token embedding (--embd-gguf) - iq_embed_rows and iq_dequant_f32 on a random BF16 table against
-// the exact widening (bits << 16), every bit; rows gathered out of order, with repeats
 int check_bf16_embd(cudaStream_t s) {
     constexpr int kBf16 = 30;
     const int64_t H = 2560, V = 61, NT = 97;
@@ -495,7 +451,7 @@ int check_bf16_embd(cudaStream_t s) {
     }
     std::mt19937 rng(290);
     std::vector<uint16_t> table((size_t) (V * H));
-    for (auto& v : table) {   // any bit pattern but NaN (a NaN's payload is not what the test is about)
+    for (auto& v : table) {
         do v = (uint16_t) (rng() & 0xffff); while ((v & 0x7f80) == 0x7f80 && (v & 0x7f));
     }
     std::vector<int32_t> tok((size_t) NT);
@@ -505,7 +461,7 @@ int check_bf16_embd(cudaStream_t s) {
     float* dout = nullptr;
     cudaMalloc(&dt, table.size() * 2);
     cudaMalloc((void**) &dtok, tok.size() * 4);
-    const int64_t out_rows = NT > V ? NT : V;   // the gathered rows (NT) and the whole table (V) share the buffer
+    const int64_t out_rows = NT > V ? NT : V;
     cudaMalloc((void**) &dout, (size_t) (out_rows * H) * 4);
     cudaMemcpy(dt, table.data(), table.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice);
@@ -535,10 +491,10 @@ int check_bf16_embd(cudaStream_t s) {
     return failures;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
-    setvbuf(stdout, nullptr, _IONBF, 0);   // keep the trail on a crash
+    setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc < 2) {
         std::fprintf(stderr, "usage: native_expert_parity <shard.gguf> [layer ...]\n"
                              "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1)\n"
@@ -546,7 +502,6 @@ int main(int argc, char** argv) {
                              "       native_expert_parity --bf16-embd\n");
         return 2;
     }
-    // #152's width check tests the opt-in rule (the multi-token kernels from one token on)
     if (std::getenv("STRATA_IQ_MT_MIN") == nullptr) {
 #ifdef _WIN32
         _putenv_s("STRATA_IQ_MT_MIN", "1");
@@ -587,7 +542,7 @@ int main(int argc, char** argv) {
             const strata::TensorInfo* t[3] = {};
             const uint8_t* data[3] = {};
             const char* roles[3] = {"gate", "up", "down"};
-            for (int r = 0; r < 3; ++r) {   // each role from the shard that holds it
+            for (int r = 0; r < 3; ++r) {
                 size_t at = 0;
                 t[r] = model.find("blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight", &at);
                 if (t[r]) data[r] = model.shard(at).tensor_data(*t[r]);

@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import setup  # noqa: E402
+import setup
 
 
 def amd(index, arch="gfx1201"):

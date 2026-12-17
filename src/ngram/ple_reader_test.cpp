@@ -1,11 +1,3 @@
-// src/ngram/ple_reader_test.cpp - plan v0.3 P2: the direct SSD row reader against ground truth.
-//
-//   ple_reader_test --selftest [--dir D]        synthetic table file; CPU and disk only, no model, no GPU
-//   ple_reader_test --gguf SHARD2 [--rows N]    the real table: Direct vs Mmap bytes for N random rows (+ the
-//                                               16 rows of every token in --tokens FILE), with read latencies
-//
-// Every row the synthetic table holds encodes its own index, so a wrong offset, a straddle mishandled or a
-// dedup slot mixed up shows as a mismatch rather than as plausible data.
 #include "strata/kernels/ngram.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/direct_file.hpp"
@@ -39,7 +31,7 @@ int g_fail = 0;
         }                                                        \
     } while (0)
 
-constexpr uint64_t HEADER = 192;   // the real shard's data offset, so rows are misaligned the same way
+constexpr uint64_t HEADER = 192;
 
 void expected_row(uint32_t row, uint32_t rb, uint8_t* out) {
     for (uint32_t b = 0; b < rb; ++b) out[b] = (uint8_t) ((row * 2654435761u + b * 97u) >> 7);
@@ -75,34 +67,26 @@ bool check_rows(ng::PleReader& rd, const std::vector<uint32_t>& rows, uint32_t n
     return true;
 }
 
-/// THE BF16 TABLE, and the claim it rests on.  A bfloat16 is literally the top half of a float32, so widening
-/// one is a shift: exact for every value, normal or not, with no rounding to hide behind.  These patterns are
-/// the ones a lossy path would break on - the subnormals and the NaN/inf encodings a saturating cast to FP8
-/// would collapse - so a table that came back through the FP8 route would not reproduce all of them.
 void bf16_widening_is_exact() {
-    const uint16_t bits[] = {0x0000, 0x8000, 0x3f80, 0xbf80, 0x7f7f, 0xff7f,  // 0, -0, 1, -1, max, -max
-                             0x0001, 0x8001, 0x007f, 0x7f80, 0xff80,          // smallest subnormals, +-inf
-                             0x7fc0, 0x7f81, 0x4049, 0xc249, 0x3c75};        // NaN, signalling NaN, 3.14, -3.14
+    const uint16_t bits[] = {0x0000, 0x8000, 0x3f80, 0xbf80, 0x7f7f, 0xff7f,
+                             0x0001, 0x8001, 0x007f, 0x7f80, 0xff80,
+                             0x7fc0, 0x7f81, 0x4049, 0xc249, 0x3c75};
     for (uint16_t b : bits) {
         uint8_t row[2 * k::PLE_HEAD_DIM];
         std::memset(row, 0, sizeof row);
-        row[0] = (uint8_t) b;                       // little-endian: the low byte first
+        row[0] = (uint8_t) b;
         row[1] = (uint8_t) (b >> 8);
         float out[k::PLE_HEAD_DIM];
         k::bf16_dequant_row(row, out);
         uint32_t want = (uint32_t) b << 16, got;
         std::memcpy(&got, &out[0], sizeof got);
         CHECK(got == want, "bf16 0x%04x widened to 0x%08x, not 0x%08x", b, got, want);
-        bool tail_zero = true;                      // one element under test must not have shifted the rest
+        bool tail_zero = true;
         for (int j = 1; j < k::PLE_HEAD_DIM; ++j) tail_zero = tail_zero && out[j] == 0.0f;
         CHECK(tail_zero, "bf16 0x%04x: the rest of the row is not zero", b);
     }
 }
 
-/// EVERY FORMAT OF THE TABLE, END TO END (table-driven: one entry in `k::ple_formats()` is one run here). A minimal
-/// PLE-only GGUF holds `rows` rows of that format's row size, each filled with bytes that encode the row, and both I/O
-/// modes must return exactly what the format's own dequantizer makes of those bytes - so the row width, the offset
-/// and the type lookup all have to be right for every format, not only for IQ4_NL.
 uint32_t gguf_type_id(const char* name) {
     static const struct { const char* name; uint32_t id; } ids[] = {
         {"IQ4_NL", 20}, {"Q4_0", 2}, {"Q4_1", 3}, {"Q5_0", 6}, {"Q5_1", 7}, {"Q8_0", 8}, {"BF16", 30}, {"F8_E4M3", 24}};
@@ -111,7 +95,6 @@ uint32_t gguf_type_id(const char* name) {
     return 0xFFFFFFFFu;
 }
 
-// `claimed_rows` is the row count the header states; `rows` rows are actually written (equal unless a test lies)
 std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f, uint32_t rows, uint64_t claimed_rows = 0) {
     const std::string path = dir + "/ple_format_selftest.gguf";
     std::ofstream out(path, std::ios::binary);
@@ -130,7 +113,7 @@ std::string write_format_table(const std::string& dir, const k::PleFormatInfo& f
         uint32_t sb;
         std::memcpy(&sb, &scale, 4);
         head += str("strata.ple.format") + le(8u, 4) + str("f8_e4m3");
-        head += str("strata.ple.scale") + le(6u, 4) + le(sb, 4);       // 6 = FLOAT32
+        head += str("strata.ple.scale") + le(6u, 4) + le(sb, 4);
     }
     head += str("per_layer_token_embd.weight") + le(2u, 4);
     head += le((uint64_t) k::PLE_HEAD_DIM, 8) + le(claimed_rows != 0 ? claimed_rows : (uint64_t) rows, 8);
@@ -179,7 +162,6 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
                 break;
             }
         }
-        // the 16-row path a token takes, one batch
         float tok[16 * k::PLE_HEAD_DIM];
         uint32_t rows16[16];
         for (int h = 0; h < 16; ++h) rows16[h] = want[(size_t) h + 2];
@@ -189,12 +171,11 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
             f.dequant(raw.data(), f.needs_scale ? 0.75f : 1.0f, ref);
             CHECK(std::memcmp(tok + (size_t) h * k::PLE_HEAD_DIM, ref, sizeof ref) == 0, "%s: %s: gather head %d differs", f.name, name, h);
         }
-        // a prompt chunk: gather_batch over more rows than one prefetch window (4096), one of them past the table's end
         {
-            const size_t nt = 700, nr = nt * 16;     // 11200 rows, three windows
+            const size_t nt = 700, nr = nt * 16;
             std::vector<uint32_t> br(nr);
             for (size_t i = 0; i < nr; ++i) br[i] = want[i % want.size()];
-            if (mode == k::PleIo::Mmap) br[5000] = rows + 7;   // out of range (mapped): zeros, as read_row gives
+            if (mode == k::PleIo::Mmap) br[5000] = rows + 7;
             std::vector<float> bo(nr * k::PLE_HEAD_DIM);
             std::string e2;
             CHECK(t.gather_batch(br.data(), nt, bo.data(), e2), "%s: %s: gather_batch: %s", f.name, name, e2.c_str());
@@ -214,8 +195,6 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
     std::filesystem::remove(path);
 }
 
-/// A table whose header does not match the file is refused with a message, never read past its end (#865): one row
-/// short, one row long (a single-tensor shard must be filled exactly), and a row count that wraps the 64-bit size.
 void bad_sizes_are_refused(const std::string& dir) {
     for (int i = 0; i < k::ple_format_count(); ++i) {
         const k::PleFormatInfo& f = k::ple_formats()[i];
@@ -243,7 +222,7 @@ void bad_sizes_are_refused(const std::string& dir) {
 }
 
 void all_formats_round_trip(const std::string& dir) {
-    bf16_widening_is_exact();                      // BF16's own claim: a shift, exact for every pattern
+    bf16_widening_is_exact();
     bad_sizes_are_refused(dir);
     CHECK(k::ple_format_count() > 0, "no formats");
     for (int i = 0; i < k::ple_format_count(); ++i) {
@@ -260,11 +239,8 @@ void all_formats_round_trip(const std::string& dir) {
     }
 }
 
-// row_bytes: ng::ROW_BYTES (90, IQ4_NL) is the production default; 110 (#296, OrcaRouter's Q5_0 PLE rows) is
-// run too, through the exact same generic row_bytes path -- nothing here is IQ4_NL-specific, so a second row
-// size run here is the correctness evidence for lifting ngram.cpp's "Q5_0 PLE requires --ple-io mmap" refusal.
 int selftest(const std::string& dir, uint32_t rb) {
-    const uint32_t N = 500000;                          // 45 MB: large enough for thousands of distinct pages
+    const uint32_t N = 500000;
     const std::string path = dir + "/ple_reader_selftest_" + std::to_string(rb) + ".bin";
     if (!make_table(path, N, rb)) { std::fprintf(stderr, "cannot write %s\n", path.c_str()); return 2; }
     std::mt19937 rng(7);
@@ -274,26 +250,21 @@ int selftest(const std::string& dir, uint32_t rb) {
             ng::PleReader rd;
             std::string err;
             CHECK(rd.open(path, HEADER, N, inflight, cache, err, thr, rb), "open: %s", err.c_str());
-            // decode-shaped tickets: 16 random rows
             for (int t = 0; t < 200; ++t) {
                 std::vector<uint32_t> rows(16);
                 for (auto& r : rows) r = rng() % N;
                 check_rows(rd, rows, N, rb, "decode");
             }
-            // rows that straddle a 4 KiB boundary: byte offset of row r is HEADER + rb * r
             std::vector<uint32_t> straddle;
             for (uint32_t r = 0; r < N && straddle.size() < 64; ++r) {
                 const uint64_t a = HEADER + (uint64_t) r * rb;
                 if (a / 4096 != (a + rb - 1) / 4096) straddle.push_back(r);
             }
             check_rows(rd, straddle, N, rb, "straddle");
-            // duplicates, neighbours on one page, the first and last rows, and out-of-range rows
             check_rows(rd, {5, 5, 6, 7, 5, 0, N - 1, N, 0xFFFFFFFFu, 44, 45}, N, rb, "dedup/edges");
-            // a prefill-shaped ticket much larger than the in-flight window
             std::vector<uint32_t> bulk(20000);
             for (auto& r : bulk) r = rng() % N;
             check_rows(rd, bulk, N, rb, "bulk");
-            // two tickets in flight at once, collected in reverse order
             std::vector<uint32_t> a(16), b(16);
             for (auto& r : a) r = rng() % N;
             for (auto& r : b) r = rng() % N;
@@ -312,7 +283,6 @@ int selftest(const std::string& dir, uint32_t rb) {
             CHECK(rd.cache_size() <= rd.cache_capacity(), "row cache exceeded its bound");
         }
     }
-    // fault injection: a 3 ms delay must be observed, and must not change the bytes
     for (bool thr : {false, true}) {
         ng::PleReader rd;
         std::string err;
@@ -325,9 +295,6 @@ int selftest(const std::string& dir, uint32_t rb) {
         CHECK(now_us() - t0 >= 3000, "injected delay not observed (%.0f us)", now_us() - t0);
         CHECK(rd.stats().late_injected > 0, "no read was held back");
     }
-    // keep-alive: while rows are asked for, a page goes out after `period` without a read; it stops once the
-    // window after the last issue has passed, starts again with the next issue (even one the row cache serves),
-    // and never shows up as a row read or changes a row
     {
         ng::PleReader rd;
         std::string err;
@@ -342,14 +309,14 @@ int selftest(const std::string& dir, uint32_t rb) {
         const uint64_t k1 = rd.snapshot().keepalive_reads;
         CHECK(k1 >= 8 && k1 <= 20, "keep-alive: %llu reads in 300 ms at a 20 ms period", (unsigned long long) k1);
         CHECK(rd.snapshot().reads == reads0, "keep-alive reads were counted as row reads");
-        nap(600);                                          // the 0.5 s window has passed
+        nap(600);
         const uint64_t k2 = rd.snapshot().keepalive_reads;
         nap(300);
         const uint64_t k3 = rd.snapshot().keepalive_reads;
         CHECK(k3 == k2, "keep-alive went on after the window (%llu -> %llu)", (unsigned long long) k2,
               (unsigned long long) k3);
         CHECK(k2 <= k1 + 20, "keep-alive: %llu reads by the end of a 0.5 s window", (unsigned long long) k2);
-        check_rows(rd, rows, N, rb, "keep-alive, cached ticket");   // the row cache serves all 16: no row read
+        check_rows(rd, rows, N, rb, "keep-alive, cached ticket");
         CHECK(rd.snapshot().reads == reads0, "cached rows were read again");
         nap(200);
         CHECK(rd.snapshot().keepalive_reads >= k3 + 5, "the keep-alive did not start again (%llu -> %llu)",
@@ -357,14 +324,14 @@ int selftest(const std::string& dir, uint32_t rb) {
         std::vector<uint32_t> more(2000);
         for (auto& r : more) r = rng() % N;
         check_rows(rd, more, N, rb, "keep-alive, rows afterwards");
-        rd.set_keepalive(0, 0.5);                           // off
+        rd.set_keepalive(0, 0.5);
         const uint64_t k4 = rd.snapshot().keepalive_reads;
         nap(200);
         CHECK(rd.snapshot().keepalive_reads <= k4 + 1, "keep-alive went on after it was turned off");
         rd.reset_stats();
         CHECK(rd.snapshot().keepalive_reads == 0 && rd.snapshot().keepalive_us_max == 0, "reset_stats kept keep-alive counts");
     }
-    {   // the caller's thread does the reads: no worker, so no keep-alive
+    {
         ng::PleReader rd;
         std::string err;
         CHECK(rd.open(path, HEADER, N, 16, 0, err, false, rb), "open: %s", err.c_str());
@@ -387,11 +354,9 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
     k::PleIoOptions mo;
     mo.mode = k::PleIo::Mmap;
     k::PleIoOptions dopt;
-    dopt.cache_rows = 0;                               // measure the SSD, not the cache
+    dopt.cache_rows = 0;
     dopt.max_inflight = inflight;
     dopt.io_thread = !sync_submit;
-    // `--direct-only` measures the direct path with NO mapping of the file alive anywhere in the process: a
-    // live section on the same file forces the file system to keep cached and non-cached views coherent.
     if (!direct_only && !mm.open(gguf, err, mo)) { std::fprintf(stderr, "mmap open: %s\n", err.c_str()); return 2; }
     if (!direct.open(gguf, err, dopt)) { std::fprintf(stderr, "direct open: %s\n", err.c_str()); return 2; }
     std::vector<std::vector<uint32_t>> tickets;
@@ -447,7 +412,7 @@ int real(const std::string& gguf, int n_random, const std::string& tokens_path, 
     return g_fail ? 1 : 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::string gguf, dir = std::filesystem::temp_directory_path().string(), tokens;
@@ -457,7 +422,7 @@ int main(int argc, char** argv) {
     bool direct_only = false;
     bool sync_submit = false;
     bool self = false;
-    std::string make_path, make_fmt, ram_path;   // --make-table PATH FORMAT (uses --rows), --ram-time PATH
+    std::string make_path, make_fmt, ram_path;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--selftest") self = true;
@@ -474,15 +439,13 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: ple_reader_test --selftest [--dir D] | --gguf SHARD2 [--rows N] [--tokens F]\n"); return 2; }
     }
     if (self) {
-        // ng::ROW_BYTES (90, IQ4_NL, production default) and 110 (#296, OrcaRouter's Q5_0 PLE rows) through the
-        // same generic row_bytes path -- see the comment on selftest().
-        all_formats_round_trip(dir);               // every format of k::ple_formats(), both readers, vs its dequantizer
+        all_formats_round_trip(dir);
         if (g_fail != 0) return 1;
         const int r90 = selftest(dir, ng::ROW_BYTES);
         const int r110 = selftest(dir, 110);
         return r90 != 0 ? r90 : r110;
     }
-    if (!make_path.empty()) {                      // a big synthetic table, for timing --ple-io ram's fault-in
+    if (!make_path.empty()) {
         for (int i = 0; i < k::ple_format_count(); ++i) {
             const k::PleFormatInfo& f = k::ple_formats()[i];
             if (make_fmt != f.name) continue;
@@ -496,7 +459,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "unknown format %s\n", make_fmt.c_str());
         return 2;
     }
-    if (!ram_path.empty()) {                       // open mapped and locked (--ple-io ram): the seconds it takes
+    if (!ram_path.empty()) {
         k::PleTable t;
         k::PleIoOptions io;
         io.mode = k::PleIo::Mmap;

@@ -14,7 +14,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import setup  # noqa: E402
+import setup
 
 
 class FamilyOrder(unittest.TestCase):
@@ -30,7 +30,7 @@ class FamilyOrder(unittest.TestCase):
         fams = setup.menu_families(True)
         self.assertNotIn("nvfp4", fams)
         self.assertEqual(fams, ["qwen", "swift", "coder", "unsloth"])
-        self.assertIn("nvfp4", setup.FAMILIES)             # --family nvfp4 still exists, and says why not
+        self.assertIn("nvfp4", setup.FAMILIES)
 
     def test_the_unsloth_line_names_the_alternative_on_amd_and_intel(self):
         self.assertIn("UD-IQ4_XS", setup.family_menu_note("unsloth", True, None))
@@ -89,12 +89,12 @@ class RecommendedSizes(unittest.TestCase):
             n = self.names(fam)
             self.assertIn("IQ3_S", n)
             self.assertEqual(setup.recommended_size(fam, n, 63.7), "IQ3_S")
-            self.assertEqual(setup.recommended_size(fam, n, 191.0), "IQ3_S")      # not the largest: IQ3_S stays the pick
-            self.assertEqual([m for m in n if setup.size_tag(fam, m)], ["IQ3_S"])  # the others are choices, unmarked
+            self.assertEqual(setup.recommended_size(fam, n, 191.0), "IQ3_S")
+            self.assertEqual([m for m in n if setup.size_tag(fam, m)], ["IQ3_S"])
 
     def test_without_the_ram_the_largest_that_fits_and_iq3_s_stays_marked(self):
         n = self.names("qwen")
-        self.assertEqual(setup.recommended_size("qwen", n, 61.0), "IQ3_XXS")      # IQ3_S needs 62 GB
+        self.assertEqual(setup.recommended_size("qwen", n, 61.0), "IQ3_XXS")
         self.assertEqual(setup.recommended_size("qwen", n, 50.0), "IQ2_XS")
         self.assertEqual(setup.size_tag("qwen", "IQ3_S"), " (recommended)")
 
@@ -118,13 +118,13 @@ class UnslothDefaultEnv(unittest.TestCase):
         f = setup.unsloth_default_env
         for m in ("UD-IQ4_XS", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL"):
             self.assertEqual(f("unsloth", m, False, True)["STRATA_HC_Q8"], "1", m)
-            self.assertNotIn("STRATA_HC_Q8", f("unsloth", m, True, True), m)          # not on AMD
+            self.assertNotIn("STRATA_HC_Q8", f("unsloth", m, True, True), m)
         self.assertNotIn("STRATA_HC_Q8", f("unsloth", "Q8_0", False, True))
 
     def test_tail_skip_off_only_when_every_expert_is_in_ram(self):
         f = setup.unsloth_default_env
         self.assertEqual(f("unsloth", "UD-Q4_K_XL", False, False)["STRATA_ROUTE_TAIL_SKIP"], "0")
-        self.assertNotIn("STRATA_ROUTE_TAIL_SKIP", f("unsloth", "UD-Q4_K_XL", False, True))   # budget mode keeps the skip
+        self.assertNotIn("STRATA_ROUTE_TAIL_SKIP", f("unsloth", "UD-Q4_K_XL", False, True))
 
     def test_other_families_are_untouched(self):
         for fam, m in (("qwen", "IQ3_S"), ("swift", "Q2_0"), ("coder", "IQ1_M"), ("nvfp4", "NVFP4")):
@@ -152,7 +152,7 @@ class KqLibrary(unittest.TestCase):
             setup.install_unpacked(tmp, eng)
             self.assertEqual((eng / setup.EXE).read_bytes(), b"new")
             self.assertFalse((eng / setup.KQ_LIB).exists())
-            self.assertEqual((eng / setup.PREVIOUS_ENGINE / setup.KQ_LIB).read_bytes(), b"old kq")   # a rollback gets it back
+            self.assertEqual((eng / setup.PREVIOUS_ENGINE / setup.KQ_LIB).read_bytes(), b"old kq")
 
     def test_a_zip_with_strata_kq_replaces_it(self):
         with tempfile.TemporaryDirectory() as d:

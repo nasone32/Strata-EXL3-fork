@@ -18,7 +18,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 GPU = {"arch": 86, "archs": [86], "name": "RTX 3060"}
 
@@ -44,7 +44,7 @@ class StaleBinary(unittest.TestCase):
             self.assertFalse(setup.stale_binary(exe))
             exe.write_bytes(binary("0.1.43"))
             self.assertTrue(setup.stale_binary(exe))
-            exe.write_bytes(binary(None))                 # a binary that carries no version: not judged
+            exe.write_bytes(binary(None))
             self.assertFalse(setup.stale_binary(exe))
             self.assertFalse(setup.stale_binary(Path(d) / "missing"))
 
@@ -60,7 +60,7 @@ class BuildEngineStamp(unittest.TestCase):
         self.old_stamp = {"source": "local", "version": "0.1.42", "archs": [86], "vision": "none",
                           "cuda_dirs": [], "src": "oldhash", "vision_src": None}
         (self.eng / "BUILD.json").write_text(json.dumps(self.old_stamp))
-        self.built = binary("0.1.43")                     # what the fake compile leaves in the build folder
+        self.built = binary("0.1.43")
         self.compiles = 0
         patches = [mock.patch.object(setup, "ROOT", self.root),
                    mock.patch.object(setup, "source_hash", lambda parts: "newhash"),
@@ -95,10 +95,10 @@ class BuildEngineStamp(unittest.TestCase):
         self.assertEqual((self.eng / setup.EXE).read_bytes(), self.built)
 
     def test_a_build_that_leaves_the_old_binary_is_not_stamped_or_installed(self):
-        self.built = binary("0.1.42")                     # the build "succeeded" without producing the new engine
+        self.built = binary("0.1.42")
         with self.assertRaises(SystemExit):
             setup.build_engine(GPU, "none", True, Path("llama"), toolkit=13)
-        self.assertEqual(self.stamp(), self.old_stamp)     # still the old hash: the next update compiles again
+        self.assertEqual(self.stamp(), self.old_stamp)
         self.assertEqual((self.eng / setup.EXE).read_bytes(), binary("0.1.42"))
 
     def test_a_poisoned_stamp_is_compiled_again(self):

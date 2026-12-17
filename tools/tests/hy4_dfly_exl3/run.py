@@ -55,22 +55,21 @@ import numpy as np
 
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "tools"))
-import test_hy4_dfly as base  # noqa: E402  the BF16 fixture: sidecar writer, episodes, NumPy oracle
-from exl3 import codebook as cb  # noqa: E402  the numpy specification of the EXL3 format
-from exl3 import reconstruct as spec  # noqa: E402
+import test_hy4_dfly as base
+from exl3 import codebook as cb
+from exl3 import reconstruct as spec
 
 HERE = Path(__file__).resolve().parent
 GOLDEN = HERE / "golden"
 WORK = Path(os.environ.get("HY4_DFLY_TEST_WORK", "/tmp/opencode/hy4_dfly_exl3"))
 
-# The official geometry: the sidecar header's, and hy4_dfly.hpp's constants.
 H, L, HEADS, QLORA, NOPE, ROPE, VLO, VL, FFN, VOCAB = base.H, base.L, base.HEADS, base.QLORA, base.NOPE, base.ROPE, base.VLO, base.VL, base.FFN, base.VOCAB
 PREFIX = "model.dfly_layers."
 DTYPES = {"I16": "<u2", "F16": "<u2", "BF16": "<u2", "I32": "<i4", "F32": "<f4"}
-MUL1 = -2082680531  # 0x83DCD12D as an int32: the marker every mul1 linear carries
-AUDITED_SHARD_SHA256 = "5a6c44627df1538b416ec18c5ed493f433f2d23eced449326fe58be8ce71c1cc"  # the pack's quality/sha256.txt
+MUL1 = -2082680531
+AUDITED_SHARD_SHA256 = "5a6c44627df1538b416ec18c5ed493f433f2d23eced449326fe58be8ce71c1cc"
 EPISODES = [(4, 2048, 1, 11), (8, 256, 2, 22), (2, 1, 1, 33), (17, 96, 1, 44), (3, 512, 3, 55), (6, 64, 2, 66)]
-QUICK_EPISODES = [e for e in EPISODES if e[0] != 17]  # the width-17 episode has the longest greedy walk
+QUICK_EPISODES = [e for e in EPISODES if e[0] != 17]
 QUICK_LINEARS = ["0.self_attn.q_a_proj", "0.self_attn.q_b_proj", "0.self_attn.kv_a_proj_with_mqa", "0.self_attn.kv_b_proj",
                  "0.self_attn.o_proj", "4.mlp.down_proj", "mtp_fusion.eh_proj", "hidden_correction.down_proj"]
 
@@ -88,8 +87,6 @@ def check(name: str, ok: bool, detail: str = "") -> bool:
     log(f"{'ok  ' if ok else 'FAIL'} {name}" + (f" - {detail}" if detail else ""))
     return bool(ok)
 
-
-# ---------------------------------------------------------------- the official layout, derived here
 
 def linear_table() -> dict[str, tuple[int, int, bool]]:
     """exllamav3 base name after PREFIX -> (outputs, inputs, is an attention projection)."""
@@ -131,9 +128,9 @@ def stored(out: int) -> int:
     return out if out % 128 == 0 else out + 128 - out % 128
 
 
-LINEARS = linear_table()  # 49
-VECTORS = vector_table()  # 36
-SKIPPED = {"confidence_head.proj.weight": (1, H), "confidence_head.proj.bias": (1,)}  # present, never read
+LINEARS = linear_table()
+VECTORS = vector_table()
+SKIPPED = {"confidence_head.proj.weight": (1, H), "confidence_head.proj.bias": (1,)}
 ARENA_BYTES = sum(stored(o) * k_in for o, k_in, _ in LINEARS.values()) * 2
 
 
@@ -147,8 +144,6 @@ def expected_names() -> set[str]:
             | {PREFIX + n for n in VECTORS} | {PREFIX + n for n in SKIPPED})
 
 
-# ---------------------------------------------------------------- building and running
-
 def stale(target: Path, sources: list[Path]) -> bool:
     return not target.exists() or any(s.stat().st_mtime > target.stat().st_mtime for s in sources)
 
@@ -160,7 +155,7 @@ def build() -> dict[str, Path]:
                ROOT / "include/strata/artifact/safetensors.hpp", ROOT / "include/strata/artifact/exl3_model.hpp",
                ROOT / "include/strata/kernels/cpu/exl3.hpp", ROOT / "include/strata/kernels/f16_bits.hpp",
                ROOT / "include/strata/kernels/bf16_bits.hpp"]
-    ref = WORK / "exl3_kernels.o"  # the reference kernel as the runner's library builds it
+    ref = WORK / "exl3_kernels.o"
     if stale(ref, [ROOT / "src/kernels/cpu/exl3.cpp", ROOT / "include/strata/kernels/cpu/exl3.hpp"]):
         subprocess.run(["g++", "-std=c++20", "-O3", "-DNDEBUG", "-I", str(ROOT / "include"), "-c",
                         str(ROOT / "src/kernels/cpu/exl3.cpp"), "-o", str(ref)], check=True)
@@ -220,8 +215,6 @@ def cxx_rounds(exe: Path, path, ep, trace: Path | None = None, threads: int | No
     ms = [float(l.split()[2]) for l in out.splitlines() if l.startswith("MS")]
     return rounds, ms
 
-
-# ---------------------------------------------------------------- the checkpoint, read here
 
 class Checkpoint:
     def __init__(self, directory: Path):
@@ -290,8 +283,6 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-# ---------------------------------------------------------------- 1, 2, 3
-
 def selftest(exes) -> None:
     for name in ("bf16", "exl3"):
         r = run([exes[name], "--selftest"])
@@ -327,7 +318,6 @@ def refusal_paths(exes, directory: Path) -> None:
     r = run([exes["bf16"], "/nonexistent/model.safetensors", "--load-only"])
     check("a missing sidecar file is refused", r.returncode != 0 and "LOADERR" in r.stdout, r.stdout.strip()[:120])
     r = run([exes["exl3"], directory, "--load-only", "--hip-device", "0"])
-    # Without the projections a build refuses the opt-in itself; with them, the checkpoint (fp16).
     check("the HIP opt-in on a checkpoint is refused", r.returncode != 0 and ("no HIP path" in r.stdout or "STRATA_HY4_DFLY_HIP" in r.stdout),
           r.stdout.strip())
     r = run([exes["exl3"], "/nonexistent", "--load-only"])
@@ -335,8 +325,6 @@ def refusal_paths(exes, directory: Path) -> None:
     r = run([exes["exl3"], os.devnull, "--load-only"])
     check("a file that is no sidecar and no directory is refused", r.returncode != 0 and "LOADERR" in r.stdout, r.stdout.strip()[:120])
 
-
-# ---------------------------------------------------------------- 4: EXL3, the real pack
 
 def exl3_load_and_battery(exes, ckpt: Checkpoint, directory: Path, label: str) -> str:
     r = run([exes["exl3"], directory, "--load-only"])
@@ -363,7 +351,6 @@ def exl3_audit(exes, directory: Path, label: str, expect_hashes: bool) -> dict[s
 
 
 def exl3_spec_and_layout(exes, ckpt: Checkpoint, directory: Path, label: str, names: list[str], canonical: dict[str, str]) -> None:
-    # the loader's arena against the numpy specification, value for value
     arena_dir = WORK / "arena"
     arena_dir.mkdir(exist_ok=True)
     for old in arena_dir.glob("*.f16"):
@@ -373,7 +360,7 @@ def exl3_spec_and_layout(exes, ckpt: Checkpoint, directory: Path, label: str, na
     for l in r.stdout.splitlines():
         if l.startswith("DUMP"):
             f = l.split()
-            dumped[f[2]] = (int(f[4].split("=")[1]), int(f[5].split("=")[1]), f[7])  # in, stored, path
+            dumped[f[2]] = (int(f[4].split("=")[1]), int(f[5].split("=")[1]), f[7])
     equal, total, bad, ties = 0, 0, [], []
     for name in names:
         k_in, st, path = dumped[name]
@@ -391,7 +378,6 @@ def exl3_spec_and_layout(exes, ckpt: Checkpoint, directory: Path, label: str, na
     check(f"{label}: two of them hash, in tools/exl3/check_real.py's convention, to the C++ audit's canonical values",
           len(ties) == 2 and all(a == b for _, a, b in ties), "; ".join(f"{n}: numpy {a}, C++ {b}" for n, a, b in ties))
 
-    # names, dtypes, shapes and bitrates against the layout derived above
     cfg = ckpt.config
     problems = []
     names_in_index = ckpt.dfly_names()
@@ -469,8 +455,6 @@ def exl3_real(exes, ckpt: Checkpoint, quick: bool) -> None:
           f"largest relative error {max_rel:.3e} over 49 linears; the reversed-rows control is off by at least {control:.2f}")
 
 
-# ---------------------------------------------------------------- 5: EXL3 against the BF16 sidecar
-
 class Sidecar:
     def __init__(self, path: Path):
         with open(path, "rb") as fh:
@@ -530,8 +514,6 @@ def exl3_vs_sidecar(ckpt: Checkpoint, sidecar: Path) -> None:
           f"the smallest control error is {min(controls):.3f}")
     return errors
 
-
-# ---------------------------------------------------------------- 6, 7: drafts
 
 class Exl3Oracle(base.Oracle):
     """The NumPy oracle over the checkpoint: linears through the numpy specification, vectors as stored."""
@@ -666,8 +648,6 @@ def quantization_effect(sidecar: Path, ckpt: Checkpoint, episodes, errors: dict[
     CHECKS.append(("EXL3 against BF16 drafts under the synthetic head (informational)", True, f"{agree} of {total} agree"))
 
 
-# ---------------------------------------------------------------- 8: a synthetic checkpoint
-
 MINIMAL_CONFIG = {
     "model_type": "hy_v4_flash",
     "quantization_config": {"quant_method": "exl3", "codebook": "mul1", "head_bits": 5, "mtp_bits": 3},
@@ -687,19 +667,16 @@ def synthetic_tensors(seed: int = 20261128) -> dict[str, tuple[str, np.ndarray]]
     for name, (out, k_in, _) in LINEARS.items():
         k = expected_k(name, MINIMAL_CONFIG)
         t[PREFIX + name + ".trellis"] = ("I16", rng.integers(0, 65536, size=(k_in // 16, stored(out) // 16, 16 * k), dtype="<u2"))
-        # The mul1 codebook's values spread over about +-3.5, and the two Hadamards keep that
-        # spread, so scales near 0.1 give weights of the order of the BF16 synthetic sidecar's
-        # N(0, 0.02): a network whose residual stream no single path swamps.
         t[PREFIX + name + ".suh"] = ("F16", rng.uniform(0.08, 0.12, k_in).astype("<f2").view("<u2"))
         t[PREFIX + name + ".svh"] = ("F16", rng.uniform(0.08, 0.12, stored(out)).astype("<f2").view("<u2"))
         t[PREFIX + name + ".mul1"] = ("I32", np.array(MUL1, "<i4"))
     for name, (n,) in VECTORS.items():
         if name.endswith("learnable_sink_param"):
-            f = rng.normal(0, 0.1, n)          # as tools/test_hy4_dfly.py draws them
+            f = rng.normal(0, 0.1, n)
         elif name == "mtp_fusion.gate":
             f = rng.normal(0, 1, n)
         else:
-            f = 1.0 + rng.normal(0, 0.02, n)   # RMSNorm gammas near one
+            f = 1.0 + rng.normal(0, 0.02, n)
         t[PREFIX + name] = ("BF16", (f.astype("<f4").view("<u4") >> 16).astype("<u2"))
     t[PREFIX + "confidence_head.proj.weight"] = ("BF16", (rng.normal(0, 0.02, H).astype("<f4").view("<u4") >> 16).astype("<u2").reshape(1, H))
     t[PREFIX + "confidence_head.proj.bias"] = ("BF16", np.zeros(1, "<u2"))
@@ -751,7 +728,7 @@ def refusals(exes, good: Path) -> None:
         return lambda cfg: {**cfg, "quantization_config": {**cfg["quantization_config"], **changes}}
 
     zeros = np.zeros
-    cases = [  # (label, replaced or dropped tensors, config edit, the reason the loader must give)
+    cases = [
         ("an unknown tensor", {PREFIX + "bogus.trellis": ("I16", zeros((8, 8, 16), "<u2"))}, None, "unexpected tensor"),
         ("a missing tensor", {q_a + ".mul1": None}, None, "DFly2 tensors where the official layout has 234"),
         ("a trellis in F16", {q_a + ".trellis": ("F16", zeros((192, 64, 80), "<u2"))}, None, ".trellis is F16"),
@@ -796,30 +773,23 @@ def refusals(exes, good: Path) -> None:
     r = run([exes["exl3"], good, "--load-only", "--max-arena", str(ARENA_BYTES - 1)])
     check("an arena above the host limit is refused before anything is allocated",
           r.returncode != 0 and "above the limit" in r.stdout, r.stdout.strip()[:140])
-    # F16 and F32 vectors are accepted: every float format widens exactly
     for dtype, values in (("F16", np.ones(H, "<u2")), ("F32", np.ones(H, "<f4"))):
         d = WORK / "refusals" / f"vector_{dtype}"
         write_checkpoint(d, config, {**tensors, PREFIX + "final_norm.weight": (dtype, values)})
         r = run([exes["exl3"], d, "--load-only"])
         check(f"a kept vector stored as {dtype} is accepted (it widens exactly)", r.returncode == 0, r.stdout.strip() or "loaded")
     shutil.rmtree(WORK / "refusals", ignore_errors=True)
-    # the synthetic pack drafts like the oracle says: random weights, the same independent forward
     parity(exes["exl3"], good, Exl3Oracle(good_ckpt), "EXL3, synthetic checkpoint", QUICK_EPISODES)
 
-
-# ---------------------------------------------------------------- 9: timings
 
 def timings(exes, sidecar: Path, ckpt_dir: Path, ep) -> None:
     cpu = next((l.split(":", 1)[1].strip() for l in open("/proc/cpuinfo") if l.startswith("model name")), platform.processor())
     arms = (("BF16 sidecar", exes["bf16"], sidecar), ("EXL3 checkpoint", exes["exl3"], ckpt_dir))
-    # One thread a core and pinned, as the runner's own regressions run (OMP_PROC_BIND=close
-    # OMP_PLACES=cores): with the default two threads a core on this SMT machine the placement of a
-    # short-lived OpenMP team decided more than the code did (0.1 to 0.6 s a round for one binary).
     pinned = {"OMP_PROC_BIND": "close", "OMP_PLACES": "cores"}
     half = max(1, (os.cpu_count() or 2) // 2)
     for _, exe, path in arms:
-        cxx_rounds(exe, path, ep)  # a cold mapping costs a page fault per weight page: warm it, as a
-        cxx_rounds(exe, path, ep)  # session's later rounds are warm
+        cxx_rounds(exe, path, ep)
+        cxx_rounds(exe, path, ep)
     samples = {label: [] for label, _, _ in arms}
     for _ in range(9):
         for label, exe, path in arms:
@@ -830,8 +800,6 @@ def timings(exes, sidecar: Path, ckpt_dir: Path, ep) -> None:
     log("     timings: " + text)
     CHECKS.append(("timings (informational, one machine)", True, text))
 
-
-# ---------------------------------------------------------------- main
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -848,8 +816,8 @@ def main() -> int:
     episodes = QUICK_EPISODES if args.quick else EPISODES
     synthetic_sidecar = base.synthetic_sidecar()
 
-    selftest(exes)  # 1
-    bf16_regression(exes, synthetic_sidecar, "synthetic")  # 2
+    selftest(exes)
+    bf16_regression(exes, synthetic_sidecar, "synthetic")
     if args.sidecar:
         assert args.sidecar.stat().st_size == base.SIDEAR_BYTES, f"{args.sidecar} is not the official sidecar"
         bf16_regression(exes, args.sidecar, "real")
@@ -859,26 +827,26 @@ def main() -> int:
     ckpt = Checkpoint(args.checkpoint) if args.checkpoint else None
     errors = {}
     if ckpt:
-        exl3_real(exes, ckpt, args.quick)  # 4
+        exl3_real(exes, ckpt, args.quick)
         if args.sidecar:
-            errors = exl3_vs_sidecar(ckpt, args.sidecar)  # 5
+            errors = exl3_vs_sidecar(ckpt, args.sidecar)
     else:
         log("     no --checkpoint: the real-pack checks were skipped")
 
     log(f"     the NumPy oracle on the BF16 sidecar: {len(episodes)} episodes (the slow part)")
-    parity(exes["bf16"], synthetic_sidecar, base.Oracle(synthetic_sidecar), "BF16, synthetic sidecar", episodes)  # 6
+    parity(exes["bf16"], synthetic_sidecar, base.Oracle(synthetic_sidecar), "BF16, synthetic sidecar", episodes)
     if args.sidecar:
         parity(exes["bf16"], args.sidecar, base.Oracle(args.sidecar), "BF16, real sidecar", episodes)
     if ckpt:
         parity(exes["exl3"], ckpt.dir, Exl3Oracle(ckpt), "EXL3, the numpy-spec reconstruction of the pack", episodes,
                note="")
-        if args.sidecar:  # 7
+        if args.sidecar:
             quantization_effect(args.sidecar, ckpt, [e for e in episodes if e[0] <= 8], errors)
 
-    good = synthetic_checkpoint(exes, ckpt.config if ckpt else MINIMAL_CONFIG)  # 8
-    refusal_paths(exes, good)  # 3
+    good = synthetic_checkpoint(exes, ckpt.config if ckpt else MINIMAL_CONFIG)
+    refusal_paths(exes, good)
     refusals(exes, good)
-    timings(exes, synthetic_sidecar, ckpt.dir if ckpt else good, EPISODES[0])  # 9
+    timings(exes, synthetic_sidecar, ckpt.dir if ckpt else good, EPISODES[0])
 
     failed = [c for c in CHECKS if not c[1]]
     log(f"{'ALL OK' if not failed else 'FAILURES'}: {len(CHECKS) - len(failed)} of {len(CHECKS)} checks passed in {time.time() - t0:.0f} s")

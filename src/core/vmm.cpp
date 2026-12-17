@@ -27,7 +27,7 @@ template <class F> bool resolve(const char* name, F& f) {
     void* p = nullptr;
 #if CUDART_VERSION >= 12050
     const cudaError_t e = cudaGetDriverEntryPointByVersion(name, &p, 12000, cudaEnableDefault, &q);
-#else   // the versioned query arrived in CUDA 12.5
+#else
     const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
 #endif
     if (e != cudaSuccess || q != cudaDriverEntryPointSuccess || p == nullptr) {
@@ -38,7 +38,6 @@ template <class F> bool resolve(const char* name, F& f) {
     return true;
 }
 
-// never destroyed: the K/V pools and the cache release their chunks from static destructors at exit
 const Api& api() {
     static Api& a = *new Api;
     static std::once_flag once;
@@ -66,7 +65,7 @@ const Api& api() {
     return a;
 }
 
-}  // namespace
+}
 
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
@@ -149,9 +148,9 @@ VmmChunk VmmRange::unmap(int64_t i) {
     return h;
 }
 
-}  // namespace strata::core
+}
 
-#else  // HIP: no virtual memory here; the elastic K/V stays off
+#else
 
 namespace strata::core {
 bool vmm_available() { return false; }
@@ -165,6 +164,6 @@ bool VmmRange::map_one(int64_t, VmmChunk) { return false; }
 bool VmmRange::set_access(int64_t, int64_t) { return false; }
 bool VmmRange::commit_run(int64_t, int64_t) { return false; }
 VmmChunk VmmRange::unmap(int64_t) { return 0; }
-}  // namespace strata::core
+}
 
 #endif

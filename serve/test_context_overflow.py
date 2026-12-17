@@ -51,7 +51,6 @@ class ContextOverflow(unittest.TestCase):
             c.close()
 
     def test_both_overflow_errors_are_recognizable_before_streaming(self):
-        # The full prompt case reproduces #1615. fit_max_tokens cannot rescue it.
         cases = ((150722, None, False, "no room to answer"),
                  (150722, 16, True, "no room to answer"),
                  (150722, 16, False, "+ max tokens (16)"),
@@ -69,7 +68,6 @@ class ContextOverflow(unittest.TestCase):
                         error = body["error"]
                         self.assertEqual(error["type"], "invalid_request_error")
                         message = error["message"]
-                        # OpenAI's established wording, recognized by client overflow classifiers.
                         self.assertIn("exceeds the context window", message)
                         self.assertIn(f"prompt ({prompt} tokens)", message)
                         self.assertIn(detail, message)

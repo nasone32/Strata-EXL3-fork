@@ -230,7 +230,7 @@ __dpct_inline__ uint32_t shr_add(uint32_t x, uint32_t shift, uint32_t addend) {
   return (x >> shift) + addend;
 }
 
-} // namespace detail
-} // namespace group
-} // namespace dpct
-#endif // !__DPCT_DETAIL_GROUP_UTILS_DETAIL_HPP__
+}
+}
+}
+#endif

@@ -1,4 +1,3 @@
-// src/kernels/cuda/elementwise.cu - P2.S5's glue kernels.  See the header for why each exists.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -36,26 +35,10 @@ __dpct_inline__ void embedding_gather_kernel(const uint8_t *__restrict__ codes,
     const unsigned mask = (1u << code_bits) - 1u;
     const int code = (codes[i / per_byte] >> ((i % per_byte) * code_bits)) & mask;
     const int64_t group = i / group_elems;
-    /*
-    DPCT1013: The rounding mode could not be specified and the generated
-    code may have different accuracy than the original code. Verify the
-    correctness. SYCL math built-in function rounding mode is aligned with
-    OpenCL C 1.2 standard.
-    */
     const float product = (float)(code + code_bias) * scales[group];
-    /*
-    DPCT1013: The rounding mode could not be specified and the generated
-    code may have different accuracy than the original code. Verify the
-    correctness. SYCL math built-in function rounding mode is aligned with
-    OpenCL C 1.2 standard.
-    */
     out[i] = product + (offsets ? offsets[group] : 0.0f);
 }
 
-/// `ggml_compute_softplus_f32`: `log1p(exp(x))`, with the large-x branch that avoids overflow.
-///
-/// The branch is not cosmetic. `exp(89)` overflows f32 and `exp(20)` is already 4.85e8 where `log1p` loses
-/// relative precision; above 20 the function is `x` to within f32 anyway.
 __dpct_inline__ float softplus_dev(float x) {
     return x > 20.0f ? x : sycl::log1p(sycl::native::exp(x));
 }
@@ -69,7 +52,7 @@ __dpct_inline__ void gdn_gate_kernel(const float *__restrict__ alpha,
         (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(2) +
         item_ct1.get_local_id(2);
     if (i >= h_v) return;
-    const int64_t t = i / h_v;      // `n_tokens` is the leading dim; the real call has one token
+    const int64_t t = i / h_v;
     const int64_t h = i % h_v;
     gate[i] = softplus_dev(alpha[i] + dt[h]) * ssm_a[h];
     (void) t;
@@ -83,8 +66,6 @@ __dpct_inline__ void scale_kernel(float *__restrict__ x, int64_t n, float s) {
     if (i < n) x[i] *= s;
 }
 
-// `dst[i] += src[i]`.  See the header: this is what lets R4's GPU half and CPU half run at the same
-// time and still add up to one `parts` buffer.
 __dpct_inline__ void add_kernel(float *__restrict__ dst,
                                 const float *__restrict__ src, long long n) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -118,19 +99,12 @@ __dpct_inline__ void silu_kernel(float *__restrict__ x, int64_t n) {
         (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(2) +
         item_ct1.get_local_id(2);
     if (i >= n) return;
-    // DOUBLE then cast, matching `ref/gdn.py`'s numpy: its arrays are f32 but `np.exp` on an f32 array is
-    // computed to f32 precision by a different algorithm than `expf`, and the reference is the oracle.  The
-    // difference is in the last bits and this is one line.
     const double v = (double) x[i];
     x[i] = (float)(v / (1.0 + sycl::exp(-v)));
 }
 
-/// A bounded launch: a zero-length grid is illegal, and `n == 0` is a real call (an empty selection).
 inline unsigned grid_for(int64_t n) { return (unsigned) ((n + THREADS - 1) / THREADS); }
 
-/// One WARP per row, reduced through shuffles.  The rows here are short and few - (24, 256), (2, 256),
-/// (4, 128) - so a block-per-row tree would spend its time in `__syncthreads` for 8 warps of 32, and the whole
-/// call is 30 rows.  A warp reduction with NO shared memory and NO barrier is the shape that fits.
 __dpct_inline__ void rms_norm_weighted_kernel(float *__restrict__ x,
                                               const float *__restrict__ w,
                                               int64_t rows, int64_t cols,
@@ -141,37 +115,18 @@ __dpct_inline__ void rms_norm_weighted_kernel(float *__restrict__ x,
     const int64_t row =
         ((int64_t)item_ct1.get_group(2) * (item_ct1.get_local_range(2) >> 5)) +
         (item_ct1.get_local_id(2) >> 5);
-    // **THE ROW GUARD IS NOT DECORATION, AND ITS ABSENCE WAS THE QSA BUG.**  The launcher rounds the grid up to
-    // whole 4-warp blocks, so a call with `rows` = 2 - the QSA k-norm, the only non-multiple-of-4 row count in
-    // the engine - runs EIGHT warps: rows 0 and 1 are the data, and rows 2 and 3 write 2*cols floats PAST the
-    // end of `b.kcur`, which in the arena is exactly where `b.vcur` begins.  `b.vcur` was therefore silently
-    // replaced by two rows of `rms_norm(...) * attn_k_norm`: a normalized vector with l2 ~20.6 against V's
-    // ~5.7, which the attention then attended to.  `rope_neox_kernel` has had this guard all along.
     if (row >= rows) return;
     float* r = x + row * cols;
     float acc = 0.0f;
 #pragma unroll
     for (int64_t c = lane; c < cols; c += 32) acc += r[c] * r[c];
-    /*
-DPCT1108: '__shfl_down_sync' was migrated with the experimental feature
-masked sub_group function which may not be supported by all compilers or
-runtimes. You may need to adjust the code.
-*/
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc +=
         dpct::experimental::shift_sub_group_left(
             0xFFFFFFFFu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             acc, off);
-    // The MEAN, not the sum: `ref/qsa.py::rms_norm` divides by `np.mean(np.square(x))`.  Broadcasting the
-    // reciprocal from lane 0 keeps all 32 lanes on the same value - computing `rsqrt` per lane would be the
-    // same number but a needless 32-way divergence in the last bit.
     float inv = 0.0f;
     if (lane == 0) inv = sycl::rsqrt(acc / (float)cols + eps);
-    /*
-    DPCT1108: '__shfl_sync' was migrated with the experimental feature masked
-    sub_group function which may not be supported by all compilers or runtimes.
-    You may need to adjust the code.
-    */
     inv = dpct::experimental::select_from_sub_group(
         0xFFFFFFFFu, sycl::ext::oneapi::this_work_item::get_sub_group(), inv,
         0);
@@ -192,17 +147,12 @@ catch (sycl::exception const &exc) {
 }
 
 bool check_launch(const char* what) {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const dpct::err0 e = 0;
 
     return true;
 }
 
-}  // namespace
+}
 
 void embedding_gather(const uint8_t* codes, const float* scales, const float* offsets,
                       int64_t n, int code_bits, int code_bias, int group_elems,
@@ -346,38 +296,10 @@ void silu_inplace(float* x, int64_t n, void* stream) {
     sync_if_needed(stream, "silu_inplace");
 }
 
-/// THE DOORBELL.  One thread, one INCREMENT - the cost is the launch, and inside a graph that is paid once.
-///
-/// **IT INCREMENTS THE MEMORY, AND IT DOES NOT TAKE THE VALUE AS AN ARGUMENT.**  The first version did -
-/// doorbell_ring(d_seq, *(h_seq) + 1u) - and that is a CLONED LITERAL: the expression is evaluated on the HOST
-/// at CAPTURE time, so the graph rings 1 on every replay and a host waiting for a change waits forever.  It
-/// would have looked like a working doorbell on the first token, which is the worst way for it to be wrong.
-/// **THE FENCE IS NOT DECORATION, AND ITS ABSENCE WAS COSTING ~10 ms PER TOKEN ON THE HOST SIDE.**
-///
-/// The ring PUBLISHES three buffers the host is about to read - `h_x_f`, `h_ids`, `h_weights` - so the increment
-/// must be ordered after their writes, or the host can observe the ring and then read a payload that has not
-/// landed.  `__threadfence_system()` is what orders them, and it covers the HOST as well as the device, which is
-/// the whole point: the reader is the CPU.
-///
-/// Without it the host loop was compensating with a driver call.  `session_loop` polled with `cudaEventQuery`
-/// on EVERY spin iteration, because round 195 had measured that a memory-only spin never saw the datum flip -
-/// and that measurement was right about the symptom and wrong about the cause.  The cause is this missing fence:
-/// the write was not ordered into host-visible memory, so no amount of reading it would show it, and the driver
-/// call was flushing the whole pipeline enough to make it appear.  A 10-22 us driver call per iteration is a
-/// very expensive substitute for one fence instruction.
-///
-/// **THE STORE IS VOLATILE**, like `doorbell_publish_kernel`'s.  On RDNA4 (gfx1201) a plain store to mapped pinned
-/// memory stays in the GPU's L2 until the stream is synchronized - the host never saw the ring (tests/hip/handoff:
-/// 0 of 100 rings seen without a sync; volatile, a system-scope atomic store or a fence after the store: 100 of 100).
 __dpct_inline__ void doorbell_ring_kernel(uint32_t *seq) {
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
     strata::sys_store(seq, strata::sys_load(seq) + 1u);
-#if defined(__HIPCC__)  // #697: HIP only; on RDNA4 the volatile store alone can sit in L2 until the stream syncs
+#if defined(__HIPCC__)
     __threadfence_system();
 #endif
 }
@@ -386,11 +308,6 @@ __dpct_inline__ void doorbell_wait_kernel(const volatile uint32_t *flag,
                                           const volatile uint32_t *seq, uint32_t spin_max) {
     const uint32_t want = strata::sys_load(seq);
     for (uint32_t spin = 0; spin < spin_max && strata::sys_load(flag) != want; ++spin) strata_spin_pause();
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::system);
 }
 
@@ -411,11 +328,6 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) 
     check_launch("doorbell_wait");
 }
 
-/*
-DPCT1052: SYCL does not support the member access for a volatile qualified
-vector type. The volatile qualifier was removed. You may need to rewrite the
-code.
-*/
 __dpct_inline__ void copy_from_mapped_kernel(sycl::float4 *__restrict__ dst,
                                              const sycl::float4 *src,
                                              int64_t n4) {
@@ -430,13 +342,6 @@ __dpct_inline__ void copy_from_mapped_kernel(sycl::float4 *__restrict__ dst,
     }
 }
 
-// the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
-// pool writes +0.0 into those, so this writes +0.0 too): block = row, the plan's hit rows `dst[0, *count)`.
-/*
-DPCT1052: SYCL does not support the member access for a volatile qualified
-vector type. The volatile qualifier was removed. You may need to rewrite the
-code.
-*/
 __dpct_inline__ void copy_rows_from_mapped_kernel(
     sycl::float4 *__restrict__ dst, const sycl::float4 *src, int64_t row4,
     const int32_t *__restrict__ hit_rows, const int32_t *__restrict__ count) {
@@ -459,11 +364,6 @@ __dpct_inline__ void copy_rows_from_mapped_kernel(
              i += item_ct1.get_local_range(2))
             d[i] = sycl::float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
-        /*
-        DPCT1052: SYCL does not support the member access for a volatile
-        qualified vector type. The volatile qualifier was removed. You may need
-        to rewrite the code.
-        */
         const sycl::float4 *sr = src + (int64_t)row * row4;
 #pragma unroll
         for (int64_t i = item_ct1.get_local_id(2); i < row4;
@@ -484,7 +384,7 @@ __dpct_inline__ void scatter_rows_kernel(const sycl::float4 *__restrict__ src,
     for (int64_t i = item_ct1.get_local_id(2); i < w4;
          i += item_ct1.get_local_range(2)) d[i] = s[i];
 }
-}  // namespace
+}
 void scatter_rows_f32(const float* src, float* dst, const int32_t* rows, int64_t n, int64_t width, void* stream) {
     if (n <= 0) return;
     if ((width & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
@@ -569,11 +469,6 @@ void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
 }
 
 namespace {
-// The published payload's checksum: the wrapping sum of every 32-bit word mixed with its position (murmur3's
-// finalizer).  A plain sum of the words missed a reordering ([3, 7] -> [7, 3] in the expert ids) and cancelling
-// changes; mixed, a stale payload passes only with a chance near 2^-32 per read.  It detects; it does not order -
-// the host keeps reading until the payload it sees matches (doorbell_payload_ready).  Positions: x 0..n-1,
-// ids n..n+k-1, weights n+k..n+2k-1.
 inline uint32_t dbx_payload_mix(uint32_t word, uint32_t pos) {
     uint32_t h = word ^ (pos * 0x9E3779B9u);
     h ^= h >> 16; h *= 0x85EBCA6Bu; h ^= h >> 13; h *= 0xC2B2AE35u; h ^= h >> 16;
@@ -588,8 +483,6 @@ inline uint32_t dbx_payload_sum(const float* x, int64_t n, const int32_t* ids, c
         for (int64_t j = 0; j < k; ++j) s += dbx_payload_mix(sycl::bit_cast<uint32_t>(w[j]), (uint32_t) (n + k + j));
     return s;
 }
-// STRATA_SYCL_A770_FAST=1 (opt-in): pair the activation stores without changing the checksum's word/position
-// order. Odd sizes or unaligned mapped pointers retain the scalar path.
 __dpct_inline__ uint32_t dbx_publish_x(const float* x, float* out, int n, int lane, int threads, bool pair, bool plain) {
     uint32_t part = 0;
     if (pair && !plain && ((uintptr_t)out & 7u) == 0) {
@@ -612,10 +505,8 @@ __dpct_inline__ uint32_t dbx_publish_x(const float* x, float* out, int n, int la
     }
     return part;
 }
-// The ring, its tag and its checksum, in slot r % 4 of the sequence word (elementwise.hpp).  Written last, after a
-// system fence over the uncached payload stores.
 __dpct_inline__ void dbx_ring_commit(uint32_t* seq, uint32_t part, bool group_ok, uint32_t ring) {
-#if defined(__HIPCC__)  // #697: HIP only; on RDNA4 the volatile store alone can sit in L2 until the stream syncs
+#if defined(__HIPCC__)
     (void) group_ok;
 #endif
     if (group_ok) {
@@ -625,12 +516,8 @@ __dpct_inline__ void dbx_ring_commit(uint32_t* seq, uint32_t part, bool group_ok
         strata::sys_store(seq, ring);
     }
 }
-// The payload store (strata::sys_store_mapped(plain, ...)): uncached (sycl_doorbell.hpp) so a host that polls the ring while the kernel still runs reads a
-// whole payload, or a plain store when every reader waits for the kernel to end (doorbell_plain_payload: the stepped
-// verify window reads a segment's payload only after the segment has drained, and the end of a kernel makes its
-// stores visible). The host checksum (doorbell_payload_ready) still guards every read.
 std::atomic<bool> g_plain_payload{false};
-}  // namespace
+}
 
 void doorbell_plain_payload(bool on) { g_plain_payload.store(on, std::memory_order_relaxed); }
 
@@ -667,10 +554,6 @@ __dpct_inline__ void doorbell_publish_res_kernel(
     const float *__restrict__ x, const int32_t *__restrict__ ids,
     const int32_t *__restrict__ d_res, int n_expert, int n, int k, float *x_out,
     int32_t *ids_out, uint32_t *seq, bool full, bool plain, bool pair) {
-    // full (STRATA_DOORBELL_CHECK=1): the payload is published whole and the checksum covers x and the ids (this
-    // variant publishes no weights). Otherwise d_res/n_expert decide whether x is copied, as before the checksum:
-    // when every routed expert is resident the host never reads x, and an uncached copy of it costs the A750 ~10%
-    // of decode.
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     if (!full) {
         int any_miss = 0;
@@ -708,8 +591,6 @@ __dpct_inline__ void doorbell_publish_res_kernel(
     }
 }
 
-// #649 (HIP, STRATA_DOORBELL_STORE=1): the same publish, but the ring is STORED (the step's own number, known at
-// capture) instead of read-modify-written over PCIe - one store, no read of host memory from the GPU.
 __dpct_inline__ void doorbell_publish_value_kernel(
     const float *__restrict__ x, const int32_t *__restrict__ ids,
     const float *__restrict__ w, int n, int k, float *x_out, int32_t *ids_out,
@@ -738,11 +619,6 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
     const bool plain = strata::doorbell_plain_payload() || g_plain_payload.load(std::memory_order_relaxed);
     const bool pair = strata::a770_fast();
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -765,11 +641,6 @@ void doorbell_publish(const float* x, const int32_t* ids, const float* weights, 
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish: k too large\n"); std::exit(1); }
     const bool plain = strata::doorbell_plain_payload() || g_plain_payload.load(std::memory_order_relaxed);
     const bool pair = strata::a770_fast();
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -794,11 +665,6 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
     const bool fl = full;
     const bool plain = strata::doorbell_plain_payload() || g_plain_payload.load(std::memory_order_relaxed);
     const bool pair = strata::a770_fast();
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -818,19 +684,15 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
 
 bool doorbell_payload_ready(const uint32_t* h_seq, const float* h_x, int64_t n, const int32_t* h_ids,
                             const float* h_weights, int64_t k, uint32_t want) {
-    const volatile uint32_t* w = h_seq + 1 + 2 * (want % 4);   // this ring's tag and checksum (elementwise.hpp)
+    const volatile uint32_t* w = h_seq + 1 + 2 * (want % 4);
     if (w[0] != want) return false;
     std::atomic_thread_fence(std::memory_order_acquire);
-    // the two publish shapes: with the routing weights (doorbell_publish / _value) or without (doorbell_publish_res)
     return dbx_payload_sum(h_x, n, h_ids, h_weights, k, true) == w[1] ||
            dbx_payload_sum(h_x, n, h_ids, h_weights, k, false) == w[1];
 }
 
 bool doorbell_wait_payload(const uint32_t* h_seq, const float* h_x, int64_t n, const int32_t* h_ids,
                            const float* h_weights, int64_t k, uint32_t want, int timeout_ms) {
-    // Opt-in (STRATA_DOORBELL_CHECK=1): on an Arc A750 (i915) the host-side checksum of the whole payload, read from
-    // uncached host memory twice per CPU-expert layer, cost 15-20% of decode (5 interleaved rounds), and the stale
-    // payload it guards against was not seen there. The ring tag is still published by the GPU.
     static const bool check = [] { const char* v = std::getenv("STRATA_DOORBELL_CHECK"); return v != nullptr && v[0] == '1'; }();
     if (!check) return true;
     if (doorbell_payload_ready(h_seq, h_x, n, h_ids, h_weights, k, want)) return true;
@@ -865,11 +727,6 @@ __dpct_inline__ void copy_from_mapped_multi_kernel(MappedCopies a) {
                   st = (int64_t)item_ct1.get_group_range(2) *
                        item_ct1.get_local_range(2);
     if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15) == 0 && ((uintptr_t) c.src & 15) == 0) {
-        /*
-        DPCT1052: SYCL does not support the member access for a volatile
-        qualified vector type. The volatile qualifier was removed. You may need
-        to rewrite the code.
-        */
         const sycl::float4 *s = (const sycl::float4 *)c.src;
 #pragma unroll
         for (int64_t i = i0; i < c.words / 4; i += st)(
@@ -929,7 +786,7 @@ void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* str
     check_launch("copy_i32_from_mapped");
 }
 
-#if defined(__HIPCC__)   // AMD keeps one copy a launch
+#if defined(__HIPCC__)
 void copy_from_mapped_multi(const MappedCopy* copies, int n, void* stream) {
     for (int i = 0; i < n; ++i)
         copy_i32_from_mapped((int32_t*) copies[i].dst, (const int32_t*) copies[i].src, copies[i].words, stream);
@@ -955,8 +812,6 @@ void doorbell_ring(uint32_t* d_seq, void* stream) {
 
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {
     if (rows <= 0 || cols <= 0) return;
-    // 4 warps per block, so a row count that is not a multiple of 4 wastes at most 3 warps rather than
-    // launching a block per row for a 2-row call.
     const unsigned warps_per_block = 4;
     const unsigned grid = (unsigned) ((rows + warps_per_block - 1) / warps_per_block);
     {
@@ -979,4 +834,4 @@ void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, flo
     sync_if_needed(stream, "rms_norm_weighted");
 }
 
-}  // namespace strata::kernels
+}

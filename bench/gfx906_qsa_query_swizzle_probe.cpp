@@ -1,10 +1,3 @@
-// Standalone HIP INT8 QSA query-LDS-swizzle component probe.
-// Adapted from the cell-probability probe; input generation and full-byte dump are unchanged.
-// Build/link in the project with strata_kernels + hip::host (or its HIP runtime target).
-// Usage: gfx906_qsa_query_swizzle_probe [nq=32] [ctx=65536] [reps=20] [output.bin] [--masked-pages]
-// Output path may instead be supplied by STRATA_QSA_PROBE_OUT. It is required.
-// Run candidate environment settings in SEPARATE processes: the dispatcher caches them.
-// No prompt-attention entry point, architecture skip, model loading, or repository writes.
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 
@@ -40,8 +33,6 @@ void ck(hipError_t e, const char* what) {
 }
 #define HIP_CHECK(x) ck((x), #x)
 
-// Fixed integer generator and exact binary fractions avoid library-dependent
-// normal distributions and never inspect the candidate environment setting.
 struct Rng {
     uint64_t state = kSeed;
     uint32_t next() {
@@ -113,7 +104,6 @@ int run(int64_t nq, int64_t ctx, int reps, const char* output, bool masked) {
     static_assert(sizeof(float) == 4 && std::numeric_limits<float>::is_iec559,
                   "probe requires IEEE binary32 output");
     const k::QsaShapes s = k::qsa_real_shapes();
-    // Match prefill.cpp: use the model's actual 4-cell page layout.
     if (s.n_head != 24 || s.n_head_kv != 2 || s.head_dim != 256 || s.page_size != 4)
         fail("unexpected model geometry");
     const int64_t hd = s.head_dim, nh = s.n_head, nkvh = s.n_head_kv, ps = s.page_size;
@@ -125,7 +115,6 @@ int run(int64_t nq, int64_t ctx, int reps, const char* output, bool masked) {
     std::vector<uint16_t> ks(size_t(rows * (hd / 64))), vs(ks.size());
     for (auto* v : {&kq, &vq})
         for (auto& x : *v) x = int8_t(int(rng.next() % 255) - 127);
-    // Positive finite binary16 scales, directly encoded: [2^-8, 2^-5).
     for (auto* v : {&ks, &vs})
         for (auto& x : *v) x = uint16_t(0x1c00u + rng.next() % 0x0c00u);
     std::vector<int32_t> table(size_t(pages), 0);
@@ -135,10 +124,6 @@ int run(int64_t nq, int64_t ctx, int reps, const char* output, bool masked) {
     if (masked)
         for (int64_t page = 1; page < pages; page += 3) table[size_t(page)] = -1;
 
-    // The decode kernel reads ids[c0+t] only for t<n_here, and returns before
-    // reading IDs for empty chunks. Unused row slots are nevertheless zeroed;
-    // a final 64-cell initialized guard also avoids an exact allocation end.
-    // cap remains the actual row stride; no per-row padding is passed as cap.
     std::vector<int32_t> ids(size_t(nq * cap) + kGuard, 0);
     std::vector<int32_t> steps(size_t(nq * k::kStepCount), 0);
     std::vector<float> query(count);
@@ -152,8 +137,6 @@ int run(int64_t nq, int64_t ctx, int reps, const char* output, bool masked) {
         if (width == nkv) {
             std::iota(sel, sel + width, 0);
         } else {
-            // Same selection pattern as qsa_prompt_attn_parity: a recent
-            // 512-cell window plus a sorted older set drifting ~3% per query.
             constexpr int64_t recent = 512;
             const int64_t older = width - recent;
             if (int64_t(old_cells.size()) != older) {
@@ -178,8 +161,6 @@ int run(int64_t nq, int64_t ctx, int reps, const char* output, bool masked) {
                 fail("selection must be unique, sorted, and causal");
             valid_page |= table[size_t(sel[c] / ps)] >= 0;
         }
-        // Restore a selected logical page if necessary, never allow an
-        // all-masked query to make a vacuous zero-output equality check pass.
         if (!valid_page) {
             const size_t page = size_t(sel[0] / ps);
             table[page] = physical[page];
@@ -223,8 +204,6 @@ int run(int64_t nq, int64_t ctx, int reps, const char* output, bool masked) {
     HIP_CHECK(hipEventCreate(&begin)); HIP_CHECK(hipEventCreate(&end));
     std::vector<float> times(size_t(reps), 0.0f);
     for (int i = 0; i < reps; ++i) {
-        // Excluded from event duration; the last timed invocation must also
-        // overwrite every logical output element instead of inheriting it.
         HIP_CHECK(hipMemsetAsync(dout.p + kGuard, 0xff, count * sizeof(float), nullptr));
         HIP_CHECK(hipEventRecord(begin, nullptr));
         launch();
@@ -260,7 +239,7 @@ int run(int64_t nq, int64_t ctx, int reps, const char* output, bool masked) {
     HIP_CHECK(hipEventDestroy(begin)); HIP_CHECK(hipEventDestroy(end));
     return 0;
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     try {

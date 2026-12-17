@@ -34,8 +34,6 @@ namespace strata::kernels {
 namespace {
 constexpr int THREADS = 256;
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
-// ggml SCALE uses scale*x+bias, including its +0 bias. Retain this operation
-// explicitly so compile-time zero does not change signed-zero behavior.
 __device__ __forceinline__ float scale_zero_bias(float x, float scale) {
     return __fmaf_rn(scale, x, 0.0f);
 }
@@ -78,10 +76,8 @@ __global__ void post(const float* residual, const float* __restrict__ block_out,
     output += t * std::size_t(n_embd) * hc;
     const int c = int(i / n_embd), d = int(i % n_embd);
     const float weight = scale_zero_bias(sigmoid(scale_zero_bias(inject[c], scale)), 2.0f);
-    // Exact residual/output alias is supported; no other thread reads residual[i].
     output[i] = __fmaf_rn(block_out[d], weight, residual[i]);
 }
-// `post` for n tokens (blockIdx.y = token): the same expression per element
 __global__ void post_multi(const float* residual, const float* __restrict__ block_out,
                            const float* __restrict__ inject, float* output, int n_embd, int hc, float scale,
                            long long r_stride, long long b_stride, long long i_stride) {
@@ -91,7 +87,6 @@ __global__ void post_multi(const float* residual, const float* __restrict__ bloc
     residual += t * r_stride; output += t * r_stride; block_out += t * b_stride; inject += t * i_stride;
     const int c = int(i / n_embd), d = int(i % n_embd);
     const float weight = scale_zero_bias(sigmoid(scale_zero_bias(inject[c], scale)), 2.0f);
-    // Exact residual/output alias is supported; no other thread reads residual[i].
     output[i] = __fmaf_rn(block_out[d], weight, residual[i]);
 }
 void check_pointer(const void* p) {
@@ -108,7 +103,7 @@ void check_launch() {
     if (error != cudaSuccess)
         throw std::runtime_error(std::string("native GR postops launch: ") + cudaGetErrorString(error));
 }
-} // namespace
+}
 
 void native_gr_down_silu(float* lo, int hc_lr, int hc, void* stream) {
     check_shape(hc_lr, hc);
@@ -158,4 +153,4 @@ void native_gr_post_multi(const float* residual, const float* block_out, const f
         residual, block_out, inject, output, n_embd, hc, 1.0f / float(hc), r_stride, b_stride, i_stride);
     check_launch();
 }
-} // namespace strata::kernels
+}

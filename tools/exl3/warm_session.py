@@ -11,7 +11,7 @@ from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from bench import Engine, load_tokenizer, prompt   # noqa: E402
+from bench import Engine, load_tokenizer, prompt
 
 
 def main():
@@ -35,7 +35,7 @@ def main():
     (a.output / "prompt.json").write_text(json.dumps({"ids": ids, "keys": keys}), encoding="utf-8")
     command = [str(a.engine.resolve()), "--serve", *cfg["args"]]
     eng = Engine(command, cfg, a.output)
-    deadline = 1e9   # time.monotonic()-relative, effectively "no deadline"
+    deadline = 1e9
     line = eng.receive(deadline)
     while not line.startswith("READY "):
         line = eng.receive(deadline)

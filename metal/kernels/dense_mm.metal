@@ -1,8 +1,3 @@
-// metal/kernels/dense_mm.metal - dense projections for a PROMPT chunk (after quant/units/mma.metal):
-//   act_f16    X[t][k] -> half (the matrix units' operand)
-//   dq_f16<F>  a quantized matrix -> half rows (ref_quant's values rounded to fp16), once per chunk
-//   gemm_f16   Y[t][n] = Xh[t] . Wh[n] (fp32) by MetalPerformancePrimitives matmul2d, TM x TN tiles, K dynamic;
-//              rows of Y past n_out / t past n_tok are not written (the tensors carry the extents)
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
@@ -12,14 +7,12 @@ kernel void act_f16(device const float* x [[buffer(0)]], device half* xh [[buffe
 }
 
 struct DqArgs {
-    uint n_in;       // values per row
-    uint n_out;      // rows
+    uint n_in;
+    uint n_out;
     uint row_bytes;
-    uint perm;       // 0: row r -> r; p > 0: row r = c * (n_out / p) + d -> d * p + c (the HC up matrix with the p
-                     // streams of an output interleaved, for gemm_hc_up's epilogue)
+    uint perm;
 };
 
-// one thread per unit: grid (units per row / 64, n_out), 64 threads
 template <int F>
 kernel void dq_f16(device const uchar* W [[buffer(0)]], device half* Wh [[buffer(1)]], constant DqArgs& a [[buffer(2)]],
                    uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
@@ -29,7 +22,6 @@ kernel void dq_f16(device const uchar* W [[buffer(0)]], device half* Wh [[buffer
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const int u = int(tg.x) * 64 + tid, r = int(tg.y);
     if (u * UNIT >= int(a.n_in)) return;
-    // the unit's chunk origin: a 128-wide chunk holds whole units of every format
     const int k0 = (u * UNIT) / 128 * 128;
     float w[UNIT];
     int p0, p1;
@@ -43,7 +35,7 @@ kernel void dq_f16(device const uchar* W [[buffer(0)]], device half* Wh [[buffer
     }
 }
 
-struct GemmArgs { int M, N, K; int pad; };   // Y is M rows of N floats
+struct GemmArgs { int M, N, K; int pad; };
 
 template <int TM, int TN, int SG>
 kernel void gemm_f16(device half* A [[buffer(0)]], device half* B [[buffer(1)]], device float* Y [[buffer(2)]],

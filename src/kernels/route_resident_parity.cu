@@ -1,18 +1,3 @@
-// route_resident_parity - the warp-parallel STRATA_ROUTE_RESIDENT swap against a scalar reference of the same
-// semantics, bit for bit.
-//
-// route_resident_k is one warp per token: lane j scans experts j, j + 32, ... and the warp reduces the best
-// logit in a shuffle tree, where the form it replaced walked all 512 experts on a single thread.  The two have
-// to land on the same expert and leave the same bits in ids and weights, because the option's whole
-// justification is that it moves misses across PCIe and not the model.  This checks that on random cases built
-// for the corners: many equal logits (the tie rule is the smallest expert index), repeated ids, a partly
-// resident table, random rank windows, and margins from below to above the gap a swap needs.
-//
-// The reference below is the spec written out plainly - a serial walk with the same comparisons - and not a
-// copy of the kernel that the parallel form replaced.  It runs on the device so that expf, and therefore the
-// softmax bits, are the same function in both.
-//
-// Run: route_resident_parity   (ctest: route_resident_parity; GPU, synthetic, no model)
 #include "strata/kernels/native_router.hpp"
 
 #include <cuda_runtime.h>
@@ -33,16 +18,8 @@ void ck(cudaError_t e, const char* what) {
 constexpr int kExperts = 512;
 constexpr int kTop = 10;
 constexpr int kMaxTok = 8;
-// The weights are a softmax ratio (ten expf calls, a sum, one division).  The kernel is bit-identical to the
-// serial form it replaced - that was measured with both kernels side by side in one translation unit - but
-// this reference is a second compilation, and two compilations of that expression land within a handful of
-// ulp of each other (expf is an approximation, and the ratio amplifies it).  8 ulp is 1e-6 relative: an order
-// of magnitude below anything the engine can act on, and far above what a semantic difference would produce.
 constexpr int kWeightUlp = 8;
 
-// The spec.  One thread per token, serial scan of all 512 experts, the comparisons the warp form reduces to:
-// a strictly greater logit wins, so the smallest expert index keeps a tie, and the already-picked test runs
-// against the ids as they are at that rank (a swap changes the set).
 __global__ void route_resident_ref_k(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                      float* __restrict__ weights, const int32_t* __restrict__ res, int n_tok,
                                      float margin, int lo, int hi, unsigned long long* __restrict__ stats) {
@@ -56,7 +33,7 @@ __global__ void route_resident_ref_k(const float* __restrict__ logits, int32_t* 
     for (int r = 0; r < kTop; ++r) before += res[my[r]] < 0;
     for (int r = lo; r <= hi && r < kTop; ++r) {
         const int e = my[r];
-        if (res[e] >= 0) continue;                      // resident already: nothing to swap
+        if (res[e] >= 0) continue;
         ++tail;
         float bv = -INFINITY;
         int bi = -1;
@@ -87,7 +64,6 @@ __global__ void route_resident_ref_k(const float* __restrict__ logits, int32_t* 
     }
 }
 
-// The router's top-10 of a row, ties to the smallest index - what the kernel is handed as `ids`.
 void top10(const float* l, int32_t* out) {
     for (int r = 0; r < kTop; ++r) {
         float bv = -INFINITY;
@@ -101,7 +77,7 @@ void top10(const float* l, int32_t* out) {
         out[r] = bi;
     }
 }
-}  // namespace
+}
 
 int main() {
     const float margins[] = {-0.5f, 0.0f, 0.05f, 0.25f, 0.5f, 1.0f, 1.5f};
@@ -140,17 +116,16 @@ int main() {
     for (int c = 0; c < cases; ++c) {
         const int n_tok = 1 + (c % kMaxTok);
         const float margin = margins[c % n_margins];
-        // The rank window: what the profile marks as tail.  Sometimes the whole tail, sometimes a slice.
         const int lo = pick(rng) ? 4 + (c % 4) : 0;
         const int hi = pick(rng) ? kTop - 1 : lo + (c % (kTop - lo));
-        const bool tie_heavy = pick(rng) != 0;          // half the cases round the logits onto a coarse grid
-        const bool ids_from_router = pick(rng) != 0;    // the other half get ids with repeats instead
-        const int resident_pct = 40 + coin(rng) % 45;   // 40-84% of the table resident
+        const bool tie_heavy = pick(rng) != 0;
+        const bool ids_from_router = pick(rng) != 0;
+        const int resident_pct = 40 + coin(rng) % 45;
 
         for (int e = 0; e < kExperts; ++e) res[e] = (coin(rng) < resident_pct) ? (int32_t) (e % 7) : -1;
         for (size_t i = 0; i < logits.size(); ++i) {
             float v = ud(rng);
-            if (tie_heavy) v = std::round(v * 2.0f) * 0.5f;   // many equal logits, so the tie rule gets used
+            if (tie_heavy) v = std::round(v * 2.0f) * 0.5f;
             logits[i] = v;
         }
         for (int t = 0; t < n_tok; ++t) {
@@ -158,14 +133,13 @@ int main() {
             if (ids_from_router) {
                 top10(logits.data() + (size_t) t * kExperts, row);
             } else {
-                for (int r = 0; r < kTop; ++r) row[r] = (int32_t) (rng() % kExperts);   // repeats on purpose
+                for (int r = 0; r < kTop; ++r) row[r] = (int32_t) (rng() % kExperts);
             }
         }
 
         ck(cudaMemcpy(d_logits, logits.data(), logits.size() * 4, cudaMemcpyHostToDevice), "up logits");
         ck(cudaMemcpy(d_res, res.data(), res.size() * 4, cudaMemcpyHostToDevice), "up res");
 
-        // Reference, from the router's ids and a sentinel weight buffer, with its own counters.
         ck(cudaMemcpy(d_ids_ref, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "up ids ref");
         ck(cudaMemcpy(d_w_ref, sentinel.data(), sentinel.size() * 4, cudaMemcpyHostToDevice), "up w ref");
         ck(cudaMemset(d_stats, 0, 4 * sizeof(unsigned long long)), "zero stats");
@@ -175,7 +149,6 @@ int main() {
         unsigned long long st_ref[4] = {0, 0, 0, 0};
         ck(cudaMemcpy(st_ref, d_stats, sizeof(st_ref), cudaMemcpyDeviceToHost), "down stats ref");
 
-        // The shipped kernel, same inputs, same sentinel.
         ck(cudaMemcpy(d_ids_par, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "up ids par");
         ck(cudaMemcpy(d_w_par, sentinel.data(), sentinel.size() * 4, cudaMemcpyHostToDevice), "up w par");
         ck(cudaMemset(d_stats, 0, 4 * sizeof(unsigned long long)), "zero stats");
@@ -193,9 +166,6 @@ int main() {
         ck(cudaMemcpy(w_par.data(), d_w_par, w_par.size() * 4, cudaMemcpyDeviceToHost), "down w par");
 
         const bool ids_same = i_ref == i_par;
-        // Weights: the kernel is bit-identical to the serial form it replaced (measured with both kernels
-        // side by side in one translation unit); this reference is a second compilation, so its softmax can
-        // round a division differently.  Compare within a few ulp and report the worst seen.
         int w_ulp = 0;
         for (size_t i = 0; i < w_ref.size(); ++i) {
             uint32_t a = 0, b = 0;

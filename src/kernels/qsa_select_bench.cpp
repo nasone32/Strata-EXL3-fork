@@ -1,9 +1,3 @@
-// src/kernels/qsa_select_bench.cpp - the prompt path's QSA selection (qsa_select.hpp) timed per stage, block scores
-// (the warp kernel and the fast one: tensor cores, or the FP32 tiled kernel on CUDA below sm_80) and top-k, for a batch of consecutive queries at a given context, and
-// the two scorers compared: score difference and how many selections differ (GPU, synthetic, no model).
-// Usage: qsa_select_bench [context=131072] [queries=256] [reps=10] [capacity_cells]
-// capacity_cells (the engine's --max-context): the score buffers and the top-k dispatch follow the CAPACITY
-// (max_blocks = capacity / 4 + 2), the work follows the context. Default: capacity = context (max_blocks = ctx / 4 + 1).
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_select.hpp"
 
@@ -28,7 +22,7 @@ template <typename T> T* up(const std::vector<T>& h) {
     ck(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
     return d;
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 131072;
@@ -39,7 +33,6 @@ int main(int argc, char** argv) {
     const int64_t max_blocks = capacity > 0 ? capacity / 4 + 2 : ctx / 4 + 1, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
-    // keys with a shared direction plus noise, so the scores have a spread like a real indexer's
     std::vector<float> dir(128), pooled((size_t) (max_blocks * 128)), dead(128), q((size_t) (nq * 512));
     for (auto& x : dir) x = nd(rng);
     for (int64_t b = 0; b < max_blocks; ++b) {
@@ -50,7 +43,7 @@ int main(int argc, char** argv) {
     for (int64_t i = 0; i < nq; ++i)
         for (int d = 0; d < 512; ++d) q[(size_t) (i * 512 + d)] = 0.2f * dir[d % 128] + 0.1f * nd(rng);
     std::vector<int32_t> steps((size_t) (nq * k::kStepCount));
-    for (int64_t i = 0; i < nq; ++i) {   // qsa_step_fill's arithmetic (kept here so the bench links only qsa_select)
+    for (int64_t i = 0; i < nq; ++i) {
         int32_t* st = steps.data() + i * k::kStepCount;
         const int64_t pos = ctx - nq + i;
         st[k::kStepPos] = (int32_t) pos;
@@ -70,7 +63,6 @@ int main(int argc, char** argv) {
     ck(cudaMalloc(&ids_new, (size_t) (nq * cap) * 4), "malloc");
     const int64_t active = steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1;
     auto run_old = [&] { k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_old, nullptr, active); };
-    // a device without the tensor-core scorer (HIP other than gfx12): time the warp scorer and the top-k only
     const bool have_tc = k::qsa_block_scores_tc(d_pooled, d_dead, d_q, d_steps, 1, max_blocks, s, sc_new, nullptr, active);
     auto run_new = [&] {
         if (!k::qsa_block_scores_tc(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_new, nullptr, active)) {
@@ -83,11 +75,10 @@ int main(int argc, char** argv) {
     else ck(cudaMemcpy(sc_new, sc_old, (size_t) (nq * max_blocks) * 4, cudaMemcpyDeviceToDevice), "copy");
     k::qsa_block_topk_ref(sc_old, d_steps, nq, max_blocks, cap, s, ids_old, nullptr);
     k::qsa_block_topk(sc_new, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active);
-    int32_t* ids_reg = nullptr;   // the register top-k on the OLD scores: must equal the reference exactly
+    int32_t* ids_reg = nullptr;
     ck(cudaMalloc(&ids_reg, (size_t) (nq * cap) * 4), "malloc");
     k::qsa_block_topk(sc_old, d_steps, nq, max_blocks, cap, s, ids_reg, nullptr, active);
     ck(cudaDeviceSynchronize(), "warm");
-    // compare
     std::vector<float> a((size_t) (nq * max_blocks)), b(a.size());
     std::vector<int32_t> ia((size_t) (nq * cap)), ib(ia.size());
     ck(cudaMemcpy(a.data(), sc_old, a.size() * 4, cudaMemcpyDeviceToHost), "down");
@@ -120,12 +111,6 @@ int main(int argc, char** argv) {
         cells_diff += (int64_t) d.size() / 2;
         cells_all += w;
     }
-    // accuracy against an FP64 host reference on a sample (blocks below n_bid; the tail block is the warp kernel's own
-    // arithmetic in both scorers). Gate, as the prompt-attention harness's: the scorer under test is no worse than 4x
-    // the warp kernel's error, floored at 1e-5 of the score scale.  The floor is the fast scorer's own: measured against the FP64
-    // reference it sits at 1.0e-6 of the scale (RTX 5070 sm_120, ctx 32K: 0.99e-6, which a 1e-6 floor failed by rounding; 131K: 0.97e-6)
-    // against the warp kernel's 7e-8, i.e. FP32-accumulated TF32-split products; 1e-5 keeps ten times that margin and is still
-    // two orders below a plain single-TF32 product (~1e-3), which is the error this gate exists to catch.
     double err_old = 0, err_new = 0, scale = 0;
     {
         std::mt19937 srng(11);
@@ -149,7 +134,6 @@ int main(int argc, char** argv) {
         }
     }
     const bool acc_ok = !have_tc || err_new <= std::max(4.0 * err_old, 1e-5 * scale);
-    // time
     cudaEvent_t e0, e1;
     cudaEventCreate(&e0); cudaEventCreate(&e1);
     auto timed = [&](auto f) {

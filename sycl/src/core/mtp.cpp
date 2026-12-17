@@ -1,4 +1,3 @@
-// src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -50,7 +49,7 @@
 #endif
 
 #ifdef STRATA_NATIVE_EXPERTS
-#include "ggml.h"   // --mtp-q4: the head rows' and projections' formats, dequantized and requantized at load
+#include "ggml.h"
 #endif
 
 namespace strata::core {
@@ -58,7 +57,6 @@ namespace {
 
 constexpr float EPS = 1e-6f;
 
-// #783 PR-i: STRATA_MTP_CATCHUP_ALL=1 catches the drafter's K/V up for the whole verified window, rejected rows included
 bool mtp_catchup_all() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_MTP_CATCHUP_ALL");
@@ -82,14 +80,9 @@ struct Bump {
 };
 
 bool mapped(size_t bytes, void **h, void **d) try {
-    /*
-    DPCT1048: The original value cudaHostAllocMapped is not meaningful in the
-    migrated code and was removed or replaced with 0. You may need to check the
-    migrated code.
-    */
     if (DPCT_CHECK_ERROR(*h = strata::host_malloc_polled(
                              bytes, dpct::get_in_order_queue())) !=
-        0 || *h == nullptr) return false;   // the host polls what the draft steps write: uncached host memory (sycl_queue.hpp)
+        0 || *h == nullptr) return false;
     std::memset(*h, 0, bytes);
     return DPCT_CHECK_ERROR(*d = (void *)*h) == 0;
 }
@@ -101,7 +94,6 @@ catch (sycl::exception const &exc) {
 
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }
 
-// 64-bit seek/tell on a `FILE*`: `fseek`/`ftell` take a 32-bit `long` on Windows and would wrap past 2 GiB.
 #if defined(_WIN32)
 #define STRATA_FILE_SEEK64(f, o, w) _fseeki64((f), (long long) (o), (w))
 #define STRATA_FILE_TELL64(f) _ftelli64(f)
@@ -111,12 +103,8 @@ strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes
 #endif
 
 bool read_file(const std::string& path, std::vector<uint8_t>& out) {
-    // Loader fix (0.1.15+loaderfix.2): `ifstream::read` reaches the disk as 4095-byte reads on MSVC - the same
-    // split `load_experts_ranges` had - so the drafter's 111 MiB dense blob paid 4 KiB per operation on a cold
-    // start.  `fread` passes a request bigger than the stream buffer straight to `ReadFile()`.
     FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) return false;
-    // A `FILE*` has no destructor and the short-read path below returns early: the guard closes on every path.
     struct Closer {
         FILE* f;
         ~Closer() { if (f != nullptr) std::fclose(f); }
@@ -131,7 +119,7 @@ bool read_file(const std::string& path, std::vector<uint8_t>& out) {
     return n == 0 || std::fread(out.data(), 1, (size_t) n, f) == (size_t) n;
 }
 
-}  // namespace
+}
 
 MtpDrafter::~MtpDrafter() {
     if (cs_) cs_->wait();
@@ -191,7 +179,6 @@ const void* MtpDrafter::wq(const char* name, int& type) const {
     return q8(name);
 }
 
-// --mtp-q4: every Q8_0 tensor of dense.bin as Q4_0 (ggml's reference quantizer), in one device buffer
 bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& err) {
 #ifdef STRATA_NATIVE_EXPERTS
     uint64_t total = 0;
@@ -214,7 +201,7 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
         }
         q4_off_.push_back({t->name, off});
     }
-    dense4_ = (uint8_t*) strata::malloc_device_guarded((size_t) total, dpct::get_in_order_queue());   // SYCL port: cudaMalloc/cudaMemcpy
+    dense4_ = (uint8_t*) strata::malloc_device_guarded((size_t) total, dpct::get_in_order_queue());
     if (dense4_ == nullptr) { err = "mtp: the Q4_0 projections do not fit"; return false; }
     dpct::get_in_order_queue().memcpy(dense4_, host.data(), (size_t) total).wait();
     vram_ += total;
@@ -227,7 +214,6 @@ bool MtpDrafter::make_q4_dense(const std::vector<uint8_t>& blob, std::string& er
 #endif
 }
 
-// --mtp-q4: the draft head's subset rows as Q4_0 (dequantized from the main head's format)
 bool MtpDrafter::make_q4_head(std::string& err) {
 #ifdef STRATA_NATIVE_EXPERTS
     const int64_t N = g_->n_embd;
@@ -235,14 +221,13 @@ bool MtpDrafter::make_q4_head(std::string& err) {
     if (tt == nullptr || tt->to_float == nullptr || N % 32 != 0) { err = "mtp: --mtp-q4 cannot read the head's format"; return false; }
     const size_t in_row = head_->row_bytes(), out_row = (size_t) (N / 32) * 18;
     std::vector<uint8_t> src((size_t) n_dvocab_ * in_row), dst((size_t) n_dvocab_ * out_row);
-    try { dpct::get_in_order_queue().memcpy(src.data(), dhead_, src.size()).wait(); }   // SYCL port: cudaMemcpy
+    try { dpct::get_in_order_queue().memcpy(src.data(), dhead_, src.size()).wait(); }
     catch (sycl::exception const&) { err = "mtp: reading the draft head"; return false; }
     std::vector<float> row((size_t) N);
     for (int64_t r = 0; r < n_dvocab_; ++r) {
         tt->to_float(src.data() + (size_t) r * in_row, row.data(), N);
         ggml_quantize_chunk(GGML_TYPE_Q4_0, row.data(), dst.data() + (size_t) r * out_row, 0, 1, N, nullptr);
     }
-    // the Q4_0 rows replace the subset in place (they are smaller)
     try { dpct::get_in_order_queue().memcpy(dhead_, dst.data(), dst.size()).wait(); }
     catch (sycl::exception const&) { err = "mtp: writing the draft head"; return false; }
     dhead_type_ = GGML_Q4_0;
@@ -259,8 +244,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                       SessionState &ss, int max_t, std::string &err,
                       int64_t window, const MtpDrafter *shared) try {
     device_ =
-        dpct::get_current_device_id(); // a layer split's last stage on another
-                                       // GPU: the drafter lives there
+        dpct::get_current_device_id();
     g_ = &g;
     ss_ = &ss;
     if (ple_ss_ == nullptr) ple_ss_ = &ss;
@@ -279,10 +263,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         owns_weights_ = false;
         owns_draft_head_ = false;
     }
-    // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
-    // them apart from the rest of the stage is what makes the next regression visible.
     const auto t_files = std::chrono::steady_clock::now();
-    // ---- the index and the dense weights
     if (shared == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
         if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
@@ -300,28 +281,11 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         const dpct::err0 alloc =
             DPCT_CHECK_ERROR(dense_ = (uint8_t *)strata::malloc_device_guarded(
                                  blob.size(), dpct::get_in_order_queue()));
-        /*
-        DPCT1000: Error handling if-stmt was detected but could not be
-        rewritten.
-        */
         if (alloc != 0) {
             size_t free_bytes = 0, total_bytes = 0;
-            /*
-            DPCT1106: 'cudaMemGetInfo' was migrated with the Intel
-            extensions for device information which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             const dpct::err0 info =
                 DPCT_CHECK_ERROR(dpct::get_current_device().get_memory_info(
                     free_bytes, total_bytes));
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1001: The statement could not be removed.
-            */
             err = "mtp: dense weights allocation failed (" +
                   std::string(dpct::get_error_string_dummy(alloc)) +
                   "), requested " + std::to_string(blob.size() >> 20) +
@@ -334,11 +298,8 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         vram_ += blob.size();
         if (q4_ && !make_q4_dense(blob, err)) return false;
     }
-    // ---- the 512 routed experts, one blob each
     if (shared == nullptr) {
         const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
-        // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
-        // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
         FILE* f = std::fopen((rt_dir + "/experts.bin").c_str(), "rb");
         if (f == nullptr) { err = "mtp: cannot open experts.bin"; return false; }
         struct Closer {
@@ -368,19 +329,13 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
     for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
 
-    // ---- the layer's own K/V (dense attention: no indexer state is read)
     const strata::kernels::QsaShapes s = shapes_of(g);
     const int64_t max_cells = ss.qsa_states[ss.qsa_primary()].max_cells;
-    // KV streaming: the drafter only reads its last `window` cells, so with streaming on its K/V is a ring of the
-    // window (plus the cells a round writes ahead of its queries) over a host copy, refilled on a resume. The host copy
-    // is pinned after the expert arena has pinned what it could: if it does not fit, the K/V stays whole in VRAM.
     int64_t ring = (window > 0 && window < max_cells) ? window + 4 * (int64_t) max_t + 64 : 0;
-    // K8V4 never applies to the drafter: its own attention paths (below, and verify.cpp) handle whole formats
-    // only, whatever ring shape it takes (0, a window, or the -1 fully-resident fallback).
     const bool kv_hybrid_was = qsa_kv_hybrid();
     const bool kv_int8_was = qsa_kv_int8();
     qsa_set_kv_hybrid(false);
-    if (kv_hybrid_was) qsa_set_kv_int8(true);   // the drafter under --kv k8v4: plain INT8
+    if (kv_hybrid_was) qsa_set_kv_int8(true);
     uint64_t sb = qsa_state_bytes(g, max_cells, false, ring);
     if (DPCT_CHECK_ERROR(state_arena_ = (void *)strata::malloc_device_guarded(
                              sb, dpct::get_in_order_queue())) != 0) {
@@ -389,13 +344,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     if (qsa_state_init(g, max_cells, state_arena_, st_, &ss.qsa_states[ss.qsa_primary()], ring) == 0) {
         if (st_.kv_mode == 0) { err = "mtp: state init failed"; return false; }
         std::fprintf(stderr, "strata mtp: no pinned RAM left for the draft layer's K/V copy; keeping it in VRAM\n");
-        /*
-        DPCT1026: The call to cudaGetLastError was removed because this
-        functionality is redundant in SYCL.
-        */
         sycl::free(state_arena_, dpct::get_in_order_queue());
         st_ = QsaState{};
-        ring = -1;   // fully resident
+        ring = -1;
         sb = qsa_state_bytes(g, max_cells, false, ring);
         if (DPCT_CHECK_ERROR(state_arena_ = (void *)strata::malloc_device_guarded(
                                  sb, dpct::get_in_order_queue())) != 0) {
@@ -409,13 +360,12 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     dpct::get_current_device().queues_wait_and_throw();
     vram_ += sb;
 
-    // ---- buffers
     window_ = (window > 0 && window < max_cells) ? window : 0;
     cap_ = (((window_ > 0 ? window_ : max_cells) + 63) / 64) * 64;
     attn_scratch_floats_ = (int64_t) strata::kernels::qsa_decode_attn_scratch_floats(cap_, s);
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, HC = (uint64_t) g.hc, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
-    const uint64_t R2 = 2 * T;   // step/pos rows: T catch-up rows + up to T-2 chain steps
+    const uint64_t R2 = 2 * T;
     bool ok = mapped(T * 4 + 64, (void**) &h_tok_, (void**) &m_tok_) &&
               mapped(R2 * 4 * 4 + 64, (void**) &h_step_, (void**) &m_step_) &&
               mapped(R2 * NH * 4 + 64, (void**) &h_pos_, (void**) &m_pos_) &&
@@ -438,7 +388,7 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         qfull_ = b.take<float>(T * NH * 2 * HD); qcur_ = b.take<float>(T * NH * HD);
         kcur_ = b.take<float>(T * NKV * HD); vcur_ = b.take<float>(T * NKV * HD);
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
-        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);   // the full layer runs one row at a time
+        attn_scratch_ = b.take<float>((uint64_t) attn_scratch_floats_);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); y_ = b.take<float>(T * N);
         sample_ = b.take<float>(T * N);
@@ -470,48 +420,20 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
         std::vector<int32_t> id((size_t) (T * (uint64_t) cap_));
         for (uint64_t t = 0; t < T; ++t)
             for (int64_t i = 0; i < cap_; ++i) id[(size_t) (t * (uint64_t) cap_ + (uint64_t) i)] = (int32_t) i;
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         dpct::get_in_order_queue().memcpy(ident_, id.data(), id.size() * 4).wait();
     }
-    // --pipeline-windows 2 (the forcing graphs): the chain shares its card with stage 1's windows and the next launch
-    // on stage 0 waits for it, so its stream gets the highest priority there (STRATA_MTP_PRIORITY=0: the default)
     bool prio = false;
-#if !defined(STRATA_USE_HIP)   // (HIP: the default priority)
+#if !defined(STRATA_USE_HIP)
     static const bool hi_prio = [] { const char* v = std::getenv("STRATA_MTP_PRIORITY"); return v == nullptr || std::atoi(v) != 0; }();
     int prio_lo = 0, prio_hi = 0;
-    /*
-    DPCT1027: The call to cudaDeviceGetStreamPriorityRange was replaced with
-    0 because SYCL currently does not support get queue priority range.
-    */
     if (force_on_ && hi_prio && 0 == 0)
-        /*
-        DPCT1025: The SYCL queue is created ignoring the flag and priority
-        options.
-        */
         prio = DPCT_CHECK_ERROR(
                    cs_ = dpct::get_current_device().create_queue(true)) == 0;
-    /*
-    DPCT1026: The call to cudaGetLastError was removed because this
-    functionality is redundant in SYCL.
-    */
 #endif
-    /*
-    DPCT1025: The SYCL queue is created ignoring the flag and priority
-    options.
-    */
     if (!prio && DPCT_CHECK_ERROR(cs_ = dpct::get_current_device().create_queue(
                                       true)) != 0) {
       err = "mtp: stream"; return false;
     }
-    /*
-    DPCT1025: The SYCL queue is created ignoring the flag and priority
-    options.
-    */
     if (DPCT_CHECK_ERROR(
             side_ = dpct::get_current_device().create_queue(true)) != 0 ||
         DPCT_CHECK_ERROR(sh_fork_ = new sycl::event()) != 0 ||
@@ -539,21 +461,17 @@ catch (sycl::exception const &exc) {
 }
 
 namespace {
-// STRATA_MTP_FULL_HEAD=1 (a diagnostic): draft over the whole vocabulary (the main head itself) instead of
-// rt/draft_vocab.bin's subset - the reference head, to measure what the subset costs in acceptance
 bool full_head_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_MTP_FULL_HEAD"); return v && v[0] == '1'; }();
     return on;
 }
-}  // namespace
+}
 
 bool MtpDrafter::top2_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_MTP_TOP2"); return v && v[0] == '1'; }();
     return on;
 }
 
-// STRATA_MTP_TOP2=1 (a diagnostic for tree drafts): draft j's runner-up under the draft layer, from the head logits
-// the step just wrote (row 0), on the host.  Slow; only for measuring what a second branch would have caught.
 void MtpDrafter::record_top2(int j) try {
     const int64_t nv = dhead_ != nullptr ? n_dvocab_ : n_vocab_;
     if ((int64_t) lg_host_.size() < nv) lg_host_.resize((size_t) nv);
@@ -590,8 +508,6 @@ uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const 
             if (size >= 4 && size % 4 == 0) bytes += (uint64_t) (size / 4) * head_row_bytes + (uint64_t) size;
         }
     }
-    // coupled draft sampling (STRATA_SPEC_COUPLED=1 only): an upper bound - the id -> subset map, the penalty ring,
-    // the split scratch (64 lists of 64 entries at most) and the parameters
     if (coupled_draft_env() && cparams_ == nullptr)
         bytes += (uint64_t) n_vocab * 4 + (uint64_t) (kCoupledHistCap + max_t_) * 4 + 64ull * 64ull * 8ull + 4096;
     return bytes;
@@ -616,10 +532,10 @@ bool MtpDrafter::setup_coupled(std::string& err) try {
         err = "mtp: the coupled draft sampler's buffers do not fit";
         return false;
     }
-    q.memset(cring_, 0xff, ring).wait();   // -1: no token
+    q.memset(cring_, 0xff, ring).wait();
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
     vram_ += sizeof(strata::kernels::SamplerParams) + ring + scratch;
-    if (dhead_ != nullptr) {   // token id -> subset index (-1: not in the draft head), for the penalties
+    if (dhead_ != nullptr) {
         std::vector<int32_t> sub((size_t) n_dvocab_), inv((size_t) n_vocab_, -1);
         q.memcpy(sub.data(), dvocab_, sub.size() * sizeof(int32_t)).wait();
         for (size_t i = 0; i < sub.size(); ++i)
@@ -634,16 +550,6 @@ bool MtpDrafter::setup_coupled(std::string& err) try {
     }
     if (DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()) !=
         0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use the
-        error codes. The cudaGetLastError function call was replaced with 0. You
-        need to rewrite this code.
-        */
         err = std::string("mtp: coupled setup: ") + dpct::get_error_string_dummy(0);
         return false;
     }
@@ -659,7 +565,7 @@ bool MtpDrafter::setup_coupled(std::string& err) try {
 void MtpDrafter::set_draft_sampling(const strata::kernels::SamplerParams& sp) {
     coupled_active_ = coupled_ok_ && !sp.greedy && sp.temperature > 0.0f;
     if (!coupled_active_) return;
-    *h_cparams_ = sp;   // read by the next round graph (after the previous one has synced)
+    *h_cparams_ = sp;
     std::fill(h_chist_, h_chist_ + kCoupledHistCap, -1);
 }
 
@@ -670,12 +576,9 @@ void MtpDrafter::set_draft_history(const int32_t* tail, int64_t n_tail, int32_t 
 }
 
 namespace {
-// #474: what to change when the draft head's token subset does not fit the VRAM left - a smaller subset that setup
-// ships (data/draft_vocab_*.bin; their token counts below), and how to pick it.  The start used to stop at "the draft
-// head does not fit" with no hint.  Text only, after the failure: nothing changes for a start that fits.
 void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
     size_t free_b = 0, total_b = 0;
-    bool have_free = true;   // SYCL port: the device's own free-memory figure
+    bool have_free = true;
     try { dpct::get_current_device().get_memory_info(free_b, total_b); } catch (...) { have_free = false; }
     auto mib = [&](int64_t n) { return (double) (n * row_bytes) / 1048576.0; };
     std::string free_s;
@@ -707,7 +610,7 @@ void draft_head_hint(int64_t n_tokens, int64_t row_bytes) {
         std::fprintf(stderr, "strata mtp: hint: this is already the smallest shipped draft vocabulary: a smaller "
                              "--context (or closing what else uses the GPU) leaves it room.\n");
 }
-}  // namespace
+}
 
 bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
                       const float *window_R, std::string &err,
@@ -734,24 +637,23 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
             return false;
         }
         dhead_ = shared->dhead_;
-        dhead_type_ = shared->dhead_type_;   // the subset head's type (as src/core/mtp.cpp since #1110): -1 failed every --batch-mtp step
+        dhead_type_ = shared->dhead_type_;
         dvocab_ = shared->dvocab_;
         n_dvocab_ = shared->n_dvocab_;
         owns_draft_head_ = false;
     }
-    // the draft head's token subset, when tools/draft_vocab.py wrote one
     if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
         std::vector<uint8_t> raw;
         if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
-            const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
+            const int64_t row_bytes = (int64_t) head->row_bytes();
             if (DPCT_CHECK_ERROR(dvocab_ = (int32_t *)sycl::malloc_device(
                                      raw.size(), dpct::get_in_order_queue())) !=
                     0 ||
                 DPCT_CHECK_ERROR(dhead_ = (uint8_t *)sycl::malloc_device(
                                      (size_t)(n_dvocab_ * row_bytes),
                                      dpct::get_in_order_queue())) != 0 ||
-                dvocab_ == nullptr || dhead_ == nullptr) {   // Level Zero returns null when the VRAM is full
+                dvocab_ == nullptr || dhead_ == nullptr) {
                 err = "mtp: the draft head does not fit";
                 draft_head_hint(n_dvocab_, row_bytes);
                 return false;
@@ -766,7 +668,7 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
                          (double) (n_dvocab_ * row_bytes) / 1048576.0);
             dhead_type_ = head->type();
             if (q4_head_ && !make_q4_head(err)) return false;
-            if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
+            if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled())
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
                                                   "MTP draft head");
         }
@@ -780,10 +682,8 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-// The layer for T rows.  full = false stops after the K/V append (the prompt only needs the cache).
 bool MtpDrafter::record_forward(int T, int step_row0, dpct::queue_ptr cs,
                                 std::string &err) {
-    // step_row0 >= 0: the full layer on step rows [step_row0, +T); step_row0 < 0: K/V only on rows [-1 - step_row0, +T)
     const bool full = step_row0 >= 0;
     if (full && T != 1) { err = "mtp: the full layer runs one row at a time (its attention scratch is sized for one)"; return false; }
     if (!record_front(T, full ? step_row0 : -1 - step_row0, cs, err)) return false;
@@ -798,17 +698,15 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
     const QsaShapes s = shapes_of(g);
     const int32_t* step = step_ + row0 * 4;
     const int32_t* pos = pos_ + row0 * NH;
-    // --mtp-q4: each projection's format and weights for this pass (Q8_0 unless the Q4_0 copies exist)
     int wt_fc_embedding, wt_fc_hidden, wt_k_proj, wt_v_proj;
     const void* wp_fc_embedding = wq("fc_embedding.weight", wt_fc_embedding);
     const void* wp_fc_hidden = wq("fc_hidden.weight", wt_fc_hidden);
     const void* wp_k_proj = wq("self_attn.k_proj.weight", wt_k_proj);
     const void* wp_v_proj = wq("self_attn.v_proj.weight", wt_v_proj);
     try {
-        // ---- the two input branches
         const WeightRef* we = wt_->find("token_embd.weight");
         if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
-        if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
+        if (const NativeEmbed* ne = native_embed()) {
             ne->gather_dev(tok_, T, emb_, cs);
         } else {
             const auto* codes = (const uint8_t*) we->data;
@@ -820,7 +718,7 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
         native_qsa_rms_norm_weighted(emb_, f32("pre_fc_norm_embedding.weight"), en_, (int) N, T, EPS, cs);
         native_quantize_q8_1(en_, xq_, (int) N, T, cs);
         native_mmvq(wt_fc_embedding, wp_fc_embedding, xq_, e2_, (int) N, (int) N, T, cs);
-        if (hnorm_stream_)   // --mtp-hnorm stream: one RMS per stream, each scaled by its slice of the weight
+        if (hnorm_stream_)
             native_qsa_rms_norm_grouped(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) N, (int) HC, (int) (T * HC), EPS, cs);
         else
             native_qsa_rms_norm_weighted(Rin_, f32("pre_fc_norm_hidden.weight"), hn_, (int) (HC * N), T, EPS, cs);
@@ -830,7 +728,6 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
             native_mmvq(wt_fc_hidden, wp_fc_hidden, xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
-        // ---- the attention hyper-connection
         {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
@@ -844,19 +741,13 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
-        // ---- attention: K/V into the layer's own cache
         native_quantize_q8_1(mixed_, xq_, (int) N, T, cs);
         native_mmvq(wt_k_proj, wp_k_proj, xq_, kcur_, (int) N, (int) (NKV * HD), T, cs);
         native_mmvq(wt_v_proj, wp_v_proj, xq_, vcur_, (int) N, (int) (NKV * HD), T, cs);
-        // #783 PR-d (stuchapin909): the T tokens' K norm, K/V rotation and K/V append each run once over all T rows
-        // (every row is independent; the rope keeps its per-token positions). STRATA_NO_BATCH_KV_STEP=1 appends per token.
         static const bool no_batch_kv = [] {
             const char* v = std::getenv("STRATA_NO_BATCH_KV_STEP");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
-        // #783 PR-f (stuchapin909): the per-head RMSNorm and the rope fused (bit-identical to the pair, rope_parity
-        // check 6; STRATA_NO_NORM_ROPE=1 keeps the two; off on HIP until its parity check passes). K rows of one token
-        // are consecutive in `pos`, tokens are NH apart, so a one-token window is the fusable case.
         const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
         if (T == 1 && fuse_nr) {
             native_qsa_rms_norm_rope(kcur_, (int) HD, f32("self_attn.k_norm.weight"), kcur_, (int) NKV, (int) HD,
@@ -869,11 +760,10 @@ bool MtpDrafter::record_front(int T, int row0, dpct::queue_ptr cs,
                 else rope_neox_apply(kc, kc, (int) NKV, (int) HD, (int) s.n_rot, st_.cos_tab, st_.sin_tab, pos + t * NH, cs);
             }
         }
-        if (st_.kv_rot) {   // rotated K and V (kv_q4.hpp): Q4_0, and INT8 with STRATA_KV_ROT=1
+        if (st_.kv_rot) {
             fwht256_inplace_cuda(kcur_, (int64_t) T * NKV, cs);
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
-        // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
         if (!no_batch_kv && st_.kv_q4)
             kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, cs, &st_.host);
         else if (!no_batch_kv && st_.kv_int8)
@@ -918,25 +808,16 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
     const GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     const int32_t* step = step_ + step_row * 4;
     const int32_t* pos = pos_ + step_row * NH;
-    // --mtp-q4: the q and o projections' format and weights (Q8_0 unless the Q4_0 copies exist)
     int wt_q_proj, wt_o_proj;
     const void* wp_q_proj = wq("self_attn.q_proj.weight", wt_q_proj);
     const void* wp_o_proj = wq("self_attn.o_proj.weight", wt_o_proj);
-    const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);   // #783 PR-f
+    const bool fuse_nr = native_rope_enabled() && native_norm_rope_usable((int) HD, (int) s.n_rot);
     try {
-        // ---- dense attention over every cell
         native_mmvq(wt_q_proj, wp_q_proj, xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
-        // all T tokens' q rows at once (the rows of token t sit at pos[t * NH ..], so row r reads pos[r])
         if (fuse_nr) {
             native_qsa_rms_norm_rope(qfull_, (int) (2 * HD), f32("self_attn.q_norm.weight"), qcur_, (int) (T * NH),
                                      (int) HD, (int) s.n_rot, EPS, rope_scaling(), pos, cs);
         } else {
-            /*
-            DPCT1124: cudaMemcpy2DAsync is migrated to asynchronous memcpy
-            API. While the origin API might be synchronous, it depends on the
-            type of operand memory, so you may need to call wait() on event
-            return by memcpy API to ensure synchronization behavior.
-            */
             if (DPCT_CHECK_ERROR(dpct::async_dpct_memcpy(
                     qcur_, (size_t)HD * 4, qfull_, (size_t)HD * 2 * 4,
                     (size_t)HD * 4, (size_t)(T * NH), dpct::device_to_device,
@@ -954,7 +835,6 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         native_qsa_gate_apply(attn_, qfull_, attn32_, (int) (T * NH), (int) HD, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
         native_mmvq(wt_o_proj, wp_o_proj, xq_, bo_, (int) (NH * HD), (int) N, T, cs);
-        // ---- the MLP hyper-connection (the attention write folded in)
         {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
@@ -969,13 +849,11 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         }
-        // ---- MoE: router, the 512 resident experts, the shared expert (on a branch beside them on CUDA), the
-        // combine, the write
         NativeSharedWeights nsw;
         nsw.gate_data = wq("mlp.shared_expert.gate_proj.weight", nsw.gate_type);
         nsw.up_data = wq("mlp.shared_expert.up_proj.weight", nsw.up_type);
         nsw.down_data = wq("mlp.shared_expert.down_proj.weight", nsw.down_type);
-        nsw.q8_1 = xq_;   // the routed experts read hit_xq_
+        nsw.q8_1 = xq_;
         const SForm none{};
         const bool need_bf16_x = !shared_expert_native_bf16_enabled();
         static const bool fuse_head_gr = [] {
@@ -990,8 +868,6 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
             return v == nullptr || std::atoi(v) != 0;
 #endif
         }();
-        // the shared expert only reads mixed_ / xq_ and writes shared_: a branch beside the router and the routed
-        // experts, joined before the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
         static const bool branch_on = [] {
 #if defined(STRATA_USE_HIP)
             return false;
@@ -1002,12 +878,6 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         }();
         dpct::queue_ptr sh_cs = cs;
         if (branch_on) {
-            /*
-            DPCT1024: The original code returned the error code that was
-            further consumed by the program logic. This original code was
-            replaced with 0. You may need to rewrite the program logic consuming
-            the error code.
-            */
             if (DPCT_CHECK_ERROR(dpct::sync_barrier(sh_fork_, cs)) != 0 ||
                 DPCT_CHECK_ERROR(
                     (side_)->ext_oneapi_submit_barrier({*sh_fork_})) != 0) {
@@ -1026,18 +896,10 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         };
         if (branch_on) {
             shared_rows();
-            /*
-            DPCT1024: The original code returned the error code that was
-            further consumed by the program logic. This original code was
-            replaced with 0. You may need to rewrite the program logic consuming
-            the error code.
-            */
             if (DPCT_CHECK_ERROR(dpct::sync_barrier(sh_join_, side_)) != 0) {
               err = "mtp: the shared expert's branch"; return false;
             }
         }
-        // #783 PR-c (stuchapin909): a multi-token window routes in two launches (one router GEMV reading the weight once,
-        // one top-10 over all rows - each row bitwise the single-token call) and combines in one
         if (T > 1 && native_router_enabled() && g.n_expert == 512 && K == 10) {
             bf16_gemv_fp32_mmvf_multi(mixed_, N, bf16("mlp.gate.weight"), logits_, g.n_expert, (int) N, (int) g.n_expert, T, cs);
             native_router_top10_multi(logits_, ids_, w_, T, cs);
@@ -1061,7 +923,7 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         } else {
             shared_rows();
         }
-        static const bool no_multi_gr = [] {   // #783 PR-g: STRATA_NO_MULTI_GR=1 keeps the per-token GR calls
+        static const bool no_multi_gr = [] {
             const char* v = std::getenv("STRATA_NO_MULTI_GR");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
@@ -1077,11 +939,8 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         }
         if (T > 1 && native_moe_combine_enabled())
             native_moe_combine_multi(parts_, w_, shared_, y_, N, K, T, cs);
-        // #783 PR-g (stuchapin909): the T residual writes in one launch (each token's R, block output and injection are
-        // its own, so doing them after the loop changes nothing)
         if (!fuse_head_gr && !no_multi_gr)
             gr_write_multi(R_, y_, inj2_, gs, R_, T, cs);
-        // ---- the final mixer and the main model's head
         if (fuse_head_gr) {
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
@@ -1096,7 +955,6 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
             }
             fused_gr_read_multi(fa, T, xn_, cs);
         } else if (head_mix_multi_on) {
-            // the window's rows in one read (CUDA; HIP keeps gr_read per row): bitwise the same sums
             FusedGrArgs fa[kFusedGrMaxT];
             for (int t = 0; t < T; ++t) {
                 fa[t].R = R_ + (size_t) t * HC * N; fa[t].R_out = R_ + (size_t) t * HC * N; fa[t].apply = false;
@@ -1119,8 +977,6 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
         native_mmvq(sub ? dhead_type_ : head_->type(), sub ? dhead_ : head_->weights(), xq_, head_logits_, (int) N,
                     (int) nv, T, cs);
         if (coupled_rec_) {
-            // coupled draft sampling: the target's chain and Philox draw for the row that will verify this draft
-            // (counter = this cell + 1, from its step record), penalties over the ring; T == 1 (full layer)
             coupled_draft_sample(head_logits_, (int) nv, sub ? dvocab_ : nullptr, sub ? dinv_ : nullptr, (int) n_vocab_,
                                  cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
@@ -1160,21 +1016,11 @@ bool finish_capture(dpct::queue_ptr cs, bool ok,
                 sycl::ext::oneapi::experimental::graph_state::executable>(
                 graph->finalize())) != 0) {
         if (graph) delete (graph);
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
         err = std::string("mtp: ") + what +
               " capture: " + dpct::get_error_string_dummy(ce);
         return false;
     }
     delete (graph);
-    // an explicit upload: the first launch's implicit one blocked behind a device-side spin (verify.cpp)
-    /*
-    DPCT1007: Migration of cudaGraphUpload is not supported.
-    */
-    // no cudaGraphUpload on SYCL: a finalized command_graph is already resident
     cs->wait();
     return true;
 }
@@ -1183,7 +1029,7 @@ catch (sycl::exception const &exc) {
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
 }
-}  // namespace
+}
 
 bool MtpDrafter::capture_prefill(int T, std::string &err) try {
     if (prefill_exec_[T]) return true;
@@ -1194,7 +1040,7 @@ bool MtpDrafter::capture_prefill(int T, std::string &err) try {
     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) T * g_->n_head, cs_);
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T)
+    const bool ok = record_forward(T, -1, cs_, err);
     return finish_capture(cs_, ok, prefill_exec_[T], "prefill", err);
 }
 catch (sycl::exception const &exc) {
@@ -1208,7 +1054,7 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string &err) try {
     if (DPCT_CHECK_ERROR(dpct::experimental::begin_recording(cs_)) != 0) {
         err = "mtp: begin capture"; return false;
     }
-    const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
+    const bool ok = record_forward(T, -1, cs_, err);
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 catch (sycl::exception const &exc) {
@@ -1226,14 +1072,10 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string &err) try {
         err = "mtp: begin capture"; return false;
     }
     bool ok = true;
-    // coupled: the request's chain and the penalty history's base, for this round's drafts
     if (coupled) coupled_draft_stage(m_cparams_, m_chist_, cparams_, cring_, kCoupledHistCap, cs_);
-    // the catch-up: the layer's front for the window's T cells (their K/V), then its rest for row a only, on row
-    // a's intermediates copied to row 0, at the cell the host staged in step row 2*max_t - 1; the draft chain is
-    // one graph per step (`capture_step`) so the host can stop it when a draft is unlikely
     const int ra = 2 * max_t_ - 1;
     const int64_t N = g_->n_embd, NH = g_->n_head;
-#if defined(STRATA_USE_HIP)   // AMD keeps its separate copies
+#if defined(STRATA_USE_HIP)
     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
     copy_i32_from_mapped(step_, m_step_, (int64_t) 2 * T * 4, cs_);
     copy_i32_from_mapped(pos_, m_pos_, (int64_t) 2 * T * NH, cs_);
@@ -1241,7 +1083,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string &err) try {
     copy_from_mapped(Rin_, window_R_, (int64_t) T * HCN, cs_);
     copy_i32_from_mapped(step_ + ra * 4, m_step_ + ra * 4, 4, cs_);
     copy_i32_from_mapped(pos_ + ra * NH, m_pos_ + ra * NH, NH, cs_);
-#else   // the draft round's seven inputs in one launch
+#else
     const MappedCopy in[7] = {{tok_, m_tok_, T}, {step_, m_step_, (int64_t) 2 * T * 4}, {pos_, m_pos_, 2 * T * NH},
                               {row_, m_row_, 2}, {Rin_, window_R_, T * HCN}, {step_ + ra * 4, m_step_ + ra * 4, 4},
                               {pos_ + ra * NH, m_pos_ + ra * NH, NH}};
@@ -1259,7 +1101,7 @@ bool MtpDrafter::capture_round(int T, bool coupled, std::string &err) try {
         coupled_rec_ = false;
     }
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, 0, cs_, probs_, m_prob_);
-    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);   // chain_launch: step 1's input
+    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, 0, cs_);
     return finish_capture(cs_, ok, exec, coupled ? "round (coupled)" : "round", err);
 }
 catch (sycl::exception const &exc) {
@@ -1268,8 +1110,6 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-// Chain step j (1..max_t-2): one row at the cell staged in step row `max_t + j - 1`, from the previous step's
-// residual and token (left in Rin_[0] / tok_[0] by mtp_select); draft j and its probability to the mapped outputs.
 bool MtpDrafter::capture_step(int j, bool coupled, std::string &err) try {
     dpct::experimental::command_graph_exec_ptr& exec = coupled ? step_exec_c_[j] : step_exec_[j];
     if (exec) return true;
@@ -1292,7 +1132,7 @@ bool MtpDrafter::capture_step(int j, bool coupled, std::string &err) try {
     bool ok = record_forward(1, row, cs_, err);
     coupled_rec_ = false;
     if (ok) mtp_select(R_, HCN, out_ids_, row_ + 1, Rin_, tok_, m_out_, j, cs_, probs_, m_prob_);
-    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);   // chain_launch: step j+1's input
+    if (ok && force_on_ && !coupled) force_token(tok_, m_force_, j, cs_);
     return finish_capture(cs_, ok, exec, coupled ? "step (coupled)" : "step", err);
 }
 catch (sycl::exception const &exc) {
@@ -1304,7 +1144,6 @@ catch (sycl::exception const &exc) {
 void MtpDrafter::kv_restore(int64_t upto) {
     const OnDevice on_device(device_);
     if (st_.kv_mode != 2 || upto <= 0) return;
-    // the ring's blocks below `upto`, from the host copy: a checkpoint resume may have left later cells in them
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     const int64_t b1 = (upto + s.page_size - 1) / s.page_size, b0 = std::max<int64_t>(0, b1 - st_.n_slots);
     strata::kernels::kv_ring_restore(qsa_attn_pools(st_), st_.host, qsa_kv_format(st_), b0, b1, st_.n_slots, s, cs_);
@@ -1327,7 +1166,7 @@ bool MtpDrafter::prepare_prefill(std::string &err) try {
         pf_cap_ = max_t_ * per_row;
     }
     for (int T = 1; T <= max_t_; ++T)
-        if (!capture_prefill_dev(T, err)) return false;   // (STRATA_MTP_PREFILL_SYNC's loop syncs anyway)
+        if (!capture_prefill_dev(T, err)) return false;
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -1341,18 +1180,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
     const OnDevice on_device(device_);
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
-    // cells the window can never reach again need no K/V
     const int64_t first_needed = (window_ > 0 && prompt_len_ > 0) ? prompt_len_ - window_ - 64 : 0;
-    // E-4: every group's token / step / position records uploaded at once; each group is then device copies and a
-    // graph on the one stream, with a single sync at the end (a group of <= max_t rows used to be staged in mapped
-    // memory and synced before the next: ~5,500 host round trips on a 32K prompt).  The same work in the same
-    // order.  STRATA_MTP_PREFILL_SYNC=1 keeps the old loop, =0 forces E-4.
-    // HIP defaults to the old loop.  This pass runs whenever E-9 (Prefill::draft_kv) declines, which it does for the
-    // drafter's ring (KV streaming, --kv-resident), and on gfx1201 / ROCm 7.2.4 the E-4 queue (a graph launch and four
-    // device copies per group, ~2,000 groups per 8192-token chunk, no sync) sometimes never completes: the prompt hangs
-    // in hipGraphLaunch or the final sync until the watchdog ends the engine.  R9700, full IQ3_XXS, --kv-resident
-    // 32768, mixed load (chats, 32K and 7K prompts, deep follow-ups): E-4 hung in the first round on 2 of 2 tries,
-    // the old loop ran 30 of 30 rounds clean, prompt speed unchanged.
     static const bool per_group_sync = [] {
         if (const char* v = std::getenv("STRATA_MTP_PREFILL_SYNC")) return std::atoi(v) != 0;
 #if defined(STRATA_USE_HIP)
@@ -1388,12 +1216,6 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             stp[i * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
         }
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         if (DPCT_CHECK_ERROR(cs_->memcpy(pf_dev_, rec.data(),
                                          rec.size() * sizeof(int32_t))) != 0) {
             err = "mtp prefill: the input records upload failed";
@@ -1406,73 +1228,28 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             const int T = (int) std::min<int64_t>(max_t_, n - c);
             if (cell0 + c + T <= first_needed) continue;
             if (!capture_prefill_dev(T, err)) return false;
-            /*
-            DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-            API. While the origin API might be synchronous, it depends on the
-            type of operand memory, so you may need to call wait() on event
-            return by memcpy API to ensure synchronization behavior.
-            */
             if (DPCT_CHECK_ERROR(cs_->memcpy(tok_, d_tk + c, (size_t)T * 4)) !=
                     0 ||
-                /*
-                DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-                API. While the origin API might be synchronous, it depends on
-                the type of operand memory, so you may need to call wait() on
-                event return by memcpy API to ensure synchronization behavior.
-                */
                 DPCT_CHECK_ERROR(
                     cs_->memcpy(step_, d_stp + c * 4, (size_t)T * 16)) != 0 ||
-                /*
-                DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-                API. While the origin API might be synchronous, it depends on
-                the type of operand memory, so you may need to call wait() on
-                event return by memcpy API to ensure synchronization behavior.
-                */
                 DPCT_CHECK_ERROR(cs_->memcpy(pos_, d_ps + c * NHp,
                                              (size_t)(T * NHp) * 4)) != 0 ||
-                /*
-                DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-                API. While the origin API might be synchronous, it depends on
-                the type of operand memory, so you may need to call wait() on
-                event return by memcpy API to ensure synchronization behavior.
-                */
                 DPCT_CHECK_ERROR(
                     cs_->memcpy(Rin_, R_rows + (size_t)c * HCN,
                                 (size_t)T * HCN * sizeof(float))) != 0 ||
                 DPCT_CHECK_ERROR(
                     (cs_)->ext_oneapi_graph(*prefill_dev_exec_[T])) != 0) {
-                /*
-                DPCT1009: SYCL reports errors using exceptions and does not
-                use error codes. Please replace the
-                "get_error_string_dummy(...)" with a real error-handling
-                function.
-                */
-                /*
-                DPCT1010: SYCL uses exceptions to report errors and does not
-                use the error codes. The cudaGetLastError function call was
-                replaced with 0. You need to rewrite this code.
-                */
                 err = std::string("mtp prefill: ") +
                       dpct::get_error_string_dummy(0);
                 return false;
             }
         }
-        if (!sync) {   // the caller orders on stream(); the records are staged (a pageable copy returns once taken)
+        if (!sync) {
             (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
             ms_prefill += ms_since(t0);
             return true;
         }
         if (DPCT_CHECK_ERROR(cs_->wait()) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             err =
                 std::string("mtp prefill: ") + dpct::get_error_string_dummy(0);
             return false;
@@ -1493,27 +1270,11 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             h_step_[t * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < g_->n_head; ++h) h_pos_[t * g_->n_head + h] = (int32_t) cell;
         }
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         if (DPCT_CHECK_ERROR(cs_->memcpy(Rin_, R_rows + (size_t)c * HCN,
                                          (size_t)T * HCN * sizeof(float))) !=
                 0 ||
             DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*prefill_exec_[T])) != 0 ||
             DPCT_CHECK_ERROR(cs_->wait()) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             err =
                 std::string("mtp prefill: ") + dpct::get_error_string_dummy(0);
             return false;
@@ -1528,10 +1289,8 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     const OnDevice on_device(device_);
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
     if (chain_live_) { err = "mtp: a pipelined chain is still in flight"; return false; }
-    // #783 PR-i (stuchapin909): the round runs for the cells up to the accepted row a (T = a + 1): the K/V of the rejected
-    // rows is not caught up - no later read reaches a cell past the one being drafted and the next round writes it first
     if (!mtp_catchup_all()) T = a + 1;
-    const bool cp = coupled_active_;   // coupled draft sampling for this request: its own graphs
+    const bool cp = coupled_active_;
     if (!capture_round(T, cp, err)) return false;
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
     for (int j = 1; j < max_steps; ++j)
@@ -1549,13 +1308,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         h_tok_[t] = tokens[t];
         put(t, p + t);
     }
-    put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));   // p + a: draft 0's cell
+    put(2 * max_t_ - 1, coupled_draft_cell(p, a, 0));
     for (int j = 1; j < max_steps; ++j)
         put(max_t_ + j - 1, coupled_draft_cell(p, a, j));
     for (int j = 0; j < max_steps; ++j) ((volatile int32_t*) h_out_)[j] = -1;
     h_row_[0] = a;
     h_row_[1] = 0;
-    if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;   // the forcing kernels: no-ops here
+    if (h_force_ != nullptr) for (int j = 0; j < 16; ++j) h_force_[j] = -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!stage_source_R(T, err)) return false;
 
@@ -1575,33 +1334,12 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (min_p <= 0.0f && max_steps > 0) {
         if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                 *(cp ? round_exec_c_[T] : round_exec_[T]))) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             err = std::string("mtp draft: ") + dpct::get_error_string_dummy(0);
             return false;
         }
         for (int j = 1; j < max_steps; ++j) {
             if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                     *(cp ? step_exec_c_[j] : step_exec_[j]))) != 0) {
-                /*
-                DPCT1009: SYCL reports errors using exceptions and does not
-                use error codes. Please replace the
-                "get_error_string_dummy(...)" with a real error-handling
-                function.
-                */
-                /*
-                DPCT1010: SYCL uses exceptions to report errors and does not
-                use the error codes. The cudaGetLastError function call was
-                replaced with 0. You need to rewrite this code.
-                */
                 err = std::string("mtp draft step: ") + dpct::get_error_string_dummy(0);
                 return false;
             }
@@ -1615,23 +1353,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 _mm_pause();
 #endif
                 if ((++spins & 1023u) == 0 &&
-                    ((cs_)->ext_oneapi_empty() ? 0 : 1) != 1) break;   /* SYCL port: DPCT_CHECK_ERROR of ext_oneapi_empty() was always 0, so the wait gave up after 1024 spins and read a draft the GPU had not written */
+                    ((cs_)->ext_oneapi_empty() ? 0 : 1) != 1) break;
             }
             drafts[j] = ((volatile int32_t*) h_out_)[j];
             if (probs) probs[j] = ((volatile float*) h_prob_)[j];
             prefetch_ple(drafts[j]);
         }
         if (DPCT_CHECK_ERROR(cs_->wait()) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             err = std::string("mtp draft: ") + dpct::get_error_string_dummy(0);
             return false;
         }
@@ -1643,16 +1371,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     } else if (max_steps > 0) {
         if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                 *(cp ? round_exec_c_[T] : round_exec_[T]))) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             err = std::string("mtp draft: ") + dpct::get_error_string_dummy(0);
             return false;
         }
@@ -1666,7 +1384,7 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
                 _mm_pause();
 #endif
                 if ((++spins & 1023u) == 0 &&
-                    ((cs_)->ext_oneapi_empty() ? 0 : 1) != 1) break;   /* SYCL port: DPCT_CHECK_ERROR of ext_oneapi_empty() was always 0, so the wait gave up after 1024 spins and read a draft the GPU had not written */
+                    ((cs_)->ext_oneapi_empty() ? 0 : 1) != 1) break;
             }
         }
         catch (sycl::exception const &exc) {
@@ -1683,17 +1401,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         for (int j = 1; j < max_steps && pj >= min_p; ++j) {
             if (DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(
                     *(cp ? step_exec_c_[j] : step_exec_[j]))) != 0) {
-                /*
-                DPCT1009: SYCL reports errors using exceptions and does not
-                use error codes. Please replace the
-                "get_error_string_dummy(...)" with a real error-handling
-                function.
-                */
-                /*
-                DPCT1010: SYCL uses exceptions to report errors and does not
-                use the error codes. The cudaGetLastError function call was
-                replaced with 0. You need to rewrite this code.
-                */
                 err = std::string("mtp draft step: ") + dpct::get_error_string_dummy(0);
                 return false;
             }
@@ -1707,16 +1414,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         }
         prefetch_ple(drafts[n - 1]);
         if (DPCT_CHECK_ERROR(cs_->wait()) != 0) {
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             err = std::string("mtp draft: ") + dpct::get_error_string_dummy(0);
             return false;
         }
@@ -1730,12 +1427,6 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
 
 bool MtpDrafter::stage_source_R(int T, std::string &err) try {
     if (src_R_ == nullptr || src_R_ == window_R_) return true;
-    /*
-    DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While
-    the origin API might be synchronous, it depends on the type of operand
-    memory, so you may need to call wait() on event return by memcpy API to
-    ensure synchronization behavior.
-    */
     if (DPCT_CHECK_ERROR(cs_->memcpy((void *)window_R_, src_R_,
                                      (size_t)T * (size_t)(g_->hc * g_->n_embd) *
                                          sizeof(float))) != 0) {
@@ -1802,8 +1493,8 @@ bool MtpDrafter::chain_launch(int T, const int32_t *tokens, int64_t p, int a,
         h_tok_[t] = tokens[t];
         put(t, p + t);
     }
-    put(2 * max_t_ - 1, p + a);                                      // output 0's cell
-    for (int j = 1; j < n_out; ++j) put(max_t_ + j - 1, p + a + j);  // every step's cell, staged at once
+    put(2 * max_t_ - 1, p + a);
+    for (int j = 1; j < n_out; ++j) put(max_t_ + j - 1, p + a + j);
     for (int j = 0; j < 16; ++j) h_force_[j] = j < n_force ? force[j] : -1;
     h_row_[0] = a;
     h_row_[1] = 0;
@@ -1811,43 +1502,18 @@ bool MtpDrafter::chain_launch(int T, const int32_t *tokens, int64_t p, int a,
     if (!stage_source_R(T, err)) return false;
     chain_early_ = std::max(0, std::min(n_early, n_out));
     bool ok = DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*round_exec_[T])) == 0;
-    /*
-    DPCT1024: The original code returned the error code that was further
-    consumed by the program logic. This original code was replaced with 0. You
-    may need to rewrite the program logic consuming the error code.
-    */
     if (ok && chain_early_ >= 1) ok =
         DPCT_CHECK_ERROR(dpct::sync_barrier(ev_step_[0], cs_)) == 0;
     for (int j = 1; ok && j < n_out; ++j) {
         ok = DPCT_CHECK_ERROR((cs_)->ext_oneapi_graph(*step_exec_[j])) == 0;
-        /*
-        DPCT1024: The original code returned the error code that was further
-        consumed by the program logic. This original code was replaced with 0.
-        You may need to rewrite the program logic consuming the error code.
-        */
         if (ok && j < chain_early_) ok =
             DPCT_CHECK_ERROR(dpct::sync_barrier(ev_step_[j], cs_)) == 0;
     }
-    /*
-    DPCT1024: The original code returned the error code that was further
-    consumed by the program logic. This original code was replaced with 0. You
-    may need to rewrite the program logic consuming the error code.
-    */
     if (!ok || DPCT_CHECK_ERROR(dpct::sync_barrier(ev_chain_, cs_)) != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use the
-        error codes. The cudaGetLastError function call was replaced with 0. You
-        need to rewrite this code.
-        */
         err = std::string("mtp chain: ") + dpct::get_error_string_dummy(0);
         return false;
     }
-    (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty())); // WDDM: submit now
+    (void)DPCT_CHECK_ERROR(((cs_)->ext_oneapi_empty()));
     steps_seen_ = 0;
     chain_live_ = true;
     chain_n_ = n_out;
@@ -1866,26 +1532,7 @@ int MtpDrafter::chain_outputs_ready(std::string &err) try {
     const OnDevice on_device(device_);
     while (steps_seen_ < chain_early_) {
         const dpct::err0 q = dpct::sycl_event_query(ev_step_[steps_seen_]);
-        /*
-        DPCT1001: The statement could not be removed.
-        */
-        /*
-        DPCT1002: Special case error handling if-stmt was detected. You may
-        need to rewrite this code.
-        */
         if (q == 1) break;
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
-        /*
-        DPCT1000: Error handling if-stmt was detected but could not be
-        rewritten.
-        */
         if (q != 0) {
           err = std::string("mtp chain: ") + dpct::get_error_string_dummy(q);
           return -1;
@@ -1906,27 +1553,8 @@ int MtpDrafter::chain_poll(std::string &err) try {
     if (!chain_live_) return 1;
     const OnDevice on_device(device_);
     const dpct::err0 q = dpct::sycl_event_query(ev_chain_);
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1002: Special case error handling if-stmt was detected. You may need
-    to rewrite this code.
-    */
     if (q == 1) return 0;
     chain_live_ = false;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (q != 0) {
       err = std::string("mtp chain: ") + dpct::get_error_string_dummy(q);
       return -1;
@@ -1948,7 +1576,6 @@ bool MtpDrafter::draft_first(int T, const float *R_row, int32_t token,
                              int64_t cell, int32_t *drafts, std::string &err,
                              float *probs, float min_p, int *n_drafts) try {
     const OnDevice on_device(device_);
-    // row 0 is the real pair; rows 1.. repeat it and only write cells the next round overwrites
     const int64_t HCN = g_->hc * g_->n_embd;
     for (int t = 0; t < T; ++t)
         if (DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
@@ -1966,4 +1593,4 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-}  // namespace strata::core
+}

@@ -1,15 +1,3 @@
-// metal/kernels/quant.metal - the weight formats as "units": a unit is UNIT consecutive weights of one row that one
-// SIMD lane decodes at a time into raw values q[0..UNIT) and one scale s, so that the unit's dot with x is
-// s * sum(q[j] * x[j]).  Every GEMV kernel (moe.metal, gemv.metal) is written once over these.
-//
-// Decode rules transcribed from ggml-quants.c dequantize_row_* (3cf03257) and Strata's Q2_0 contract
-// (docs/q2_0-contract.md); the grids and sign tables are ggml-common.h's (prepended by the runtime).  The tables a
-// format needs are copied to threadgroup memory once per threadgroup (constant-memory lookups with divergent indices
-// serialise on Apple GPUs).
-//
-// Blocks start at 2-byte aligned addresses (18, 66, 74, 82, 98, 110 bytes), so every multi-byte field is read as
-// ushorts.
-
 #define T_Q4_0 2
 #define T_Q3_K 11
 #define T_BF16 30
@@ -28,10 +16,9 @@
 #define T_IQ2_S 22
 #define T_IQ4_XS 23
 #define T_Q2_0 42
-#define T_Q2_0R 142   // Q2_0 read with raw activations (codes - 1 in the decoder; no prepared x needed)
+#define T_Q2_0R 142
 
 template <int F> struct fmt;
-// QK block elements, BB block bytes, UNIT weights per unit, TAB words of threadgroup table
 template <> struct fmt<T_Q2_0>    { enum { QK = 64,  BB = 18,  UNIT = 16, TAB = 1 }; };
 template <> struct fmt<T_Q2_0R>   { enum { QK = 64,  BB = 18,  UNIT = 16, TAB = 1 }; };
 template <> struct fmt<T_IQ3_XXS> { enum { QK = 256, BB = 98,  UNIT = 16, TAB = 256 + 32 }; };
@@ -58,12 +45,8 @@ static inline uint rd32(device const uchar* p) {
 }
 static inline float rdh(device const uchar* p) { return float(*(device const half*)p); }
 
-// ---- threadgroup tables -------------------------------------------------------------------------------------------
-// layout in `tab` (uint words): [0, G) the grid, [G, G + 32) ksigns_iq2xs as bytes; IQ4_NL/XS: 16 floats.
 template <int F> static inline void load_tab(threadgroup uint* tab, ushort tid, ushort nth);
 
-// QUANT_CTAB (function constant 23): the i-quant grids and the sign table read from ggml-common's constant arrays
-// instead of a threadgroup copy (no table load and no barrier wait at the threadgroup's start); the same values.
 constant bool QUANT_CTAB [[function_constant(23)]];
 constant bool ctab = is_function_constant_defined(QUANT_CTAB) && QUANT_CTAB;
 static inline uint ksg(threadgroup const uint* tab, int at, uint i) {
@@ -117,7 +100,6 @@ template <> inline void load_tab<T_IQ2_S>(threadgroup uint* tab, ushort tid, ush
     for (int i = tid; i < 1024; i += nth) { tab[2 * i] = uint(iq2s_grid[i]); tab[2 * i + 1] = uint(iq2s_grid[i] >> 32); }
     load_signs(tab, 2048, tid, nth);
 }
-// IQ4: a byte -> (codebook[low nibble], codebook[high nibble]) as half2, so one lookup gives two weights
 template <> inline void load_tab<T_IQ4_NL>(threadgroup uint* tab, ushort tid, ushort nth) {
     for (int i = tid; i < 256; i += nth)
         tab[i] = as_type<uint>(half2(half(kvalues_iq4nl[i & 15]), half(kvalues_iq4nl[i >> 4])));
@@ -126,11 +108,8 @@ template <> inline void load_tab<T_IQ4_XS>(threadgroup uint* tab, ushort tid, us
     load_tab<T_IQ4_NL>(tab, tid, nth);
 }
 
-// ---- unit decoders: return s, fill q[UNIT] ------------------------------------------------------------------------
-// ui = unit index inside the block (0 .. QK/UNIT - 1).
 template <int F> static inline float deq(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab);
 
-// Q2_0: 64 = 4 units of 16; code c (2 bits, LSB first) -> c - 1; scale d.
 template <> inline float deq<T_Q2_0>(device const uchar* b, int ui, thread float* q, threadgroup const uint*) {
     device const ushort* p = (device const ushort*)(b + 2 + 4 * ui);
     const ushort a = p[0], c = p[1];
@@ -141,7 +120,6 @@ template <> inline float deq<T_Q2_0>(device const uchar* b, int ui, thread float
     return rdh(b);
 }
 
-// 8 signed grid bytes from a 4-byte grid word pair helper
 static inline void put_signed4(thread float* q, uint g, uint s) {
     const uchar4 v = as_type<uchar4>(g);
     q[0] = (s & 1) ? -float(v[0]) : float(v[0]);
@@ -150,7 +128,6 @@ static inline void put_signed4(thread float* q, uint g, uint s) {
     q[3] = (s & 8) ? -float(v[3]) : float(v[3]);
 }
 
-// IQ3_XXS: 256 = 8 x 32; unit = half of a 32 (two grid pairs).
 template <> inline float deq<T_IQ3_XXS>(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {
     const int ib = ui >> 1, h = ui & 1;
     const uint aux = rd32(b + 2 + 64 + 4 * ib);
@@ -164,7 +141,6 @@ template <> inline float deq<T_IQ3_XXS>(device const uchar* b, int ui, thread fl
     return rdh(b) * (0.5f + float(aux >> 28)) * 0.5f;
 }
 
-// IQ2_XXS: per 32: two u32 (4 grid indices, then 4 x 7 sign bits + 4-bit scale).
 template <> inline float deq<T_IQ2_XXS>(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {
     const int ib = ui >> 1, h = ui & 1;
     const uint a0 = rd32(b + 2 + 8 * ib), a1 = rd32(b + 2 + 8 * ib + 4);
@@ -178,7 +154,6 @@ template <> inline float deq<T_IQ2_XXS>(device const uchar* b, int ui, thread fl
     return rdh(b) * (0.5f + float(a1 >> 28)) * 0.25f;
 }
 
-// IQ2_XS: uint16 qs[32] (9-bit grid index + 7-bit sign index), scales[8] nibbles.
 template <> inline float deq<T_IQ2_XS>(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {
     const int ib = ui >> 1, h = ui & 1;
     device const ushort* qs = (device const ushort*)(b + 2);
@@ -192,7 +167,6 @@ template <> inline float deq<T_IQ2_XS>(device const uchar* b, int ui, thread flo
     return rdh(b) * (0.5f + float((sc >> (4 * h)) & 15)) * 0.25f;
 }
 
-// IQ2_S: qs[32] low 8 bits of the 10-bit index, signs[32], qh[8] (2 high bits per group of 8), scales[8].
 template <> inline float deq<T_IQ2_S>(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {
     const int ib = ui >> 1, h = ui & 1;
     const uint qh = b[66 + ib];
@@ -207,7 +181,6 @@ template <> inline float deq<T_IQ2_S>(device const uchar* b, int ui, thread floa
     return rdh(b) * (0.5f + float((sc >> (4 * h)) & 15)) * 0.25f;
 }
 
-// IQ3_S: qs[64] low 8 bits of 9-bit indices, qh[8], signs[32], scales[4] (nibble per 32).
 template <> inline float deq<T_IQ3_S>(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {
     const int ib = ui >> 1, h = ui & 1;
     const uint qh = b[66 + ib];
@@ -223,7 +196,6 @@ template <> inline float deq<T_IQ3_S>(device const uchar* b, int ui, thread floa
     return rdh(b) * float(1 + 2 * ((sc >> (4 * (ib & 1))) & 15));
 }
 
-// IQ4_NL: 32 = 1 unit; low nibbles are elements 0..15, high 16..31 (one half2 lookup per byte).
 template <> inline float deq<T_IQ4_NL>(device const uchar* b, int, thread float* q, threadgroup const uint* tab) {
     device const ushort* p = (device const ushort*)(b + 2);
     for (int j = 0; j < 8; ++j) {
@@ -237,7 +209,6 @@ template <> inline float deq<T_IQ4_NL>(device const uchar* b, int, thread float*
     return rdh(b);
 }
 
-// IQ4_XS: 256 = 8 units of 32; 6-bit scale from scales_l nibble + 2 bits of scales_h, minus 32.
 template <> inline float deq<T_IQ4_XS>(device const uchar* b, int ui, thread float* q, threadgroup const uint* tab) {
     device const ushort* p = (device const ushort*)(b + 8 + 16 * ui);
     for (int j = 0; j < 8; ++j) {
@@ -289,7 +260,6 @@ template <> inline float deq<T_Q5_0>(device const uchar* b, int, thread float* q
     return rdh(b);
 }
 
-// Q5_1: 32 = 1 unit; q = the 5-bit code (no offset; the min m is applied through the x sums), returns d
 template <> inline float deq<T_Q5_1>(device const uchar* b, int, thread float* q, threadgroup const uint*) {
     const uint hb = rd32(b + 4);
     device const ushort* p = (device const ushort*)(b + 8);
@@ -304,7 +274,6 @@ template <> inline float deq<T_Q5_1>(device const uchar* b, int, thread float* q
     return rdh(b);
 }
 
-// sum over groups of LPR consecutive lanes (LPR = 1, 2, 4, 8, 16 or 32); the result is valid in every lane
 template <int LPR>
 static inline float lane_sum(float v) {
     if (LPR == 32) return simd_sum(v);

@@ -10,10 +10,10 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))   # runnable from the repo root too
-import exl3                                                 # noqa: E402
-from exl3.codebook import CB_MUL1, decode, unpack_tile      # noqa: E402
-from exl3.reconstruct import (folded_from_what, weight_from_what)  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exl3
+from exl3.codebook import CB_MUL1, decode, unpack_tile
+from exl3.reconstruct import (folded_from_what, weight_from_what)
 
 
 class PermTests(unittest.TestCase):
@@ -21,7 +21,6 @@ class PermTests(unittest.TestCase):
         p = exl3.tile_perm()
         self.assertEqual(sorted(int(x) for x in p), list(range(256)))
         np.testing.assert_array_equal(p[exl3.tile_perm_inv()], np.arange(256))
-        # the first lane's 8 slots, from quantize.py: r0..r3 at c0, then r0..r3 at c1
         self.assertEqual([int(v) for v in p[:8]], [0, 16, 128, 144, 8, 24, 136, 152])
 
 
@@ -31,7 +30,6 @@ class HadamardTests(unittest.TestCase):
         self.assertEqual(h.shape, (128, 128))
         hh = h @ h
         np.testing.assert_allclose(hh, np.eye(128), atol=1e-4)
-        # H[i,j] = (-1)^popcount(i&j)/sqrt(128)
         i, j = np.mgrid[0:128, 0:128]
         sign = np.where((np.bitwise_count(i & j) & 1) == 0, 1.0, -1.0)
         np.testing.assert_allclose(h, sign / np.sqrt(128.0), atol=1e-6)
@@ -77,7 +75,6 @@ class ReconstructTests(unittest.TestCase):
         return float(np.linalg.norm(a - b) / np.linalg.norm(b))
 
     def test_folded_equals_materialized(self):
-        # The algebra test: y = x . W must equal H(x . suh) @ W_hat . H . svh for random W_hat.
         rng = np.random.default_rng(5)
         k, n = 256, 384
         w_hat = (rng.standard_normal((k, n)) * 0.1).astype(np.float16)

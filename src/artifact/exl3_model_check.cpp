@@ -1,9 +1,3 @@
-// src/artifact/exl3_model_check.cpp - reconstruct EXL3 experts from the multi-shard model and print a
-// deterministic checksum to compare against tools/exl3/check_model.py.  CPU-only.
-//
-// Usage:
-//   exl3_model_check <model_dir> <base_name>
-//   exl3_model_check <model_dir> --layer <L> --role <down_proj|gate_proj|up_proj> --count <N>
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/kernels/cpu/exl3.hpp"
 

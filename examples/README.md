@@ -10,9 +10,9 @@ P2P, RAM KV streaming, and online adaptation defaults automatically at startup.
 | Script | Model family | GPUs | Default behavior |
 | --- | --- | --- | --- |
 | `qwen4-35b-exl3-1gpu.sh` | Qwen4-35B-A3B EXL3 | 1 GPU | Keeps 100% of experts in VRAM (`0 GiB` RAM arena) automatically when they fit within `--reserve` (e.g. `3.05 bpw` on 24 GB), or offloads overflow experts to fast Band-8/`Avx2Swz2` RAM with CPU help. Auto-extracts bundled EXL3 MTP (`--spec 3` default; pass `--spec N` to tune), streams `ngram_embedding.safetensors` from SSD (`--ple-io direct`), and auto-enables RAM KV streaming (`--kv-resident 131072`) if `--max-context` exceeds VRAM. |
-| `qwen4-35b-exl3-2gpu-peer.sh` | Qwen4-35B-A3B EXL3 | 2 GPUs | Primary GPU 0 (`x16`) + overflow-only peer GPU 1 (`x4`) with automatic BAR1 P2P (`--peer-p2p auto`) and `0 GiB` expert RAM when primary + peer VRAM fit all experts. Auto-extracts bundled MTP (`--spec 3`). Append `--peer-prefill-pipe` to enable experimental 2-GPU chunk pipeline prefill. |
-| `qwen-exl3-1gpu.sh` | Qwen3.8-Flash-Next EXL3 | 1 GPU | Auto VRAM cache (`512 MiB` headless reserve), fast 16-thread in-RAM Band-8 expert pool (`--repack-in-memory`, automatic on AVX-512BW + RDNA3/RDNA4), bounded CPU singleton-miss help (`STRATA_EXL3_CPU_HYBRID=3`). Accepts `--mtp-dir` or `--draft dflash2 --dflash2-dir`. |
-| `qwen-exl3-2gpu-peer.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | Primary GPU 0 + peer expert offload on GPU 1, automatic VRAM sizing (`512 MiB` headless primary / `1700 MiB` display-peer reserves), automatic PCIe BAR1 P2P decode probe (`--peer-p2p auto`). |
+| `qwen4-35b-exl3-2gpu-peer.sh` | Qwen4-35B-A3B EXL3 | 2 GPUs | Primary GPU 0 (`x16`) + overflow-only peer GPU 1 (`x4`) with automatic BAR1 P2P (`--peer-p2p auto`) and `0 GiB` expert RAM when primary + peer VRAM fit all experts. Auto-extracts bundled MTP (`--spec 3`). Append `--peer-prefill-pipe --reserve 1024` to enable experimental 2-GPU chunk pipeline prefill without low-VRAM paging warnings. |
+| `qwen-exl3-1gpu.sh` | Qwen3.8-Flash-Next EXL3 | 1 GPU | Auto VRAM cache (`640 MiB` headless reserve), fast 16-thread in-RAM Band-8 expert pool (`--repack-in-memory`, automatic on AVX-512BW + RDNA3/RDNA4), bounded CPU singleton-miss help (`STRATA_EXL3_CPU_HYBRID=3`). Accepts `--draft mtp --mtp-dir` (default), `--draft dflash2 --dflash2-dir`, or `--draft auto-df2` (`--no-mtp` is refused in server mode). |
+| `qwen-exl3-2gpu-peer.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | Primary GPU 0 + peer expert offload on GPU 1, automatic VRAM sizing (`640 MiB` headless primary — bump to `1024 MiB` under tight 2-GPU VRAM — and `1700 MiB` display-peer reserves), automatic PCIe BAR1 P2P decode probe (`--peer-p2p auto`). |
 | `qwen-exl3-3bpw-resident-all.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | 250K-context 3.05 bpw preset (`--resident all`, automatic primary & peer sizing, auto BAR1 P2P). |
 | `qwen-exl3-4bpw-resident-peer.sh` | Qwen3.8-Flash-Next EXL3 | 2 GPUs | Lower-RAM 4.05 bpw preset (`--resident peer`: peer-owned experts live only in peer VRAM, auto BAR1 P2P). |
 | `hy4-exl3-1gpu.sh` | Tencent Hy4-Flash EXL3 | 1 GPU | GPU-resident 42-layer forward + profile-seeded VRAM cache with default-on `--expert-adapt` + 52 GiB in-RAM Band-8 `--expert-arena` + CPU Band-8 cold-miss overlap + bundled GPU DFly2 drafter (`block=3`). Pass `--kv q8_0` for Hadamard-rotated INT8 KV. |
@@ -24,7 +24,7 @@ P2P, RAM KV streaming, and online adaptation defaults automatically at startup.
 # Qwen4-35B-A3B EXL3 (3.05 or 4.5 bpw) — 1 GPU or 2 GPUs (MTP & tokenizer auto-built from model dir on first start)
 ./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-3.05bpw
 ./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw
-./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --peer-prefill-pipe   # experimental 2-GPU prefill
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --peer-prefill-pipe --reserve 1024   # experimental 2-GPU prefill
 
 # Qwen4-35B-A3B EXL3 at 1M context (auto-streams KV from RAM with 128K in VRAM; pass --kv-resident 65536 on low-VRAM GPUs)
 ./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --max-context 1048576 --kv fp16
@@ -46,13 +46,19 @@ environment JSON without starting the server or loading weights.
 
 - **PCIe slot ordering (2 GPUs):** Put the card on the **fastest PCIe link** (e.g. CPU `x16`)
   first in `--gpu`, and the slower slot (e.g. chipset `x4`) as the peer GPU.
-- **VRAM reserves:** Use **`--reserve 512`** (`--peer-reserve 512`) for a headless GPU,
-  and **`--reserve 1700`** (`--peer-reserve 1700`) if the GPU drives a monitor.
+- **VRAM reserves:** Use **`--reserve 512`** (`--peer-reserve 512`) for a headless GPU on
+  **Qwen4-35B** and **Hy4-Flash**, and **`--reserve 640`** for a headless GPU on
+  **Qwen3.8-Flash-Next** (on `2× RX 7900 XTX` Qwen3.8 `4.05 bpw`, `--reserve 512` left only `131 MiB`
+  free on GPU 0 during an 8k prompt and triggered `#2065` driver-paging warnings; `--reserve 640`
+  clears the warning on 1 GPU with no speed loss). On tight 2-GPU Qwen3.8 or with
+  `--peer-prefill-pipe` on Qwen4, bump `--reserve` to **`1024`**. Use **`--reserve 1700`**
+  (`--peer-reserve 1700`) if the GPU drives a monitor.
 - **Long-context KV offload (`--kv-resident`):** If `--max-context` does not fit in VRAM, Qwen
   automatically mirrors KV in pinned RAM with **`131072` (`128K`)** resident cells/layer in VRAM.
   On **8–16 GB / low-VRAM GPUs**, pass **`--kv-resident 65536`** (`64K` resident in VRAM).
 - **8–12 GB GPUs (e.g. RX 7600, RX 7700 XT, RX 9060 XT):**
-  - Qwen: `--max-context 16384 --prefill 2048 --reserve 512` (or `1700` if driving a screen)
+  - Qwen4-35B: `--max-context 16384 --prefill 2048 --reserve 512` (or `1700` if driving a screen)
+  - Qwen3.8: `--max-context 16384 --prefill 2048 --reserve 640` (or `1700` if driving a screen)
   - Hy4: `--max-context 16384 --prefill-batch 1024` (if 0 expert slots fit in VRAM,
     `strata-hy4` keeps dense/MLA/DFly2 on GPU and runs routed experts on CPU).
 - **System RAM opt-outs (you decide — nothing is silently downgraded):**

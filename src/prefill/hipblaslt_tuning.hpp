@@ -48,12 +48,6 @@ public:
                     err = "invalid tuning header at line " + std::to_string(line_number);
                     return false;
                 }
-                // A table's solution IDs are scoped to its hipBLASLt version and its architecture FAMILY:
-                // gfx1200/gfx1201 (RDNA4) share them, as gfx1100/gfx1101/gfx1102 (RDNA3) do.  A card can report
-                // its sibling - an R9700 (gfx1201) under HSA_OVERRIDE_GFX_VERSION=12.0.0 reports gfx1200 - and
-                // must still load its own calibration.  A solution ID that does not exist on the running card
-                // fails the per-solution gate in prefill/gemm.cu (getAlgosFromIndex / matmulIsAlgoSupported) and
-                // falls back to hipBLASEx, so the header gate does not need to be exact.
                 const auto is_rdna4 = [](const std::string& a) { return a == "gfx1200" || a == "gfx1201"; };
                 const auto is_rdna3 = [](const std::string& a) {
                     return a == "gfx1100" || a == "gfx1101" || a == "gfx1102";
@@ -132,4 +126,4 @@ private:
     std::vector<TuningRow> rows_;
 };
 
-}  // namespace strata::prefill::hipblaslt
+}

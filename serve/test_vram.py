@@ -67,7 +67,7 @@ class EngineCommand(unittest.TestCase):
 
     def test_config_key(self):
         cfg = {"args": ["--max-context", "8192"]}
-        self.assertEqual(engine_args(cfg), ["--max-context", "8192"])           # off unless asked
+        self.assertEqual(engine_args(cfg), ["--max-context", "8192"])
         self.assertEqual(engine_args({**cfg, "vram_elastic": True, "vram_segment_mib": 256}),
                          ["--max-context", "8192", "--vram-elastic", "--vram-segment-mib", "256"])
         self.assertEqual(engine_args({**cfg, "vram_elastic": "yes"}), ["--max-context", "8192"])
@@ -102,7 +102,7 @@ class Route(unittest.TestCase):
         self.assertEqual(body["status"], "ok")
         self.assertEqual(body["expert_cache_mib"], 2000)
         self.assertEqual(self.request("/v1/status")[1]["vram"]["expert_cache_mib"], 2000)
-        code, body = self.request("/v1/vram", {"reserve_mib": None})   # back to the start's reserve
+        code, body = self.request("/v1/vram", {"reserve_mib": None})
         self.assertEqual(code, 200)
         self.assertEqual(self.engine.calls, [4000, None])
 
@@ -113,7 +113,7 @@ class Route(unittest.TestCase):
         self.assertEqual(self.request("/v1/vram", {"reserve_mib": 1}, {"Origin": "https://other.example"})[0], 403)
         self.assertEqual(self.request("/v1/vram", {"reserve_mib": 1}, {"Content-Type": "text/plain"})[0], 415)
         self.svc.vram_wait_s = 0.2
-        with self.svc.fifo:                                   # a request is running
+        with self.svc.fifo:
             self.assertEqual(self.request("/v1/vram", {"reserve_mib": 1})[0], 409)
         self.assertEqual(self.engine.calls, [])
 

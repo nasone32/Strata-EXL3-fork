@@ -1,5 +1,3 @@
-// metal/tests/sample_parity.cpp - greedy argmax (sample.metal) vs the CPU over 248,320 logits with planted ties,
-// and its time.
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -23,7 +21,6 @@ int main() {
         const int nt = 1 + trial % MAXT;
         for (size_t i = 0; i < (size_t)V * nt; ++i) lg.as<float>()[i] = std::round(r.sym() * 1000.0f) / 100.0f;
         for (int t = 0; t < nt; ++t) {
-            // plant a tie at the maximum
             const size_t i1 = r.next() % V, i2 = r.next() % V;
             lg.as<float>()[t * V + i1] = 20.0f;
             lg.as<float>()[t * V + i2] = 20.0f;

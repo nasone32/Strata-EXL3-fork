@@ -1,10 +1,3 @@
-// tests/core/gguf_split_test.cpp - a split model's shards (strata::gguf_split_paths) and their joint view
-// (strata::GgufModel), on synthetic GGUFs: no model, no GPU.
-//
-// The layout is Unsloth's UD-Q4_K_XL in miniature: shard 1 holds the metadata and no tensor, shards 2-4 the
-// tensors, and layer 11's down sits in shard 2 while its gate and up are in shard 3.  Then the ways a real
-// download goes wrong: a shard missing, a shard of another model (split keys that disagree), a tensor in two
-// shards, a directory that does not add up to split.tensors.count, a truncated shard, and shard 1 opened alone.
 #include "gguf_fixture.hpp"
 
 #include "strata/artifact/gguf_split.hpp"
@@ -46,7 +39,6 @@ std::string shard_name(int i, int n) {
 using fixture::Tensor;
 const uint32_t F32 = 0, Q8_0 = 8;
 
-/// Writes the 4-shard model; `mutate(i, kv, tensors)` may change shard i (0-based) before it is written.
 template <class F> std::vector<std::string> write_model(const fs::path& dir, F mutate, uint64_t total = 7) {
     std::vector<std::string> paths;
     for (int i = 0; i < 4; ++i) {
@@ -77,10 +69,8 @@ std::string error_of(const std::vector<std::string>& paths) {
     }
     return {};
 }
-}  // namespace
+}
 
-// `gguf_split_test --real SHARD`: the same view of a real model (headers only): its shards, the architecture
-// check on the metadata shard, and where the tensors the engine reads by name live.
 int real_model(const std::string& any) {
     try {
         const strata::GgufModel m = strata::GgufModel::open(any);
@@ -118,7 +108,6 @@ int main(int argc, char** argv) {
     {
         TempDir d;
         const auto paths = write_model(d.path, same);
-        // any shard names the family; the list is in split order, metadata shard first
         std::vector<std::string> got;
         try { got = strata::gguf_split_paths(paths[2]); } catch (...) {}
         check(got == paths, "gguf_split_paths from shard 3: the 4 shards in order");
@@ -169,7 +158,7 @@ int main(int argc, char** argv) {
     {
         TempDir d;
         const auto paths = write_model(d.path, [](int i, auto& kv, auto&, uint64_t&) {
-            if (i == 2) kv = fixture::split_keys(1, 4, 7);    // says it is shard 2
+            if (i == 2) kv = fixture::split_keys(1, 4, 7);
         });
         check(error_of(paths).find("does not declare itself shard 3 of 4") != std::string::npos,
               "a shard whose split.no disagrees with its place is refused");
@@ -177,14 +166,14 @@ int main(int argc, char** argv) {
     {
         TempDir d;
         const auto paths = write_model(d.path, [](int i, auto& kv, auto&, uint64_t&) {
-            if (i == 3) kv = fixture::split_keys(3, 4, 9);    // another model's split.tensors.count
+            if (i == 3) kv = fixture::split_keys(3, 4, 9);
         });
         check(!error_of(paths).empty(), "a shard of another model (split.tensors.count differs) is refused");
     }
     {
         TempDir d;
         const auto paths = write_model(d.path, [](int i, auto&, auto& ts, uint64_t&) {
-            if (i == 3) ts.clear();                         // a directory short of split.tensors.count
+            if (i == 3) ts.clear();
         });
         check(error_of(paths).find("split.tensors.count is 7") != std::string::npos,
               "shards that do not add up to split.tensors.count are refused");
@@ -192,7 +181,7 @@ int main(int argc, char** argv) {
     {
         TempDir d;
         const auto paths = write_model(d.path, [](int i, auto& kv, auto&, uint64_t&) {
-            if (i == 0) kv.erase(kv.begin());               // no general.architecture in shard 1
+            if (i == 0) kv.erase(kv.begin());
         });
         check(error_of(paths).find("general.architecture") != std::string::npos,
               "a split model whose first shard has no metadata is refused");
@@ -202,7 +191,7 @@ int main(int argc, char** argv) {
     {
         TempDir d;
         const auto paths = write_model(d.path, [](int i, auto&, auto&, uint64_t& cut) {
-            if (i == 2) cut = 100;                          // the last tensor of shard 3 is cut short
+            if (i == 2) cut = 100;
         });
         bool truncated = false, first_ok = false;
         try {

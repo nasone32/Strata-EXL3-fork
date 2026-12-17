@@ -1,4 +1,3 @@
-// src/core/exl3_flags_test.cpp - the EXL3 switch lookup and defaults (no GPU needed).
 #include "strata/core/exl3_flags.hpp"
 
 #include <cstdio>
@@ -28,42 +27,38 @@ int main() {
     const char* exl3 = "STRATA_EXL3_TEST_SWITCH";
     const char* shared = "STRATA_TEST_SHARED_SWITCH";
 
-    // exl3_env: the EXL3 name wins, then the shared name, then null.
     unset(exl3); unset(shared);
     CHECK(exl3_env(exl3, shared) == nullptr);
     CHECK(exl3_env(exl3) == nullptr);
     CHECK(exl3_env(nullptr, shared) == nullptr);
     put(shared, "1");
     CHECK(exl3_env(exl3, shared) != nullptr && std::string(exl3_env(exl3, shared)) == "1");
-    put(exl3, "0");   // an explicit 0 is a VALUE, not an unset
+    put(exl3, "0");
     CHECK(exl3_env(exl3, shared) != nullptr && std::string(exl3_env(exl3, shared)) == "0");
     put(exl3, "2");
     CHECK(std::string(exl3_env(exl3, shared)) == "2");
-    // an EMPTY value counts as unset: the alias is read, then the default.
     put(exl3, "");
     CHECK(std::string(exl3_env(exl3, shared)) == "1");
     put(shared, "");
     CHECK(exl3_env(exl3, shared) == nullptr);
 
-    // exl3_flag: "0" off, any other non-empty value on, `default_on` when unset.
     unset(exl3); unset(shared);
     CHECK(exl3_flag(exl3, shared, true));
     CHECK(!exl3_flag(exl3, shared, false));
     put(exl3, "0");
-    CHECK(!exl3_flag(exl3, shared, true));    // the explicit 0 beats the default-on
+    CHECK(!exl3_flag(exl3, shared, true));
     CHECK(!exl3_flag(exl3, shared, false));
     put(exl3, "1");
     CHECK(exl3_flag(exl3, shared, false));
     put(exl3, "yes");
     CHECK(exl3_flag(exl3, shared, false));
     unset(exl3);
-    put(shared, "0");                          // the alias carries its own explicit 0
+    put(shared, "0");
     CHECK(!exl3_flag(exl3, shared, true));
     put(shared, "1");
     CHECK(exl3_flag(exl3, shared, false));
     unset(shared);
 
-    // apply_exl3_defaults: sets only the unset GGUF-shared names, keeps explicit values.
     unset("STRATA_QFUSE"); unset("STRATA_MMVQ_BUNCH"); unset("STRATA_PF_GEMM");
     unset("STRATA_EXL3_QFUSE"); unset("STRATA_EXL3_MMVQ_BUNCH"); unset("STRATA_EXL3_PF_GEMM");
     {
@@ -72,9 +67,9 @@ int main() {
         CHECK(std::getenv("STRATA_QFUSE") != nullptr && std::string(std::getenv("STRATA_QFUSE")) == "1");
         CHECK(std::getenv("STRATA_MMVQ_BUNCH") != nullptr &&
               std::string(std::getenv("STRATA_MMVQ_BUNCH")) == "1");
-        CHECK(apply_exl3_defaults().empty());   // already set: nothing more to do
+        CHECK(apply_exl3_defaults().empty());
     }
-    put("STRATA_QFUSE", "0");                   // a user's explicit off is never overridden
+    put("STRATA_QFUSE", "0");
     unset("STRATA_MMVQ_BUNCH");
     {
         const auto set = apply_exl3_defaults();
@@ -139,7 +134,6 @@ int main() {
     CHECK(std::string(std::getenv("STRATA_GDN_PP")) == "0");
     CHECK(std::getenv("STRATA_EXL3_PEER_DEVICE_OUT") == nullptr);
     CHECK(std::getenv("STRATA_EXL3_PEER_PREFILL_BORROW") == nullptr);
-    // Explicit loan request (e.g. --qwen-16k-peer sets BORROW=400) keeps PEER_ARENA unset
     unset("STRATA_EXL3_PEER_ARENA");
     put("STRATA_EXL3_PEER_PREFILL_BORROW", "400");
     (void)apply_exl3_fast_defaults(true, true);

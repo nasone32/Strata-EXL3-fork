@@ -1,4 +1,3 @@
-// src/kernels/cuda/cvec.cu - see include/strata/kernels/cvec.hpp.
 #include "strata/kernels/cvec.hpp"
 
 #include <cuda_runtime.h>
@@ -9,11 +8,10 @@ namespace strata::kernels {
 namespace {
 
 constexpr int THREADS = 256;
-constexpr int MAXK = 16;   // n_embd up to 4096, held in registers between the dot and the update
+constexpr int MAXK = 16;
 
-Cvec g_cvec;                 // the description; its device pointers are the uploading device's
+Cvec g_cvec;
 bool g_on_host = false;
-// the tables on every device that holds them (a layer split applies the vector on several)
 constexpr int kDevices = 64;
 struct DevTables { float* dir = nullptr; float* s = nullptr; int* on = nullptr; };
 DevTables g_dev[kDevices];
@@ -39,10 +37,8 @@ bool upload_here(std::string& err) {
     return true;
 }
 
-// the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
-// one block per (stream, token): the pending write, then h . v over the stream, then the update
 __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
                             const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                             const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
@@ -51,7 +47,7 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
     const int64_t t = blockIdx.y;
     float* r = R + t * r_ld + (int64_t) c * n;
     const float s = s_l[layer];
-    const bool steer = *on != 0 && s != 0.0f;   // uniform over the block
+    const bool steer = *on != 0 && s != 0.0f;
     if (!steer && !write) return;
     const float* v = dir + layer * n;
     const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
@@ -81,7 +77,7 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
             if (threadIdx.x == 0) part[0] = p;
         }
         __syncthreads();
-        dot = part[0] * s;   // s (h . v)
+        dot = part[0] * s;
     }
 #pragma unroll
     for (int k = 0; k < MAXK; ++k) {
@@ -94,7 +90,7 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
     }
 }
 
-}  // namespace
+}
 
 const Cvec& cvec() { return g_cvec; }
 
@@ -102,7 +98,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
                  int64_t n_embd, int64_t hc, std::string& err) {
     if (n_embd < 1 || n_embd > (int64_t) THREADS * MAXK) { err = "control vector: unsupported n_embd"; return false; }
     if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
-    int prev = 0;   // a new vector replaces the old one on every device
+    int prev = 0;
     cudaGetDevice(&prev);
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].dir == nullptr) continue;
@@ -142,7 +138,7 @@ void cvec_set_enabled(bool on) {
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].on == nullptr) continue;
         cudaSetDevice(d);
-        cudaDeviceSynchronize();   // nothing in flight may still read the flag
+        cudaDeviceSynchronize();
         cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
     }
     cudaSetDevice(prev);
@@ -171,4 +167,4 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
 }
 
-}  // namespace strata::kernels
+}

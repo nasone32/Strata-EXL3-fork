@@ -1,5 +1,3 @@
-// metal/tests/route_parity.cpp - moe_route (softmax + top-10 + the expert plan) against a CPU replica of
-// native_router.cu's rule, for 1..8 tokens; logits with deliberate ties.
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -18,7 +16,7 @@ struct MoeArgs {
     uint64_t gate_off, up_off, down_off, gu_stride, d_stride;
     uint32_t gu_row, d_row, n_embd, n_ff, n_tok, topk, n_expert, gx_gu, gx_dn, pad;
 };
-}  // namespace
+}
 
 int main() {
     mtl::Context cx;
@@ -32,7 +30,7 @@ int main() {
         const int nt = 1 + trial % 8;
         for (int i = 0; i < nt * 512; ++i) {
             float v = r.sym() * 4.0f;
-            if (trial % 3 == 0) v = std::round(v * 4.0f) / 4.0f;   // many exact ties
+            if (trial % 3 == 0) v = std::round(v * 4.0f) / 4.0f;
             lg.as<float>()[i] = v;
         }
         MoeArgs a{};
@@ -54,7 +52,6 @@ int main() {
             double s = 0;
             for (int e = 0; e < 512; ++e) s += (pr[e] = std::exp((double)l[e] - mx));
             for (int e = 0; e < 512; ++e) pr[e] /= s;
-            // top 10: largest probability, ties -> lower index (probabilities of equal logits are equal)
             std::vector<int> order(512);
             for (int e = 0; e < 512; ++e) order[e] = e;
             std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return l[x] > l[y]; });
@@ -66,7 +63,6 @@ int main() {
                 worst_w = std::max(worst_w, std::fabs(w.as<float>()[t * 10 + k] - ref) / ref);
             }
         }
-        // the plan
         const int* P = plan.as<int>();
         std::set<int> distinct(ids.as<int>(), ids.as<int>() + nt * 10);
         bool ok = P[P_NG] == (int)distinct.size();

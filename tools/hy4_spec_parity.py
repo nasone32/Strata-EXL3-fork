@@ -50,7 +50,6 @@ def read_ids(path: Path) -> list[int]:
 def run(engine: str, model: str, ids: list[int], generate: int, threads: int, out: Path, tag: str,
         journal: Path | None, extra: list[str], forced: int | None) -> dict:
     """One runner start; the ids go in on stdin, the ids and the reports come back."""
-    # Each --arg / --spec-arg value is split like a shell word, so "--gpu 0" and "--expert-cache 160" work.
     cmd = [engine, model, "--tokens", "-", "--generate", str(generate), "--threads", str(threads),
            *(part for value in extra for part in shlex.split(value))]
     env = dict(os.environ)
@@ -92,14 +91,14 @@ def run(engine: str, model: str, ids: list[int], generate: int, threads: int, ou
     return report
 
 
-ROW = struct.Struct("<qqqQ")   # position, token, vocabulary, context (FNV-1a over history[0..position])
+ROW = struct.Struct("<qqqQ")
 
 
 def read_journal(path: Path) -> dict[tuple[int, int, int], bytes]:
     """(position, token, context) -> the row's logits bytes.  A rejected draft's row and the same
     token at the same position under the accepted context have different contexts: two rows."""
     rows: dict[tuple[int, int, int], bytes] = {}
-    if not path.exists():   # a run that evaluated no decode position writes no journal
+    if not path.exists():
         return rows
     data = path.read_bytes()
     at = 0
@@ -203,8 +202,6 @@ def main() -> int:
                  journal("serial"), args.arg + adapt("serial"), None)
     failed = serial["exit"] != 0
     placed = adaptive(args.arg + args.spec_arg, serial)
-    # HY4_ADAPT_SYNC: the runner lands every fill at each safe point, so no decision depends on when
-    # a copy landed; under forced rejection the speculative run must then equal the serial one whole.
     sync = os.environ.get("HY4_ADAPT_SYNC") not in (None, "", "0")
     print(f"the runtime placement (--expert-adapt) is {'on: parity with serial decode is not a property of it, '
           'and is held only under forced rejection' if placed else 'off'}"
@@ -222,8 +219,6 @@ def main() -> int:
         spec = run(args.engine, args.model, ids, args.generate, args.threads, args.outdir, name, journal(name),
                    extra, forced)
         same = spec["ids"] == serial["ids"]
-        # The ids are held except with the runtime placement and the drafter's own drafts; the route
-        # counters, the logits rows and the --adapt-log only when every fill lands at a safe point.
         strict = forced is not None or not placed
         exact = strict and (sync or not placed)
         failed |= spec["exit"] != 0 or (strict and not same)

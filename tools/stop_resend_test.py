@@ -75,14 +75,14 @@ def main():
         mode = rnd.choice(("stop-resend", "stop-edit", "overlap"))
         bg = None
         try:
-            if mode == "overlap":                  # the next request is already running while the first one is stopped
+            if mode == "overlap":
                 bg = threading.Thread(target=lambda: answer(rnd.choice(LONG), 60))
                 bg.start()
                 time.sleep(rnd.uniform(0, 0.3))
             stop_after(long_p, rnd.randint(1, 8))
             time.sleep(rnd.choice((0, 0, 0.05, 0.2, 0.4)))
             text = answer(long_p if mode == "stop-resend" else q, 40 if mode == "stop-resend" else 30)
-        except Exception as e:                      # a refused or dropped request is a failure of its own
+        except Exception as e:
             print(f"{i:3d} {mode}: ERROR {e!r}", flush=True)
             bad += 1
             continue

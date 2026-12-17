@@ -15,7 +15,6 @@ from serve.server import StrataEngine, child_env
 from serve.frontend import ChatTemplate
 import strata_tokenizer as ST
 
-# pooled: the completed indexer rows (the 0.1.29 extent); pooled_full: those plus the spare row
 STATE_KEYS = ('L', 'gdn', 'ple', 'tail', 'dead', 'pooled', 'pooled_full', 'kv', 'ple_prev')
 
 def require(condition, message):
@@ -33,7 +32,6 @@ def load_tokenizer(path):
 
 
 def state_hashes(text):
-    # Padding and the drafter's final uncomputed cell aren't main-model state.
     hashes = []
     for line in text.splitlines():
         if 'STATE_HASH L=' in line:
@@ -43,7 +41,6 @@ def state_hashes(text):
 
 
 def engine_args(cfg, budget, spec):
-    # Native IQ packs require verifier capacity >= 2, even for one-token decode.
     return list(cfg['args']) + [
         '--conversation-cache-mib', str(budget), '--conversation-cache-slots', '4',
         '--prompt-cache', '6', '--adapt-swaps', '0', '--spec', str(max(2, spec)),
@@ -59,7 +56,6 @@ def pressure_budget_hint(results, budget_mib):
     message += ' Observed snapshots: ' + ', '.join(f'{n / mib:.2f} MiB ({n} bytes)' for n in sizes) + '.'
     if len(sizes) < 2:
         return message + ' Need at least two captured snapshots to determine a pressure budget.'
-    # Fit every individual image but no adjacent pair in the A/B/C sequence.
     low = (max(sizes) + mib - 1) // mib
     high = (min(a + b for a, b in zip(sizes, sizes[1:])) - 1) // mib
     if low <= high:
@@ -144,8 +140,6 @@ def verify_admission(results, budget_mib, floor_mib):
             'expected physical-memory denial, not oversized-budget fallback')
     require(results['engine_info']['candidate']['conversation_cache_min_free_mib'] == floor_mib,
             'physical RAM floor differs')
-    # The same four cold requests must preserve output and complete state. Reuse
-    # the oversized gate's no-parking assertions after checking the actual cause.
     equivalent = {**results, 'pressure': {**evidence, 'skips': evidence['memory_skips']}}
     verify_pressure(equivalent, budget_mib, oversized=True)
 
@@ -200,8 +194,6 @@ def main():
             records.append({'name': name, 'ids': out, **engine.last})
             return out
         try:
-            # One output token leaves exactly A's prompt as the live prefix,
-            # avoiding the pre-existing accepted-draft output-cap overshoot.
             if a.scenario in ('pressure', 'oversized', 'admission'):
                 generate(A, 1, 'A')
                 generate(B, 1, 'B')

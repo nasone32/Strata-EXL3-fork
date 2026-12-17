@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Qwen3.8-Flash-Next EXL3 (tested with 3.05 bpw).
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="${STRATA_EXL3_PYTHON:-$ROOT/.venv/bin/python}"

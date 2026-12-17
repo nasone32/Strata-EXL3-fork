@@ -17,8 +17,8 @@ import urllib.request
 REPO = "turboderp/Qwen3.8-Flash-Next-exl3"
 BRANCHES = ["2.05bpw_h4_ng4", "3.05bpw_h5_ng5", "4.05bpw_h6_ng6", "5.05bpw_h6_ng6", "6.05bpw_h6_ng6"]
 BASES = [
-    "model.language_model.layers.0.mlp.experts.0.gate_proj",       # the branch's expert K
-    "model.language_model.layers.0.linear_attn.in_proj_qkv",       # the branch's attn K
+    "model.language_model.layers.0.mlp.experts.0.gate_proj",
+    "model.language_model.layers.0.linear_attn.in_proj_qkv",
 ]
 MARKERS = [".mul1", ".mcg"]
 
@@ -34,7 +34,7 @@ def fetch(url: str, start: int | None = None, end: int | None = None, tries: int
                 data = r.read()
             if start is None or len(data) == end - start + 1:
                 return data
-        except Exception as e:                       # noqa: BLE001
+        except Exception as e:
             last = e
     raise RuntimeError("fetch failed: %s (%s)" % (url, last))
 

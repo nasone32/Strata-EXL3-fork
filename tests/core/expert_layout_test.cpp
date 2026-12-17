@@ -1,16 +1,3 @@
-// tests/core/expert_layout_test.cpp - native_experts.txt (v2/v3/v4) and the expert arena filled from GGUF shards,
-// without a model or a GPU.
-//
-//   1. Copies of the real packs' native_experts.txt (tests/data/native_experts: Q2_0, IQ2_XS, IQ3_XXS, IQ3_S,
-//      Coder IQ1_M, Swift IQ2_XS; v2 and v3 headers) parse to the layout the pre-v4 reader produced: the test
-//      parses each line again with that reader's rules (one shard name for all three roles) and compares every
-//      field, and the totals with the header's.
-//   2. The v4 shard column `gate,up,down` (an empty field = the --native shard); v5, four names, two names and a
-//      trailing column are refused.
-//   3. check_experts_gguf + load_experts_gguf on a synthetic arena at the real dimensions 2560/640 with Unsloth's
-//      format pairs (Q4_K/Q5_1, Q5_K/Q8_0): layer 1's gate/up in another file than its down.  Every byte of the
-//      arena is compared with the source tensors.  Then the refusals: an offset that is not the tensor's, a
-//      truncated file, a role named in the wrong file, a type or a shape the pack does not say, a missing file.
 #include "gguf_fixture.hpp"
 
 #include "strata/core/expert_source.hpp"
@@ -59,7 +46,6 @@ bool load(const fs::path& dir, int64_t n_layers, int64_t n_expert, std::string& 
     return strata::kernels::cpu::expert_layout_load(dir.string(), n_layers, n_expert, err);
 }
 
-// ---- 1. the real packs' files
 void real_packs(const fs::path& data) {
     for (const char* pack : {"q2_0", "iq2_xs", "iq3_xxs", "iq3_s", "coder-iq1_m", "swift-iq2_xs"}) {
         TempDir d;
@@ -69,7 +55,6 @@ void real_packs(const fs::path& data) {
         check(ok, std::string(pack) + ": loads" + (ok ? "" : ": " + err));
         if (!ok) continue;
         const ExpertLayout& L = strata::kernels::cpu::expert_layout();
-        // the pre-v4 reader's rules, applied to the same text
         std::ifstream in(d.path / "native_experts.txt");
         std::string line;
         long long hdr_n = -1, hdr_total = -1;
@@ -82,7 +67,7 @@ void real_packs(const fs::path& data) {
                 std::istringstream h(line.substr(line.find("(n_expert ") + 10));
                 char comma = 0;
                 std::string word;
-                h >> hdr_n >> comma >> word >> hdr_total;   // "(n_expert N, total T; ..."
+                h >> hdr_n >> comma >> word >> hdr_total;
                 continue;
             }
             std::istringstream ss(line);
@@ -106,7 +91,6 @@ void real_packs(const fs::path& data) {
     }
 }
 
-// ---- 2. the v4 column and the refusals
 std::string manifest(int version, const std::string& col1, int64_t blob, int n_expert = 2) {
     std::string s = "# strata native experts v" + std::to_string(version) +
                     ": layer gu_type d_type offset blob_bytes gate_off up_off down_off [shard | gate,up,down] "
@@ -148,7 +132,6 @@ void columns() {
     check(!load(d.path, 2, 512, err), "a column after the shard column is refused");
 }
 
-// ---- 3. the arena from synthetic shards
 void arena() {
     using fixture::Tensor;
     constexpr int64_t H = 2560, FF = 640, NE = 2;
@@ -162,7 +145,6 @@ void arena() {
     }
     TempDir d;
     const fs::path A = d.path / "M-00002-of-00003.gguf", B = d.path / "M-00003-of-00003.gguf";
-    // A: layer 0 (all roles) and layer 1's down; B: layer 1's gate and up
     const std::vector<Tensor> ta = {{"blk.0.ffn_gate_exps.weight", {H, FF, NE}, Q4_K, 11},
                                     {"blk.0.ffn_up_exps.weight", {H, FF, NE}, Q4_K, 12},
                                     {"blk.0.ffn_down_exps.weight", {FF, H, NE}, Q5_1, 13},
@@ -193,7 +175,6 @@ void arena() {
     const strata::core::LoadStats st = strata::core::load_experts_gguf(A.string(), dst.data(), L, 3);
     check(st.ok && st.bytes == L.total && L.total == total, "load_experts_gguf reads the whole arena (" +
                                                                  std::to_string(L.total) + " B)");
-    // every byte: expert e's slice of role r comes from byte e * per[r] of that role's tensor
     bool exact = true;
     for (int64_t l = 0; l < 2 && exact; ++l) {
         const auto& fm = L.fmt[(size_t) l];
@@ -209,7 +190,7 @@ void arena() {
     }
     check(exact, "every blob is [gate | up | down] of its expert, layer 1 from both files");
 
-    {   // CS-T: the same blobs from FileExpertSource reading the shards in place (no experts.bin in the pack)
+    {
         strata::core::FileExpertSource fs;
         fs.set_gguf(A.string());
         std::string e1;
@@ -239,7 +220,6 @@ void arena() {
                     transient = transient && fs.transient(l, e);
                 }
             check(same && copies && transient, "blob() and copy_blob() equal the loaded arena byte for byte (transient)");
-            // a blob asked again in the same layer is the same buffer; its bytes hold through two more layers
             fs.begin_layer(0, nullptr, 0);
             const uint8_t* p = fs.blob(0, 1);
             const uint8_t* q = fs.blob(0, 1);
@@ -251,12 +231,11 @@ void arena() {
             check(p == q && std::memcmp(p, dst.data() + L.blob_offset(0, 1), (size_t) L.blob_bytes(0)) == 0,
                   "an assembled blob stays put while it is in use");
             check(fs.file_read_bytes() > 0, "the file tier counts its bytes (" + std::to_string(fs.file_read_bytes()) + ")");
-            // prefetch: a layer's experts fetched together on several threads, then the same bytes from blob()
             bool pre = true;
             for (int round = 0; round < 3; ++round)
                 for (int64_t l = 0; l < 2; ++l) {
                     fs.begin_layer(l, nullptr, 0);
-                    fs.begin_layer(l == 0 ? 1 : 0, nullptr, 0);   // age the buffers so the prefetch refills them
+                    fs.begin_layer(l == 0 ? 1 : 0, nullptr, 0);
                     fs.begin_layer(l, nullptr, 0);
                     const int64_t both[2] = {1, 0};
                     fs.set_fetch_threads(2);
@@ -271,7 +250,6 @@ void arena() {
                   "prefetch on 2 threads, then blob(): the same bytes");
         }
         fs.close();
-        // with experts.bin present, the pack's file is mapped as before, whatever set_gguf says
         {
             std::ofstream eb(pack / "experts.bin", std::ios::binary);
             eb.write((const char*) dst.data(), (std::streamsize) dst.size());
@@ -304,11 +282,10 @@ void arena() {
     check(!load(pack, 2, 512, e3), "a malformed column is refused at load");
     write_text(pack / "native_experts.txt", text(at(wa, 3), "missing.gguf,missing.gguf,"));
     refused("a shard that is not there is refused", "cannot open");
-    fixture::write(B, {}, tb, /*cut=*/100);
+    fixture::write(B, {}, tb, 100);
     write_text(pack / "native_experts.txt", text(at(wa, 3), both));
     refused("a truncated shard is refused before anything is read", "past the end");
 
-    // a type and a shape the pack does not say: Q3_K and IQ3_S are both 110 B per 256, so only the type differs
     TempDir d2;
     const fs::path C = d2.path / "C.gguf";
     const auto wc = fixture::write(C, {}, {{"blk.0.ffn_gate_exps.weight", {H, FF, NE}, IQ3_S, 31},
@@ -327,7 +304,6 @@ void arena() {
     ok = load(d2.path / "pack", 1, 512, err) && !strata::core::check_experts_gguf(C.string(),
                                                                                   strata::kernels::cpu::expert_layout(), err);
     check(ok && err.find("is IQ3_S") != std::string::npos, "a gate of another type than the pack's is refused");
-    // the same bytes with the pack's types, but a down tensor of three experts where the pack says two
     fixture::write(C, {}, {{"blk.0.ffn_gate_exps.weight", {H, FF, NE}, Q3_K, 31},
                            {"blk.0.ffn_up_exps.weight", {H, FF, NE}, Q3_K, 32},
                            {"blk.0.ffn_down_exps.weight", {FF, H, NE + 1}, Q5_1, 33}});
@@ -335,11 +311,9 @@ void arena() {
                                                                                   strata::kernels::cpu::expert_layout(), err);
     check(ok && err.find("is not [640, 2560, 2]") != std::string::npos, "a down tensor of another shape is refused");
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
-    // `expert_layout_test --real PACK_DIR NATIVE_SHARD`: a real pack's native_experts.txt against its model's files
-    // (headers only - check_experts_gguf reads no expert byte)
     if (argc == 4 && std::string(argv[1]) == "--real") {
         std::string err;
         if (!load(argv[2], 48, 512, err)) { std::printf("layout refused: %s\n", err.c_str()); return 1; }

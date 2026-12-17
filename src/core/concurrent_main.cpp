@@ -1,18 +1,3 @@
-// src/core/concurrent_main.cpp - do the CPU expert path and the GPU stream path actually run at once?
-//
-// L9 concluded that the two miss paths are INDEPENDENT RESOURCES - 42.55 GB/s of DRAM bandwidth for the CPU
-// expert kernel and 28.9 GB/s of PCIe for the stream - and that running them together would cover a token's
-// 552.7 MB of misses in 7.74 ms, which is what puts 100 tps inside reach on this Gen4 machine.
-//
-// THAT CLAIM HAS A HOLE.  An H2D copy from PINNED host memory READS HOST DRAM to do it, so the bus path is not
-// free of the resource the CPU path is bound by.  If the two contend, the combined rate is not 42.55 + 28.9 and
-// the 129 tok/s figure is optimistic; if they overlap cleanly, it stands.  This measures it three ways in one
-// process - CPU alone, GPU alone, both - because comparing two separately-measured rates is exactly the
-// inference that has been wrong twice already in this ledger (L2's dependency chain, L8's bus-only ceiling).
-//
-// The CPU side is a READ LOOP over the same pinned arena rather than the real VNNI kernel, and that is
-// deliberate: the question is whether the two paths contend for DRAM BANDWIDTH, and a read loop is a pure
-// measurement of that demand, with no compute that could mask it.
 #include "strata/core/pinned.hpp"
 #include "strata/kernels/s_gemv.hpp"
 
@@ -37,23 +22,18 @@ void check(cudaError_t e, const char* what) {
     }
 }
 
-// Volatile sink so the read loop cannot be optimised away; summed across threads and printed, so a compiler
-// that removed the loads would produce a suspiciously round zero rather than a plausible number.
 std::atomic<uint64_t> g_sink{0};
 
 struct Run {
     double seconds = 0;
-    double cpu_gb = 0;      // GB/s read by the CPU threads
-    double gpu_experts = 0; // experts streamed and computed by the GPU
+    double cpu_gb = 0;
+    double gpu_experts = 0;
 };
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::string path;
-    // 4096 planes = 2 GiB, which is 64x the 32 MB L3 on this CPU.  At 0.1 GiB the read loop measured 206 GB/s -
-    // that is CACHE bandwidth, not DRAM, and it would have answered the contention question with a number about
-    // a different resource entirely.
     int experts = 4096;
     int cpu_threads = 6;
     int gpu_roles = 256;
@@ -77,7 +57,7 @@ int main(int argc, char** argv) {
 
     const long long n_in = 2560, n_out = 640;
     const uint64_t role_codes = (uint64_t) n_out * n_in / 4;
-    const uint64_t plane_bytes = role_codes;      // the CPU loop reads the same planes
+    const uint64_t plane_bytes = role_codes;
 
     strata::core::PinnedArena arena((uint64_t) experts * role_codes);
     if (!arena.valid()) { std::fprintf(stderr, "arena allocation failed\n"); return 1; }
@@ -109,12 +89,10 @@ int main(int argc, char** argv) {
     check(cudaStreamCreate(&s_comp), "stream compute");
     const strata::kernels::SForm form{2, -1, 64, strata::kernels::Codebook::Affine, false};
 
-    // The CPU loop: read the whole arena, Nthreads ways, and sum bytes so nothing is elided.
     auto cpu_work = [&](std::atomic<bool>& stop, std::atomic<uint64_t>& bytes) {
         uint64_t acc = 0, n = 0;
         const uint8_t* p = arena.data();
         while (!stop.load(std::memory_order_relaxed)) {
-            // touch one byte per 64 - a stride that defeats prefetch into a pure streaming read
             for (uint64_t i = 0; i < plane_bytes * (uint64_t) experts; i += 64) acc += p[i];
             n += plane_bytes * (uint64_t) experts;
         }
@@ -122,11 +100,10 @@ int main(int argc, char** argv) {
         g_sink.fetch_add(acc);
     };
 
-    // The GPU loop: stream each role plane on the copy stream while computing on the compute stream.
     auto gpu_work = [&](int roles) {
         cudaEvent_t ev[2];
         for (int b = 0; b < 2; ++b) check(cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming), "event");
-        uint8_t* buf[2] = {d_codes, d_codes};      // one buffer is enough: the timing is what is measured
+        uint8_t* buf[2] = {d_codes, d_codes};
         check(cudaMemcpyAsync(buf[0], arena.data(), role_codes, cudaMemcpyHostToDevice, s_copy), "prologue");
         check(cudaEventRecord(ev[0], s_copy), "prologue event");
         for (int i = 0; i < roles; ++i) {
@@ -156,8 +133,6 @@ int main(int argc, char** argv) {
         if (do_gpu) {
             gpu_work(gpu_roles);
         } else {
-            // CPU-only needs a REAL window.  The first version let t0..t1 span nothing when there was no GPU
-            // work, so the threads were stopped immediately and the run reported 0.000 s and 0.00 GB/s.
             std::this_thread::sleep_for(std::chrono::milliseconds(3000));
         }
         const auto t1 = std::chrono::steady_clock::now();

@@ -1,4 +1,3 @@
-// src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -19,9 +18,6 @@
 #include <atomic>
 
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
-// The HIP compatibility shim maps CUDA shuffle spellings to Strata helpers.
-// hipBLASLt's public headers declare native HIP shuffle functions, so keep
-// those declarations from being macro-expanded in this translation unit.
 #undef __shfl_xor_sync
 #undef __shfl_down_sync
 #undef __shfl_up_sync
@@ -56,10 +52,6 @@
 namespace strata::prefill {
 namespace {
 #if defined(__HIPCC__)
-// Y's rows, written by an FP16-out GEMM as FP16 at the start of each FP32 row (ldc = 2 ldy halves), widened in place.
-// Float c overwrites halves 2c and 2c+1, so a row is walked from its end in blocks: a block's halves are read into
-// registers, the block syncs, then writes its floats - which only cover halves of blocks already read.
-// STRATA_DBG_NAN: the FP16 outputs that are not finite (an FP32-accumulated sum past 65504 becomes inf in FP16).
 __device__ unsigned long long g_f16_nonfinite = 0;
 __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
     float* y = Y + (int64_t) blockIdx.x * ldy;
@@ -74,11 +66,10 @@ __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, in
         __syncthreads();
     }
 }
-// BF16 weight rows -> FP16, saturated (bench/results/2026-10-04-rdna2-fp16-prompt: none leaves FP16's range)
 __global__ void bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restrict__ d, int64_t n) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float f = __uint_as_float((uint32_t) s[i] << 16);
-        d[i] = __float2half(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));   // as hf_sat: a NaN stays NaN
+        d[i] = __float2half(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));
     }
 }
 #endif
@@ -90,11 +81,6 @@ void ck(int s, const char *what) {
     }
 }
 
-// #247/#325: on Windows (seen on gfx1201), hipBLAS can return success with the correct BF16/FP16 product for some
-// shapes (hc up once T >= 96, the router) and still leave hipErrorInvalidValue set, which the next kernel's error
-// check turns into an exit. The multiply has finished, so that one stale error is cleared after a GEMM that succeeded;
-// any other error still stops the engine. Windows only: on Linux a stale hipErrorInvalidValue is a real error from
-// an earlier call and keeps being reported. A no-op everywhere else (CUDA compiles none of it).
 #if defined(__HIPCC__) && defined(_WIN32)
 void absorb_hipblas_sticky(const char* what) {
     const hipError_t sticky = hipGetLastError();
@@ -107,7 +93,6 @@ void absorb_hipblas_sticky(const char* what) {
 #define STRATA_ABSORB_HIPBLAS_STICKY(what) ((void) 0)
 #endif
 
-// A setup call whose failure the engine survives (the handle keeps its defaults), as before #240 - but said.
 void note(int s, const char *what) {
     if (s != 0) std::fprintf(
         stderr, "prefill gemm: %s: cuBLAS status %d (continuing)\n", what,
@@ -289,7 +274,6 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
     return state.cache.emplace(key, resolved).first->second;
 }
 
-// the hipBLASLt solution index the tuning table gives this call (-1: none / unsupported)
 int hipblaslt_solution_for(void* opaque_state, strata::prefill::hipblaslt::InputType type, int64_t t, int64_t n, int64_t k,
                            int64_t ldy, float beta) {
     auto* state = static_cast<HipLtState*>(opaque_state);
@@ -352,17 +336,15 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
 }
 #endif
 
-}  // namespace
+}
 
 bool prompt_f16() {
 #if defined(__HIPCC__)
     constexpr int kMaxDev = 64;
-    static std::atomic<int8_t> cached[kMaxDev] = {};   // 0 unknown, 1 off, 2 on
+    static std::atomic<int8_t> cached[kMaxDev] = {};
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxDev) { (void) hipGetLastError(); return false; }
     if (const int8_t c = cached[dev].load(std::memory_order_relaxed)) return c == 2;
-    // Opt-in (#835): only STRATA_HIP_PROMPT_F16=1 turns it on.  It changes the prompt path's numbers (an FP16 rounding of
-    // each 16-bit GEMM's output), so no card gets it unasked.  On gfx103x it is ~2x faster, so we say so once.
     const char* e = std::getenv("STRATA_HIP_PROMPT_F16");
     const bool on = e != nullptr && e[0] == '1';
     hipDeviceProp_t p{};
@@ -413,10 +395,6 @@ bool Gemm::init_external(void *stream, uint16_t *scratch, int64_t scratch_elems,
     note(DPCT_CHECK_ERROR(h->set_queue(strata::q_of(stream))),
          "cublasSetStream");
     workspace_ = workspace;
-    /*
-    DPCT1027: The call to cublasSetWorkspace was replaced with 0 because
-    this functionality is redundant in SYCL.
-    */
     note(0, "cublasSetWorkspace");
     note(DPCT_CHECK_ERROR(h->set_math_mode(dpct::blas::math_mode::mm_default)),
          "cublasSetMathMode");
@@ -437,10 +415,6 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
-    /*
-    DPCT1026: The call to cublasSetWorkspace was removed because this
-    functionality is redundant in SYCL.
-    */
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
         auto* state = static_cast<HipLtState*>(hipblaslt_state_);
@@ -451,7 +425,6 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
 }
 
 bool Gemm::init(void *stream, int64_t scratch_elems, std::string &err) try {
-    // #240: every failure names the call and the real status, so "no VRAM" can be told from a broken install
     dpct::blas::descriptor_ptr h = nullptr;
     if (const int s = DPCT_CHECK_ERROR(h = new dpct::blas::descriptor());
         s != 0) {
@@ -462,32 +435,15 @@ bool Gemm::init(void *stream, int64_t scratch_elems, std::string &err) try {
     stream_ = stream;
     note(DPCT_CHECK_ERROR(h->set_queue(strata::q_of(stream))),
          "cublasSetStream");
-    // A fixed workspace so the handle never allocates on the way (and graphs could capture it later).
     const size_t ws = 32u << 20;
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (const dpct::err0 e =
             DPCT_CHECK_ERROR(workspace_ = (void *)sycl::malloc_device(
                                  ws, dpct::get_in_order_queue()));
         e != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         err = std::string("prefill gemm: workspace of 32 MiB: ") +
               dpct::get_error_string_dummy(e);
         return false;
     }
-    /*
-    DPCT1027: The call to cublasSetWorkspace was replaced with 0 because
-    this functionality is redundant in SYCL.
-    */
     note(0, "cublasSetWorkspace");
     note(DPCT_CHECK_ERROR(h->set_math_mode(dpct::blas::math_mode::mm_default)),
          "cublasSetMathMode");
@@ -495,25 +451,12 @@ bool Gemm::init(void *stream, int64_t scratch_elems, std::string &err) try {
     hipblaslt_state_ = create_hipblaslt_state(workspace_, ws).release();
 #endif
     if (scratch_elems > 0) {
-        /*
-        DPCT1000: Error handling if-stmt was detected but could not be
-        rewritten.
-        */
         if (const dpct::err0 e = DPCT_CHECK_ERROR(
                 scratch_ = (uint16_t *)sycl::malloc_device(
                     (size_t)scratch_elems * 2, dpct::get_in_order_queue()));
             e != 0) {
-            /*
-            DPCT1001: The statement could not be removed.
-            */
             err = "prefill gemm: dequant scratch of " +
                   std::to_string(scratch_elems * 2 >> 20) + " MiB: " +
-                  /*
-                  DPCT1009: SYCL reports errors using exceptions and does
-                  not use error codes. Please replace the
-                  "get_error_string_dummy(...)" with a real error-handling
-                  function.
-                  */
                   dpct::get_error_string_dummy(e);
             return false;
         }
@@ -528,19 +471,6 @@ catch (sycl::exception const &exc) {
 }
 
 #if !defined(__HIPCC__)
-// ---- below sm_80: BF16 GEMMs without BF16 tensor cores (PR #655, #540, #395) ----------------------------------------
-// Turing and Volta have no BF16 tensor cores: cublasGemmEx on CUDA_R_16BF inputs falls back to a SIMT fp32 kernel
-// (magma_sgemmEx), a fifth of a 4K prompt on an RTX 2080 Ti (#655) and ~10% of a V100's prompt (#540).  BF16 -> FP16
-// is exact for every value inside FP16's normal range (the 7-bit mantissa fits in 10 bits); weights and normalized
-// activations sit there.  With the FP16 path, the weight is converted once per call and the activations in row
-// slices, into the instance's own buffers, and the product runs as the FP16 GEMM (fp32 accumulate) on the tensor
-// cores.  Finite values beyond FP16's range are clamped to +-65504 (#540) instead of becoming Inf.  A beta = 1
-// product (STRATA_PREFILL_BF16X2's remainder, ~2^-9 of the original, deep in FP16's subnormal band) keeps cuBLAS.
-//   Default: on for compute capability 7.0 - 7.4 (Volta: only the experimental STRATA_EXPERIMENTAL_SM60 build runs
-//   there), OFF for 7.5 (RTX 20 in the ready-made engine: the sums round differently, so it is opt-in until it has
-//   been gated).  STRATA_BF16_TC=1 / =0 turns it on / off on any 7.x card (=2, a test mode: on any card).
-// Pascal (6.x) has no tensor cores and cuBLAS has no BF16 GEMM for it (#395, measured NOT_SUPPORTED on a P40): both
-// operands are widened to fp32 by an exact shift and the product is cublasSgemm with the same fp32 accumulator.
 namespace {
 __dpct_inline__ void bf16_to_f16_kernel(const uint16_t *__restrict__ in,
                                         sycl::half *__restrict__ out,
@@ -574,7 +504,7 @@ void bf16_to_f16(const uint16_t *in, uint16_t *out, int64_t n,
             });
     }
 }
-#if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
+#if defined(STRATA_EXPERIMENTAL_SM60)
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
@@ -584,15 +514,9 @@ void bf16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
     bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
 }
 #endif
-// The current device's compute capability as 10 * major + minor, per device (a layer split can mix cards); 0: not
-// known, read as "not an old card" so a failed query keeps the cuBLAS BF16 call.
 int current_cc() try {
     static std::atomic<int> cc[64] = {};
     int dev = 0;
-    /*
-    DPCT1026: The call to cudaGetLastError was removed because this
-    functionality is redundant in SYCL.
-    */
     if (DPCT_CHECK_ERROR(dev = dpct::get_current_device_id()) != 0 || dev < 0 ||
         dev >= 64) {
         ; return 0;
@@ -604,10 +528,6 @@ int current_cc() try {
                 major = dpct::get_device(dev).get_major_version()) != 0 ||
             DPCT_CHECK_ERROR(
                 minor = dpct::get_device(dev).get_minor_version()) != 0) {
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
             return 0;
         }
         v = 10 * major + minor;
@@ -620,29 +540,24 @@ catch (sycl::exception const &exc) {
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
 }
-// 0: cuBLAS's BF16 GEMM, 1: through FP16 (tensor cores), 2: through FP32 (Pascal)
 int bf16_path() {
     static const int forced = [] {
         const char* v = std::getenv("STRATA_BF16_TC");
         return v != nullptr && v[0] != '\0' ? std::atoi(v) : -1;
     }();
     const int cc = current_cc();
-    if (forced == 2 && cc > 0) return 1;   // a test mode: the FP16 path on any card (gemm_bf16_parity on sm_80+)
+    if (forced == 2 && cc > 0) return 1;
     if (cc <= 0 || cc >= 80) return 0;
     if (cc < 70) return 2;
     if (forced >= 0) return forced != 0 ? 1 : 0;
     return cc < 75 ? 1 : 0;
 }
 bool grow(uint16_t *&p, int64_t &have,
-          int64_t want) try { // `have`, `want`: 2-byte elements
+          int64_t want) try {
     if (have >= want) return true;
     if (p) sycl::free(p, dpct::get_in_order_queue());
     p = nullptr;
     have = 0;
-    /*
-    DPCT1026: The call to cudaGetLastError was removed because this
-    functionality is redundant in SYCL.
-    */
     if (DPCT_CHECK_ERROR(p = (uint16_t *)sycl::malloc_device(
                              (size_t)want * 2, dpct::get_in_order_queue())) !=
         0) {
@@ -656,8 +571,8 @@ catch (sycl::exception const &exc) {
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
 }
-constexpr int64_t kXSliceElems = 16ll << 20;   // 32 MiB of FP16 activations per slice (64 MiB as fp32)
-}  // namespace
+constexpr int64_t kXSliceElems = 16ll << 20;
+}
 #endif
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
@@ -668,11 +583,9 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
                                  "the hyper-connection down projection stays on hipBLAS\n");
         return false;
     }
-    // The kernel copies hipBLASLt solution 1176 / 1177's summation order, which is only true of the library build the
-    // table was calibrated with: take it only when the table makes hipBLASLt pick one of those two for this T.
     const int id = hipblaslt_solution_for(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, T, N, K, N, 0.0f);
     if (id != 1176 && id != 1177) {
-        if (T >= 4096 && !told.exchange(true))   // (a short chunk may legitimately get another solution: not worth a line)
+        if (T >= 4096 && !told.exchange(true))
             std::fprintf(stderr, "strata: STRATA_HCD_EXACT: the tuning table gives the hyper-connection down projection (N 320, K 10240) "
                                  "solution %d at T %lld, not 1176 / 1177: hipBLASLt runs it (a changed table or library; "
                                  "tools/hip/gfx1151-hipblaslt-100401.txt is the one measured)\n",
@@ -687,18 +600,12 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
 }
 
 namespace {
-// oneMKL's GEMM reads the last, partial tile of an operand from the wrong place when it lies more than 4 GiB into its
-// allocation (Arc A770, oneMKL 2026.1: a BF16 B placed past 4 GiB of a 10.5 GiB allocation gave its last 21 columns
-// wrong, and none below 4 GiB).  The prompt path borrows the top of the ~10 GiB expert cache for its buffers, so its
-// GEMMs met this and the prompt came out non-finite / garbage.  An operand past 4 GiB is copied into a scratch buffer
-// of the queue's own - a fresh allocation, so at offset 0 - and the GEMM runs on that.  Returns false, so the caller
-// runs the direct GEMM, when neither operand needs staging (the common, correct case).
 uint8_t* gemm_stage(size_t need, sycl::queue& q) {
     static thread_local uint8_t* p = nullptr;
     static thread_local size_t cap = 0;
     if (need > cap) {
         if (p != nullptr) {
-            q.wait();   // the queue is in-order but asynchronous: a previous staged GEMM may still read p
+            q.wait();
             sycl::free(p, q);
         }
         p = (uint8_t*) sycl::malloc_device(need, q);
@@ -709,15 +616,12 @@ uint8_t* gemm_stage(size_t need, sycl::queue& q) {
 inline bool staged_gemm(sycl::queue& q, void* handle, const uint16_t* W, int lda, const uint16_t* X, int ldb,
                         dpct::library_data_t dt, int64_t N, int64_t T, int64_t K, float alpha, float beta,
                         float* Y, int64_t ldy) {
-    // STRATA_SYCL_GEMM_NO_STAGE: the tests' negative control.  0.1.43: not on Battlemage either (the A770 oneMKL bug above did not
-    // show on a B70: 4K and 49K prompts, operands at 18 GiB into the cache arena, first-token logits byte-identical with and
-    // without staging; the 10 MB copy per expert was ~10% of a prompt).  STRATA_SYCL_GEMM_STAGE=1 stages there as before.
     static const bool no_stage = std::getenv("STRATA_SYCL_GEMM_NO_STAGE") != nullptr ||
         (strata::intel_gpu_gen(q.get_device()) == strata::IntelGpuGen::Battlemage && !(std::getenv("STRATA_SYCL_GEMM_STAGE") && std::getenv("STRATA_SYCL_GEMM_STAGE")[0] == '1'));
     constexpr size_t k4G = 4ull << 30;
     const size_t es = 2;
-    const size_t w_bytes = (size_t) lda * (size_t) N * es;   // W stored K x N, col-major (lda = K)
-    const size_t x_bytes = (size_t) ldb * (size_t) T * es;   // X stored ldb x T
+    const size_t w_bytes = (size_t) lda * (size_t) N * es;
+    const size_t x_bytes = (size_t) ldb * (size_t) T * es;
     const bool far_w = strata::device_offset_end(W, w_bytes) > k4G;
     const bool far_x = strata::device_offset_end(X, x_bytes) > k4G;
     if (no_stage || (!far_w && !far_x)) return false;
@@ -741,7 +645,7 @@ inline bool staged_gemm(sycl::queue& q, void* handle, const uint16_t* W, int lda
        "cublasGemmEx (staged)");
     return true;
 }
-}  // namespace
+}
 
 void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                 float beta, int64_t ldx) {
@@ -749,8 +653,6 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (ldy <= 0) ldy = N;
     if (ldx <= K) ldx = 0;
 #ifdef STRATA_USE_HIP
-    // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
-    // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const bool bf16_on = [] { const char* v = std::getenv("STRATA_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
     if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
@@ -759,8 +661,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
 #if defined(__HIPCC__)
-    if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
-        // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
+    if (f16_io_) {
         if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
         const int64_t rows = std::min<int64_t>(N, scratch_elems_ / K);
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
@@ -782,7 +683,6 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #endif
 #if !defined(__HIPCC__)
     if (const int path = K > 0 ? bf16_path() : 0; path == 1 && N > 1 && beta == 0.0f) {
-        // a single output row stays cuBLAS's GEMV, faster than the conversions; beta = 1: see above
         const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
         if (grow(tc_w_, tc_w_elems_, N * K) && grow(tc_x_, tc_x_elems_, x_rows * K)) {
             bf16_to_f16(W, tc_w_, N * K, strata::q_of(stream_));
@@ -796,8 +696,6 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #if defined(STRATA_EXPERIMENTAL_SM60)
     else if (path == 2) {
-        // Pascal: fp32 copies (2 elements of the 2-byte buffers each).  Every tile is a disjoint block of Y, so each
-        // gets the caller's beta.
         const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
         if (grow(tc_w_, tc_w_elems_, 2 * N * K) && grow(tc_x_, tc_x_elems_, 2 * x_rows * K)) {
             float* const wf = reinterpret_cast<float*>(tc_w_);
@@ -818,7 +716,6 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     if (staged_gemm(*strata::q_of(stream_), handle_, W, (int) K, X, (int) (ldx ? ldx : K), dpct::library_data_t::real_bfloat16, N, T, K,
                     alpha, beta, Y, ldy))
         return;
-    // Column-major view: Y^T[N, T] = W[N, K] (stored K x N col-major, transposed) . X^T[K, T].
     ck(DPCT_CHECK_ERROR(dpct::blas::gemm(
            (dpct::blas::descriptor_ptr)handle_, oneapi::mkl::transpose::trans,
            oneapi::mkl::transpose::nontrans, (int)N, (int)T, (int)K, &alpha, W,
@@ -835,11 +732,10 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (T <= 0 || N <= 0) return;
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
-    // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
     static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
-    if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
+    if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;
     if (wmma_on && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
@@ -879,14 +775,8 @@ bool Gemm::native_mmq(const uint16_t* X, int type, const void* W, float* Y, int6
         return e && e[0] == '1';
     }();
     if (!enabled || mmq_failed_ || !mmq::built() || !mmq::fits(type, N)) return false;
-    // K must be a multiple of 256: llama.cpp's MMQ loads the weights in 256-value K chunks, and the
-    // chunk past a partial row reads past the row (the next row's bytes - or, for the last weight
-    // row, bytes past the tensor, which no caller guarantees to be zeros). The MoE path is safe
-    // because its gather buffers carry a zeroed tail; a dense tensor is passed as-is, so a K that
-    // is not a full chunk multiple (e.g. the 640-value shared-expert down: 20 blocks of 32) stays on
-    // the dequantize + cuBLAS path.
     if (K > kMaxK || K % 256 != 0) return false;
-    int64_t R = scratch_elems_ / (2 * K);   // FP32 activations for a chunk fit in the FP16 dequant scratch
+    int64_t R = scratch_elems_ / (2 * K);
     if (R > kRows) R = kRows;
     if (R > T) R = T;
     if (R < 1) return false;
@@ -944,7 +834,7 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
        "cublasGemmEx f16 out");
     static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
     widen_rows_f16<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0);
-    if (dbg_nan) {   // debug only: a sync per GEMM
+    if (dbg_nan) {
         unsigned long long bad = 0, zero_count = 0;
         (void) hipStreamSynchronize((hipStream_t) stream_);
         if (hipMemcpyFromSymbol(&bad, HIP_SYMBOL(g_f16_nonfinite), sizeof bad) == hipSuccess && bad != 0) {
@@ -961,9 +851,6 @@ void Gemm::f16_inplace(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                   int64_t ldy, float beta, int64_t ldx) {
 #ifdef STRATA_USE_HIP
-    // S23 (opt-in STRATA_PF_PAD=1, with STRATA_PF_GEMM=1 on chunks of STRATA_PF_SWITCH_MIN_T+ tokens): the weight
-    // dequantized into the scratch with row stride K + 64 halves, so no 4 KB-multiple stride camps on the memory
-    // channels (gemm_probe8: K 6144 19 -> 29 TFLOPS from W alone, 35 with X padded too).  Bitwise the same products.
     static const bool pad_on = [] { const char* v = std::getenv("STRATA_PF_PAD"); return v && v[0] == '1'; }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
@@ -977,8 +864,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
 #endif
     if (ldx > 0 && ldx != K) {
 #ifdef STRATA_USE_HIP
-        // X arrived padded but the weight cannot be (an i-quant without a strided dequant, or the scratch is too
-        // small for N x (K + 64)): the weight unpadded, X read at its stride - the same products, the same bits
         const int64_t rows = scratch_elems_ / K;
         bool ok = rows > 0;
         if (ldy <= 0) ldy = N;
@@ -997,7 +882,6 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     if (beta == 0.0f && (ldx == 0 || ldx == K) && native_mmq(X, ggml_type, W_blocks, Y, T, N, K, ldy)) return;
 #endif
     if (N * K > scratch_elems_) {
-        // Too large for the scratch at once: in row slices.
         const int64_t rows = scratch_elems_ / K;
         if (rows <= 0) { std::fprintf(stderr, "prefill gemm: scratch too small for K=%lld\n", (long long) K); std::exit(1); }
         if (ldy <= 0) ldy = N;
@@ -1012,4 +896,4 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     f16(X, scratch_, Y, T, N, K, ldy, beta);
 }
 
-}  // namespace strata::prefill
+}

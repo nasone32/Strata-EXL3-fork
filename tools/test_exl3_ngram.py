@@ -11,15 +11,14 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import exl3                                                    # noqa: E402
-from exl3 import ngram                                         # noqa: E402
+import exl3
+from exl3 import ngram
 
 ROW_DIM = 160
 
 
 class CodebookTests(unittest.TestCase):
     def test_mul1_matches_exllama_formula(self):
-        # ExLlamaV3 ngram_codec.mul1_codebook: h = 1024 + byte_sum(prod); (h * k_inv + k_bias) in fp16
         s = np.arange(1 << 16, dtype=np.int64)
         prod = (s * 0x83DCD12D) & 0xFFFFFFFF
         bsum = (prod & 255) + ((prod >> 8) & 255) + ((prod >> 16) & 255) + ((prod >> 24) & 255)
@@ -42,7 +41,7 @@ class RingTests(unittest.TestCase):
     def test_words_per_row(self):
         for K in range(1, 9):
             self.assertEqual(ngram.words_per_row(K), 1 + ROW_DIM * K // 16)
-        self.assertEqual(ngram.words_per_row(5), 51)     # matches the shipped ng5 table
+        self.assertEqual(ngram.words_per_row(5), 51)
         self.assertEqual(ngram.ring_dim(51, 5), 160)
 
     def test_pack_unpack_roundtrip(self):

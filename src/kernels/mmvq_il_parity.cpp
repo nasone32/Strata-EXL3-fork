@@ -1,14 +1,3 @@
-// src/kernels/mmvq_il_parity.cpp - native_mmvq_il (2-4 columns from the interleaved q8_1 copy, fork F4) against
-// native_mmvq's multi-column kernels, bitwise, for every rows-a-warp choice; --bench times both per call.
-//
-//     build/mmvq_il_parity [--bench [--emit-table]]
-//
-// --emit-table (with --bench) prints the rows-a-warp table this card measured, in the source form of kIlRows in
-// native_mmvq.cu: per cell the rows count (1/2/4) that takes at least 3% off native_mmvq's time, else 0.
-//
-// The same Q8_1 bytes feed both paths (quantize_q8_1_rows, then native_q8_1_interleave). Weights are random bytes with
-// the block scales rewritten as normal fp16 values, so every output is finite (a NaN would compare equal whatever
-// produced it). The bench cycles through enough copies of the weights to miss the L2 cache, as a layer's call does.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -33,7 +22,6 @@ struct Case {
     const char* name;
     int type, n_in, n_out, block_elems, block_bytes, scale_at[2];
 };
-// the engine's dense shapes: qkv 10240 / gate 6144 / out 2560 (GDN), q 12288 / k,v 512 / o 2560 (QSA), the head
 const Case CASES[] = {
     {"IQ4_XS 2560x10240", 23, 2560, 10240, 256, 136, {0, -1}},
     {"IQ4_XS 2560x6144", 23, 2560, 6144, 256, 136, {0, -1}},
@@ -81,8 +69,8 @@ bool ck(cudaError_t e, const char* what) {
 }
 
 int run_case(const Case& c, bool bench, cudaStream_t s) {
-    if (std::strstr(c.name, "odd") != nullptr) bench = false;   // parity-only shape: not a timing cell of the table
-    if (c.type == 13 && c.n_out > 100000 && !bench) { /* the head: parity too, just big */ }
+    if (std::strstr(c.name, "odd") != nullptr) bench = false;
+    if (c.type == 13 && c.n_out > 100000 && !bench) {  }
     const std::size_t wbytes = native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
     std::mt19937 rng(77u + (unsigned) c.type * 31u + (unsigned) c.n_out);
     std::vector<uint8_t> w(wbytes);
@@ -151,7 +139,7 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
                 cudaEventCreate(&e0);
                 cudaEventCreate(&e1);
                 const int reps = 200;
-                for (int rep = 0; rep < 2; ++rep) {   // rep 0 warms, rep 1 times
+                for (int rep = 0; rep < 2; ++rep) {
                     cudaEventRecord(e0, s);
                     for (int i = 0; i < reps; ++i) native_mmvq_il(c.type, dw[i % copies], xq, xil, yil, c.n_in, c.n_out, T, s);
                     cudaEventRecord(e1, s);
@@ -190,15 +178,10 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
     return bad;
 }
 
-// the table as kIlRows prints it: per (type, ncols, n_out class) the fastest rows count if >= 3% under native_mmvq, else 0.
-// A cell with several measured shapes takes the worst (smallest) gain of the best choice, as the shipped table does for
-// two cards; a class with no measured shape prints the value of its neighbour below it (or 0).
 void emit_table() {
     const int types[] = {23, 12, 13, 14, 11};
     const char* names[] = {"IQ4_XS", "Q4_K", "Q5_K", "Q6_K", "Q3_K"};
     std::printf("// measured on this card by mmvq_il_parity --bench --emit-table\n");
-    // per cell: the rows count whose WORST ratio to native_mmvq over the cell's measured shapes is the best, taken only
-    // when that worst ratio is under 0.97 (else 0); a class with no measured shape takes its lower neighbour's value
     auto pick_cell = [&](int type, int nc, int cls, int prev) {
         double best_worst = 1e9;
         int best = -1;
@@ -244,15 +227,12 @@ void emit_table() {
     }
 }
 
-// the per-architecture lookup, no GPU needed for its answers
 int check_tables() {
     int bad = 0;
     for (int type : {23, 12, 13, 14, 11})
         for (int nc = 2; nc <= 4; ++nc)
             for (int n_out : {512, 2560, 6144, 10240, 12288, 248320}) {
                 const int a = native_mmvq_il_rows_for(86, type, nc, n_out);
-                // sm_89 and sm_120 have no table of their own: they answer the shared table (what sm_86 answered before its
-                // own 143-dense table, which differs only in Q3_K, a type the shared table does not use)
                 const int b = native_mmvq_il_rows_for(89, type, nc, n_out);
                 if (b != native_mmvq_il_rows_for(120, type, nc, n_out) || (type != 11 && b != a) || (type == 11 && b != 0)) {
                     ++bad;
@@ -260,12 +240,10 @@ int check_tables() {
                 }
                 if (a != 0 && a != 1 && a != 2 && a != 4) { ++bad; std::printf("FAIL table: rows %d\n", a); }
             }
-    // Volta has its own table (PR 1401): Q6_K at 2 columns, 2560 rows -> 1 row a warp; the Ampere table says 0 there
     if (native_mmvq_il_rows_for(70, 14, 2, 2560) != 1 || native_mmvq_il_rows_for(86, 14, 2, 2560) != 0) {
         ++bad;
         std::printf("FAIL table: the sm_70 table is not the V100's\n");
     }
-    // Pascal has its own table too (the P100's): Q6_K, 3 columns, 12288 rows -> 4 rows a warp; sm_75 still has none (the shared one)
     if (native_mmvq_il_rows_for(60, 14, 3, 12288) != 4 || native_mmvq_il_rows_for(60, 23, 2, 512) != 0) {
         ++bad;
         std::printf("FAIL table: the sm_60 table is not the P100's\n");
@@ -276,7 +254,7 @@ int check_tables() {
     }
     return bad;
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -285,7 +263,7 @@ int main(int argc, char** argv) {
     cudaStreamCreate(&s);
     int bad = 0;
     bad += check_tables();
-    const char* only = std::getenv("MMVQ_IL_ONLY");   // 143-dense: only the cases whose name contains this
+    const char* only = std::getenv("MMVQ_IL_ONLY");
     for (const Case& c : CASES)
         if (only == nullptr || std::strstr(c.name, only) != nullptr) bad += run_case(c, bench, s);
     if (emit) emit_table();

@@ -1,5 +1,3 @@
-// src/artifact/dequant.cpp - the `strata-dequant` CLI (dequantize a GGUF tensor and dump F32).
-// The dequantizers themselves are header-only in include/strata/artifact/dequant.hpp.
 #include "strata/artifact/dequant.hpp"
 
 #ifdef STRATA_DEQUANT_SELFTEST
@@ -12,7 +10,7 @@ int main(int argc, char** argv) {
         strata::GgufFile g(argv[1]);
         int checked = 0, bad = 0;
         for (const auto& t : g.tensors()) {
-            if (t.type != 42) continue; // Q2_0 only for now
+            if (t.type != 42) continue;
             if (checked >= 8) break;
             const uint8_t* base = g.tensor_data(t);
             const uint64_t nblocks = t.elements() / 64;
@@ -21,7 +19,6 @@ int main(int argc, char** argv) {
                 float out[64];
                 strata::dequantize_q2_0(blk, out);
                 const float d = strata::fp16_to_fp32(strata::read_u16(blk));
-                // STRUCTURAL INVARIANT: every value must be exactly one of {-d, 0, d, 2d}.
                 for (int j = 0; j < 64; ++j) {
                     const float v = out[j];
                     const bool ok = (v == -d) || (v == 0.0f) || (v == d) || (v == 2.0f * d) || (d == 0.0f);
@@ -34,9 +31,6 @@ int main(int argc, char** argv) {
                 }
             }
             if (checked == 0) {
-                // A folded checksum over the FIRST 64 blocks, for cross-checking against the Python
-                // implementation on identical bytes. A single implementation being self-consistent
-                // proves little - two disagreeing is what finds bugs (round 67).
                 double sum = 0, sumabs = 0;
                 const uint8_t* base = g.tensor_data(t);
                 for (uint64_t b = 0; b < nblocks && b < 64; ++b) {
@@ -51,7 +45,6 @@ int main(int argc, char** argv) {
             }
             ++checked;
         }
-        // Q5_0 cross-check on the same 64-block window gguf-py is given, using the first Q5_0 tensor.
         for (const auto& t : g.tensors()) {
             if (t.type != 6 && t.type != 20 && t.type != 14 && t.type != 12 && t.type != 13 && t.type != 11 &&
                 t.type != 23)
@@ -110,7 +103,7 @@ int main(int argc, char** argv) {
             std::printf("  REF first8:");
             for (int j = 0; j < 8; ++j) std::printf(" %.6g", f8[j]);
             std::printf("\n");
-            if (t.type == 23) break; // emit Q5_0 first, then IQ4_NL
+            if (t.type == 23) break;
         }
         std::printf("%s\n  Q2_0 tensors spot-checked: %d\n  symbolic invariant violations: %d -> %s\n",
                     argv[1], checked, bad, bad ? "FAIL" : "PASS");

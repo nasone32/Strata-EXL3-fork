@@ -26,15 +26,14 @@ import numpy as np
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
-import exl3                                                              # noqa: E402
-from exl3.codebook import CB_3INST, CB_MCG, CB_MUL1                      # noqa: E402
+import exl3
+from exl3.codebook import CB_3INST, CB_MCG, CB_MUL1
 
-N_K, N_V, HEAD = 16, 48, 128        # config.json: linear_num_key_heads, linear_num_value_heads, *_head_dim
+N_K, N_V, HEAD = 16, 48, 128
 V_PER_K = N_V // N_K
-CONV_CH, VALUE_DIM = 10240, 6144    # 2*128*16 + 128*48, 128*48
+CONV_CH, VALUE_DIM = 10240, 6144
 LAYER = "model.language_model.layers."
 
-# (engine name, hf base, kind, transform); kind: f32, bf16, exl3
 ROLES = [
     ("blk.0.ssm_a", LAYER + "0.linear_attn.A_log", "f32", "neg_exp_v"),
     ("blk.0.ssm_dt.bias", LAYER + "0.linear_attn.dt_bias", "f32", "v1"),
@@ -53,8 +52,8 @@ ROLES = [
     ("output_hc_norm.weight", "model.language_model.hyper_connection_mixer.hc_norm.weight", "f32", "norm1"),
     ("blk.3.indexer.q_proj.weight", LAYER + "3.self_attn.indexer.index_qk_proj", "bf16", "split_q"),
     ("blk.3.indexer.k_proj.weight", LAYER + "3.self_attn.indexer.index_qk_proj", "bf16", "split_k"),
-    ("blk.0.ffn_gate_inp.weight", LAYER + "0.mlp.gate.weight", "bf16", "id"),                 # control
-    ("blk.0.ffn_gate_shexp.weight", LAYER + "0.mlp.shared_expert.gate_proj", "exl3", "id"),    # control
+    ("blk.0.ffn_gate_inp.weight", LAYER + "0.mlp.gate.weight", "bf16", "id"),
+    ("blk.0.ffn_gate_shexp.weight", LAYER + "0.mlp.shared_expert.gate_proj", "exl3", "id"),
     ("blk.0.attn_qkv.weight", LAYER + "0.linear_attn.in_proj_qkv", "exl3", "trellis_qkv"),
     ("blk.0.attn_gate.weight", LAYER + "0.linear_attn.in_proj_z", "exl3", "trellis_z"),
     ("blk.0.ssm_out.weight", LAYER + "0.linear_attn.out_proj", "exl3", "trellis_in"),
@@ -98,7 +97,7 @@ class Model:
             f.seek(base + t["data_offsets"][0])
             raw = f.read(t["data_offsets"][1] - t["data_offsets"][0])
         a = np.frombuffer(raw, dtype=dt).reshape(t["shape"])
-        if dt is np.uint16:                                  # BF16
+        if dt is np.uint16:
             return (a.astype(np.uint32) << 16).view(np.float32)
         return a
 
@@ -158,9 +157,9 @@ def expected(m: Model, hf: str, kind: str, what: str):
         return exl3_form(m, hf, what), True
     if what in ("split_q", "split_k"):
         tr, suh, svh, cb = m.exl3(hf)
-        w = exl3.reconstruct_weight(tr, suh, svh, cb)          # [in, out]
+        w = exl3.reconstruct_weight(tr, suh, svh, cb)
         rows = slice(0, 512) if what == "split_q" else slice(512, None)
-        a = np.ascontiguousarray(w[:, rows].T)                 # [out][in], the engine's bf16_gemv layout
+        a = np.ascontiguousarray(w[:, rows].T)
         return bf16(a).tobytes(), False
     a = m.get(hf)
     if what == "norm1":

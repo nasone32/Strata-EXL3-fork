@@ -1,15 +1,3 @@
-// src/kernels/kv_stream_parity.cpp - KV streaming (kv_stream.hpp) against a fully resident pool (GPU, no model).
-//
-// Decodes a synthetic sequence twice: into a fully resident pool with the identity page table, and into a streamed
-// layer (host copy + a small VRAM slot pool that must evict constantly). Every few cells a batch of 1-8 queries
-// with selections shaped like the indexer's (whole 4-cell blocks, a partial threshold block, the tail block, half of
-// them recent) is attended in both; `kv_stream_resolve` runs before the streamed attention. Checks:
-//   1. the attention outputs are BITWISE equal (the streamed readers see exactly the resident values);
-//   2. the residency map is consistent after every call (slot_block and page_table invert each other);
-//   3. no call overflowed, and the hit/miss counters add up;
-//   4. a ring (the MTP drafter's layout) restored from the host copy reads the same values as the resident pool.
-// INT8, FP16, Q4_0 (PR #21) and hybrid K8V4 pools; K8V4's appends are the engine's folded calls (layer.cpp), its host
-// copy written through kv_hybrid_k_half / kv_hybrid_v_half.
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -39,7 +27,7 @@ template <typename T> T* dalloc(size_t n) {
     ck(cudaMemset(p, 0, n * sizeof(T) + 64), "memset");
     return p;
 }
-template <typename T> T* halloc(size_t n) {   // pinned, mapped; returns the device pointer
+template <typename T> T* halloc(size_t n) {
     void* h = nullptr;
     void* d = nullptr;
     ck(cudaHostAlloc(&h, n * sizeof(T) + 64, cudaHostAllocMapped), "hostalloc");
@@ -48,8 +36,8 @@ template <typename T> T* halloc(size_t n) {   // pinned, mapped; returns the dev
     return (T*) d;
 }
 
-struct Pools {   // one K/V pool set of `pages` pages
-    k::KvHostPools p;   // reused as a plain pointer bundle
+struct Pools {
+    k::KvHostPools p;
     void alloc(int64_t pages, const k::QsaShapes& s, int fmt, bool host) {
         const size_t rows = (size_t) pages * s.n_head_kv * s.page_size;
         if (fmt == k::kKvHybrid) {
@@ -81,7 +69,7 @@ struct Pools {   // one K/V pool set of `pages` pages
 
 void append(const Pools& pl, const int32_t* table, const int32_t* step, const float* kc, const float* vc,
             const k::QsaShapes& s, int fmt, const k::KvHostPools* host) {
-    if (fmt == k::kKvHybrid) {   // exactly as qsa_layer: each half folded onto its own pool, host copy by halves
+    if (fmt == k::kKvHybrid) {
         const k::KvHostPools hk = host ? k::kv_hybrid_k_half(*host) : k::KvHostPools{},
                              hv = host ? k::kv_hybrid_v_half(*host) : k::KvHostPools{};
         k::kv_append_q8_step(pl.p.k_q, pl.p.k_q, pl.p.k_scale, pl.p.k_scale, table, step, kc, kc, s, nullptr,
@@ -92,7 +80,6 @@ void append(const Pools& pl, const int32_t* table, const int32_t* step, const fl
     else k::kv_append_step(pl.p.k_pool, pl.p.v_pool, table, step, kc, vc, s, nullptr, host);
 }
 
-// A selection like qsa_block_topk's: ascending cells, whole blocks, the tail block's cells, and one partial block.
 std::vector<int32_t> selection(int64_t n_kv, int64_t width, std::mt19937& rng) {
     std::vector<int32_t> ids;
     if (n_kv <= width) {
@@ -117,7 +104,7 @@ std::vector<int32_t> selection(int64_t n_kv, int64_t width, std::mt19937& rng) {
 bool run(int fmt) {
     const char* name = fmt == k::kKvHybrid ? "k8v4" : fmt == k::kKvQ4 ? "q4_0" : fmt == k::kKvInt8 ? "int8" : "fp16";
     k::QsaShapes s = k::qsa_real_shapes();
-    const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;   // must evict: slots < blocks
+    const int64_t N = 40000, n_blocks = (N + 3) / 4, n_slots = 8 * 516 + 700;
     const int64_t cap = k::qsa_selection_width(k::kTopkMaxCells, s), NQ = 8;
     const int64_t H = s.n_head_kv, D = s.head_dim, NH = s.n_head;
     std::mt19937 rng(7 + 4 * fmt);
@@ -165,7 +152,6 @@ bool run(int fmt) {
         append(ref, ident, step, kc, vc, s, fmt, nullptr);
         append(slots, m.page_table, step, kc, vc, s, fmt, &host.p);
         if (pos % 131 != 130 && pos != N - 1) continue;
-        // a batch: n_q queries at the last n_q positions (as a verify window), each with its own selection
         const int n_q = 1 + (int) (rng() % NQ);
         std::vector<int32_t> hids((size_t) NQ * cap, 0), hst(NQ * 4, 0);
         for (int t = 0; t < n_q; ++t) {
@@ -190,7 +176,6 @@ bool run(int fmt) {
         if (std::memcmp(a.data(), b2.data(), (size_t) n_q * NH * D * 4) != 0) {
             if (bad++ < 5) std::fprintf(stderr, "  %s pos %lld n_q %d: streamed attention differs\n", name, (long long) pos, n_q);
         }
-        // the map inverts itself
         ck(cudaMemcpy(pt.data(), m.page_table, n_blocks * 4, cudaMemcpyDeviceToHost), "pt");
         ck(cudaMemcpy(sb.data(), m.slot_block, n_slots * 4, cudaMemcpyDeviceToHost), "sb");
         int64_t resident = 0;
@@ -211,7 +196,6 @@ bool run(int fmt) {
                 c.lookups ? 100.0 * (double) (c.lookups - c.misses) / (double) c.lookups : 0.0, (int) c.overflow, bad);
     if (c.overflow || c.calls != (uint64_t) batches || c.misses == 0 || c.misses >= c.lookups) ++bad;
 
-    // 4. a ring over the same host copy: blocks [b1 - R, b1) restored, read through `b % R`
     {
         const int64_t R = 1500, b1 = n_blocks, b0 = b1 - R;
         Pools ring;
@@ -221,7 +205,7 @@ bool run(int fmt) {
         k::kv_ring_restore(ring.attn(rt), host.p, fmt, b0, b1, R, s, nullptr);
         const int64_t width = cap;
         std::vector<int32_t> hids((size_t) cap), hst = {(int32_t) (N - 1), (int32_t) N, (int32_t) (N / 4), (int32_t) width};
-        for (int64_t i = 0; i < width; ++i) hids[i] = (int32_t) (N - width + i);   // the window's last cells
+        for (int64_t i = 0; i < width; ++i) hids[i] = (int32_t) (N - width + i);
         ck(cudaMemcpy(ids, hids.data(), hids.size() * 4, cudaMemcpyHostToDevice), "ids");
         ck(cudaMemcpy(steps, hst.data(), 16, cudaMemcpyHostToDevice), "steps");
         k::qsa_decode_attn_batch(q, ref.attn(ident), ids, steps, cap, s, scratch, out_ref, 1, nullptr);
@@ -235,7 +219,7 @@ bool run(int fmt) {
     }
     return bad == 0;
 }
-}  // namespace
+}
 
 int main() {
     std::printf("kv_stream_parity: streamed vs resident KV, bitwise\n");

@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-import strata_tokenizer as ST  # noqa: E402
+import strata_tokenizer as ST
 
 
 def toy() -> ST.Tokenizer:
@@ -52,7 +52,7 @@ class ByteCache(unittest.TestCase):
     def test_decode_before_encode_cold_and_warm(self):
         t = toy()
         text = "café 日本語 🙂\r\n\x00"
-        ids = list(text.encode("utf-8"))  # toy's first 256 token IDs are the raw bytes
+        ids = list(text.encode("utf-8"))
         self.assertEqual(t.decode(ids, errors="strict"), text)
         self.assertEqual(t.decode(ids, errors="strict"), text)
         self.assertEqual(t.decode([]), "")

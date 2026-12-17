@@ -38,17 +38,15 @@ TOPK = 64
 FIXED = ["--expert-cache", "1", "--adapt-every", "100000", "--pcie-frac", "0", "--suffix-draft", "0",
          "--prompt-cache", "0", "--kv", "fp16"]
 FIXED_ENV = {"STRATA_ROUTE_TAIL_SKIP": "0", "STRATA_PREFILL_CPU_SHARE": "0", "STRATA_PCIE_FRAC_DEFAULT": "old"}
-# config args the yardstick replaces (value-taking) or drops (flags)
 DROP_VALUE = {"--expert-cache", "--adapt-every", "--pcie-frac", "--suffix-draft", "--prompt-cache", "--max-context",
               "--prefill", "--prompt-cache-every", "--short-read", "--conversation-cache-mib", "--eos-ids",
-              "--kv", "--kv-resident"}   # (--resident-budget-gib stays: a PC whose RAM does not hold the experts)
+              "--kv", "--kv-resident"}
 DROP_FLAG = {"--serve", "--vision", "--resident-experts", "--resident-cpu-experts"}
 
 
-# ------------------------------------------------------------------------------------------------ ids
 def cmd_ids(a) -> int:
     sys.path.insert(0, str(HERE))
-    import strata_tokenizer as ST  # noqa: E402
+    import strata_tokenizer as ST
     tp = pathlib.Path(a.tokenizer)
     vocab = json.loads((tp / "vocab.json").read_text(encoding="utf-8"))
     toks = [None] * len(vocab)
@@ -70,7 +68,6 @@ def cmd_ids(a) -> int:
     return 0
 
 
-# ------------------------------------------------------------------------------------------------ run
 def mem_available_gb() -> float:
     try:
         for line in open("/proc/meminfo"):
@@ -170,7 +167,6 @@ def cmd_run(a) -> int:
     return 0
 
 
-# ------------------------------------------------------------------------------------------------ prompt path
 PROMPT_LENS = (256, 512, 768, 1000)
 
 
@@ -196,7 +192,7 @@ def cmd_prompt(a) -> int:
         raise SystemExit(f"only {mem_available_gb():.0f} GB available (< {a.min_free_gb}): not starting an engine")
     args = engine_args(cfg, a.gpu_experts, max(PROMPT_LENS))
     k = args.index("--short-read")
-    del args[k:k + 2]                      # the default (64): these prompts take the batched prompt path
+    del args[k:k + 2]
     k = args.index("--prefill")
     args[k + 1] = "auto"
     if a.wrap:
@@ -264,7 +260,6 @@ def cmd_pcompare(a) -> int:
     return 0
 
 
-# ------------------------------------------------------------------------------------------------ compare
 def read_run(path: str) -> dict:
     rows = open(path).read().splitlines()
     segs = json.load(open(path + ".seg.json"))["segments"]

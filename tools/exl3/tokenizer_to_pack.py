@@ -30,14 +30,10 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from strata_tokenizer import QWEN35_PATTERN          # noqa: E402
+from strata_tokenizer import QWEN35_PATTERN
 
-# ggml token types (as the pack's token_type.json uses them)
 NORMAL, UNKNOWN, CONTROL, USER_DEFINED, UNUSED = 1, 2, 3, 4, 5
 
-# The dflash drafter's mask row (notes/MIMO-V2-PORT.md section 1: `dflash-bf16/config.json`
-# `dflash_config.mask_token_id` 151675, one id past the last added token 151674 `<|mimo_audio_end|>`).
-# The tokenizer files never name it - it is never text - so the family constant is the source.
 MIMO_MASK_ID = 151675
 MIMO_MASK_TOKEN = "<|mask|>"
 
@@ -84,7 +80,7 @@ def main() -> int:
 
     hf = pathlib.Path(args.hf)
     tj = json.loads((hf / "tokenizer.json").read_text(encoding="utf-8"))
-    base = tj["model"]["vocab"]                        # token -> id
+    base = tj["model"]["vocab"]
     added = tj.get("added_tokens", [])
 
     cfg = json.loads((hf / "config.json").read_text(encoding="utf-8"))
@@ -94,9 +90,6 @@ def main() -> int:
     if mimo and not isinstance(vocab_size, int):
         raise SystemExit("mimo_v2 config.json has no vocab_size: the pack pads up to it")
 
-    # tokenizer_config.json: the added-token list of record (every special above the base vocab) and,
-    # for MiMo, the eos/pad/bos spellings cross-checked against the config's ids and the template
-    # fallback when the repo ships no separate chat_template.jinja.
     tcfg = json.loads((hf / "tokenizer_config.json").read_text(encoding="utf-8")) \
         if (hf / "tokenizer_config.json").exists() else {}
     decoder = {int(i): v for i, v in (tcfg.get("added_tokens_decoder") or {}).items()}
@@ -130,10 +123,6 @@ def main() -> int:
             raise SystemExit(f"neither {hf / 'merges.txt'} nor tokenizer.json model.merges is present")
         merges = [" ".join(m) if isinstance(m, list) else str(m) for m in raw_merges]
 
-    # The embedding has `vocab_size` rows but the tokenizer defines fewer; the tail is untrained
-    # padding.  The engine's Tokenizer requires unique tokens, so name them uniquely (never emitted,
-    # never matched: type UNUSED, not in the special/always alternations).  MiMo's mask row is padding
-    # to the target model too, but the dflash drafter addresses it by id, so it gets its own name.
     for i in range(size):
         if not tokens[i]:
             tokens[i] = MIMO_MASK_TOKEN if (mimo and i == mask_id) else "<|reserved_%d|>" % i
@@ -158,8 +147,6 @@ def main() -> int:
     if mimo:
         pattern = declared_pattern(tj)
         normalizer = declared_normalizer(tj)
-        # the config's ids, said with the strings the tokenizer really has there (eos <|im_end|>
-        # 151645, pad <|endoftext|> 151643, no bos: MiMo numbers the Qwen specials a Qwen2 vocab does)
         eos, pad, bos = cfg.get("eos_token_id"), cfg.get("pad_token_id"), cfg.get("bos_token_id")
         for i, name in ((eos, "eos_token"), (pad, "pad_token")):
             if isinstance(i, int) and tcfg.get(name) and tokens[i] != tcfg[name]:
@@ -180,7 +167,6 @@ def main() -> int:
             "bos_token_id": bos,
             "mask_token_id": mask_id,
             "mask_token": tokens[mask_id],
-            # every token above the base vocab, from tokenizer_config.json's added_tokens_decoder
             "added_special_tokens": [{"id": i, "content": tokens[i], "special": types[i] == CONTROL}
                                      for i in sorted(decoder)] if decoder else
                                     [{"id": a["id"], "content": a["content"], "special": a.get("special", False)}
@@ -188,17 +174,9 @@ def main() -> int:
         })
     (out / "tokenizer.json").write_text(json.dumps(pack_cfg, ensure_ascii=False, indent=1), encoding="utf-8")
 
-    # the model's own chat template, as a separate file when the repo ships one (MiMo does; the same
-    # text embedded in tokenizer_config.json differs only by a blank line), else that embedded one
     tpl = hf / "chat_template.jinja"
     text = tpl.read_text(encoding="utf-8") if tpl.exists() else tcfg.get("chat_template")
     if not text and cfg.get("model_type") == "qwen4_moe":
-        # Exact Jinja rendering of Qwen4ChatEncoder (encoding_qwen4.py):
-        #   - Leading system turn carries `Reasoning effort is set to <eff>.` AND, when tools are supplied,
-        #     the `# Tools ... <tools> ... </tools>` JSON schemas + `<tool_call><function=...>` specification.
-        #   - Assistant turns render tight `<think>...</think>` + trimmed content + inline `<tool_call>` blocks,
-        #     preserving exact token-level prefix cache reuse across multi-turn agent tool loops.
-        #   - Tool responses render as `<|im_start|>tool\n...\n<|im_end|>\n` (no legacy <tool_response> wrapper).
         text = (
             "{%- macro render_content(content) -%}\n"
             "{%- if content is string -%}{{- content -}}\n"

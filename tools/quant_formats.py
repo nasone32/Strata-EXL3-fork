@@ -20,7 +20,7 @@ import sys
 import urllib.request
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import gguf_reader as G  # noqa: E402
+import gguf_reader as G
 
 ROLES = [
     ("routed gate", r"ffn_gate_exps"), ("routed up", r"ffn_up_exps"), ("routed down", r"ffn_down_exps"),
@@ -61,7 +61,7 @@ class RangeFile(io.RawIOBase):
 
 
 class Header(G.GGUFFile):
-    def __init__(self, name: str, fh):  # noqa: D107 (reuses GGUFFile's parser on any file-like)
+    def __init__(self, name: str, fh):
         self.path = pathlib.Path(name)
         self.metadata, self.tensors, self.version, self.alignment = {}, [], 0, 32
         self._parse(fh)

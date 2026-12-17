@@ -1,8 +1,3 @@
-// metal/src/engine/setup_host.cpp - the host-side state and sizes of the CUDA kernel files that the shared host code
-// sets and reads while it starts the engine (path switches, scratch sizes, the RoPE table and its config).  Copied
-// from gr.cu, shared_expert.cu, native_*.cu, ple.cu, qsa_decode_attn.cu, rope.cu, native_rope.cu,
-// s2_expert_grouped.cu; keep in step.  On Metal none of these steers a kernel: the decode window runs mac-kern's
-// chain (metal/src/engine/window.cpp); they keep the host side's allocations and checks as on the PC.
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/native_gdn.hpp"
 #include "strata/kernels/native_moe.hpp"
@@ -32,9 +27,8 @@ bool g_fp32_activations = false, g_native_mmvf = false, g_sh_native_bf16 = false
      g_ple_native_postops = false;
 std::atomic<bool> g_moe_combine{false}, g_gdn{false}, g_router{false}, g_qsa{false}, g_qsa_indexer{false}, g_rope{false};
 RopeScaling g_rope_scaling;
-}  // namespace
+}
 
-// ---- path switches (each .cu file's own flag)
 void gr_set_fp32_activations(bool enabled) { g_fp32_activations = enabled; }
 void gr_set_native_mmvf(bool enabled) { g_native_mmvf = enabled; }
 bool gr_native_mmvf_enabled() { return g_native_mmvf; }
@@ -56,9 +50,8 @@ void native_qsa_indexer_set_enabled(bool v) { g_qsa_indexer.store(v, std::memory
 bool native_qsa_indexer_enabled() { return g_qsa_indexer.load(std::memory_order_relaxed); }
 void native_rope_set_enabled(bool v) { g_rope.store(v, std::memory_order_relaxed); }
 bool native_rope_enabled() { return g_rope.load(std::memory_order_relaxed); }
-void fused_gr_check() {}   // the CUDA read variants' self-test: no variants on Metal
+void fused_gr_check() {}
 
-// ---- scratch sizes
 uint64_t ple_block_scratch_bytes() {
     const size_t f = (size_t) (5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
     const size_t q = (size_t) (NG_N_EMBD / 32) * 34;
@@ -110,7 +103,6 @@ size_t gr_workspace_init(const GrShapes& s, void* base, GrWorkspace& out) {
     return bytes;
 }
 
-// ---- RoPE (rope.cu, native_rope.cu): the config and the host-built angle table
 void rope_scaling_set(const RopeScaling& scaling) { g_rope_scaling = scaling; }
 const RopeScaling& rope_scaling() { return g_rope_scaling; }
 void build_rope_table(int n_rot, double theta, int max_pos, float* cos_tab, float* sin_tab) {
@@ -148,13 +140,13 @@ void build_rope_table(int n_rot, const RopeScaling& sc, int max_pos, float* cos_
             sin_tab[(size_t) p * half + i] = (float) (std::sin(ang) * ms);
         }
 }
-void rope_table_set(const float*, const float*, int, const RopeScaling&) {}   // the window keeps its own table
+void rope_table_set(const float*, const float*, int, const RopeScaling&) {}
 void rope_table_release(const float*) {}
-void native_q6_k_unpack(const void*) {}   // nothing packed on Metal
+void native_q6_k_unpack(const void*) {}
 
-}  // namespace strata::kernels
+}
 
 namespace strata::prefill {
-Gemm::~Gemm() {}   // nothing created on Metal (no prompt GEMMs yet)
-bool prompt_f16() { return false; }   // the CUDA/HIP prompt path's FP16 image mode: not used on Metal
-}  // namespace strata::prefill
+Gemm::~Gemm() {}
+bool prompt_f16() { return false; }
+}

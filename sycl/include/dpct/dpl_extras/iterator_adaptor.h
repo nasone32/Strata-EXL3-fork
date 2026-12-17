@@ -28,14 +28,7 @@ protected:
                                   Difference>
       base_t;
 
-  // Note: System tag is not used to dispatch to any specific backend, this is
-  //       controlled explicitly by the user with execution policies. System tag
-  //       is kept for potential future extension by specialization based on
-  //       this part of the type definition.
-
 public:
-  // It is the user's responsibility to ensure extra data is available on the
-  // device if they want to use this iterator with device execution policies
   using is_passed_directly = ::std::true_type;
   using iterator_category = ::std::random_access_iterator_tag;
 
@@ -49,6 +42,6 @@ public:
   }
 };
 
-} // end namespace dpct
+}
 
 #endif

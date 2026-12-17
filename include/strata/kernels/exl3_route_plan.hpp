@@ -8,9 +8,6 @@
 
 namespace strata::kernels {
 
-// Stable counting sort of token-major routes into expert-major work. Load each group's expert once,
-// then compute all its token rows. destinations preserves the original [token][top-k] output layout.
-// Reuse this object between windows/chunks; vector capacities are retained.
 struct Exl3RoutePlan {
     std::vector<int> experts;
     std::vector<int> offsets;
@@ -55,8 +52,6 @@ struct Exl3RoutePlan {
         return destinations[grouped_row] / top_k;
     }
 
-    // Consume resident groups before admitting misses. Otherwise an ascending full-prompt scan
-    // can evict every resident expert before reaching it, even with a half-model cache.
     void prioritize_resident(const std::vector<uint8_t>& resident) {
         if (resident.size() != experts.size())
             throw std::invalid_argument("exl3: invalid resident-group mask");
@@ -74,10 +69,6 @@ struct Exl3RoutePlan {
         experts.swap(next_experts_); offsets.swap(next_offsets_); destinations.swap(next_destinations_);
     }
 
-    // Remove whole groups from the plan (drop[g] != 0 drops group g), compacting offsets and
-    // destinations in place; the surviving groups and their routes keep their relative order.
-    // The CPU-tier pre-pass uses this: refused groups leave the GPU plan entirely, so every
-    // downstream arm (waves, overlap split, batching, tiles) sees only GPU work.
     void drop_groups(const std::vector<uint8_t>& drop) {
         if (drop.size() != experts.size())
             throw std::invalid_argument("exl3: invalid drop-group mask");
@@ -98,4 +89,4 @@ private:
     std::vector<int> next_experts_, next_offsets_, next_destinations_;
 };
 
-} // namespace strata::kernels
+}

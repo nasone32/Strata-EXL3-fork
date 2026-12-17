@@ -1,9 +1,3 @@
-// src/kernels/qsa_select_bench.cpp - the prompt path's QSA selection (qsa_select.hpp) timed per stage, block scores
-// (the warp kernel and the tensor-core one) and top-k, for a batch of consecutive queries at a given context, and
-// the two scorers compared: score difference and how many selections differ (GPU, synthetic, no model).
-// Usage: qsa_select_bench [context=131072] [queries=256] [reps=10] [capacity_cells]
-// capacity_cells (the engine's --max-context): the score buffers and the top-k dispatch follow the CAPACITY
-// (max_blocks = capacity / 4 + 2), the work follows the context. Default: capacity = context (max_blocks = ctx / 4 + 1).
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -21,11 +15,6 @@ namespace k = strata::kernels;
 
 namespace {
 void ck(dpct::err0 e, const char *w) {
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
 }
 template <typename T> T* up(const std::vector<T>& h) {
     T* d = nullptr;
@@ -33,18 +22,12 @@ template <typename T> T* up(const std::vector<T>& h) {
            d = (T *)sycl::malloc_device(h.size() * sizeof(T) + 64,
                                         dpct::get_in_order_queue())),
        "malloc");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
            d, h.data(), h.size() * sizeof(T)).wait()),
        "upload");
     return d;
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 131072;
@@ -55,7 +38,6 @@ int main(int argc, char** argv) {
     const int64_t max_blocks = capacity > 0 ? capacity / 4 + 2 : ctx / 4 + 1, cap = k::qsa_selection_width(k::kTopkMaxCells, s);
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
-    // keys with a shared direction plus noise, so the scores have a spread like a real indexer's
     std::vector<float> dir(128), pooled((size_t) (max_blocks * 128)), dead(128), q((size_t) (nq * 512));
     for (auto& x : dir) x = nd(rng);
     for (int64_t b = 0; b < max_blocks; ++b) {
@@ -66,7 +48,7 @@ int main(int argc, char** argv) {
     for (int64_t i = 0; i < nq; ++i)
         for (int d = 0; d < 512; ++d) q[(size_t) (i * 512 + d)] = 0.2f * dir[d % 128] + 0.1f * nd(rng);
     std::vector<int32_t> steps((size_t) (nq * k::kStepCount));
-    for (int64_t i = 0; i < nq; ++i) {   // qsa_step_fill's arithmetic (kept here so the bench links only qsa_select)
+    for (int64_t i = 0; i < nq; ++i) {
         int32_t* st = steps.data() + i * k::kStepCount;
         const int64_t pos = ctx - nq + i;
         st[k::kStepPos] = (int32_t) pos;
@@ -98,7 +80,6 @@ int main(int argc, char** argv) {
        "malloc");
     const int64_t active = steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1;
     auto run_old = [&] { k::qsa_block_scores(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_old, nullptr, active); };
-    // a device without the tensor-core scorer (HIP other than gfx12): time the warp scorer and the top-k only
     const bool have_tc = k::qsa_block_scores_tc(d_pooled, d_dead, d_q, d_steps, 1, max_blocks, s, sc_new, nullptr, active);
     auto run_new = [&] {
         if (!k::qsa_block_scores_tc(d_pooled, d_dead, d_q, d_steps, nq, max_blocks, s, sc_new, nullptr, active)) {
@@ -113,7 +94,7 @@ int main(int argc, char** argv) {
             "copy");
     k::qsa_block_topk_ref(sc_old, d_steps, nq, max_blocks, cap, s, ids_old, nullptr);
     k::qsa_block_topk(sc_new, d_steps, nq, max_blocks, cap, s, ids_new, nullptr, active);
-    int32_t* ids_reg = nullptr;   // the register top-k on the OLD scores: must equal the reference exactly
+    int32_t* ids_reg = nullptr;
     ck(DPCT_CHECK_ERROR(
            ids_reg = (int32_t *)sycl::malloc_device(
                (size_t)(nq * cap) * 4, dpct::get_in_order_queue())),
@@ -121,7 +102,6 @@ int main(int argc, char** argv) {
     k::qsa_block_topk(sc_old, d_steps, nq, max_blocks, cap, s, ids_reg, nullptr, active);
     ck(DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()),
        "warm");
-    // compare
     std::vector<float> a((size_t) (nq * max_blocks)), b(a.size());
     std::vector<int32_t> ia((size_t) (nq * cap)), ib(ia.size());
     ck(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
@@ -169,9 +149,6 @@ int main(int argc, char** argv) {
         cells_diff += (int64_t) d.size() / 2;
         cells_all += w;
     }
-    // accuracy against an FP64 host reference on a sample (blocks below n_bid; the tail block is the warp kernel's own
-    // arithmetic in both scorers). Gate, as the prompt-attention harness's: the scorer under test is no worse than 4x
-    // the warp kernel's error, floored at 1e-5 of the score scale.
     double err_old = 0, err_new = 0, scale = 0;
     {
         std::mt19937 srng(11);
@@ -195,7 +172,6 @@ int main(int argc, char** argv) {
         }
     }
     const bool acc_ok = !have_tc || err_new <= std::max(4.0 * err_old, 1e-5 * scale);
-    // time
     dpct::event_ptr e0, e1;
     e0 = new sycl::event(); e1 = new sycl::event();
     auto timed = [&](auto f) {

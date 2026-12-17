@@ -23,34 +23,31 @@
 
 namespace strata::core {
 namespace {
-int g_layer_lb = -1, g_layer_le = -1;   // set_layer_range; -1: every layer
+int g_layer_lb = -1, g_layer_le = -1;
 bool in_range(const std::string& name) {
     if (g_layer_lb < 0 || name.rfind("blk.", 0) != 0) return true;
     const int l = std::atoi(name.c_str() + 4);
     return l >= g_layer_lb && l < g_layer_le;
 }
-// S23 experiment (STRATA_HC_Q8=1): the hyper-connection projections' Q8_0 bytes for the verify read
 bool hc_q8_env() {
     static const bool on = [] { const char* v = std::getenv("STRATA_HC_Q8"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
 bool hc_q8_name(const std::string& name) {
-    if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
+    if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;
     if (name.rfind("blk.", 0) != 0) return false;
     static const char* suffixes[] = {".hc_attn_down.weight", ".hc_attn_up.weight", ".hc_attn_inject.weight",
                                      ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".hc_ffn_inject.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
-// S25: the GGUF keeps the inject rows as F32 - quantized here to Q8_0 (ggml's reference rounding) so the Q8_0 read
-// covers every hc projection
 uint16_t half_bits(float f) {
     uint32_t x;
     std::memcpy(&x, &f, 4);
     const uint32_t sign = (x >> 16) & 0x8000u;
     int32_t e = (int32_t) ((x >> 23) & 0xff) - 127 + 15;
     uint32_t m = x & 0x7fffffu;
-    if (e <= 0) {                                   // subnormal or zero
+    if (e <= 0) {
         if (e < -10) return (uint16_t) sign;
         m |= 0x800000u;
         const uint32_t shift = (uint32_t) (14 - e);
@@ -81,8 +78,6 @@ std::vector<uint8_t> q8_0_of(const float* x, uint64_t n) {
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
     if (name.rfind("blk.", 0) != 0) return false;
-    // Match the native PLE kernel: Q2_0, IQ3_XXS, IQ4_XS and Q8_0 (UD-Q4_K_XL). Other keys retain the packed BF16
-    // fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
     static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
@@ -103,11 +98,10 @@ struct Pending {
     int type;
     uint64_t bytes;
     DevicePtr data;
-    DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
+    DevicePtr packed;
 };
 }
 
-// the shared header declares the static member (b60aab1b); this port only needs the env switch
 bool NativeDense::hc_q8_requested() { return hc_q8_env(); }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
@@ -149,7 +143,7 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                        WeightTable &table, std::string &err,
                        bool include_ple_key, int64_t layer_lo,
                        int64_t layer_hi) try {
-    auto outside = [&](const std::string& name) {   // a blk.<l>. tensor of another stage's layers
+    auto outside = [&](const std::string& name) {
         if (layer_hi < 0 || name.rfind("blk.", 0) != 0) return false;
         const long l = std::strtol(name.c_str() + 4, nullptr, 10);
         return l < layer_lo || l >= layer_hi;
@@ -192,8 +186,6 @@ bool NativeDense::load(const std::vector<std::string> &shards,
             if (std::adjacent_find(offsets.begin(), offsets.end()) != offsets.end()) {
                 err = "native dense: tensor payload offsets overlap"; return false;
             }
-            // Validate every directory span, including tensors we do not upload:
-            // an ignored tensor must not overlap the native matrix that follows it.
             const uint64_t payload = gguf.file_size() - gguf.data_start();
             for (const auto& tensor : gguf.tensors()) {
                 int block_elements = 0, block_bytes = 0;
@@ -220,7 +212,6 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                 if (next != offsets.end() && bytes > *next - tensor.offset) {
                     err = "native dense: overlapping payload " + tensor.name; return false;
                 }
-                // the uploads below read these: ask for them now so the reads overlap
                 if (eligible(tensor, include_ple_key) && !outside(tensor.name) &&
                     strata::kernels::native_mmvq_supported(tensor.type))
                     strata::platform::advise_willneed(gguf.tensor_data(tensor), bytes);
@@ -238,7 +229,6 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
-                // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
                 if (!ref.quantized() || tensor.shape.size() != 2 ||
                     ref.ne0 <= 0 || ref.ne0 > INT_MAX || ref.ne1 <= 0 || ref.ne1 > INT_MAX ||
@@ -257,30 +247,15 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                         dpct::get_in_order_queue()
                             .memcpy(data.get(), gguf.tensor_data(tensor), bytes)
                             .wait());
-                /*
-                DPCT1000: Error handling if-stmt was detected but could not
-                be rewritten.
-                */
                 if (status != 0) {
-                    /*
-                    DPCT1009: SYCL reports errors using exceptions and does
-                    not use error codes. Please replace the
-                    "get_error_string_dummy(...)" with a real error-handling
-                    function.
-                    */
-                    /*
-                    DPCT1001: The statement could not be removed.
-                    */
                     err = "native dense upload " + tensor.name + ": " +
                           dpct::get_error_string_dummy(status);
                         return false;
                 }
                 max_in = (std::max)(max_in, (int) ref.ne0);
                 total += bytes;
-                // STRATA_Q8_PACKED=1: a second, packed copy of an eligible Q8_0 matrix for the decode MMVQ (the GGUF
-                // copy stays: the prompt path's GEMMs read it).
                 DevicePtr packed;
-                if (tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
+                if (tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&
                     strata::kernels::native_q8_0_packed_enabled() &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
                     std::vector<uint8_t> host(bytes);
@@ -296,20 +271,7 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                             dpct::get_in_order_queue()
                                 .memcpy(packed.get(), host.data(), bytes)
                                 .wait());
-                    /*
-                    DPCT1000: Error handling if-stmt was detected but could
-                    not be rewritten.
-                    */
                     if (packed_status != 0) {
-                        /*
-                        DPCT1009: SYCL reports errors using exceptions and
-                        does not use error codes. Please replace the
-                        "get_error_string_dummy(...)" with a real error-handling
-                        function.
-                        */
-                        /*
-                        DPCT1001: The statement could not be removed.
-                        */
                         err = "native dense packed upload " + tensor.name +
                               ": " +
                               dpct::get_error_string_dummy(packed_status);
@@ -320,8 +282,6 @@ bool NativeDense::load(const std::vector<std::string> &shards,
             }
             if (hc_q8_requested())
                 for (const auto& tensor : gguf.tensors()) {
-                    // S25: the F32 inject rows hold BF16-exact values: the read takes the pack's BF16 rows unless
-                    // STRATA_HC_Q8_INJECT=1 asks for a Q8_0 copy
                     static const bool q8_inject = [] { const char* v = std::getenv("STRATA_HC_Q8_INJECT"); return v && v[0] == '1'; }();
                     const bool f32_inject = q8_inject && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
                     if ((tensor.type != 8 && !f32_inject) || !hc_q8_name(tensor.name) || tensor.shape.size() != 2) continue;
@@ -338,13 +298,6 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                     if (DPCT_CHECK_ERROR(
                             p = (void *)strata::malloc_device_guarded(
                                 bytes, dpct::get_in_order_queue())) != 0 ||
-                        /*
-                        DPCT1114: cudaMemcpy is migrated to
-                        asynchronization memcpy, assuming in the original code
-                        the source host memory is pageable memory. If the memory
-                        is not pageable, call wait() on event return by memcpy
-                        API to ensure synchronization behavior.
-                        */
                         DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
                             p,
                             f32_inject ? (const void *)q8.data()
@@ -364,24 +317,11 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                                  strata::kernels::native_q8_1_bytes(max_in),
                                  dpct::get_in_order_queue()));
         DevicePtr scratch(allocation);
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
-        /*
-        DPCT1000: Error handling if-stmt was detected but could not be
-        rewritten.
-        */
         if (status != 0) {
             err = std::string("native dense scratch: ") +
                   dpct::get_error_string_dummy(status);
             return false;
         }
-        // All checks and allocations finish before publishing any reference.
         weights_.reserve(pending.size());
         uint64_t packed_bytes = 0;
         size_t packed_count = 0;
@@ -418,4 +358,4 @@ catch (sycl::exception const &exc) {
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
 }
-} // namespace strata::core
+}

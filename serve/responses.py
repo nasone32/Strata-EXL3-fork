@@ -29,7 +29,7 @@ import uuid
 
 from serve.frontend import Event, _late_system_to_user, _parts_of, effort_kwargs
 
-ENCRYPTED_PREFIX = "strata.r1:"                   # our own reasoning replay strings; others' are ignored
+ENCRYPTED_PREFIX = "strata.r1:"
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
                 "code_interpreter", "image_generation", "local_shell", "mcp", "tool_search")
 
@@ -53,7 +53,6 @@ def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex}"
 
 
-# ------------------------------------------------------------------------------------------------ request -> chat
 def _content(content, param):
     """A message's (or a tool output's) content -> the template's form: a string, or text and image parts."""
     if content is None:
@@ -120,7 +119,7 @@ def _arguments(raw, param) -> dict:
 
 def _tool_output(item, param):
     out = item.get("output")
-    if isinstance(out, dict):                        # some clients send a JSON result as an object
+    if isinstance(out, dict):
         return json.dumps(out, ensure_ascii=False)
     return out if isinstance(out, str) else _content(out, param + ".output")
 
@@ -139,8 +138,8 @@ def input_messages(req: dict) -> list[dict]:
         items = [{"type": "message", "role": "user", "content": items}]
     if not isinstance(items, list):
         raise ResponsesError("input must be a string or an array of input items", "input")
-    thinking = []                                    # reasoning waiting for the assistant turn it belongs to
-    open_turn = None                                 # the assistant message the next function_call joins
+    thinking = []
+    open_turn = None
 
     def turn(content=""):
         nonlocal open_turn
@@ -172,7 +171,7 @@ def input_messages(req: dict) -> list[dict]:
             text = _reasoning_text(item, param)
             if text:
                 if open_turn is not None and (open_turn.get("tool_calls") or open_turn["content"]):
-                    open_turn = None                 # thinking starts a new model turn
+                    open_turn = None
                 thinking.append(text)
         elif kind in ("function_call", "custom_tool_call"):
             name = item.get("name")
@@ -192,7 +191,7 @@ def input_messages(req: dict) -> list[dict]:
             open_turn = None
             thinking.clear()
         elif kind == "additional_tools":
-            continue                                 # #782 (Codex): tools the client adds as an input item; see request_tools
+            continue
         elif kind == "item_reference":
             raise ResponsesError("item references need stored responses, and this server keeps none: send the items "
                                  "themselves", param, "unsupported_parameter")
@@ -200,8 +199,6 @@ def input_messages(req: dict) -> list[dict]:
             raise ResponsesError(f"input items of type {kind!r} are not supported", param + ".type",
                                  "unsupported_parameter")
     _order_tool_results(messages)
-    # leading system/developer messages (Codex: instructions, then its developer message) become one system message
-    # at the start; later ones become user messages in place, as on the chat path
     lead = 0
     while lead < len(messages) and messages[lead]["role"] == "system" and isinstance(messages[lead]["content"], str):
         lead += 1
@@ -239,8 +236,6 @@ def request_tools(req: dict):
     given = req.get("tools") or []
     if not isinstance(given, list):
         raise ResponsesError("tools must be an array", "tools")
-    # #782 (Codex v0.160): `additional_tools` input items carry more tool definitions (a `tools` array, as the request
-    # has); they join the request's own, and an item without a usable array adds nothing
     extra = [t for item in (req.get("input") if isinstance(req.get("input"), list) else [])
              if isinstance(item, dict) and item.get("type") == "additional_tools" and isinstance(item.get("tools"), list)
              for t in item["tools"]]
@@ -257,7 +252,7 @@ def request_tools(req: dict):
             description = ns_description + ("\n\n" + description if description else "")
         if kind == "function":
             params = tool.get("parameters") or {"type": "object", "properties": {}}
-        else:                                        # custom: free-form text, maybe in a grammar the model reads
+        else:
             fmt = tool.get("format") or {}
             if isinstance(fmt, dict) and fmt.get("type") == "grammar" and fmt.get("definition"):
                 description += f"\n\nThe input must follow this {fmt.get('syntax', '')} grammar:\n{fmt['definition']}"
@@ -266,8 +261,6 @@ def request_tools(req: dict):
         tools.append({"name": flat, "description": description, "parameters": params})
         names[flat] = (namespace, name, kind)
         if namespace:
-            # Qwen writes Codex's MCP tools as `mcp__server__tool` (the flat name it
-            # learned), not `mcp__server.tool`: map that spelling back as well.
             names.setdefault(f"{namespace}__{name}", (namespace, name, kind))
 
     for i, tool in enumerate(given):
@@ -284,7 +277,7 @@ def request_tools(req: dict):
                 add({"type": "function", **member}, f"{param}.tools[{j}]", tool.get("name"),
                     tool.get("description") or "")
         elif kind in HOSTED_TOOLS or isinstance(kind, str):
-            skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
+            skipped.append(kind)
         else:
             raise ResponsesError("a tool needs a type", param + ".type")
     choice = req.get("tool_choice")
@@ -358,19 +351,7 @@ def thread_title_events(req: dict, model: str):
     return events
 
 
-# Codex's local compaction (the context is full, or /compact) sends its conversation again with `tools: []`
-# (codex-rs/core/src/compact.rs: `Prompt { input, base_instructions, ..Default::default() }`).  The template writes
-# the tools at the top of the prompt, so that prompt shares almost nothing with the one the engine holds and the whole
-# conversation is read again, at its longest.  So the tools a Codex conversation's last prompt was rendered with are
-# kept, and that conversation's compaction prompt is rendered with them.  Only the prompt: the parser and the response
-# get the request's own tools, which are none.  Codex says what a request is and whose it is in
-# client_metadata["x-codex-turn-metadata"] (a JSON string, Codex 0.140 and later): `request_kind` and the
-# conversation's `session_id` and `thread_id` (a sub-agent shares its parent's session, not its thread; a fork gets
-# its own).  `prompt_cache_key` is not used: it groups requests for caching, and Codex gives sub-agents and ephemeral
-# forks their parent's.  A request without that metadata is rendered as sent and changes nothing.  One entry, replaced
-# by each prompt of a Codex conversation: nothing grows, and a compaction of any other conversation finds a different
-# (session_id, thread_id) and renders its request as sent.  Lost (a restart): the prompt is read again, as without it.
-_kept_prompt_tools = (None, None)                    # ((session_id, thread_id), its prompt's tools as JSON or None)
+_kept_prompt_tools = (None, None)
 
 
 def _codex_turn(req: dict):
@@ -394,7 +375,7 @@ def prompt_tools(req: dict, tools):
     owner, kept = _kept_prompt_tools
     if kind != "compaction" or conversation is None or owner != conversation or kept is None or req.get("tools"):
         return tools
-    return json.loads(kept)                          # a fresh copy: the kept one is nobody's to change
+    return json.loads(kept)
 
 
 def prompt_made(req: dict, tools):
@@ -457,14 +438,13 @@ def check_request(req: dict) -> None:
 def template_kwargs(req: dict, shared: dict) -> dict:
     effort = (req.get("reasoning") or {}).get("effort")
     if effort is None:
-        effort = shared.get("reasoning_effort")      # the Chat settings shared with apps, as on the chat path
+        effort = shared.get("reasoning_effort")
     try:
         return effort_kwargs(effort)
     except ValueError as e:
         raise ResponsesError(str(e), "reasoning.effort") from None
 
 
-# ------------------------------------------------------------------------------------------------ output
 class Assembler:
     """One response: its output items and its typed events, built from Service.run's events.  The non-streaming
     answer is the `response` of the last event, so both modes are the same items."""
@@ -474,9 +454,9 @@ class Assembler:
         self.names, self.encrypted, self.json_mode = names, encrypted, json_mode
         self.prompt_tokens = prompt_tokens
         self.seq = 0
-        self.item = None                             # the open output item
-        self.json_text = []                          # structured output: the answer, held until it is checked
-        self.called = False                          # a tool call was made: this turn is not the final answer
+        self.item = None
+        self.json_text = []
+        self.called = False
         reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
         self.response = {
             "id": new_id("resp"), "object": "response", "created_at": int(time.time()), "status": "in_progress",
@@ -491,7 +471,6 @@ class Assembler:
             "top_p": req.get("top_p"), "truncation": "disabled", "usage": None, "user": None,
             "metadata": req.get("metadata") or {}}
 
-    # --- events
     def event(self, kind, **data) -> dict:
         e = {"type": kind, "sequence_number": self.seq, **data}
         self.seq += 1
@@ -567,7 +546,7 @@ class Assembler:
         elif kind == "content":
             if not ev.text:
                 return out
-            if self.json_mode:                       # sent once it is checked (finish)
+            if self.json_mode:
                 out += self.close()
                 self.json_text.append(ev.text)
                 return out
@@ -586,13 +565,13 @@ class Assembler:
             item = self.item
             if item is None or item.get("call_id") != ev.call.id:
                 return out
-            if item["type"] == "function_call":         # a custom tool's input is sent whole, at its end
+            if item["type"] == "function_call":
                 item["arguments"] += ev.text
                 out.append(self.event("response.function_call_arguments.delta", item_id=item["id"],
                                       output_index=self.index, delta=ev.text))
         elif kind == "tool_call":
             item = self.item
-            if item is None or item.get("call_id") != ev.call.id:     # a call that was not announced while written
+            if item is None or item.get("call_id") != ev.call.id:
                 out += self.close()
                 out += self._call_started()
                 out += self._open(self._call_item(ev))
@@ -647,14 +626,13 @@ class Assembler:
         """The end: close what is open, then response.completed (or .incomplete when max_output_tokens ran out).
         `validate(text, finish)` checks a structured answer and returns its text (or raises)."""
         length = done.get("finish") == "length"
-        # a call still open was cut off (its tool_call never came, #211): incomplete, whatever the finish
         unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
         out = self.close("incomplete" if length or unfinished else "completed")
         if self.json_mode:
             text = "".join(self.json_text)
             self.json_text = []
             if self.called:
-                out += self._release(text)           # beside a tool call: as written (#782)
+                out += self._release(text)
             else:
                 out += self._release(validate(text, done.get("finish")))
         n = done.get("completion_tokens", 0)

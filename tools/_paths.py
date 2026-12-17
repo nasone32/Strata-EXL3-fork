@@ -14,7 +14,6 @@ ENGINE = Path(__file__).resolve().parents[1]
 
 def gguf_py() -> str:
     cands = [os.environ.get("STRATA_GGUF_PY"), ENGINE / "third_party" / "llama.cpp" / "gguf-py"]
-    # Also discover llama.cpp fetched by CMake (`_deps/strata_llamacpp-src/gguf-py`) or passed via `-DSTRATA_GGML_DIR`
     for bdir in sorted(ENGINE.glob("build*")):
         if not bdir.is_dir():
             continue
@@ -30,7 +29,7 @@ def gguf_py() -> str:
                             cands.append((p.parent if p.name == "ggml" else p) / "gguf-py")
             except OSError:
                 pass
-    cands.append(ENGINE.parents[min(1, len(ENGINE.parents) - 1)] / ".ref" / "llama.cpp" / "gguf-py")   # the dev tree; a shallow install (G:\Strata) has no grandparent
+    cands.append(ENGINE.parents[min(1, len(ENGINE.parents) - 1)] / ".ref" / "llama.cpp" / "gguf-py")
     for c in cands:
         if c and (Path(c) / "gguf").is_dir():
             return str(c)

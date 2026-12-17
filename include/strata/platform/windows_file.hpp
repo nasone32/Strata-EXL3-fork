@@ -20,7 +20,6 @@ inline int open_read_only(const char* path) {
     return ::_open(path, _O_RDONLY | _O_BINARY | _O_RANDOM);
 }
 
-// Explicit offsets keep independent reads on a shared descriptor from racing on its file position.
 inline int64_t read_at(int fd, void* buffer, size_t bytes, uint64_t offset) {
     const HANDLE file = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
     if (file == INVALID_HANDLE_VALUE) {
@@ -46,5 +45,5 @@ inline int64_t read_at(int fd, void* buffer, size_t bytes, uint64_t offset) {
     return static_cast<int64_t>(done);
 }
 
-} // namespace strata::platform
+}
 #endif

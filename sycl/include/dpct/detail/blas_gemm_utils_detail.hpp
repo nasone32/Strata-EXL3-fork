@@ -10,7 +10,6 @@
 #define __DPCT_BLAS_GEMM_UTILS_DETAIL_HPP__
 
 namespace dpct::blas_gemm::experimental::detail {
-/// Sacling each row of matrix D with the corresponding element of vector alpha.
 template <class T, class Tscale>
 sycl::event scale_new_a_impl(::dpct::cs::queue_ptr q_ptr, int rows, int cols,
                              void *a_ptr, const void *alpha_ptr,
@@ -85,7 +84,6 @@ sycl::event scale_new_a_impl(::dpct::cs::queue_ptr q_ptr, int rows, int cols,
   });
 }
 
-// a is col major without padding
 inline sycl::event scale_new_a(::dpct::cs::queue_ptr q_ptr, int rows, int cols,
                                void *a, library_data_t a_type,
                                const void *alpha, library_data_t scale_type,
@@ -117,8 +115,6 @@ inline sycl::event scale_new_a(::dpct::cs::queue_ptr q_ptr, int rows, int cols,
   return e;
 }
 
-/// Get a linear idx map for a 2D point (row_idx, col_idx) between src_order and
-/// dst_order.
 inline std::tuple<size_t, size_t>
 get_linear_idx_map(size_t rows, size_t cols, size_t src_ld, order_t src_order,
                    size_t dst_ld, order_t dst_order, size_t row_idx,
@@ -303,7 +299,6 @@ template <typename T> struct scale_d_impl {
             });
       });
     else {
-      // int type
       return q_ptr->submit([&](sycl::handler &cgh) {
         cgh.depends_on(deps);
         access_wrapper<const int *> d_scale_acc(
@@ -346,7 +341,6 @@ template <typename T> struct scale_d_impl {
             if (scale_type == dpct::library_data_t::real_float)
               scale_factor = static_cast<const float *>(d_scale_ptr)[0];
             else {
-              // int type
               scale_factor =
                   static_cast<float>(static_cast<const int *>(d_scale_ptr)[0]);
             }
@@ -421,6 +415,6 @@ template <typename T> struct absmax_impl {
     });
   }
 };
-} // namespace dpct::blas_gemm::experimental::detail
+}
 
-#endif // __DPCT_BLAS_GEMM_UTILS_DETAIL_HPP__
+#endif

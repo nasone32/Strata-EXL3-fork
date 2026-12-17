@@ -1,17 +1,3 @@
-// src/artifact/exl3_frac_k_test.cpp - half-integer-K (K = KA + 0.5) trellis support: the loader's
-// relaxed validation, and the CPU decode against TWO references.
-//
-// 1. A GOLDEN TILE produced by the real encoder: exllamav3's ext.pack_trellis_frac /
-//    ext.unpack_trellis_frac (frac.cu, KA=2, MASK=0xAAAA, mul1) ran on random 16-bit states; the
-//    packed words and the unpacked windows below are that run's bytes (generated once, offline -
-//    the committed test needs no python).
-// 2. An IN-TEST reference of exllamav3's frac storage semantics (frac.cuh's pack/unpack math,
-//    transcribed): per-position step widths D(i) = KA + bit(i&15) of MASK, window i = the 16 ring
-//    bits ending at the prefix sum S(i), bits stored MSB-first in 32-bit words. The test packs its
-//    own ring from random new bits and requires the CPU decode to read exactly those windows back.
-//
-// The whole reconstruct is then checked end to end (W_hat bit-exact, W within fp16 tolerance)
-// against the same reference plus the Hadamard/scale math from exl3.py's get_weight_tensor.
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/kernels/cpu/exl3.hpp"
 
@@ -37,7 +23,6 @@ static int failures = 0;
         }                                                                                        \
     } while (0)
 
-// ---- fp16 <-> fp32 (round to nearest even), test-local so the oracle is self-contained ----
 static float h2f(uint16_t h) {
     uint32_t sign = (uint32_t)(h >> 15) << 31, exp = (h >> 10) & 0x1F, man = h & 0x3FF, f;
     if (exp == 0) {
@@ -66,27 +51,20 @@ static uint16_t f2h(float x) {
     return (uint16_t)(sign | h);
 }
 
-// ---- the mul1 codebook window value, from the spec (exllamav3 codebook.cuh / Strata's
-// tools/exl3/codebook.py): h = fp16(bytesytesum(w * 0x83DCD12D) + 0x6400); fp16(h * fp16(0x1EEE) +
-// fp16(0xC931)) ----
 static uint16_t mul1_window(uint16_t w) {
     uint32_t x = (uint32_t)w * 0x83DCD12Du;
     uint32_t s = (x & 0xFF) + ((x >> 8) & 0xFF) + ((x >> 16) & 0xFF) + (x >> 24) + 0x6400u;
     return f2h(std::fma(h2f((uint16_t)(s & 0xFFFF)), h2f(0x1EEE), h2f(0xC931)));
 }
 
-// ---- exllamav3 frac.cuh, transcribed: D(i), S(i) and the ring writer ----
-static const uint32_t kMask = 0xAAAA;   // alternating KA / KA+1 steps, period 16 (mul1 only)
+static const uint32_t kMask = 0xAAAA;
 static int frac_d(int i, int ka) { return ka + (int)((kMask >> (i & 15)) & 1); }
-static int frac_s(int i, int ka, int bpb) {   // ring bit where window i ends
+static int frac_s(int i, int ka, int bpb) {
     int s = (i >> 4) * bpb;
     for (int j = 0; j <= (i & 15); ++j) s += frac_d(j, ka);
     return s;
 }
 
-/// Reference pack (frac.cuh pack_trellis_frac_kernel): `newbits[i]` (already masked to D(i) bits)
-/// is written MSB-first at ring positions [S(i)-D(i), S(i)); the ring is `words` uint16 stored as
-/// little-endian 32-bit words, MSB-first inside each word.
 static void ref_pack(std::vector<uint16_t>& words, const std::vector<uint16_t>& newbits, int ka) {
     const int bpb = 16 * ka + 8, nw = bpb / 2;
     std::vector<uint32_t> w((size_t)nw, 0);
@@ -101,7 +79,6 @@ static void ref_pack(std::vector<uint16_t>& words, const std::vector<uint16_t>& 
     std::memcpy(words.data(), w.data(), (size_t)nw * 4);
 }
 
-/// Reference window extraction (frac.cuh frac_window): the 16 ring bits ending at S(i).
 static uint16_t ref_window(const std::vector<uint16_t>& words, int i, int ka) {
     const int bpb = 16 * ka + 8, nw = bpb / 2, ring = nw * 32;
     const uint32_t* p = (const uint32_t*)words.data();
@@ -111,7 +88,6 @@ static uint16_t ref_window(const std::vector<uint16_t>& words, int i, int ka) {
     return (uint16_t)((v >> (48 - (start & 31))) & 0xFFFF);
 }
 
-// ---- tensor-core permutation (quantize.py tensor_core_perm), row-major placement ----
 static void build_perm(int* perm) {
     for (int t = 0; t < 32; ++t) {
         int r0 = (t % 4) * 2, r1 = r0 + 1, r2 = r0 + 8, r3 = r0 + 9;
@@ -127,12 +103,10 @@ static void build_perm(int* perm) {
     }
 }
 
-// ---- a minimal safetensors writer (the test builds its own model dir) ----
 static void write_safetensors(const std::string& path,
                               const std::vector<std::pair<std::string, std::string>>& meta,
                               const std::map<std::string, std::pair<std::string, std::vector<int64_t>>>& dtypes,
                               const std::map<std::string, std::vector<uint8_t>>& data) {
-    // one pass for offsets, then the header
     std::string body;
     struct Slot { std::string name; size_t begin, end; };
     std::vector<Slot> slots;
@@ -176,8 +150,6 @@ static void write_index(const std::string& dir, const std::string& shard,
     out << "{\"metadata\":{\"total_size\":0},\"weight_map\":{" << map << "}}\n";
 }
 
-// Golden bytes: one 256-weight tile at K = 2.5 (KA = 2), produced by exllamav3's own
-// ext.pack_trellis_frac / ext.unpack_trellis_frac on random states (seed 1234).
 static const uint16_t k25_packed[40] = {
     0xc7d9, 0x0709, 0xa899, 0x75b9, 0x1a0a, 0x63e8, 0x9f07, 0x8ab0,
     0x4589, 0x978d, 0xf1c7, 0x703d, 0x114e, 0xe726, 0xf740, 0xf99e,
@@ -218,7 +190,6 @@ static const uint16_t k25_windows[256] = {
     0xfe4c, 0xf260, 0xc981, 0x4c0c, 0x3033, 0x8199, 0x0664, 0x3321,
     0xcc85, 0x642e, 0x90b9, 0x85cb, 0x172f, 0xb979, 0xe5e7, 0x2f39};
 
-// one EXL3 linear's nine pieces (trellis/suh/svh + the mul1 marker) as raw bytes
 struct LinearBytes {
     std::vector<uint16_t> trellis, suh, svh;
     int ki = 0, nj = 0, words = 0;
@@ -231,7 +202,6 @@ static LinearBytes random_linear(uint32_t& seed, int ki, int nj, int words) {
     for (auto& w : L.trellis) w = rnd16();
     L.suh.resize((size_t)ki * 16);
     L.svh.resize((size_t)nj * 16);
-    // scales in a sane fp16 range so the Hadamard reconstruction stays finite
     for (auto& s : L.suh) s = f2h(0.5f + 1.5f * ((seed = seed * 1664525u + 1013904223u) >> 24) / 255.0f);
     for (auto& s : L.svh) s = f2h(0.5f + 1.5f * ((seed = seed * 1664525u + 1013904223u) >> 24) / 255.0f);
     return L;
@@ -243,14 +213,11 @@ int main() {
     std::filesystem::remove_all(dir);
     fs::create_directories(dir);
 
-    // =========================== 1. the golden tile decode ===========================
     {
         std::vector<uint16_t> lut(1u << 16);
         strata::kernels::cpu::exl3_codebook_lut(Exl3Codebook::Mul1, lut.data());
         uint16_t tile[256];
-        strata::kernels::cpu::exl3_decode_tile(k25_packed, /*bits=*/2, lut.data(), tile, /*frac=*/1);
-        // stored position t must have read exactly the reference window and placed LUT[window] at
-        // perm(t) - the mul1 codebook itself is pinned bit-exact by the exl3_parity fixtures
+        strata::kernels::cpu::exl3_decode_tile(k25_packed, 2, lut.data(), tile, 1);
         int perm[256];
         build_perm(perm);
         size_t bad = 0;
@@ -258,14 +225,12 @@ int main() {
             if (tile[perm[t]] != lut[k25_windows[(size_t)t]]) ++bad;
         CHECK(bad == 0);
         if (bad) std::fprintf(stderr, "golden tile: %zu/256 positions wrong\n", bad);
-        // the in-test codebook oracle agrees with the port's LUT on every golden window
         size_t cb_bad = 0;
         for (int t = 0; t < 256; ++t)
             if (mul1_window(k25_windows[(size_t)t]) != lut[k25_windows[(size_t)t]]) ++cb_bad;
         CHECK(cb_bad == 0);
     }
 
-    // ================ 2. in-test reference: pack a random ring, decode it back ================
     {
         uint32_t seed = 42;
         auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 16; };
@@ -274,7 +239,6 @@ int main() {
         for (int i = 0; i < 256; ++i) newbits[(size_t)i] = (uint16_t)(rnd() & ((1u << frac_d(i, ka)) - 1));
         std::vector<uint16_t> words;
         ref_pack(words, newbits, ka);
-        // reference windows for the ring we just wrote
         std::vector<uint16_t> want(256);
         for (int i = 0; i < 256; ++i) want[(size_t)i] = ref_window(words, i, ka);
         std::vector<uint16_t> lut(1u << 16);
@@ -290,13 +254,10 @@ int main() {
         if (bad) std::fprintf(stderr, "reference ring: %zu/256 positions wrong\n", bad);
     }
 
-    // ============ 3. the whole reconstruct on a random K = 2.5 linear (ki=2, nj=1... 4x4 tiles) ====
-    // dims must be multiples of 128 for the Hadamard: 128x128 (ki=nj=8)
     {
         uint32_t seed = 7;
-        const int ki = 8, nj = 8, words = 40;   // 128x128 weights, K = 2.5
+        const int ki = 8, nj = 8, words = 40;
         LinearBytes L = random_linear(seed, ki, nj, words);
-        // reference W_hat: decode each tile with the reference window math
         std::vector<uint16_t> ref_what((size_t)ki * nj * 256);
         std::vector<uint16_t> lut(1u << 16);
         strata::kernels::cpu::exl3_codebook_lut(Exl3Codebook::Mul1, lut.data());
@@ -310,7 +271,6 @@ int main() {
         std::vector<uint16_t> what((size_t)ki * 16 * nj * 16);
         strata::kernels::cpu::exl3_decode_weight_hat(L.trellis.data(), ki, nj, 2, Exl3Codebook::Mul1,
                                                     what.data(), 1);
-        // decode_weight_hat writes the FULL [k x n] row-major matrix; compare per tile block
         const int k = ki * 16, n = nj * 16;
         size_t hat_bad = 0;
         for (int i = 0; i < ki; ++i)
@@ -321,7 +281,6 @@ int main() {
                             ref_what[((size_t)i * nj + j) * 256 + (size_t)r * 16 + c])
                             ++hat_bad;
         CHECK(hat_bad == 0);
-        // reference W: preapply_had_l/r (Sylvester H128 / sqrt(128)) + suh/svh, in fp32
         std::vector<float> w((size_t)k * n);
         for (size_t i = 0; i < w.size(); ++i) w[i] = h2f(what[i]);
         auto had_axis = [&](int rows, int cols, bool rows_axis) {
@@ -344,8 +303,8 @@ int main() {
                 }
             }
         };
-        had_axis(k, n, true);    // rows
-        had_axis(k, n, false);   // cols
+        had_axis(k, n, true);
+        had_axis(k, n, false);
         std::vector<uint16_t> ref_w((size_t)k * n);
         for (int i = 0; i < k; ++i)
             for (int j = 0; j < n; ++j)
@@ -362,11 +321,10 @@ int main() {
             num += d * d; den += (double)h2f(ref_w[i]) * h2f(ref_w[i]);
         }
         const double rel = std::sqrt(num) / (std::sqrt(den) + 1e-30);
-        CHECK(rel < 2e-3);   // fp16 rounding of the same fp32 math; the Hadamard orders differ
+        CHECK(rel < 2e-3);
         std::printf("frac reconstruct: %zu/%zu bit-exact, rel %.2e\n", exact, got.size(), rel);
     }
 
-    // ======================= 4. the loader: relaxed validation =======================
     {
         const std::string shard = "model-00001-of-00001.safetensors";
         auto write_model = [&](const std::string& sub, int last_dim, bool mul1, const char* dtype) {
@@ -397,20 +355,17 @@ int main() {
             return d.string();
         };
 
-        // K = 2.5 (last dim 40, mul1): accepted, bits = 2, frac = 1, words = 40
         {
             Exl3Model m(write_model("k25", 40, true, "I16"));
             CHECK(m.has("t"));
             Exl3Linear L = m.linear("t");
             CHECK(L.bits == 2 && L.frac == 1 && L.words() == 40 && L.cb == 2);
         }
-        // integer K = 4 (last dim 64): frac stays 0 - the historical values, byte-identical path
         {
             Exl3Model m(write_model("k4", 64, true, "I16"));
             Exl3Linear L = m.linear("t");
             CHECK(L.bits == 4 && L.frac == 0 && L.words() == 64);
         }
-        // half-integer K without the mul1 marker: rejected (exllamav3 asserts the same)
         {
             Exl3Model m(write_model("k25_nomul1", 40, false, "I16"));
             bool threw = false;
@@ -419,14 +374,12 @@ int main() {
             }
             CHECK(threw);
         }
-        // last dim not a multiple of 8 (44 = K 2.75): rejected
         {
             Exl3Model m(write_model("k275", 44, true, "I16"));
             bool threw = false;
             try { (void)m.linear("t"); } catch (const std::exception&) { threw = true; }
             CHECK(threw);
         }
-        // K > 8 (last dim 136): rejected
         {
             Exl3Model m(write_model("k85", 136, true, "I16"));
             bool threw = false;

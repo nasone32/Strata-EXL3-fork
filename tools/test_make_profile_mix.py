@@ -12,8 +12,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
-import make_profile as MP  # noqa: E402
-from test_make_profile import write_trace  # noqa: E402
+import make_profile as MP
+from test_make_profile import write_trace
 
 NE = 4
 
@@ -28,14 +28,12 @@ class MixProfile(unittest.TestCase):
     def test_a_long_trace_does_not_outvote_a_short_one(self):
         with tempfile.TemporaryDirectory() as d:
             long_t, short_t, out = Path(d, "long"), Path(d, "short"), Path(d, "p.bin")
-            # the long trace uses pair (0, 1) 1000 times and (0, 2) 100 times; the short one uses (0, 3) 5 times
             write_trace(long_t, [(0, [1] * 10)] * 100 + [(0, [2] * 10)] * 10)
             write_trace(short_t, [(0, [3] * 5)])
             run([str(long_t), str(short_t), "--out", str(out), "--n-expert", str(NE)])
             ranked = MP.read_profile(out, NE)
-            # as distributions: (0,1) 0.909, (0,2) 0.091 in the long one; (0,3) 1.0 in the short one -> (0,3) first
             self.assertEqual(ranked[:3], [(0, 3), (0, 1), (0, 2)])
-            self.assertEqual(len(ranked), MP.N_LAYER * NE)           # every pair, once
+            self.assertEqual(len(ranked), MP.N_LAYER * NE)
             self.assertEqual(len(set(ranked)), len(ranked))
 
     def test_weights(self):

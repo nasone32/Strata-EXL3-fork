@@ -21,7 +21,6 @@ import sys
 
 import regex
 
-# ------------------------------------------------------------------ byte <-> unicode (GPT-2 byte-level BPE)
 def bytes_to_unicode() -> dict[int, str]:
     """The GPT-2 byte encoder: 256 bytes -> 256 printable characters, reversibly.
 
@@ -43,16 +42,6 @@ def bytes_to_unicode() -> dict[int, str]:
 BYTE_TO_UNICODE = bytes_to_unicode()
 UNICODE_TO_BYTE = {v: k for k, v in BYTE_TO_UNICODE.items()}
 
-# The `qwen35` pre-tokenizer, transcribed from the ORACLE rather than from the family resemblance:
-# `.ref/llama.cpp/src/llama-vocab.cpp` L396, `case LLAMA_VOCAB_PRE_TYPE_QWEN35`.  The commented-out line
-# above it is the `tokenizer.json` original, and llama.cpp's active version differs from it - it spells the
-# contraction classes out instead of using `(?i:...)`, which is behaviourally the same.
-#
-# THE `\p{M}` IS THE WHOLE POINT OF THIS BEING TRANSCRIBED.  The QWEN3 pattern two cases earlier (L389) is
-# the same shape with `\p{L}` where this has `[\p{L}\p{M}]` and without `\p{M}` in the punctuation negation.
-# Writing the QWEN3 pattern for `qwen35` looks right, round-trips perfectly, and is wrong: a combining mark
-# is `\p{M}`, so without it the mark gets swallowed into the following punctuation run and a token like `_j`
-# never forms.  It cost 3 strings out of 1875 and only `tokenize_oracle_check` could see it.
 QWEN35_PATTERN = (
     r"(?:'[sS]|'[tT]|'[rR][eE]|'[vV][eE]|'[mM]|'[lL][lL]|'[dD])"
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+"
@@ -76,9 +65,6 @@ class Tokenizer:
         if len(self.ids) != len(tokens):
             raise ValueError("vocabulary has duplicate tokens: %d entries, %d unique"
                              % (len(tokens), len(self.ids)))
-        # Merge rules as (left, right) -> rank.  A merge list that is not a total order over its pairs, or one
-        # naming a token that is not in the vocabulary, would make BPE silently produce different ids than the
-        # model was trained with, so both are checked here rather than discovered as a bad answer later.
         self.ranks: dict[tuple[str, str], int] = {}
         for i, m in enumerate(merges):
             parts = m.split(" ")
@@ -87,35 +73,12 @@ class Tokenizer:
             if parts[0] not in self.ids or parts[1] not in self.ids:
                 raise ValueError("merge %d names a token outside the vocabulary: %r" % (i, m))
             self.ranks[(parts[0], parts[1])] = i
-        # The pre-tokenizer split is the pack's own, not a property of the BPE: a `qwen35` pack splits on
-        # QWEN35_PATTERN, and a family whose tokenizer.json declares another regex ships that regex verbatim in
-        # its tokenizer.json (pre_pattern) instead of being forced through this one.  MiMo v2 (Qwen2-style BPE,
-        # `\p{L}+` without the qwen35 `\p{M}`) is the first: the two patterns disagree on a combining mark, which
-        # changes the ids.  `None` (every pack before) keeps QWEN35_PATTERN, byte for byte.
         self._re = regex.compile(pre_pattern or QWEN35_PATTERN)
-        # A Unicode normalization the source tokenizer.json declares (HF's `normalizer`, e.g. MiMo v2's NFC) is
-        # applied per run between special-token matches, not to the whole input: the whole-input offsets (the
-        # `plain` spans of #537, the literal marks of #554) stay valid, and no composition can reach across a
-        # special-token match anyway (the literals are ASCII, which NFC never changes).  `None` (every pack
-        # before) normalizes nothing.  With one, decode(encode(s)) is NFC(s), exactly as the HF tokenizer's
-        # own round trip is.
         import unicodedata
         self._norm = (lambda s: unicodedata.normalize(normalizer, s)) if normalizer else None
         if normalizer:
-            unicodedata.is_normalized(normalizer, "")    # an unknown form is a build error, not silence
+            unicodedata.is_normalized(normalizer, "")
 
-        # The literals matched directly instead of being run through BPE.  GGUF token types: 3 = CONTROL,
-        # 4 = USER_DEFINED.  The two classes behave DIFFERENTLY and llama.cpp's own tokenizer settled which:
-        #
-        #   * type 4 (USER_DEFINED: `<think>`, `<tool_call>`, `<tool_response>`, ...) is matched ALWAYS,
-        #     with or without parse_special.
-        #   * type 3 (CONTROL: `<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, ...) is matched ONLY when
-        #     parse_special is set.
-        #
-        # Measured, not assumed: with parse_special=False the oracle still emitted `<tool_response>` as one
-        # token and mine emitted four, and the three disagreements were exactly the type-4 cases while every
-        # type-3 case agreed.  Treating both classes alike costs 3 strings in 1229 and silently changes a chat
-        # prompt, because `<|im_end|>` decomposed into ordinary pieces is not the token the model expects.
         self.special_tokens: dict[str, int] = {}
         if token_types:
             for i, ty in enumerate(token_types):
@@ -123,12 +86,8 @@ class Tokenizer:
                     self.special_tokens[tokens[i]] = i
         always = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 4]
         self.control_tokens = [t for t, i in self.special_tokens.items() if token_types and token_types[i] == 3]
-        # Longest literal first, or `<|im_end|>` could match a shorter prefix of itself.  `regex.escape` so a
-        # token containing regex metacharacters (several do: `<|`, `[`, `(`) is matched literally.
         self._always_re = self._alt(always)
         self._special_re = self._alt(list(self.special_tokens))
-        # Initialize once, rather than allocating a default dict and looking it up
-        # through __dict__.setdefault on each encoded segment or decoded token.
         self._piece_ids: dict[str, list[int]] = {}
         self._bytes_cache: dict[int, bytes] = {}
 
@@ -138,7 +97,6 @@ class Tokenizer:
             return None
         return regex.compile("|".join(regex.escape(s) for s in sorted(literals, key=len, reverse=True)))
 
-    # -------------------------------------------------------------- constructors
     @classmethod
     def from_gguf(cls, path) -> "Tokenizer":
         sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -157,7 +115,6 @@ class Tokenizer:
                    list(md.get("tokenizer.ggml.token_type") or []) or None,
                    md.get("tokenizer.ggml.pre", "qwen35"), special)
 
-    # -------------------------------------------------------------- the algorithm
     def _bpe(self, word: str) -> list[str]:
         """Merge `word` (already byte-mapped) by LOWEST RANK first, repeatedly - not left to right.
 
@@ -170,10 +127,6 @@ class Tokenizer:
         """
         if len(word) > self.HEAP_MIN:
             return self._bpe_heap(word)
-        # `self` is read ONCE, here.  #1385: an interpreter (CPython 3.14.4) was seen handing this frame an int
-        # for `self` partway through the scan (`'int' object has no attribute 'ranks'`).  Nothing in this class
-        # can do that (no cache, decorator, slots or callback; a thread hammering test cannot make it happen),
-        # so the scan below works on a local and no longer re-reads `self` once per symbol pair.
         ranks_get = self.ranks.get
         parts = list(word)
         while len(parts) > 1:
@@ -187,7 +140,7 @@ class Tokenizer:
             parts[best:best + 2] = [parts[best] + parts[best + 1]]
         return parts
 
-    HEAP_MIN = 64       # words up to this many symbols keep the scan above, unchanged
+    HEAP_MIN = 64
 
     def _bpe_heap(self, word: str) -> list[str]:
         """_bpe's result in O(n log n): the symbols as a linked list, every adjacent pair with a rank in a heap
@@ -211,9 +164,9 @@ class Tokenizer:
             r, i, left, right = heapq.heappop(heap)
             j = nxt[i]
             if parts[i] != left or j < 0 or parts[j] != right:
-                continue                                # stale: one of its symbols has merged since
+                continue
             parts[i] = left + right
-            parts[j] = None                             # j is gone: i takes its place in the list
+            parts[j] = None
             k = nxt[j]
             nxt[i] = k
             if k >= 0:
@@ -228,15 +181,13 @@ class Tokenizer:
                     heapq.heappush(heap, (r2, p, parts[p], parts[i]))
         return [s for s in parts if s is not None]
 
-    PIECE_CACHE_MAX = 200_000    # pre-tokenizer pieces remembered (an agent resends its whole history every turn)
+    PIECE_CACHE_MAX = 200_000
 
     def _encode_plain(self, text: str) -> list[int]:
         out: list[int] = []
-        # A piece's ids depend on the piece alone, so repeated pieces (most of a resent conversation) are looked up
-        # instead of merged again.  The ids are the ones _bpe gives: this only skips the work.
         cache = self._piece_ids
         if self._norm is not None:
-            text = self._norm(text)          # per run between special-token matches, not whole-input (see __init__)
+            text = self._norm(text)
         for piece in self._re.findall(text):
             got = cache.get(piece)
             if got is None:
@@ -264,10 +215,6 @@ class Tokenizer:
             return self._encode_plain(text)
         out: list[int] = []
         pos = 0
-        # Matches arrive in text order. For reusable span sequences, consume each
-        # span once instead of scanning the entire list for every literal match.
-        # Sorting a copy handles unsorted/overlapping input without mutating it.
-        # Other iterables keep the original consumption semantics below.
         span_sequence = isinstance(plain, (list, tuple)) and bool(plain)
         if span_sequence:
             spans = iter(sorted(plain))
@@ -321,7 +268,6 @@ class Tokenizer:
         return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
 
 
-# ------------------------------------------------------------------ the pack's tokenizer/ directory
 def extract(gguf_path, out_dir) -> dict:
     """Write the tokenizer into `<out_dir>/tokenizer/` so the engine never opens the weight shards for it."""
     out = pathlib.Path(out_dir) / "tokenizer"
@@ -334,8 +280,6 @@ def extract(gguf_path, out_dir) -> dict:
         "n_merges": len(tk.ranks),
         "special_ids": tk.special_ids,
         "add_bos_token": False,
-        # The pattern is SHIPPED, not recomputed by the reader: it is transcribed from llama.cpp for the
-        # declared `pre` type, and a C++ port that re-derived it would be free to get `\p{M}` wrong again.
         "pre_pattern": QWEN35_PATTERN,
         "pre_pattern_source": ".ref/llama.cpp src/llama-vocab.cpp L396 (LLAMA_VOCAB_PRE_TYPE_QWEN35)",
     }
@@ -344,7 +288,6 @@ def extract(gguf_path, out_dir) -> dict:
                                               sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8")
     (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
     (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
-    # the model's own chat template: fine-tunes change it (Swift 1.5 differs from Qwen3.8-Flash-Next's)
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
     from gguf_reader import GGUFFile
     tpl = GGUFFile(pathlib.Path(gguf_path)).metadata.get("tokenizer.chat_template")

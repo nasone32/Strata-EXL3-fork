@@ -1,26 +1,16 @@
 #!/bin/sh
-# Strata for Linux: the first run installs everything and starts the model; later runs just start it.
-# Needs only an NVIDIA driver (or, for an AMD Radeon card, the kernel's amdgpu driver: see docs/AMD_HIP.md).
-# Python (with venv) is installed through apt/dnf if it is missing (asks for sudo).
-# NixOS (or STRATA_UV=1) with uv installed: uv makes the project venv; every other Linux uses the standard venv.
 cd "$(dirname "$0")" || exit 1
-# Python 3.10+ that can make a venv WITH pip: Debian/Ubuntu ship `venv` without `ensurepip` (that is the separate
-# python3-venv package), and a venv made without it has no pip
 ok_py() { "$1" -c 'import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; }
-# a .venv from an earlier run that failed half-way has a python but no pip: start it again
 if [ -x .venv/bin/python ] && ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
   rm -rf .venv
 fi
 if [ ! -x .venv/bin/python ]; then
-  # uv's own Python only on NixOS (its Python cannot load pip wheels' libraries), or when asked: STRATA_UV=1.
-  # Everywhere else the standard venv stays the default (#662: a silent toolchain change was not wanted).
   UV=""
   if [ "${STRATA_UV:-}" = "1" ] || grep -qi '^ID=nixos' /etc/os-release 2>/dev/null; then
     UV="$(command -v uv 2>/dev/null || true)"
   fi
   PY=""
   if [ -n "$UV" ]; then
-    # Prefer uv's own interpreter: unlike Nix's Python, it works naturally with pip wheels using dlopen.
     PY=3.12
   else
     for c in python3 python; do
@@ -29,7 +19,6 @@ if [ ! -x .venv/bin/python ]; then
       fi
     done
   fi
-  # macOS: the system Python is 3.9; a standalone Python 3.12 goes into .python (no sudo, no Homebrew; pinned)
   if [ -z "$PY" ] && [ "$(uname -s)" = Darwin ]; then
     if [ ! -x .python/python/bin/python3 ]; then
       PBS="https://github.com/astral-sh/python-build-standalone/releases/download/20261009/cpython-3.12.15%2B20261009-aarch64-apple-darwin-install_only.tar.gz"
@@ -59,10 +48,8 @@ if [ ! -x .venv/bin/python ]; then
     fi
   fi
   if [ -n "$UV" ]; then
-    # Force an uv-managed interpreter: pip wheels may dlopen libraries outside the Nix store.
     "$UV" venv --managed-python --seed --python "$PY" .venv || { echo "Could not create the uv environment in .venv."; exit 1; }
   else
-    # a private environment inside this folder (system Python stays untouched; newer distros refuse global pip)
     $PY -m venv .venv || { rm -rf .venv; echo "could not create .venv: sudo apt install python3-venv"; exit 1; }
   fi
 fi

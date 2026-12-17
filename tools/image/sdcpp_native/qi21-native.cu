@@ -1,14 +1,3 @@
-// qi21-native.cu - Strata's native kernels for the Qwen-Image-2.1 DiT inside stable-diffusion.cpp (CUDA and HIP).
-//
-// Copied into ggml/src/ggml-cuda/ by tools/image/sdcpp_native/apply.py, so ggml-cuda and ggml-hip compile it with
-// their own toolchain and vendor headers.  The host side (qwen_image_2_1_native.hpp) runs the GEMMs as ggml graphs
-// on the same backend and calls these launchers on the backend's own stream, so everything stays stream-ordered.
-//
-//   qi21_res_ln_mod   x += h * tanh(g) (optional), then out = LayerNorm(x) * (1 + m)     (no affine, eps)
-//   qi21_qkv_post     per head: RMSNorm(q|k) * w, 3-axis RoPE from sd.cpp's pe table, K/V to fp16, head-major
-//   qi21_swiglu       out = up * silu(gate)  (gate = first half of the fused gate_up output)
-//   qi21_attn_causal  plain fp32 attention for the text prefix (causal; once per prompt)
-//   qi21_attn_wmma    gfx11 WMMA flash attention (fp16 in, fp32 softmax and accumulation) for the image tokens
 #include "common.cuh"
 #include "ggml-backend-impl.h"
 
@@ -20,7 +9,6 @@ namespace {
 constexpr int QI_D = 128;
 
 __device__ __forceinline__ float qi_block_sum(float v, float* red) {
-    // blockDim.x is a multiple of 32 and <= 1024
     for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffff, v, off, 32);
     const int w = threadIdx.x >> 5, l = threadIdx.x & 31;
     __syncthreads();
@@ -36,7 +24,6 @@ __device__ __forceinline__ float qi_block_sum(float v, float* red) {
     return red[0];
 }
 
-// x += h * tg (tg = tanh(gate), precomputed once per step), then out = LN(x) * (1 + m); float4, 256 threads, C % 1024 == 0
 template <bool RES, bool LN>
 __global__ void __launch_bounds__(256) k_res_ln_mod4(float* __restrict__ x, const float* __restrict__ h,
                                                     const float* __restrict__ tg, float* __restrict__ out,
@@ -110,7 +97,6 @@ __global__ void __launch_bounds__(256) k_res_ln_mod(float* __restrict__ x, const
     for (int c = threadIdx.x; c < C; c += blockDim.x) out[row * C + c] = (v[n++] - mean) * inv * (1.f + m[c]);
 }
 
-// grid (T, H), block 128: one head of one token.  src rows have stride ld (floats).
 template <typename QT>
 __global__ void __launch_bounds__(QI_D) k_qkv_post(const float* __restrict__ q, const float* __restrict__ k,
                                                   const float* __restrict__ v, int ld, const float* __restrict__ wq,
@@ -143,7 +129,6 @@ __global__ void __launch_bounds__(QI_D) k_qkv_post(const float* __restrict__ q, 
     vo[((size_t) hh * kv_tstride + kv_off + t) * QI_D + d] = __float2half(v[src]);
 }
 
-// warp per head: grid (T, H/8), block 256; lane holds dims 4*lane..+3 (two RoPE pairs), no shared memory
 template <typename QT>
 __device__ __forceinline__ void qi_store4(QT* dst, float a, float b, float c, float d);
 template <>
@@ -196,8 +181,6 @@ __global__ void k_swiglu(const float* __restrict__ gu, float* __restrict__ out, 
     out[i] = u * (g / (1.f + expf(-g)));
 }
 
-// grid (Lq, H), block 128, dynamic smem Lk floats.  q fp32 head-major [H][q_tstride][128], k/v fp16 [H][kv_tstride][128],
-// out token-major [Lq][H*128].  causal: query i sees keys 0..i.
 __global__ void __launch_bounds__(QI_D) k_attn_causal(const float* __restrict__ q, int q_tstride,
                                                      const half* __restrict__ k, const half* __restrict__ v,
                                                      int kv_tstride, float* __restrict__ out, int H, int Lk,
@@ -217,7 +200,6 @@ __global__ void __launch_bounds__(QI_D) k_attn_causal(const float* __restrict__ 
         s[j] = dot * scale;
         mx = fmaxf(mx, s[j]);
     }
-    // block max
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, off, 32));
     __syncthreads();
     if ((d & 31) == 0) red[d >> 5] = mx;
@@ -237,8 +219,6 @@ __global__ void __launch_bounds__(QI_D) k_attn_causal(const float* __restrict__ 
 }
 
 #if defined(GGML_USE_HIP)
-// WMMA fragments: gfx11 (RDNA3) lanes hold 16 k-values of their row/column (lanes 16..31 duplicate 0..15) and C row
-// 2i + (lane >> 4); gfx12 (RDNA4) lanes hold 8 k-values at offset 8 * (lane >> 4) and C row 8 * (lane >> 4) + i.
 #if defined(RDNA4)
 #define QI_KL 8
 #define QI_KOFF(hi) ((hi) * 8)
@@ -254,7 +234,6 @@ typedef _Float16 qi_h16 __attribute__((ext_vector_type(QI_KL)));
 typedef float qi_f8 __attribute__((ext_vector_type(8)));
 constexpr int FA_BQ = 128, FA_BKV = 64, FA_NW = 8, FA_KLD = QI_D + 8, FA_VLD = FA_BKV + 8, FA_PLD = FA_BKV + 8;
 
-// a lane's fragment of the 16 k-values starting at p (this lane's half on gfx12)
 __device__ __forceinline__ qi_h16 qi_ld16(const _Float16* p, int hi) {
 #if QI_KL == 8
     return __builtin_bit_cast(qi_h16, *reinterpret_cast<const uint4*>(p + QI_KOFF(hi)));
@@ -266,8 +245,6 @@ __device__ __forceinline__ qi_h16 qi_ld16(const _Float16* p, int hi) {
 #endif
 }
 
-// gfx11 WMMA flash attention: q fp16 head-major [H][q_tstride][128], k/v fp16 head-major [H][kv_tstride][128]
-// (no mask), out fp32 token-major [nq][H*128].  8 waves x 16 query rows; 64-key tiles through LDS (V transposed).
 template <bool LO>
 __global__ void __launch_bounds__(FA_NW * 32) k_attn_wmma(const _Float16* __restrict__ Q, const _Float16* __restrict__ Qlo,
                                                          int q_tstride,
@@ -369,12 +346,9 @@ __global__ void __launch_bounds__(FA_NW * 32) k_attn_wmma(const _Float16* __rest
     __builtin_trap();
 #endif
 }
-#endif  // GGML_USE_HIP
+#endif
 
 #if !defined(GGML_USE_HIP)
-// NVIDIA (sm_80+): mma.sync m16n8k16 f16 -> f32 flash attention.  8 warps x 16 queries per block, 64-key tiles of K
-// and V (row-major) double-buffered with cp.async, ldmatrix (.trans for V) fragments, fp32 online softmax, P in fp16.
-// q fp16 head-major [H][q_tstride][128], k/v fp16 head-major [H][kv_tstride][128], out fp32 token-major [nq][H*128].
 constexpr int MF_NW = 8, MF_BQ = MF_NW * 16, MF_BKV = 64, MF_LD = QI_D + 8;
 constexpr size_t MF_SMEM = (size_t) 4 * MF_BKV * MF_LD * sizeof(half);
 
@@ -536,11 +510,11 @@ __global__ void __launch_bounds__(MF_NW * 32) k_attn_mma(const half* __restrict_
     __trap();
 #endif
 }
-#endif  // !GGML_USE_HIP
+#endif
 
 inline cudaStream_t qi_s(void* s) { return static_cast<cudaStream_t>(s); }
 
-}  // namespace
+}
 
 extern "C" {
 
@@ -548,8 +522,6 @@ void* qi21_stream(ggml_backend_t backend) {
     return static_cast<ggml_backend_cuda_context*>(backend->context)->stream();
 }
 
-// 1 when this backend's GPU runs qi21_attn_wmma (an RDNA3 / gfx11 or RDNA4 / gfx12 card in a HIP build;
-// STRATA_QI_GFX12_ATTN=0 keeps ggml's attention on gfx12, where this kernel is not measured yet)
 int qi21_has_wmma_attn(ggml_backend_t backend) {
 #if defined(GGML_USE_HIP)
     const int dev = static_cast<ggml_backend_cuda_context*>(backend->context)->device;
@@ -558,7 +530,6 @@ int qi21_has_wmma_attn(ggml_backend_t backend) {
     const char* g12 = getenv("STRATA_QI_GFX12_ATTN");
     return GGML_CUDA_CC_IS_RDNA4(cc) && g12 != nullptr && g12[0] == '1' ? 1 : 0;
 #else
-    // NVIDIA Ampere or newer: the mma.sync kernel (STRATA_QI_GGML_ATTN=1 in the runner keeps ggml's)
     const int dev = static_cast<ggml_backend_cuda_context*>(backend->context)->device;
     return GGML_CUDA_CC_IS_NVIDIA(ggml_cuda_info().devices[dev].cc) &&
                    ggml_cuda_info().devices[dev].cc >= GGML_CUDA_CC_AMPERE ? 1 : 0;
@@ -570,7 +541,6 @@ int qi21_tanh(void* stream, const float* in, float* out, int n) {
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 }
 
-// g: the gate row as tanh(gate) already when tg != 0 (the float4 kernel), the raw gate otherwise
 int qi21_res_ln_mod2(void* stream, float* x, const float* h, const float* tg, float* out, const float* m, int T, int C,
                      float eps) {
     if (C % 1024 != 0 || C > 8 * 1024) return 1;
@@ -658,7 +628,7 @@ int qi21_attn_wmma(void* stream, const void* q, const void* qlo, int q_tstride, 
                                                                   nq, nkv, sl);
     return cudaGetLastError() == cudaSuccess ? 0 : 2;
 #else
-    if (qlo != nullptr) return 1;                   // no hi/lo split on this path
+    if (qlo != nullptr) return 1;
     static bool attr = false;
     if (!attr) {
         if (cudaFuncSetAttribute(k_attn_mma, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) MF_SMEM) != cudaSuccess)
@@ -676,4 +646,4 @@ int qi21_memcpy_d2d(void* stream, void* dst, const void* src, size_t n) {
     return cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToDevice, qi_s(stream)) == cudaSuccess ? 0 : 2;
 }
 
-}  // extern "C"
+}

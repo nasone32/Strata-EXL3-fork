@@ -39,9 +39,9 @@ class ReasoningLoopRecovery(unittest.TestCase):
     def test_a_loop_written_as_one_long_word(self):
         """#1753: a 24k-digit string cycling an 11-digit pattern is one word to the split and never one token twice."""
         self.assertEqual(reasoning_repeat_coverage('Counting the digits of 9^104. ' + '58747693387' * 3000), 1)
-        counted = 'Digits: ' + ''.join(str(i) for i in range(1000))     # 2,893 chars that never repeat
+        counted = 'Digits: ' + ''.join(str(i) for i in range(1000))
         self.assertEqual(reasoning_repeat_coverage(counted), 0)
-        self.assertEqual(reasoning_repeat_coverage('58747693387' * 100), 0)   # a tail too short to judge
+        self.assertEqual(reasoning_repeat_coverage('58747693387' * 100), 0)
 
     def test_user_instruction_is_never_rewritten(self):
         ids = self.tok.encode('<|im_start|>user\n' + HIGH_EFFORT, parse_special=True)
@@ -72,7 +72,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
         self.assertEqual(engine.sampling_calls[0], request)
         self.assertEqual(engine.sampling_calls[1]['temperature'], 1.0)
         self.assertEqual(engine.sampling_calls[1]['presence_penalty'], 1.5)
-        self.assertEqual(engine.sampling_calls[1]['top_k'], 64)      # a client's top_k and top_p are never touched
+        self.assertEqual(engine.sampling_calls[1]['top_k'], 64)
         self.assertEqual(engine.sampling_calls[1]['top_p'], .95)
         self.assertEqual(engine.sampling_calls[1]['seed'], request['seed'])
         self.assertEqual(request['temperature'], .2)
@@ -104,7 +104,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
                                  ' please<|im_end|>\n<|im_start|>assistant\n<think>\n', parse_special=True)
         spliced = focused_recovery_prompt(self.tok, marked, [])
         tail = marked[len(self.tok.encode(head, parse_special=True)):]
-        self.assertEqual(spliced[-len(tail):], tail)             # everything after the sentence is the same ids
+        self.assertEqual(spliced[-len(tail):], tail)
         self.assertNotEqual(spliced, marked)
 
     def test_stop_mode_ends_the_reply_at_the_loop(self):
@@ -112,7 +112,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
         service = Service(engine, self.tok, None)
         service.reasoning_loop_recovery = "stop"
         events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 1)                   # no second pass
+        self.assertEqual(len(engine.calls), 1)
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertLess(events[-1][1]['completion_tokens'], 20000)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)
@@ -123,7 +123,7 @@ class ReasoningLoopRecovery(unittest.TestCase):
         service = Service(engine, self.tok, None)
         service.reasoning_loop_recovery = "stop"
         events = list(service.run(self.ids, True, [], 40000, {}, threading.Event()))
-        self.assertEqual(len(engine.calls), 1)                   # no second pass
+        self.assertEqual(len(engine.calls), 1)
         self.assertEqual(events[-1][1]['finish'], 'length')
         self.assertLess(events[-1][1]['completion_tokens'], 5000)
         self.assertEqual(events[-1][1]['reasoning_recoveries'], 0)

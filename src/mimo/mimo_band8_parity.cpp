@@ -1,22 +1,3 @@
-// src/mimo/mimo_band8_parity.cpp - the STRATA_MIMO_BAND8 integration seam, tiny-fixture only.
-//
-// What this proves on the MiMo mini fixture (the mimo_engine_parity writer: n_embd 128, one
-// dense + one MoE layer, 4 experts, top-2, K2.5 mul1 experts):
-//   1. teacher-forced verify-window logits are BYTE-IDENTICAL native vs band-8 backed, for
-//      window widths 1/2/3/4/8 (the decode-window T4 and the wrap point included) - the
-//      physical layout is the ONLY thing that changed;
-//   2. the opt-in fails fast and cheap: STRATA_MIMO_BAND8=1 without an explicit cache root
-//      errors BEFORE the pack build or any payload byte;
-//   3. the model's backing intercepts: expert_layout() probed without a shard scan, packed
-//      linear()/locate() resolve the payload, dense projections stay native-source;
-//   4. the expert stream REFUSES a managed RAM cache beside a backing (one host copy);
-//   5. the peer tier: a native tier rejects a band-8-tagged refill candidate BEFORE any slot
-//      is withdrawn (can_replace false, bytes 0), a mixed-tag subset is refused at open()
-//      before allocation, and the native open (the None control) is unchanged.
-//
-// NO full-model cache is built here: the packed payload is fixture-sized (< 1 MiB) and lives
-// under the scratch root (STRATA_BAND8_PARITY_TMP, default: a unique temporary dir). GPU required
-// for the forwards (gfx11 HIP); steps 2-5 are host-side or single-GPU.
 #include "strata/artifact/exl3_band8_store.hpp"
 #include "strata/artifact/exl3_resident.hpp"
 #include "strata/kernels/exl3_peer_adapt.hpp"
@@ -54,7 +35,6 @@ void check(bool ok, const char* what) {
     std::printf("FAIL %s\n", what);
 }
 
-// ---- the fixture writer (mimo_engine_parity.cpp's, verbatim conventions) -------------------
 struct Tensor {
     std::string dtype;
     std::vector<int64_t> shape;
@@ -228,23 +208,6 @@ void build_fixture(const fs::path& dir, double wscale) {
     { std::ofstream out((dir / "config.json").string()); out << mini_config(); }
 }
 
-// The REAL-GEOMETRY fixture: the current MiMo model's routed-expert shape (hidden 4096,
-// moe intermediate 2048) instead of the mini 128/128.  Same writer conventions, same
-// rates (K2.5 mul1 experts, K4 dense/attention), same seed discipline - one fixed seed,
-// never re-rolled to pass.  wscale = 0.22 / sqrt(4096/128) holds the FFN output
-// distribution at the mini fixture's measured magnitudes as the fan-in grows 32x
-// (trained nets keep activations O(1); it also keeps the GPU's F16 intermediates far
-// from overflow).  This is where the CPU-vs-GPU 3%/12% row oracle is ENFORCED: measured
-// on the mini fixture (2026-11-06 recovery run, seed 1), the SAME wiring that passes
-// bitwise here still shows rel_rms 4.51% / rel_max 7.08% at layer 1 T=2 route 0
-// (expert 2, ref_l2 0.234, abs_maxref 0.0514, F16-activation rounding 0.0196%): the diagnosed
-// difference is CPU-vs-GPU arithmetic (int8-weight F32-in vs half/F16-in); the random
-// H128 weights' poor conditioning is the plausible amplifier for the relative-RMS
-// denominator, NOT a proven mechanism.
-// The gate is not waived and the seed is not discarded - the operator proofs (CPU rows
-// vs a standalone CPU recompute BITWISE; retained GPU rows vs a fresh run_multi
-// BITWISE) stay on the mini fixture, and the arithmetic gate moves to this fixture,
-// whose geometry matches where the existing 3%/12% oracle was measured (1.63%/9.91%).
 std::string geo_config() {
     return "{\"model_type\":\"mimo_v2\",\"hidden_size\":4096,\"num_hidden_layers\":2,\"vocab_size\":256,"
            "\"layernorm_epsilon\":1e-6,\"num_attention_heads\":128,\"head_dim\":32,\"v_head_dim\":32,"
@@ -260,7 +223,7 @@ void build_fixture_geo(const fs::path& dir, double wscale, bool mixed_rates = fa
     Fixture fx(dir);
     fx.wscale = wscale;
     const int E = 4096, FF = 2048, QK = 128 * 32, KV0 = 8 * 32, KV1 = 8 * 32,
-          VD = 128 * 32;   // v_dim is heads*v_head_dim (the engine validates o_proj [VD,E]
+          VD = 128 * 32;
     {
         std::vector<uint16_t> emb((size_t)256 * E);
         for (auto& e : emb) e = (uint16_t)(0x3f80 ^ (fx.rnd() & 0xff));
@@ -291,7 +254,7 @@ void build_fixture_geo(const fs::path& dir, double wscale, bool mixed_rates = fa
         fx.exl3(p + "self_attn.k_proj", E / 16, KV1 / 16, 8);
         fx.exl3(p + "self_attn.v_proj", E / 16, KV1 / 16, 8);
         fx.exl3(p + "self_attn.o_proj", VD / 16, E / 16, 8);
-        std::vector<uint16_t> sink(128);   // [n_q_head] at this geometry
+        std::vector<uint16_t> sink(128);
         for (auto& s : sink) s = k::f16_from_f32(-2.0f + 4.0f * (fx.rnd() % 1000) / 1000.0f);
         fx.bytes16(p + "self_attn.attention_sink_bias", "F16", {128}, sink);
         std::vector<float> norm(E);
@@ -309,7 +272,7 @@ void build_fixture_geo(const fs::path& dir, double wscale, bool mixed_rates = fa
             for (const char* proj : {"gate", "up", "down"})
                 fx.exl3(strata::mimo_expert_tensor(1, e, proj), proj == std::string("down") ? FF / 16 : E / 16,
                         proj == std::string("down") ? E / 16 : FF / 16,
-                        mixed_rates ? (e < 2 ? 5 : 6) : 5);   // K2.5, or K2.5 + K3 mixed
+                        mixed_rates ? (e < 2 ? 5 : 6) : 5);
     }
     {
         const std::string p = "model.mtp.layers.0.";
@@ -318,7 +281,7 @@ void build_fixture_geo(const fs::path& dir, double wscale, bool mixed_rates = fa
         fx.exl3(p + "self_attn.k_proj", E / 16, KV1 / 16, 8);
         fx.exl3(p + "self_attn.v_proj", E / 16, KV1 / 16, 8);
         fx.exl3(p + "self_attn.o_proj", VD / 16, E / 16, 8);
-        std::vector<uint16_t> sink(128);   // [n_q_head] at this geometry
+        std::vector<uint16_t> sink(128);
         for (auto& s : sink) s = k::f16_from_f32(-2.0f + 4.0f * (fx.rnd() % 1000) / 1000.0f);
         fx.bytes16(p + "self_attn.attention_sink_bias", "F16", {128}, sink);
         std::vector<float> norm(E);
@@ -344,14 +307,8 @@ struct ScopedEnv {
     ~ScopedEnv() { if (present) setenv(key, saved.c_str(), 1); else unsetenv(key); }
 };
 
-}  // namespace
+}
 
-// ---- fresh-child preflight probes ----------------------------------------------------------
-//
-// The CPU ISA detection behind the band-8 preflight is PROCESS-STATIC (exl3_moe.cpp's g_isa),
-// and the probes must not inherit CUDA state, so each case re-execs THIS binary in a fresh
-// child.  Child contract: `--child <cpu-tier> <max-isa>`; exit 0 = engine loaded (child prints
-// CHILD_OK), 2 = refused in load_engine (prints CHILD_REFUSED), anything else = a crash.
 int run_child(const std::string& exe, const std::string& base, const char* tier, const char* isa,
               const std::string& tag, std::string& cache_out) {
     cache_out = base + "/child-cache-" + tag;
@@ -364,8 +321,6 @@ int run_child(const std::string& exe, const std::string& base, const char* tier,
 }
 
 int child_main(int argc, char** argv, const std::string& base) {
-    // A FRESH process: the static ISA cache sees this child's env only, and the CUDA context
-    // is created by the child itself.
     const fs::path dir = fs::path(base) / "fixture";
     const char* tier = argc > 2 ? argv[2] : "1";
     const char* isa = argc > 3 ? argv[3] : "-";
@@ -479,37 +434,15 @@ void resident_exchange_check(const fs::path& geo_dir,
           "lost GPU-only peer refuses zero-page/file fallback");
 }
 
-// R1 prototype (STRATA_EXL3_RESIDENT_DIRECT_DMA, default off): the packed-form gather's
-// host memcpy is redundant ONLY for a source the expert backing itself declares
-// GPU-registered immutable RAM.  On the real-geometry fixture (uniform K2.5 experts, so
-// the destination slots are contiguous by ACTUAL bytes and the packed form engages):
-//   1. a FULL resident arena (the STRATA_EXL3_RESIDENT=all shape, real cudaHostRegister,
-//      gpu_registered declared) uploads each staged expert as ONE direct DMA - the
-//      counters must prove the fast path is not vacuous - and EVERY call's rows stay
-//      BITWISE identical (memcmp over finite floats; vector== would be numerical) to the
-//      flag-off gather transport, rotation calls AND a window-shaped call alike;
-//   2. the explicit "0" arm is the unset arm, byte for byte;
-//   3. an UNPINNED fake registrar that does not declare gpu_registered keeps the gather;
-//   4. a packed-STORE backing (mmap payload, the default answer) keeps the gather - the
-//      transport follows the backing's ANSWER, never the shape of the pointers;
-//   5. a no-backing stream (native mmap) keeps the gather;
-//   6. a PEER-COMPLEMENT arena (GPU-only experts exist -> mutable) keeps the gather.
-// The mixed-bit DESTINATION gate is resident_direct_dma_mixed_check below.
 void resident_direct_dma_check(const fs::path& geo_dir,
                                std::shared_ptr<const strata::Exl3Band8Store> geo_store) {
     constexpr int EMB = 4096, EXPERTS = 4, LAYER = 1;
-    // BITWISE row equality: std::vector<float>== is NUMERICAL (-0.0 == 0.0 equal, NaN never
-    // equal), so this is memcmp over floats that must all be FINITE - a NaN row fails
-    // loudly instead of quietly comparing bit patterns.
     auto rows_equal = [](const std::vector<float>& a, const std::vector<float>& b) {
         if (a.size() != b.size()) return false;
         for (float f : a) if (!std::isfinite(f)) return false;
         for (float f : b) if (!std::isfinite(f)) return false;
         return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
     };
-    // The T1 activation (one row) and a T4 window activation (four DISTINCT rows): the
-    // window call reads tokens*n_embd floats, so it MUST get its own true 4*EMB buffer -
-    // pointing a 1-row vector at it was an out-of-bounds read.
     std::vector<float> x1((size_t) EMB);
     std::vector<float> x4((size_t) 4 * EMB);
     for (int i = 0; i < EMB; ++i) x1[(size_t) i] = 0.02f * std::sin((float) i);
@@ -529,14 +462,11 @@ void resident_direct_dma_check(const fs::path& geo_dir,
         err = cudaGetErrorString(rc); (void)cudaGetLastError(); return false;
     };
     opts.unlock = [](void* p,size_t) { (void)cudaHostUnregister(p); };
-    opts.gpu_registered = true;   // what exl3_resident_host_options() declares for this registrar
-    strata::Exl3ResidentBacking::Options fake = opts;   // registers NOTHING and does not claim it
+    opts.gpu_registered = true;
+    strata::Exl3ResidentBacking::Options fake = opts;
     fake.lock = [](void*,size_t,std::string&) { return true; };
     fake.unlock = [](void*,size_t) {};
     fake.gpu_registered = false;
-    // 4 experts against a 2-slot cache: every call in the rotation below is a miss (each
-    // expert's second visit comes after two evictions), so both streams stage the same
-    // experts through their own transport, eviction for eviction.
     const std::vector<int> rotation = {0,1,2,3,0,1,2,3};
     auto make_stream = [&](std::shared_ptr<const strata::Exl3ExpertBacking> backing) {
         return std::make_unique<k::Exl3ExpertStream>(geo_dir.string(),EMB,2,2,nullptr,0,
@@ -548,8 +478,6 @@ void resident_direct_dma_check(const fs::path& geo_dir,
         return stream.run_multi(LAYER, x1.data(), &expert, 1, 1, out.data(), nullptr);
     };
     unsetenv("STRATA_EXL3_RESIDENT_DIRECT_DMA");
-    // The staged-expert/byte counters (work parity) need the diagnostic switch; it is
-    // host-side accounting only (HostSpan chrono + two counters), no behavioral change.
     ScopedEnv cache_stats_on("STRATA_EXL3_CACHE_STATS","1");
     {
         auto ram = strata::Exl3ResidentBacking::create(geo_dir.string(),groups,geo_store);
@@ -563,7 +491,6 @@ void resident_direct_dma_check(const fs::path& geo_dir,
         }
         check(ram->direct_dma_pinned(plane.trellis, whole),
               "full arena declares its first expert's nine-plane span GPU-registered");
-        // Control: flag unset.  EVERY rotation call's row is kept, in call order.
         auto control = make_stream(ram);
         std::vector<std::vector<float>> gather_rows;
         bool ok = true;
@@ -577,9 +504,6 @@ void resident_direct_dma_check(const fs::path& geo_dir,
         control->resident_direct_dma_debug(&jobs0,&bytes0,&fb0,&on0);
         check(ok && !on0 && jobs0 == 0 && bytes0 == 0 && fb0 == 0,
               "flag-off (unset) stream runs the rotation and never classifies a job as direct");
-        // A window-shaped call (tokens=4, k=2, repeated experts -> 4 distinct groups) on the
-        // TRUE 4*EMB activation; more than STRATA_EXL3_STAGE_INLINE's 2 jobs stage in one
-        // wave, so this run goes through the WORKER pool, not only the inline caller path.
         const std::vector<int32_t> window_ids = {0,1, 2,3, 0,1, 2,3};
         std::vector<float> window_gather((size_t) 8 * EMB, 0.0f);
         ok = control->run_multi(LAYER, x4.data(), window_ids.data(), 4, 2,
@@ -626,7 +550,6 @@ void resident_direct_dma_check(const fs::path& geo_dir,
                   control_after_window.staged_experts - control_stats.staged_experts ==
                       fast_after_window.staged_experts - fast_stats.staged_experts,
               "work parity: both arms staged the same experts and bytes (rotation + window)");
-        // The explicit "0" arm must be the unset arm, byte for byte.
         ScopedEnv off("STRATA_EXL3_RESIDENT_DIRECT_DMA","0");
         auto zero = make_stream(ram);
         std::vector<std::vector<float>> zero_rows;
@@ -645,8 +568,6 @@ void resident_direct_dma_check(const fs::path& geo_dir,
               "explicit \"0\" is the unset arm: no direct jobs, rows bitwise identical");
     }
     {
-        // An unpinned fake registrar that does NOT declare gpu_registered: the answer is
-        // false and the transport must stay on the gather path with the flag armed.
         ScopedEnv on("STRATA_EXL3_RESIDENT_DIRECT_DMA","1");
         auto plain = strata::Exl3ResidentBacking::create(geo_dir.string(),groups,geo_store);
         plain->activate({},fake);
@@ -660,16 +581,12 @@ void resident_direct_dma_check(const fs::path& geo_dir,
         stream->resident_direct_dma_debug(&jobs,&bytes,&fb,&enabled);
         check(enabled && jobs == 0,
               "no direct DMA without the registrar's declaration");
-        // A packed-STORE backing (mmap payload): the default answer is false even where the
-        // store's planes happen to sit contiguously in the payload file - the transport
-        // follows the ANSWER, never the pointer shape.
         auto store_stream = make_stream(geo_store);
         std::vector<float> store_row;
         check(run_one(*store_stream, 1, store_row) && rows_equal(store_row, ref),
               "packed-store (mmap) source keeps the gather path, rows bitwise");
         store_stream->resident_direct_dma_debug(&jobs,&bytes,&fb,&enabled);
         check(enabled && jobs == 0, "no direct DMA from an unregistered (mmap) backing");
-        // No backing at all (native safetensors mmap): same rule.
         auto native = make_stream(nullptr);
         std::vector<float> mmap_row;
         check(run_one(*native, 1, mmap_row) && rows_equal(mmap_row, ref),
@@ -678,10 +595,8 @@ void resident_direct_dma_check(const fs::path& geo_dir,
         check(enabled && jobs == 0, "no direct DMA without a backing");
     }
     {
-        // Peer complement: GPU-only experts exist, so the arena is mutable and must stay on
-        // the gather path even with the flag armed and the registrar GPU-registered.
         auto ram = strata::Exl3ResidentBacking::create(geo_dir.string(),groups,geo_store);
-        ram->activate({{LAYER,0}},opts);   // expert 0 GPU-only: never staged below
+        ram->activate({{LAYER,0}},opts);
         ScopedEnv on("STRATA_EXL3_RESIDENT_DIRECT_DMA","1");
         auto stream = make_stream(ram);
         bool ok = true;
@@ -695,11 +610,6 @@ void resident_direct_dma_check(const fs::path& geo_dir,
     }
 }
 
-// The R1 prototype's MIXED-BIT DESTINATION gate: when a layer's experts pack different
-// rates, the slot CAPACITY (the widest expert) exceeds the smaller experts' ACTUAL bytes,
-// the packed form's destination-contiguity check fails, and every expert stages through
-// the established per-plane jobs - the direct DMA must not engage at all, while the rows
-// stay bitwise identical flag-off vs flag-on.
 void resident_direct_dma_mixed_check(const fs::path& base) {
     constexpr int EMB = 4096, LAYER = 1;
     const fs::path dir = base / "fixture-geo-mixed", cache = base / "cache-geo-mixed";
@@ -724,7 +634,6 @@ void resident_direct_dma_mixed_check(const fs::path& base) {
     opts.gpu_registered = true;
     auto ram = strata::Exl3ResidentBacking::create(dir.string(),groups,store);
     ram->activate({},opts);
-    // Mixed geometry needs capacity scanning, exactly like the real mixed checkpoint.
     ScopedEnv var("STRATA_EXL3_VARIABLE_EXPERT_BITS","1");
     std::vector<float> x((size_t) EMB);
     for (int i = 0; i < EMB; ++i) x[(size_t) i] = 0.02f * std::sin((float) i);
@@ -783,7 +692,6 @@ void resident_direct_dma_mixed_check(const fs::path& base) {
 int main(int argc, char** argv) {
     fs::path base = fs::temp_directory_path() / ("strata-mimo-band8-parity-" + std::to_string(::getpid()));
     if (const char* t = std::getenv("STRATA_BAND8_PARITY_TMP"); t && *t) base = t;
-    // Children must see the parent's fixture root, not a new PID-derived path.
     else setenv("STRATA_BAND8_PARITY_TMP", base.c_str(), 1);
     if (argc > 2 && std::strcmp(argv[1], "--child") == 0) return child_main(argc, argv, base.string());
     std::setvbuf(stdout,nullptr,_IONBF,0);
@@ -794,11 +702,6 @@ int main(int argc, char** argv) {
                   primaryzero("STRATA_MIMO_TEST_EXPERT_CACHE_ZERO","1"),
                   handoff("STRATA_MIMO_WINDOW_HANDOFF","1"), decode("STRATA_MIMO_DECODE_HANDOFF","1"),
                   hostcpu("STRATA_MIMO_HANDOFF_CPU","1"), pread("STRATA_EXL3_NO_PREAD","0");
-        // Three physical backings, one teacher-forced prompt: native files (no band8),
-        // the persistent packed store (STRATA_MIMO_BAND8=1 + cache root), and the RUNTIME
-        // in-memory repack (STRATA_MIMO_BAND8=memory: the arena permutes the native bytes
-        // in RAM, no cache dir exists or is read) - all three must stay bitwise identical,
-        // with the CPU window tier on and off.
         for (const char* cpu : {"0","1"}) {
             ScopedEnv window("STRATA_MIMO_WINDOW_CPU",cpu);
             std::vector<float> ref, store_ram, runtime_ram;
@@ -841,9 +744,6 @@ int main(int argc, char** argv) {
         return g_failures ? 1 : 0;
     }
     if (argc == 2 && std::strcmp(argv[1],"--direct-dma-only") == 0) {
-        // R1 prototype gate (STRATA_EXL3_RESIDENT_DIRECT_DMA): the same fixture/store as
-        // the exchange check for the uniform-geometry transport, plus a dedicated
-        // MIXED-BIT fixture for the destination gate.
         const auto geo_dir = base / "fixture-geo", geo_cache = base / "cache-geo";
         if (!fs::exists(geo_dir / "config.json")) build_fixture_geo(geo_dir,0.22/std::sqrt(32.0));
         std::vector<std::string> prefixes;
@@ -861,11 +761,9 @@ int main(int argc, char** argv) {
     build_fixture(dir, 0.22);
     std::printf("fixture: %s\n", dir.string().c_str());
 
-    // Hygiene: this process controls the opt-in explicitly.
     unsetenv("STRATA_MIMO_BAND8");
     unsetenv("STRATA_EXL3_BAND8_CACHE");
 
-    // ---- 1: teacher-forced logits, native vs band-8 (the layout is the only delta) --------
     const std::vector<int> widths = {1, 2, 3, 4, 8};
     std::vector<float> lg_native, lg_band8;
     std::string err;
@@ -886,14 +784,6 @@ int main(int argc, char** argv) {
     check(diff == 0, "teacher-forced per-row logits bitwise identical native vs band8 (T1..T8 windows)");
     if (diff) std::printf("  %zu of %zu floats differ, first at %zu\n", diff, lg_native.size(), first_at);
 
-    // Window overflow: identical CPU placements and thread budget, only physical layout
-    // changes. Zero primary cache forces misses. On this MINI fixture (H=128) the engine
-    // seam runs the two BITWISE operator proofs per window - CPU rows vs a standalone
-    // same-tier recompute (wiring: ids/token/dense-row/overlay) and retained GPU rows vs a
-    // fresh run_multi - plus native-vs-band8 logits bitwise and the jobs/rows>0 counters.
-    // The CPU-vs-GPU 3%/12% arithmetic gate is DEFERRED here (ROWS=2) and ENFORCED on the
-    // real-geometry fixture below; the mini fixture's measured numbers and cause are in the
-    // build_fixture_geo comment (rel_rms 4.51% / rel_max 7.08%, wiring bitwise-clean).
     {
         ScopedEnv window("STRATA_MIMO_WINDOW_HANDOFF", "1"), cpu("STRATA_MIMO_WINDOW_CPU", "1"),
                   tier("STRATA_EXL3_CPU_TIER", "1"), threads("STRATA_MIMO_CPU_WORKERS", "8"),
@@ -938,12 +828,6 @@ int main(int argc, char** argv) {
             check(failed != 0 && err.find("after CPU publish") != std::string::npos,
                   "GPU-after-publish fault returns through CPU join and frame abort without hanging");
         }
-        // ---- the resident WINDOW GPU HITS gate (STRATA_MIMO_WINDOW_GPU_HITS): the same
-        // teacher-forced windows through the real engine, hit arm off vs on, native vs
-        // Band8 storage. The gates, all BITWISE: (a) hits-on vs hits-off native, (b) hits-on
-        // vs hits-off packed, (c) native vs packed within each arm. Participation is
-        // asserted non-vacuously (EXPECT=hits with 4 slots: T2 windows eligible and hitting;
-        // EXPECT=zero with 1 slot: every width falls back to the all-miss transport).
         {
             ScopedEnv handoff("STRATA_MIMO_WINDOW_HANDOFF", "1"),
                       decode("STRATA_MIMO_DECODE_HANDOFF", "1"), hostcpu("STRATA_MIMO_HANDOFF_CPU", "1");
@@ -975,10 +859,6 @@ int main(int argc, char** argv) {
                     if (b) std::printf("window hits slots=%s baseline packed error: %s\n", slots_s, err.c_str());
                     a = a || b;
                 }
-                // Each comparison guards its own preconditions (rcs folded into `a`,
-                // non-empty, EQUAL lengths) and fails cleanly - a memcmp on an empty or
-                // length-mismatched arm must never run (an errored arm leaves an empty
-                // vector whose data() would be compared, falsely or worse).
                 const auto bitwise = [](const std::vector<float>& x, const std::vector<float>& y) {
                     return !x.empty() && x.size() == y.size() &&
                            std::memcmp(x.data(), y.data(), x.size() * sizeof(float)) == 0;
@@ -991,12 +871,6 @@ int main(int argc, char** argv) {
                       (std::string("window GPU hits slots=") + slots_s + ": native BITWISE Band8 with hits on").c_str());
             }
         }
-        // ---- the WINDOW ROUTER SPLIT gate (STRATA_MIMO_WINDOW_ROUTER_SPLIT): the same
-        // teacher-forced windows through the real engine, only the router kernels of the
-        // T2..8 all-rows forwards swapped for the batched split pair. All BITWISE: (a)
-        // split-on vs split-off native, (b) split-on vs split-off on Band8 storage, (c)
-        // native vs Band8 with the split on. EXPECT=used asserts the split actually routed
-        // windows (never a dead flag).
         {
             ScopedEnv handoff("STRATA_MIMO_WINDOW_HANDOFF", "1"),
                       decode("STRATA_MIMO_DECODE_HANDOFF", "1"), hostcpu("STRATA_MIMO_HANDOFF_CPU", "1"),
@@ -1036,20 +910,6 @@ int main(int argc, char** argv) {
             check(a == 0 && bitwise(split_native, split_packed),
                   "window router split: native BITWISE Band8 with the split on");
         }
-        // ---- the pending-incoming x WINDOW GPU HITS x CPU-tier gate: a refill's
-        // reservation must keep its experts OFF the inline hits (never admitted, so never
-        // in the refresh tables) and OFF the CPU planner, while the GPU scratch still
-        // computes them beside REAL hits on the admitted experts. Non-vacuity is asserted
-        // both ways: EXPECT=hits (the windows must actually hit - never a silent
-        // fallback). Two comparison classes, deliberately:
-        //   A (CPU OFF, cross-pending): the pending run vs the no-pending baseline, native
-        //      and Band8 - every routed row is GPU arithmetic in both arms (admitted cache
-        //      slot vs scratch), so BITWISE is the gate. With the CPU tier on this
-        //      comparison is NOT a gate: a cold expert is CPU-eligible in the baseline but
-        //      pending-excluded in the pending arm, and the CPU tier's different arithmetic
-        //      on those rows is the documented report-only cross class.
-        //   B (CPU ON, jobs EXPECT): native vs Band8 with hits + pending + actual CPU jobs
-        //      - same plan decisions in both storages, BITWISE.
         {
             ScopedEnv handoff("STRATA_MIMO_WINDOW_HANDOFF", "1"),
                       decode("STRATA_MIMO_DECODE_HANDOFF", "1"), hostcpu("STRATA_MIMO_HANDOFF_CPU", "1"),
@@ -1091,24 +951,10 @@ int main(int argc, char** argv) {
             ScopedEnv handoff("STRATA_MIMO_WINDOW_HANDOFF", "1"),
                       decode("STRATA_MIMO_DECODE_HANDOFF", "1"), hostcpu("STRATA_MIMO_HANDOFF_CPU", "1"),
                       window_cpu("STRATA_MIMO_WINDOW_CPU", "1"),
-                      // ONE CPU group per window: with this fixture's ~2 distinct experts
-                      // per T2 window, a 2-group cap lets the CPU take every cold group,
-                      // nothing ever admits, and no window can carry a hit beside the CPU
-                      // job. Cap 1 leaves the other miss to the complement, which admits
-                      // it - later windows then hit it beside the CPU-taken cold group.
                       groups("STRATA_MIMO_WINDOW_CPU_MAX_GROUPS", "1"),
                       tier("STRATA_EXL3_CPU_TIER", "1"), threads("STRATA_MIMO_CPU_WORKERS", "8"),
                       cache0("STRATA_EXL3_CPU_CACHE_MIB", "0"),
                       hits("STRATA_MIMO_WINDOW_GPU_HITS", "1"),
-                      // slots=16 makes the T8 windows hit-eligible (16 >= 8*2): a T8
-                      // window's eight tokens route enough DISTINCT experts for ONE
-                      // window to carry a resident hit, a cold CPU group and the pending
-                      // expert's scratch row together. Narrower windows cannot: this
-                      // fixture's per-layer router pairs give a T2 window only ~2
-                      // distinct experts (measured: {2},{2,2,2}x8,{2,4,4,4} with cap
-                      // 1/2 and slots 4/8 never combined the three), and a 2-group CPU
-                      // cap on T2 lets the CPU take every cold group so nothing ever
-                      // admits - cap 1 leaves a miss for the complement to admit.
                       pin("STRATA_MIMO_TEST_EXPERT_SLOTS", "16"),
                       expect_hits("STRATA_MIMO_TEST_WINDOW_GPU_HITS_EXPECT", "simul"),
                       expect_jobs("STRATA_MIMO_TEST_WINDOW_CPU_EXPECT", "jobs"),
@@ -1129,21 +975,14 @@ int main(int argc, char** argv) {
                   "Band8 under the full combo; hits-on-vs-off is gated separately above)");
         }
         {
-            // Abort AFTER CPU publish on a window that ACTUALLY carries inline hits
-            // beside the live CPU job: the first T8 window's CPU job (cap 1) leaves the
-            // other misses to the complement to admit, so a LATER T8 window routes a
-            // resident expert (inline hit) together with a still-cold one (the CPU job).
-            // The seam fires ONLY on that combination - a run whose windows never combine
-            // the two completes normally, so this check cannot pass vacuously - and the
-            // counts ride the message (slots=16 keeps T8 hit-eligible: 16 >= 8*2).
             ScopedEnv handoff("STRATA_MIMO_WINDOW_HANDOFF", "1"),
                       decode("STRATA_MIMO_DECODE_HANDOFF", "1"), hostcpu("STRATA_MIMO_HANDOFF_CPU", "1"),
                       window_cpu("STRATA_MIMO_WINDOW_CPU", "1"),
-                      groups("STRATA_MIMO_WINDOW_CPU_MAX_GROUPS", "1"),   // same cap-1 rule
+                      groups("STRATA_MIMO_WINDOW_CPU_MAX_GROUPS", "1"),
                       tier("STRATA_EXL3_CPU_TIER", "1"), threads("STRATA_MIMO_CPU_WORKERS", "8"),
                       cache0("STRATA_EXL3_CPU_CACHE_MIB", "0"),
                       hits("STRATA_MIMO_WINDOW_GPU_HITS", "1"),
-                      pin("STRATA_MIMO_TEST_EXPERT_SLOTS", "16"),   // T4-eligible, same reason
+                      pin("STRATA_MIMO_TEST_EXPERT_SLOTS", "16"),
                       fault("STRATA_MIMO_TEST_WINDOW_CPU_FAULT", "gpu-hits");
             std::vector<float> unused;
             err.clear();
@@ -1182,12 +1021,6 @@ int main(int argc, char** argv) {
             check(strata::mimo::run_verify_logits(dir.string().c_str(), {2}, unused, err) == 0,
                   "cap zero needs neither CPU tier nor mapped handoff");
         }
-        // ---- the pending-incoming ownership seam: a refill's reservation must keep its
-        // experts OFF the CPU planner while the GPU still serves them on the scratch path
-        // (the getter is the admission_excluded UNION; the complement drops only the static
-        // table).  Full pending: zero CPU jobs and logits BITWISE the GPU-only baseline.
-        // Half pending: CPU still engages, and the engine seam asserts no selected group
-        // is pending - the unclaimed experts only.
         {
             std::vector<float> baseline;
             {
@@ -1217,12 +1050,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- 1b: window overflow at the REAL routed-expert geometry (H=4096, FF=2048) -----------
-    // The mini fixture defers the CPU-vs-GPU arithmetic gate here (see build_fixture_geo's
-    // comment for the measured mini numbers and cause).  Full engine seam: ROWS=1 runs the
-    // standalone-CPU bitwise wiring proof, the retained-GPU bitwise proof AND the 3%/12%
-    // row oracle on every CPU window row, native and packed, caps 1 and 2, with the
-    // jobs/rows>0 and canonical fills/cache/native_reads=0 counters.
     {
         const fs::path dir2 = base / "fixture-geo", cache2 = base / "cache-geo";
         build_fixture_geo(dir2, 0.22 / std::sqrt(32.0));
@@ -1254,7 +1081,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- 2: the opt-in's fast failures -----------------------------------------------------
     {
         ScopedEnv on("STRATA_MIMO_BAND8", "1");
         std::vector<float> lg;
@@ -1263,9 +1089,6 @@ int main(int argc, char** argv) {
         check(rc != 0 && err.find("STRATA_EXL3_BAND8_CACHE") != std::string::npos,
               "band8 without an explicit cache root errors naming the missing variable (before the build)");
     }
-    // ---- 2b: the CPU-tier preflight, in FRESH children (the ISA probe is process-static) ---
-    //   '0' is an explicit OFF: a GPU-only packed run must NOT be refused for the CPU's ISA.
-    //   '1' + an avx2 cap: refused in load_engine, BEFORE any payload byte exists.
     {
         const std::string exe = self_exe();
         std::string cache_off, cache_on;
@@ -1282,7 +1105,6 @@ int main(int argc, char** argv) {
         check(!fs::exists(cache_on, ec2),
               "the ISA refusal happened BEFORE any cache byte was written (no generation dir)");
     }
-    // ---- 2c: CLI fast failures through the real argument path (fresh processes) ------------
     {
         const std::string mimo = fs::path(self_exe()).parent_path().string() + "/strata-mimo";
         auto cli = [&](const std::string& extra, const std::string& cache_dir) {
@@ -1295,16 +1117,14 @@ int main(int argc, char** argv) {
             return std::make_pair(r == -1 ? -1 : WEXITSTATUS(r),
                                   std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>()));
         };
-        {   // a negative --expert-ram-cache must be refused EARLY (it would otherwise widen to
-            // a huge size_t after the pack build); exactly 0 / auto is the packed requirement.
+        {
             const auto [r, text] = cli("--expert-ram-cache -1 --max-context 512 --chunk 8",
                                        base.string() + "/cli-cache-ram");
             check(r != 0 && text.find("exactly 0") != std::string::npos &&
                   !fs::exists(base.string() + "/cli-cache-ram"),
                   "CLI: --expert-ram-cache -1 + band8 refused before any cache write");
         }
-        {   // the peer preflight: the peer may not be the primary (checked here, before the
-            // pack/cache work - setup_peer would only catch it much later).
+        {
             const auto [r, text] = cli("--peer-device 0 --max-context 512 --chunk 8",
                                        base.string() + "/cli-cache-peer");
             check(r != 0 && text.find("peer") != std::string::npos &&
@@ -1313,7 +1133,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- 3: the backing's model intercepts -------------------------------------------------
     {
         strata::Exl3Model plain(dir.string());
         check(plain.expert_layout() == strata::Exl3TrellisLayout::Native,
@@ -1344,7 +1163,6 @@ int main(int argc, char** argv) {
               "dense projections still resolve the native source shard");
         check(store->record_count() == 3 * prefixes.size(), "record count is 3 planes per prefix");
 
-        // ---- 4: the stream refuses a managed RAM cache beside a backing --------------------
         bool threw = false;
         try {
             k::Exl3ExpertStream s(dir.string(), 128, 2, 0, nullptr, (size_t) 1 << 20,
@@ -1354,15 +1172,13 @@ int main(int argc, char** argv) {
         }
         check(threw, "expert stream refuses ram_cache_bytes > 0 beside a backing (not silently lowered)");
         bool native_ok = false;
-        try {   // the same call WITHOUT the backing keeps working (0 = off is also fine, but a
-                // nonzero cache on the native path is the established behavior)
+        try {
             k::Exl3ExpertStream s(dir.string(), 128, 2, 0, nullptr, (size_t) 1 << 20,
                                   (size_t) 512 << 20, 1, 2, 8, "model.layers.");
             native_ok = true;
         } catch (...) {}
         check(native_ok, "the native stream still accepts a managed RAM cache (default path unchanged)");
 
-        // ---- 5: peer refill format guard --------------------------------------------------
         k::Exl3Peer peer;
         std::vector<k::Exl3Peer::Entry> entries;
         for (int e = 0; e < 2; ++e) {
@@ -1381,7 +1197,7 @@ int main(int argc, char** argv) {
         }
         check(peer.open(0, 128, entries, 16, 2, err), "native peer open (the None control)");
         if (!peer.valid()) { std::printf("open error: %s\n", err.c_str()); return 1; }
-        {   // an incoming BAND8-tagged candidate is ineligible for the native tier, before withdraw
+        {
             k::Exl3Peer::Replacement r;
             r.out = 0;
             r.in.layer = 1;
@@ -1397,7 +1213,7 @@ int main(int argc, char** argv) {
             check(!peer.can_replace(r) && peer.replacement_bytes(r) == 0,
                   "native peer rejects a band8-tagged refill candidate (can_replace/bytes, before any withdraw)");
         }
-        {   // the control: a native candidate of the same geometry stays eligible
+        {
             k::Exl3Peer::Replacement r;
             r.out = 0;
             r.in.layer = 1;
@@ -1414,10 +1230,10 @@ int main(int argc, char** argv) {
                   "the native candidate of the same geometry remains eligible (the guard is the tag only)");
         }
         peer.close();
-        {   // a mixed-tag subset is refused at open, before any allocation
+        {
             std::vector<k::Exl3Peer::Entry> mixed = entries;
              const strata::Exl3Linear lg = packed.linear(strata::mimo_expert_tensor(1, 2, "gate"));
-             mixed[1].g.layout = lg.layout;   // one packed tag inside a native subset
+             mixed[1].g.layout = lg.layout;
              k::Exl3Peer mixed_peer;
              std::string mixed_err;
              const bool opened = mixed_peer.open(0, 128, mixed, 16, 2, mixed_err);
@@ -1425,38 +1241,7 @@ int main(int argc, char** argv) {
                    "mixed-tag peer subset refused at open before allocation");
          }
 
-          // ---- 5b: packed peer rows at the REAL geometry (H=4096 FF=2048, nj 128/256) --------
-          // Regression pin for the 2026-11-06 full-model matrix crash: open()'s slot fill must
-          // propagate each entry's layout tag into the device descriptors.  Pre-fix, every
-          // open-filled slot kept the default Native tag over PACKED planes, and the first
-          // adapt refill - which copies the whole descriptor, tag included - left the tier
-          // holding BOTH tags; the next launch then threw
-          // "exl3: mixed trellis layout tags in FFN".  This section runs on section 1b's
-          // REAL-geometry fixture (fixture-geo: gate ki=256/nj=128, down ki=128/nj=256, K2.5
-          // mul1) and its EXISTING cache-geo store generation - the mini fixture's nj=8 makes
-          // the band-8 permutation the IDENTITY, which proved nothing about packed addressing
-          // (the 2026-11-07 audit gap this rewrite closes; the non-identity word diff is
-          // asserted below so an identity layout can never silently return).  Pinned here:
-          //   * every open-filled slot's descriptor tag is Band8 (slot_layout, test-only);
-          //   * UNWEIGHTED per-route FFN rows BYTE-EQUAL the native-twin peer at REQUESTED
-          //     multirow widths 0/2/4 (T=4, k=3, 12 routes, two permuted repeated id patterns
-          //     over three distinct experts) - a representation-only difference;
-          //   * the same rows match an INDEPENDENT GPU oracle that uploads the packed planes
-          //     itself and calls per-route exl3_moe_rows (cross-shape rule: per-row rel 5e-3,
-          //     never loosened; the oracle stays indexed 1-row while grouped arms may differ);
-          //   * under the explicit native-flag environment (see native_mode below) width 4
-          //     must ACTUALLY dispatch the native width-4 arm at this geometry (float-64KiB-LDS
-          //     floor without PEER_NATIVE_WIDTH4): native_width4() armed AND
-          //     native_width4_calls() increases across the launch.  In the DEFAULT run
-          //     (global RDNA off) widths 2/4 are REQUESTED-only labels - fallback dispatch
-          //     types are allowed and no native-width assertion runs;
-          //   * an ACTUAL replace() landing a fresh Band8 expert (same geometry, can_replace
-          //     true, pinned finite source) keeps the slot Band8-tagged and the rows
-          //     byte-correct - the exact adapt path that tripped the guard pre-fix.
          {
-            // section 1b already built fixture-geo; reuse its store generation (12 prefixes,
-            // no new payload bytes) and keep the store OWNER alive past every peer and refill
-            // job below (the packed linears point into its mmap).
             std::vector<std::string> geo_prefixes;
             for (int e = 0; e < 4; ++e)
                 for (const char* proj : {"gate", "up", "down"})
@@ -1479,16 +1264,13 @@ int main(int argc, char** argv) {
                 set(en.g, "gate"); set(en.u, "up"); set(en.d, "down");
                 return en;
             };
-            // dims come FROM the entries (no silent mini-fixture constants): H = gate.in,
-            // FF = gate.out; the down projection returns H.  Asserted wide so an identity
-            // permutation (nj=8) can never quietly come back.
             const k::Exl3Peer::Entry probe = entry_of(geo_packed, 0);
             const int EMB = probe.g.ki * 16, FFD = probe.g.nj * 16;
             check(EMB == 4096 && FFD == 2048 && probe.g.nj == 128 && probe.d.nj == 256,
                   (std::string("5b runs the real geometry (H=") + std::to_string(EMB) + " FF=" +
                    std::to_string(FFD) + " gate.nj=" + std::to_string(probe.g.nj) + " down.nj=" +
                    std::to_string(probe.d.nj) + ", not the identity-permutation mini shape)").c_str());
-            {   // non-identity proof: the packed trellis is a real permutation at these widths
+            {
                 auto diff_words = [](const strata::Exl3Linear& a, const strata::Exl3Linear& b) {
                     const size_t n = (size_t) a.ki * a.nj * a.words();
                     size_t diff = 0;
@@ -1508,10 +1290,8 @@ int main(int argc, char** argv) {
                 check(dg > 0 && dd > 0,
                       "native vs packed trellis words DIFFER (non-identity band-8 permutation)");
             }
-            // the independent oracle: its OWN device copies of the packed planes, layout tag
-            // carried, one exl3_moe_rows call per route - never Exl3Peer's code path
             struct PackedOracle {
-                std::vector<std::vector<uint8_t*>> planes;   // nine per expert, freed below
+                std::vector<std::vector<uint8_t*>> planes;
                 std::vector<k::Exl3Mat> g, u, d;
                 strata::kernels::Exl3MoeWorkspace ws;
                 bool add(const strata::Exl3Linear& lg, const strata::Exl3Linear& lu,
@@ -1540,7 +1320,7 @@ int main(int argc, char** argv) {
                         devm[p].ki = host[p].ki; devm[p].nj = host[p].nj;
                         devm[p].bits = host[p].bits; devm[p].frac = host[p].frac;
                         devm[p].cb = host[p].cb;
-                        devm[p].layout = host[p].layout;   // the tag travels with the bytes
+                        devm[p].layout = host[p].layout;
                     }
                     planes.push_back(std::move(mine));
                     g.push_back(devm[0]); u.push_back(devm[1]); d.push_back(devm[2]);
@@ -1557,15 +1337,12 @@ int main(int argc, char** argv) {
                     ++g_failures;
                     break;
                 }
-            // the shared window: T=4 tokens, k=3 (12 routes), permuted repeated ids over
-            // experts {0,1,2}; second permutation mixes the per-expert counts (3/4/5)
             const int tokens = 4, topk = 3, routes = tokens * topk;
             std::vector<float> x((size_t) tokens * EMB);
             for (size_t i = 0; i < x.size(); ++i) x[i] = ((int) ((i * 71 + 5) % 2000) - 1000) * 0.001f;
             const std::vector<std::vector<int32_t>> windows{
                 {2,0,1,2, 1,2,0,1, 0,1,2,0}, {1,1,2,0, 2,0,1,2, 0,2,2,1}};
-            std::vector<int32_t> kind(routes, 2);   // every route is peer work (unweighted rows)
-            // reference rows from the independent oracle, ONCE per window (kind==2 everywhere)
+            std::vector<int32_t> kind(routes, 2);
             auto oracle_rows = [&](const std::vector<int32_t>& ids, std::vector<float>& ref) {
                 ref.assign((size_t) routes * EMB, 3.25f);
                 strata::kernels::Exl3MoeWorkspace& ws = oracle.ws;
@@ -1598,7 +1375,6 @@ int main(int argc, char** argv) {
                 if (st) (void) cudaStreamDestroy(st);
                 return ok;
             };
-            // per-row relative rule (this file family's cross-shape convention)
             auto row_rel5e3 = [](const float* a, const float* b, size_t n, double* worst_out) {
                 double scale = 0, worst = 0;
                 for (size_t i = 0; i < n; ++i) {
@@ -1617,10 +1393,6 @@ int main(int argc, char** argv) {
                 }
                 return varied;
             };
-            // native-flag mode: the explicit environment a second fresh run sets
-            // (RDNA=1 FUSE=3 RDNA_NATIVE=1 NATIVE_GROUPED=1 PEER_NATIVE_WIDTH4=1 GEMV_SPLIT=1).
-            // Environment is read BEFORE any peer open; the default run keeps every native
-            // assertion dormant (width labels stay REQUESTED there).
             auto env_is = [](const char* name, const char* value) {
                 const char* v = std::getenv(name);
                 return v && std::strcmp(v, value) == 0;
@@ -1648,7 +1420,7 @@ int main(int argc, char** argv) {
                   "packed independent oracle produced finite rows (not sentinels) for both windows");
             for (const char* width : {"0", "2", "4"}) {
                 set_env("STRATA_EXL3_PEER_MULTIROW", width);
-                set_env("STRATA_EXL3_PEER_MULTIROW_FRAC", "1");   // the launcher's frac admission
+                set_env("STRATA_EXL3_PEER_MULTIROW_FRAC", "1");
                 std::vector<k::Exl3Peer::Entry> native_sub, packed_sub;
                 for (int e = 0; e < 3; ++e) {
                     native_sub.push_back(entry_of(geo_plain, e));
@@ -1661,7 +1433,6 @@ int main(int argc, char** argv) {
                 check(nopen && popen, (std::string("packed subset peer opens at REQUESTED width ") +
                                        width + " (H=" + std::to_string(EMB) + ")").c_str());
                 if (!popen) { std::printf("packed open error: %s\n", perr.c_str()); break; }
-                // the TARGETED metadata pin: open-filled slots carry the entry's tag
                 bool tags = true;
                 for (int e = 0; e < 3; ++e) {
                     tags = tags && packed_peer.slot_layout(1, e) == strata::Exl3TrellisLayout::Band8;
@@ -1669,9 +1440,6 @@ int main(int argc, char** argv) {
                 }
                 check(tags, (std::string("open-filled slots carry their entries' layout tag at REQUESTED width ") +
                              width + " (pre-fix: Native default over packed planes)").c_str());
-                // rows: byte-exact against the native twin (representation-only difference),
-                // then 5e-3 per row vs the independent (indexed 1-row) oracle - grouped arms
-                // may legitimately differ from it in the last ulps, never beyond the rule
                 bool bytes = true, close = true, sane = true;
                 const int64_t w4_before = packed_peer.native_width4_calls();
                 for (size_t w = 0; w < windows.size(); ++w) {
@@ -1711,18 +1479,12 @@ int main(int argc, char** argv) {
                 check(close, (std::string("packed peer rows match the independent oracle (5e-3/row) at "
                                           "REQUESTED width ") + width).c_str());
                 if (native_mode && std::string(width) == "4") {
-                    // the true native width-4 dispatch at THIS geometry: the float twin's
-                    // 64-KiB LDS floor would reject it; PEER_NATIVE_WIDTH4's fp16 slices fit -
-                    // so a rising counter is the strong "actually executed" proof
                     check(packed_peer.native_width4() &&
                           packed_peer.native_width4_calls() > w4_before,
                           "native-flags mode: width 4 ACTUALLY dispatched the native width-4 arm "
                           "(counter rose); REQUESTED alone would not pass this");
                 }
                 if (std::string(width) == "4") {
-                    // the ADAPT path: land a fresh Band8 expert (3) into expert 0's slot on the
-                    // packed tier, the same native expert on the twin, then re-run the window
-                    // over {3,1,2} - pre-fix this launch threw the mixed-layout refusal
                     check(packed_peer.enable_adaptation(4, (size_t) 8 << 20, perr) &&
                           native_peer.enable_adaptation(4, (size_t) 8 << 20, nerr),
                           "adaptation enabled on both tiers");
@@ -1742,7 +1504,7 @@ int main(int argc, char** argv) {
                     check(!packed_peer.has(1, 0) && packed_peer.has(1, 3) &&
                           packed_peer.slot_layout(1, 3) == strata::Exl3TrellisLayout::Band8,
                           "the landed slot stays Band8-tagged (the pre-fix mixed-tag source)");
-                    if (adapt) {   // post-adapt rows over the NEW resident set {3,1,2}
+                    if (adapt) {
                         const std::vector<int32_t> after{3,1,2,3, 2,3,1,2, 1,2,3,1};
                         std::vector<float> want((size_t) routes * EMB, 3.25f), got = want;
                         const bool ran = native_peer.launch(1, x.data(), after.data(), tokens, topk,
@@ -1758,14 +1520,7 @@ int main(int argc, char** argv) {
                 native_peer.close();
                 packed_peer.close();
             }
-            // Real geometry, actual adapter: peer-only compressed bytes return to
-            // pinned RAM BEFORE withdrawal; pending incoming remains readable by
-            // primary scratch and is released only after publication. CPU pointers
-            // stay fixed throughout. Compare old/new source bytes and GPU rows.
             resident_exchange_check(geo_dir,geo_store);
-            // R1 prototype transport gate (STRATA_EXL3_RESIDENT_DIRECT_DMA): the same geo
-            // fixture, the staging path itself - direct arena DMA vs gather, bitwise -
-            // plus the mixed-bit destination fixture.
             resident_direct_dma_check(geo_dir,geo_store);
             resident_direct_dma_mixed_check(base);
             set_env("STRATA_EXL3_PEER_MULTIROW", keep_w.empty() ? nullptr : keep_w.c_str());
@@ -1773,7 +1528,6 @@ int main(int argc, char** argv) {
          }
      }
 
-    // the payload lives at <cache>/<fingerprint-hex>/payload.bin; find the generation's file
     uintmax_t payload = 0;
     bool found_payload = false;
     if (fs::exists(cache))

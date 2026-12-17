@@ -72,7 +72,7 @@ class Retry(unittest.TestCase):
         self.engine.session_file.side_effect=errors
         with self.assertRaises(SessionRefused) as got: self.call()
         self.assertIs(got.exception,errors[-1])
-        self.assertEqual(self.engine.session_file.call_count,4)  # first SAVE plus three retries
+        self.assertEqual(self.engine.session_file.call_count,4)
         self.assertEqual(self.clock.now,1)
 
     def test_new_refusal_rechecks_its_larger_estimate(self):

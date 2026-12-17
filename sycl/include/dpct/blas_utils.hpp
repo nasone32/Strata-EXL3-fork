@@ -17,32 +17,8 @@
 namespace dpct {
 namespace blas {
 
-/// Parameter input/output properties are:
-/// in: input parameter
-/// out: output parameter
-/// in_out: input and output parameter
 enum class parameter_inout_prop { in, out, in_out };
 
-/// parameter_wrapper_t is a class to wrap the parameter to fit the oneMKL
-/// interface.
-/// E.g.,
-/// \code
-/// void foo(sycl::queue q, int *res) {
-///   // Declare the wrapper.
-///   parameter_wrapper_t<std::int64_t, int, parameter_inout_prop::out>
-///       res_wrapper(q, res);
-///   // parameter_wrapper_t::get_ptr() is passed as a parameter. The result is
-///   // saved into the wrapper.
-///   oneapi::mkl::...(q, ..., res_wrapper.get_ptr());
-///   // The action to copy the result in the wrapper to the original variable
-///   // is submitted when destructing the wrapper automatically.
-/// }
-/// \endcode
-/// \tparam target_t Data type to fit oneMKL parameter data type. E.g.,
-/// get_ptr() returns \tparam target_t data type and can be used as oneMKL
-/// parameter with USM memory configuration.
-/// \tparam source_t Data type of the original parameter.
-/// \tparam inout_prop The input/output property of the parameter.
 template <typename target_t, typename source_t, parameter_inout_prop inout_prop>
 class parameter_wrapper_t
     : public detail::parameter_wrapper_base_t<target_t, source_t> {
@@ -56,11 +32,7 @@ class parameter_wrapper_t
   using base_t::_target;
 
 public:
-  /// Constructor. Malloc the wrapper memory.
-  /// \param q The queue used for internal malloc and memcpy
-  /// \param source The original parameter
   parameter_wrapper_t(sycl::queue q, source_t *source) : base_t(q, source, 1) {}
-  /// Destructor. Copy back content from wrapper memory to original memory
   ~parameter_wrapper_t() {
 #ifdef DPCT_USM_LEVEL_NONE
     if (_source_attribute ==
@@ -92,29 +64,9 @@ public:
     }
 #endif
   }
-  /// Get the target memory of the wrapper to represent the wrapped variable
   target_t *get_ptr() { return _target; }
 };
 
-/// parameter_wrapper_t is a class to wrap the parameter to fit the oneMKL
-/// interface.
-/// E.g.,
-/// \code
-/// void foo(sycl::queue q, int *params, int ele_num) {
-///   // Declare the wrapper.
-///   parameter_wrapper_t<float, parameter_inout_prop::in_out> params_wrapper(
-///       q, params, ele_num);
-///   // parameter_wrapper_t::get_ptr() is passed as a parameter. The result is
-///   // saved into the wrapper.
-///   oneapi::mkl::...(q, ..., params_wrapper.get_ptr());
-///   // The action to copy the result in the wrapper to the original variable
-///   // is submitted when destructing the wrapper automatically.
-/// }
-/// \endcode
-/// \tparam target_t Data type to fit oneMKL parameter data type. E.g.,
-/// get_ptr() returns \tparam target_t data type and can be used as oneMKL
-/// parameter with USM memory configuration.
-/// \tparam inout_prop The input/output property of the parameter.
 template <typename target_t, parameter_inout_prop inout_prop>
 class parameter_wrapper_t<target_t, target_t, inout_prop>
     : public detail::parameter_wrapper_base_t<target_t, target_t> {
@@ -127,10 +79,6 @@ class parameter_wrapper_t<target_t, target_t, inout_prop>
   using base_t::_target;
 
 public:
-  /// Constructor. Malloc the wrapper memory.
-  /// \param q The queue used for internal malloc and memcpy
-  /// \param source The original parameter
-  /// \param ele_num Element number in \p source
   parameter_wrapper_t(sycl::queue q, target_t *source, size_t ele_num = 1)
       : base_t(q, source, ele_num) {
     if constexpr (inout_prop != parameter_inout_prop::out) {
@@ -141,17 +89,12 @@ public:
     }
   }
 
-  /// Constructor. Only vaild for parameter_inout_prop::in.
-  /// \param q The queue used for internal malloc and memcpy
-  /// \param source The original parameter
-  /// \param ele_num Element number in \p source
   template <parameter_inout_prop prop = inout_prop>
   parameter_wrapper_t(
       sycl::queue q, const target_t *source, size_t ele_num = 1,
       typename std::enable_if<prop == parameter_inout_prop::in>::type * = 0)
       : parameter_wrapper_t(q, const_cast<target_t *>(source), ele_num) {}
 
-  /// Destructor. Copy back content from wrapper memory to original memory
   ~parameter_wrapper_t() {
     if constexpr (inout_prop != parameter_inout_prop::in) {
       if (_need_free) {
@@ -165,7 +108,6 @@ public:
       }
     }
   }
-  /// Get the target memory of the wrapper to represent the wrapped variable
   target_t *get_ptr() { return _target; }
 };
 
@@ -194,17 +136,6 @@ using wrapper_float_in =
 using wrapper_double_in =
     parameter_wrapper_t<double, double, parameter_inout_prop::in>;
 
-/// Copy matrix data synchronously. The default leading dimension is column.
-/// \param [out] to_ptr A pointer points to the destination location.
-/// \param [in] from_ptr A pointer points to the source location.
-/// \param [in] to_ld The leading dimension the destination matrix.
-/// \param [in] from_ld The leading dimension the source matrix.
-/// \param [in] rows The number of rows of the source matrix.
-/// \param [in] cols The number of columns of the source matrix.
-/// \param [in] elem_size The element size in bytes.
-/// \param [in] direction The direction of the data copy.
-/// \param [in] queue The queue where the routine should be executed.
-/// \param [in] deps A list of events to wait for before starting copy.
 inline void
 matrix_mem_copy_sync(void *to_ptr, const void *from_ptr, std::int64_t to_ld,
                      std::int64_t from_ld, std::int64_t rows, std::int64_t cols,
@@ -225,18 +156,6 @@ matrix_mem_copy_sync(void *to_ptr, const void *from_ptr, std::int64_t to_ld,
         elem_size * rows, cols, direction, deps));
   }
 }
-/// Copy matrix data asynchronously. The default leading dimension is column.
-/// \return Output event to wait on to ensure copy is complete.
-/// \param [out] to_ptr A pointer points to the destination location.
-/// \param [in] from_ptr A pointer points to the source location.
-/// \param [in] to_ld The leading dimension the destination matrix.
-/// \param [in] from_ld The leading dimension the source matrix.
-/// \param [in] rows The number of rows of the source matrix.
-/// \param [in] cols The number of columns of the source matrix.
-/// \param [in] elem_size The element size in bytes.
-/// \param [in] direction The direction of the data copy.
-/// \param [in] queue The queue where the routine should be executed.
-/// \param [in] deps A list of events to wait for before starting copy.
 inline sycl::event
 matrix_mem_copy_async(void *to_ptr, const void *from_ptr, std::int64_t to_ld,
                       std::int64_t from_ld, std::int64_t rows,
@@ -258,18 +177,6 @@ matrix_mem_copy_async(void *to_ptr, const void *from_ptr, std::int64_t to_ld,
   return queue.single_task(events, [] {});
 }
 
-/// Copy matrix data. The default leading dimension is column.
-/// \param [out] to_ptr A pointer points to the destination location.
-/// \param [in] from_ptr A pointer points to the source location.
-/// \param [in] to_ld The leading dimension the destination matrix.
-/// \param [in] from_ld The leading dimension the source matrix.
-/// \param [in] rows The number of rows of the source matrix.
-/// \param [in] cols The number of columns of the source matrix.
-/// \param [in] elem_size The element size in bytes.
-/// \param [in] direction The direction of the data copy.
-/// \param [in] queue The queue where the routine should be executed.
-/// \param [in] async If this argument is true, the return of the function
-/// does NOT guarantee the copy is completed.
 inline void
 matrix_mem_copy(void *to_ptr, const void *from_ptr, std::int64_t to_ld,
                 std::int64_t from_ld, std::int64_t rows, std::int64_t cols,
@@ -314,12 +221,8 @@ private:
 };
 
 using descriptor_ptr = descriptor *;
-} // namespace blas
+}
 
-/// Get the value of \p s.
-/// Copy the data to host synchronously, then return the data.
-/// \param [in] p The pointer points the data.
-/// \param [in] q The queue where the memory copy should be executed.
 template <typename T> inline T get_value(const T *s, sycl::queue &q) {
   return detail::get_value(s, q);
 }
@@ -338,17 +241,6 @@ inline oneapi::mkl::transpose get_transpose(int t) {
   }
 }
 
-/// Computes the LU factorizations of a batch of general matrices.
-/// \param [in] exec_queue The queue where the routine should be executed.
-/// \param [in] n The order of the matrices.
-/// \param [in, out] a Array of pointers to matrices. These matrices will be
-/// overwritten by lower triangulars with unit diagonal elements and upper
-/// triangulars.
-/// \param [in] lda The leading dimension of the matrices.
-/// \param [out] ipiv An array stores the pivot indices. If \p ipiv is nullptr,
-/// non-pivoting LU factorization is computed.
-/// \param [out] info An array stores the error information.
-/// \param [in] batch_size The size of the batch.
 template <typename T>
 inline void getrf_batch_wrapper(sycl::queue &exec_queue, int n, T *a[], int lda,
                                 int *ipiv, int *info, int batch_size) {
@@ -357,7 +249,6 @@ inline void getrf_batch_wrapper(sycl::queue &exec_queue, int n, T *a[], int lda,
     return;
   }
   using Ty = typename ::dpct::detail::lib_data_traits_t<T>;
-  // Set the info array value to 0
   ::dpct::cs::fill<unsigned char>(exec_queue, info, 0,
                                   sizeof(int) * batch_size);
 #ifdef DPCT_USM_LEVEL_NONE
@@ -397,7 +288,6 @@ inline void getrf_batch_wrapper(sycl::queue &exec_queue, int n, T *a[], int lda,
     });
   }
 
-  // Copy back to the original buffers
   std::vector<sycl::event> events;
   for (std::int64_t i = 0; i < batch_size; ++i)
     events.push_back(::dpct::cs::memcpy(
@@ -463,27 +353,12 @@ inline void getrf_batch_wrapper(sycl::queue &exec_queue, int n, T *a[], int lda,
 #endif
 }
 
-/// Solves a system of linear equations with a batch of LU-factored square
-/// coefficient matrices, with multiple right-hand sides.
-/// \param [in] exec_queue The queue where the routine should be executed.
-/// \param [in] trans Indicates the form of the linear equations.
-/// \param [in] n The order of the matrices.
-/// \param [in] nrhs The number of right hand sides.
-/// \param [in] a Array of pointers to matrices.
-/// \param [in] lda The leading dimension of the matrices in \p a.
-/// \param [in] ipiv An array stores the pivots.
-/// \param [in, out] b Array of pointers to matrices, whose columns are
-/// the right-hand sides for the systems of equations.
-/// \param [in] ldb The leading dimension of the matrices in \p b.
-/// \param [out] info A value stores the error information.
-/// \param [in] batch_size The size of the batch.
 template <typename T>
 inline void getrs_batch_wrapper(sycl::queue &exec_queue,
                                 oneapi::mkl::transpose trans, int n, int nrhs,
                                 const T *a[], int lda, const int *ipiv, T *b[],
                                 int ldb, int *info, int batch_size) {
   using Ty = typename ::dpct::detail::lib_data_traits_t<T>;
-  // Set the info value to 0
   *info = 0;
 #ifdef DPCT_USM_LEVEL_NONE
   std::int64_t stride_a = n * lda;
@@ -531,7 +406,6 @@ inline void getrs_batch_wrapper(sycl::queue &exec_queue,
                                      scratchpad_size);
   }
 
-  // Copy back to the original buffers
   std::vector<sycl::event> events;
   for (std::int64_t i = 0; i < batch_size; ++i)
     events.push_back(::dpct::cs::memcpy(
@@ -610,22 +484,11 @@ inline void getrs_batch_wrapper(sycl::queue &exec_queue,
 #endif
 }
 
-/// Computes the inverses of a batch of LU-factored matrices.
-/// \param [in] exec_queue The queue where the routine should be executed.
-/// \param [in] n The order of the matrices.
-/// \param [in] a Array of pointers to matrices.
-/// \param [in] lda The leading dimension of the matrices in \p a.
-/// \param [in] ipiv An array stores the pivots.
-/// \param [out] b Array of pointers to inverse matrices.
-/// \param [in] ldb The leading dimension of the matrices in \p b.
-/// \param [out] info An array stores the error information.
-/// \param [in] batch_size The size of the batch.
 template <typename T>
 inline void getri_batch_wrapper(sycl::queue &exec_queue, int n, const T *a[],
                                 int lda, int *ipiv, T *b[], int ldb, int *info,
                                 int batch_size) {
   using Ty = typename ::dpct::detail::lib_data_traits_t<T>;
-  // Set the info array value to 0
   ::dpct::cs::fill<unsigned char>(exec_queue, info, 0,
                                   sizeof(int) * batch_size);
 #ifdef DPCT_USM_LEVEL_NONE
@@ -644,9 +507,6 @@ inline void getri_batch_wrapper(sycl::queue &exec_queue, int n, const T *a[],
   dpct_memcpy(host_b, b, batch_size * sizeof(T *));
 
   for (std::int64_t i = 0; i < batch_size; ++i) {
-    // Need to create a copy of input matrices "a" to keep them unchanged.
-    // Matrices "b" (copy of matrices "a") will be used as input and output
-    // parameter in oneapi::mkl::lapack::getri_batch call.
     blas::matrix_mem_copy(b_buffer_ptr + i * stride_b, host_a[i], ldb, lda, n,
                           n, sizeof(T), dpct::device_to_device, exec_queue);
   }
@@ -673,7 +533,6 @@ inline void getri_batch_wrapper(sycl::queue &exec_queue, int n, const T *a[],
                                      scratchpad, scratchpad_size);
   }
 
-  // Copy back to the original buffers
   std::vector<sycl::event> events;
   for (std::int64_t i = 0; i < batch_size; ++i)
     events.push_back(::dpct::cs::memcpy(
@@ -720,9 +579,6 @@ inline void getri_batch_wrapper(sycl::queue &exec_queue, int n, const T *a[],
   exec_queue.memcpy(b_shared, b, batch_size * sizeof(T *)).wait();
   for (std::int64_t i = 0; i < batch_size; ++i) {
     ipiv_int64_ptr[i] = ipiv_int64 + n * i;
-    // Need to create a copy of input matrices "a" to keep them unchanged.
-    // Matrices "b" (copy of matrices "a") will be used as input and output
-    // parameter in oneapi::mkl::lapack::getri_batch call.
     blas::matrix_mem_copy(b_shared[i], a_shared[i], ldb, lda, n, n, sizeof(T),
                           ::dpct::cs::memcpy_direction::device_to_device,
                           exec_queue);
@@ -746,21 +602,10 @@ inline void getri_batch_wrapper(sycl::queue &exec_queue, int n, const T *a[],
 #endif
 }
 
-/// Computes the QR factorizations of a batch of general matrices.
-/// \param [in] exec_queue The queue where the routine should be executed.
-/// \param [in] m The number of rows in the matrices.
-/// \param [in] n The number of columns in the matrices.
-/// \param [in, out] a Array of pointers to matrices. These
-/// matrices will be overwritten by the factorization data.
-/// \param [in] lda The leading dimension of the matrices in \p a.
-/// \param [out] tau An array stores the scalars.
-/// \param [out] info A value stores the error information.
-/// \param [in] batch_size The size of the batch.
 template <typename T>
 inline void geqrf_batch_wrapper(sycl::queue exec_queue, int m, int n, T *a[],
                                 int lda, T *tau[], int *info, int batch_size) {
   using Ty = typename ::dpct::detail::lib_data_traits_t<T>;
-  // Set the info value to 0
   *info = 0;
 #ifdef DPCT_USM_LEVEL_NONE
   std::int64_t stride_a = n * lda;
@@ -789,7 +634,6 @@ inline void geqrf_batch_wrapper(sycl::queue exec_queue, int m, int n, T *a[],
                                      scratchpad, scratchpad_size);
   }
 
-  // Copy back to the original buffers
   std::vector<sycl::event> events_a;
   std::vector<sycl::event> events_tau;
   for (std::int64_t i = 0; i < batch_size; ++i) {
@@ -898,25 +742,6 @@ deduce_compute_mode(std::optional<compute_type> ct, math_mode mm,
 }
 #endif
 
-/// Computes matrix-matrix product with general matrices.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] a_trans Specifies the operation applied to A.
-/// \param [in] b_trans Specifies the operation applied to B.
-/// \param [in] m Specifies the number of rows of the matrix op(A) and of the matrix C.
-/// \param [in] n Specifies the number of columns of the matrix op(B) and of the matrix C.
-/// \param [in] k Specifies the number of columns of the matrix op(A) and the number of rows of the matrix op(B).
-/// \param [in] alpha Scaling factor for the matrix-matrix product.
-/// \param [in] a Input matrix A.
-/// \param [in] a_type Data type of the matrix A.
-/// \param [in] lda Leading dimension of A.
-/// \param [in] b Input matrix B.
-/// \param [in] b_type Data type of the matrix B.
-/// \param [in] ldb Leading dimension of B.
-/// \param [in] beta Scaling factor for matrix C.
-/// \param [in, out] c Input/Output matrix C.
-/// \param [in] c_type Data type of the matrix C.
-/// \param [in] ldc Leading dimension of C.
-/// \param [in] ct Compute type.
 inline void gemm(descriptor_ptr desc_ptr, oneapi::mkl::transpose a_trans,
                  oneapi::mkl::transpose b_trans, std::int64_t m, std::int64_t n,
                  std::int64_t k, const void *alpha, const void *a,
@@ -1053,27 +878,6 @@ inline void gemm(descriptor_ptr desc_ptr, oneapi::mkl::transpose a_trans,
 #endif
 }
 
-/// Computes a batch of matrix-matrix product with general matrices.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] a_trans Specifies the operation applied to A.
-/// \param [in] b_trans Specifies the operation applied to B.
-/// \param [in] m Specifies the number of rows of the matrix op(A) and of the matrix C.
-/// \param [in] n Specifies the number of columns of the matrix op(B) and of the matrix C.
-/// \param [in] k Specifies the number of columns of the matrix op(A) and the number of rows of the matrix op(B).
-/// \param [in] alpha Scaling factor for the matrix-matrix product.
-/// \param [in] a Input matrix A.
-/// \param [in] a_type Data type of the matrix A.
-/// \param [in] lda Leading dimension of A.
-/// \param [in] b Input matrix B.
-/// \param [in] b_type Data type of the matrix B.
-/// \param [in] ldb Leading dimension of B.
-/// \param [in] beta Scaling factor for matrix C.
-/// \param [in, out] c Input/Output matrix C.
-/// \param [in] c_type Data type of the matrix C.
-/// \param [in] ldc Leading dimension of C.
-/// \param [in] batch_size Specifies the number of matrix multiply operations to perform.
-/// \param [in] scaling_type Data type of the scaling factors.
-/// \param [in] ct Compute type.
 inline void gemm_batch(descriptor_ptr desc_ptr, oneapi::mkl::transpose a_trans,
                        oneapi::mkl::transpose b_trans, std::int64_t m,
                        std::int64_t n, std::int64_t k, const void *alpha,
@@ -1230,29 +1034,6 @@ inline void gemm_batch(descriptor_ptr desc_ptr, oneapi::mkl::transpose a_trans,
 #endif
 }
 
-/// Computes a batch of matrix-matrix product with general matrices.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] a_trans Specifies the operation applied to A.
-/// \param [in] b_trans Specifies the operation applied to B.
-/// \param [in] m Specifies the number of rows of the matrix op(A) and of the matrix C.
-/// \param [in] n Specifies the number of columns of the matrix op(B) and of the matrix C.
-/// \param [in] k Specifies the number of columns of the matrix op(A) and the number of rows of the matrix op(B).
-/// \param [in] alpha Scaling factor for the matrix-matrix product.
-/// \param [in] a Input matrix A.
-/// \param [in] a_type Data type of the matrix A.
-/// \param [in] lda Leading dimension of A.
-/// \param [in] stride_a Stride between the different A matrices.
-/// \param [in] b Input matrix B.
-/// \param [in] b_type Data type of the matrix B.
-/// \param [in] ldb Leading dimension of B.
-/// \param [in] stride_b Stride between the different B matrices.
-/// \param [in] beta Scaling factor for matrix C.
-/// \param [in, out] c Input/Output matrix C.
-/// \param [in] c_type Data type of the matrix C.
-/// \param [in] ldc Leading dimension of C.
-/// \param [in] stride_c Stride between the different C matrices.
-/// \param [in] batch_size Specifies the number of matrix multiply operations to perform.
-/// \param [in] ct Compute type.
 inline void gemm_batch(descriptor_ptr desc_ptr, oneapi::mkl::transpose a_trans,
                        oneapi::mkl::transpose b_trans, std::int64_t m,
                        std::int64_t n, std::int64_t k, const void *alpha,
@@ -1408,23 +1189,6 @@ inline void gemm_batch(descriptor_ptr desc_ptr, oneapi::mkl::transpose a_trans,
   }
 }
 
-/// Performs a symmetric/hermitian rank-k update.
-/// \tparam is_hermitian True means current matrix is hermitian.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] uplo Specifies whether matrix c is upper or lower triangular.
-/// \param [in] trans Specifies op(a), the transposition operation applied to
-/// matrix a.
-/// \param [in] n Number of rows and columns of matrix c.
-/// \param [in] k Number of columns of matrix op(a).
-/// \param [in] alpha Scaling factor for the rank-k update.
-/// \param [in] a Input matrix a.
-/// \param [in] a_type Data type of the matrix a.
-/// \param [in] lda Leading dimension of the matrix a.
-/// \param [in] beta Scaling factor for the rank-k update.
-/// \param [in, out] c Input/Output matrix c.
-/// \param [in] c_type Data type of the matrix c.
-/// \param [in] ldc Leading dimension of the matrix c.
-/// \param [in] ct Compute type.
 template <bool is_hermitian>
 inline void syherk(descriptor_ptr desc_ptr, oneapi::mkl::uplo uplo,
                    oneapi::mkl::transpose trans, std::int64_t n, std::int64_t k,
@@ -1474,21 +1238,6 @@ inline void syherk(descriptor_ptr desc_ptr, oneapi::mkl::uplo uplo,
   }
 }
 
-/// This routines perform a special rank-k update of a symmetric matrix C by
-/// general matrices A and B.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] uplo Specifies whether C's data is stored in its upper or lower triangle.
-/// \param [in] trans Specifies the operation to apply.
-/// \param [in] n The number of rows and columns in C.
-/// \param [in] k The inner dimension of matrix multiplications.
-/// \param [in] alpha Scaling factor for the rank-k update.
-/// \param [in] a Input matrix A.
-/// \param [in] lda Leading dimension of A.
-/// \param [in] b Input matrix B.
-/// \param [in] ldb Leading dimension of B.
-/// \param [in] beta Scaling factor for the rank-k update.
-/// \param [in, out] c Input/Output matrix C.
-/// \param [in] ldc Leading dimension of C.
 template <class T>
 inline void syrk(descriptor_ptr desc_ptr, oneapi::mkl::uplo uplo,
                  oneapi::mkl::transpose trans, std::int64_t n, std::int64_t k,
@@ -1502,21 +1251,6 @@ inline void syrk(descriptor_ptr desc_ptr, oneapi::mkl::uplo uplo,
                                      ldb, beta, c, ldc DPCT_COMPUTE_MODE_ARG);
 }
 
-/// This routines perform a special rank-k update of a Hermitian matrix C by
-/// general matrices A and B.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] uplo Specifies whether C's data is stored in its upper or lower triangle.
-/// \param [in] trans Specifies the operation to apply.
-/// \param [in] n The number of rows and columns in C.
-/// \param [in] k The inner dimension of matrix multiplications.
-/// \param [in] alpha Scaling factor for the rank-k update.
-/// \param [in] a Input matrix A.
-/// \param [in] lda Leading dimension of A.
-/// \param [in] b Input matrix B.
-/// \param [in] ldb Leading dimension of B.
-/// \param [in] beta Scaling factor for the rank-k update.
-/// \param [in, out] c Input/Output matrix C.
-/// \param [in] ldc Leading dimension of C.
 template <class T, class Tbeta>
 inline void herk(descriptor_ptr desc_ptr, oneapi::mkl::uplo uplo,
                  oneapi::mkl::transpose trans, std::int64_t n, std::int64_t k,
@@ -1531,24 +1265,6 @@ inline void herk(descriptor_ptr desc_ptr, oneapi::mkl::uplo uplo,
                                         ldc DPCT_COMPUTE_MODE_ARG);
 }
 
-/// This routine performs a group of trsm operations. Each trsm solves an
-/// equation of the form op(A) * X = alpha * B or X * op(A) = alpha * B.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] left_right Specifies A multiplies X on the left or on the right.
-/// \param [in] upper_lower Specifies A is upper or lower triangular.
-/// \param [in] trans Specifies the operation applied to A.
-/// \param [in] unit_diag Specifies whether A is unit triangular.
-/// \param [in] m Number of rows of the B matrices.
-/// \param [in] n Number of columns of the B matrices.
-/// \param [in] alpha Scaling factor for the solutions.
-/// \param [in] a Input matrices A.
-/// \param [in] a_type Data type of the matrices A.
-/// \param [in] lda Leading dimension of the matrices A.
-/// \param [in, out] b Input and output matrices B.
-/// \param [in] b_type Data type of the matrices B.
-/// \param [in] ldb Leading dimension of the matrices B.
-/// \param [in] batch_size Specifies the number of trsm operations to perform.
-/// \param [in] ct Compute type.
 inline void trsm_batch(descriptor_ptr desc_ptr, oneapi::mkl::side left_right,
                        oneapi::mkl::uplo upper_lower,
                        oneapi::mkl::transpose trans,
@@ -1611,22 +1327,6 @@ inline void trsm_batch(descriptor_ptr desc_ptr, oneapi::mkl::side left_right,
 #endif
 }
 
-/// Computes a triangular matrix-general matrix product.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] left_right Specifies A is on the left or right side of the
-/// multiplication.
-/// \param [in] upper_lower Specifies A is upper or lower triangular.
-/// \param [in] trans Specifies the operation applied to A.
-/// \param [in] unit_diag Specifies whether A is unit triangular.
-/// \param [in] m Number of rows of B.
-/// \param [in] n Number of columns of B.
-/// \param [in] alpha Scaling factor for the matrix-matrix product.
-/// \param [in] a Input matrices A.
-/// \param [in] lda Leading dimension of the matrices A.
-/// \param [in] b Input matrices B.
-/// \param [in] ldb Leading dimension of the matrices B.
-/// \param [out] c Output matrices C.
-/// \param [in] ldc Leading dimension of the matrices C.
 template <class T>
 inline void trmm(descriptor_ptr desc_ptr, oneapi::mkl::side left_right,
                  oneapi::mkl::uplo upper_lower, oneapi::mkl::transpose trans,
@@ -1651,14 +1351,6 @@ inline void trmm(descriptor_ptr desc_ptr, oneapi::mkl::side left_right,
                                         data_c, ldc DPCT_COMPUTE_MODE_ARG);
 }
 
-/// Computes the Euclidean norm of a vector.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [out] result The result scalar.
-/// \param [in] result_type Data type of the result.
 inline void nrm2(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                  library_data_t x_type, std::int64_t incx, void *result,
                  library_data_t result_type) {
@@ -1700,17 +1392,6 @@ inline void nrm2(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
   }
 }
 
-/// Computes the dot product of two vectors.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [in] y Input vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
-/// \param [out] result The result scalar.
-/// \param [in] result_type Data type of the result.
 inline void dot(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                 library_data_t x_type, std::int64_t incx, const void *y,
                 library_data_t y_type, std::int64_t incy, void *result,
@@ -1720,17 +1401,6 @@ inline void dot(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                                result_type);
 }
 
-/// Computes the dot product of two vectors, conjugating the first vector.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [in] y Input vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
-/// \param [out] result The result scalar.
-/// \param [in] result_type Data type of the result.
 inline void dotc(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                  library_data_t x_type, std::int64_t incx, const void *y,
                  library_data_t y_type, std::int64_t incy, void *result,
@@ -1740,14 +1410,6 @@ inline void dotc(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                               result_type);
 }
 
-/// Computes the product of a vector by a scalar.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] alpha The scale factor alpha.
-/// \param [in] alpha_type The data type of alpha.
-/// \param [in, out] x Input/Output vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
 inline void scal(descriptor_ptr desc_ptr, std::int64_t n, const void *alpha,
                  library_data_t alpha_type, void *x, library_data_t x_type,
                  std::int64_t incx) {
@@ -1788,17 +1450,6 @@ inline void scal(descriptor_ptr desc_ptr, std::int64_t n, const void *alpha,
   }
 }
 
-/// Computes a vector-scalar product and adds the result to a vector.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] alpha The scale factor alpha.
-/// \param [in] alpha_type The data type of alpha.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [in, out] y Input/Output vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
 inline void axpy(descriptor_ptr desc_ptr, std::int64_t n, const void *alpha,
                  library_data_t alpha_type, const void *x,
                  library_data_t x_type, std::int64_t incx, void *y,
@@ -1845,18 +1496,6 @@ inline void axpy(descriptor_ptr desc_ptr, std::int64_t n, const void *alpha,
   }
 }
 
-/// Performs rotation of points in the plane.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in, out] x Input/Output vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [in, out] y Input/Output vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
-/// \param [in] c Scaling factor.
-/// \param [in] s Scaling factor.
-/// \param [in] cs_type Data type of the scaling factors.
 inline void rot(descriptor_ptr desc_ptr, std::int64_t n, void *x,
                 library_data_t x_type, std::int64_t incx, void *y,
                 library_data_t y_type, std::int64_t incy, const void *c,
@@ -1920,17 +1559,6 @@ inline void rot(descriptor_ptr desc_ptr, std::int64_t n, void *x,
   }
 }
 
-/// Performs modified Givens rotation of points in the plane.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in, out] x Input/Output vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [in, out] y Input/Output vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
-/// \param [in] param Array of 5 parameters.
-/// \param [in] param_type Data type of \p param.
 inline void rotm(descriptor_ptr desc_ptr, std::int64_t n, void *x,
                  library_data_t x_type, int64_t incx, void *y,
                  library_data_t y_type, int64_t incy, const void *param,
@@ -1958,15 +1586,6 @@ inline void rotm(descriptor_ptr desc_ptr, std::int64_t n, void *x,
   }
 }
 
-/// Copies a vector to another vector.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [out] y Output vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
 inline void copy(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                  library_data_t x_type, std::int64_t incx, void *y,
                  library_data_t y_type, std::int64_t incy) {
@@ -2000,15 +1619,6 @@ inline void copy(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
   }
 }
 
-/// Swaps a vector with another vector.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in, out] x Input/Output vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [in, out] y Input/Output vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
 inline void swap(descriptor_ptr desc_ptr, std::int64_t n, void *x,
                  library_data_t x_type, std::int64_t incx, void *y,
                  library_data_t y_type, std::int64_t incy) {
@@ -2042,14 +1652,6 @@ inline void swap(descriptor_ptr desc_ptr, std::int64_t n, void *x,
   }
 }
 
-/// Computes the sum of magnitudes of the vector elements.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [out] result The scalar result.
-/// \param [in] result_type Data type of \p result.
 inline void asum(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                  library_data_t x_type, std::int64_t incx, void *result,
                  library_data_t result_type) {
@@ -2084,13 +1686,6 @@ inline void asum(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
   }
 }
 
-/// Finds the index of the element with the largest absolute value in a vector.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [out] result The index of the maximal element.
 inline void iamax(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                   library_data_t x_type, std::int64_t incx,
                   std::int64_t *result) {
@@ -2119,13 +1714,6 @@ inline void iamax(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
   }
 }
 
-/// Finds the index of the element with the smallest absolute value in a vector.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [out] result The index of the minimum element.
 inline void iamin(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                   library_data_t x_type, std::int64_t incx,
                   std::int64_t *result) {
@@ -2154,49 +1742,18 @@ inline void iamin(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
   }
 }
 
-/// Finds the index of the element with the largest absolute value in a vector.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [out] result The index of the maximal element.
 inline void iamax(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                   library_data_t x_type, std::int64_t incx, int *result) {
   dpct::blas::wrapper_int_to_int64_out wrapper(desc_ptr->get_queue(), result);
   iamax(desc_ptr, n, x, x_type, incx, wrapper.get_ptr());
 }
 
-/// Finds the index of the element with the smallest absolute value in a vector.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [out] result The index of the minimum element.
 inline void iamin(descriptor_ptr desc_ptr, std::int64_t n, const void *x,
                   library_data_t x_type, std::int64_t incx, int *result) {
   dpct::blas::wrapper_int_to_int64_out wrapper(desc_ptr->get_queue(), result);
   iamin(desc_ptr, n, x, x_type, incx, wrapper.get_ptr());
 }
 
-/// Finds the least squares solutions for a batch of overdetermined linear
-/// systems. Uses the QR factorization to solve a grouped batch of linear
-/// systems with full rank matrices.
-/// \param [in] desc_ptr Descriptor.
-/// \param [in] trans Operation applied to \p a.
-/// \param [in] m The number of rows of \p a.
-/// \param [in] n The number of columns of \p a.
-/// \param [in] nrhs The number of columns of \p b.
-/// \param [in, out] a Array of pointers to matrices.
-/// \param [in] lda The leading dimension of \p a.
-/// \param [in, out] b Array of pointers to matrices.
-/// \param [in] ldb The leading dimension of \p b.
-/// \param [out] info Set to 0 if no error.
-/// \param [out] dev_info Optional. If it is not NULL : dev_info[i]==0 means the
-/// i-th problem is successful; dev_info[i]!=0 means dev_info[i] is the first
-/// zero diagonal element of the i-th \p a .
-/// \param [in] batch_size The size of the batch.
 template <typename T>
 inline sycl::event
 gels_batch_wrapper(descriptor_ptr desc_ptr, oneapi::mkl::transpose trans, int m,
@@ -2267,27 +1824,8 @@ gels_batch_wrapper(descriptor_ptr desc_ptr, oneapi::mkl::transpose trans, int m,
   });
 #endif
 }
-} // namespace blas
+}
 
-/// Computes matrix-matrix product with general matrices.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] a_trans Specifies the operation applied to A.
-/// \param [in] b_trans Specifies the operation applied to B.
-/// \param [in] m Specifies the number of rows of the matrix op(A) and of the matrix C.
-/// \param [in] n Specifies the number of columns of the matrix op(B) and of the matrix C.
-/// \param [in] k Specifies the number of columns of the matrix op(A) and the number of rows of the matrix op(B).
-/// \param [in] alpha Scaling factor for the matrix-matrix product.
-/// \param [in] a Input matrix A.
-/// \param [in] a_type Data type of the matrix A.
-/// \param [in] lda Leading dimension of A.
-/// \param [in] b Input matrix B.
-/// \param [in] b_type Data type of the matrix B.
-/// \param [in] ldb Leading dimension of B.
-/// \param [in] beta Scaling factor for matrix C.
-/// \param [in, out] c Input/Output matrix C.
-/// \param [in] c_type Data type of the matrix C.
-/// \param [in] ldc Leading dimension of C.
-/// \param [in] scaling_type Data type of the scaling factors.
 [[deprecated("Please use dpct::blas::gemm(...) instead.")]] inline void
 gemm(sycl::queue &q, oneapi::mkl::transpose a_trans,
      oneapi::mkl::transpose b_trans, int m, int n, int k, const void *alpha,
@@ -2300,26 +1838,6 @@ gemm(sycl::queue &q, oneapi::mkl::transpose a_trans,
              ldb, beta, c, c_type, ldc, scaling_type);
 }
 
-/// Computes a batch of matrix-matrix product with general matrices.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] a_trans Specifies the operation applied to A.
-/// \param [in] b_trans Specifies the operation applied to B.
-/// \param [in] m Specifies the number of rows of the matrix op(A) and of the matrix C.
-/// \param [in] n Specifies the number of columns of the matrix op(B) and of the matrix C.
-/// \param [in] k Specifies the number of columns of the matrix op(A) and the number of rows of the matrix op(B).
-/// \param [in] alpha Scaling factor for the matrix-matrix product.
-/// \param [in] a Input matrix A.
-/// \param [in] a_type Data type of the matrix A.
-/// \param [in] lda Leading dimension of A.
-/// \param [in] b Input matrix B.
-/// \param [in] b_type Data type of the matrix B.
-/// \param [in] ldb Leading dimension of B.
-/// \param [in] beta Scaling factor for matrix C.
-/// \param [in, out] c Input/Output matrix C.
-/// \param [in] c_type Data type of the matrix C.
-/// \param [in] ldc Leading dimension of C.
-/// \param [in] batch_size Specifies the number of matrix multiply operations to perform.
-/// \param [in] scaling_type Data type of the scaling factors.
 [[deprecated("Please use dpct::blas::gemm_batch(...) instead.")]] inline void
 gemm_batch(sycl::queue &q, oneapi::mkl::transpose a_trans,
            oneapi::mkl::transpose b_trans, int m, int n, int k,
@@ -2333,29 +1851,6 @@ gemm_batch(sycl::queue &q, oneapi::mkl::transpose a_trans,
                    b_type, ldb, beta, c, c_type, ldc, batch_size, scaling_type);
 }
 
-/// Computes a batch of matrix-matrix product with general matrices.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] a_trans Specifies the operation applied to A.
-/// \param [in] b_trans Specifies the operation applied to B.
-/// \param [in] m Specifies the number of rows of the matrix op(A) and of the matrix C.
-/// \param [in] n Specifies the number of columns of the matrix op(B) and of the matrix C.
-/// \param [in] k Specifies the number of columns of the matrix op(A) and the number of rows of the matrix op(B).
-/// \param [in] alpha Scaling factor for the matrix-matrix product.
-/// \param [in] a Input matrix A.
-/// \param [in] a_type Data type of the matrix A.
-/// \param [in] lda Leading dimension of A.
-/// \param [in] stride_a Stride between the different A matrices.
-/// \param [in] b Input matrix B.
-/// \param [in] b_type Data type of the matrix B.
-/// \param [in] ldb Leading dimension of B.
-/// \param [in] stride_b Stride between the different B matrices.
-/// \param [in] beta Scaling factor for matrix C.
-/// \param [in, out] c Input/Output matrix C.
-/// \param [in] c_type Data type of the matrix C.
-/// \param [in] ldc Leading dimension of C.
-/// \param [in] stride_c Stride between the different C matrices.
-/// \param [in] batch_size Specifies the number of matrix multiply operations to perform.
-/// \param [in] scaling_type Data type of the scaling factors.
 [[deprecated("Please use dpct::blas::gemm_batch(...) instead.")]] inline void
 gemm_batch(sycl::queue &q, oneapi::mkl::transpose a_trans,
            oneapi::mkl::transpose b_trans, int m, int n, int k,
@@ -2371,21 +1866,6 @@ gemm_batch(sycl::queue &q, oneapi::mkl::transpose a_trans,
                    stride_c, batch_size, scaling_type);
 }
 
-/// This routines perform a special rank-k update of a symmetric matrix C by
-/// general matrices A and B.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] uplo Specifies whether C's data is stored in its upper or lower triangle.
-/// \param [in] trans Specifies the operation to apply.
-/// \param [in] n The number of rows and columns in C.
-/// \param [in] k The inner dimension of matrix multiplications.
-/// \param [in] alpha Scaling factor for the rank-k update.
-/// \param [in] a Input matrix A.
-/// \param [in] lda Leading dimension of A.
-/// \param [in] b Input matrix B.
-/// \param [in] ldb Leading dimension of B.
-/// \param [in] beta Scaling factor for the rank-k update.
-/// \param [in, out] c Input/Output matrix C.
-/// \param [in] ldc Leading dimension of C.
 template <class T>
 [[deprecated("Please use dpct::blas::syrk(...) instead.")]] inline void
 syrk(sycl::queue &q, oneapi::mkl::uplo uplo, oneapi::mkl::transpose trans,
@@ -2396,21 +1876,6 @@ syrk(sycl::queue &q, oneapi::mkl::uplo uplo, oneapi::mkl::transpose trans,
   blas::syrk<T>(&desc, uplo, trans, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
-/// This routines perform a special rank-k update of a Hermitian matrix C by
-/// general matrices A and B.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] uplo Specifies whether C's data is stored in its upper or lower triangle.
-/// \param [in] trans Specifies the operation to apply.
-/// \param [in] n The number of rows and columns in C.
-/// \param [in] k The inner dimension of matrix multiplications.
-/// \param [in] alpha Scaling factor for the rank-k update.
-/// \param [in] a Input matrix A.
-/// \param [in] lda Leading dimension of A.
-/// \param [in] b Input matrix B.
-/// \param [in] ldb Leading dimension of B.
-/// \param [in] beta Scaling factor for the rank-k update.
-/// \param [in, out] c Input/Output matrix C.
-/// \param [in] ldc Leading dimension of C.
 template <class T, class Tbeta>
 [[deprecated("Please use dpct::blas::herk(...) instead.")]] inline void
 herk(sycl::queue &q, oneapi::mkl::uplo uplo, oneapi::mkl::transpose trans,
@@ -2421,24 +1886,6 @@ herk(sycl::queue &q, oneapi::mkl::uplo uplo, oneapi::mkl::transpose trans,
   blas::herk(&desc, uplo, trans, n, k, alpha, a, lda, b, ldb, beta, c, ldc);
 }
 
-/// This routine performs a group of trsm operations. Each trsm solves an
-/// equation of the form op(A) * X = alpha * B or X * op(A) = alpha * B.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] left_right Specifies A multiplies X on the left or on the right.
-/// \param [in] upper_lower Specifies A is upper or lower triangular.
-/// \param [in] trans Specifies the operation applied to A.
-/// \param [in] unit_diag Specifies whether A is unit triangular.
-/// \param [in] m Number of rows of the B matrices.
-/// \param [in] n Number of columns of the B matrices.
-/// \param [in] alpha Scaling factor for the solutions.
-/// \param [in] a Input matrices A.
-/// \param [in] a_type Data type of the matrices A.
-/// \param [in] lda Leading dimension of the matrices A.
-/// \param [in, out] b Input and output matrices B.
-/// \param [in] b_type Data type of the matrices B.
-/// \param [in] ldb Leading dimension of the matrices B.
-/// \param [in] batch_size Specifies the number of trsm operations to perform.
-/// \param [in] scaling_type Data type of the scaling factors.
 [[deprecated("Please use dpct::blas::trsm_batch(...) instead.")]] inline void
 trsm_batch(sycl::queue &q, oneapi::mkl::side left_right,
            oneapi::mkl::uplo upper_lower, oneapi::mkl::transpose trans,
@@ -2453,22 +1900,6 @@ trsm_batch(sycl::queue &q, oneapi::mkl::side left_right,
                    scaling_type);
 }
 
-/// Computes a triangular matrix-general matrix product.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] left_right Specifies A is on the left or right side of the
-/// multiplication.
-/// \param [in] upper_lower Specifies A is upper or lower triangular.
-/// \param [in] trans Specifies the operation applied to A.
-/// \param [in] unit_diag Specifies whether A is unit triangular.
-/// \param [in] m Number of rows of B.
-/// \param [in] n Number of columns of B.
-/// \param [in] alpha Scaling factor for the matrix-matrix product.
-/// \param [in] a Input matrices A.
-/// \param [in] lda Leading dimension of the matrices A.
-/// \param [in] b Input matrices B.
-/// \param [in] ldb Leading dimension of the matrices B.
-/// \param [out] c Output matrices C.
-/// \param [in] ldc Leading dimension of the matrices C.
 template <class T>
 [[deprecated("Please use dpct::blas::trmm(...) instead.")]] inline void
 trmm(sycl::queue &q, oneapi::mkl::side left_right,
@@ -2481,14 +1912,6 @@ trmm(sycl::queue &q, oneapi::mkl::side left_right,
                 a, lda, b, ldb, c, ldc);
 }
 
-/// Computes the Euclidean norm of a vector.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [out] result The result scalar.
-/// \param [in] result_type Data type of the result.
 [[deprecated("Please use dpct::blas::nrm2(...) instead.")]] inline void
 nrm2(sycl::queue &q, int n, const void *x, library_data_t x_type, int incx,
      void *result, library_data_t result_type) {
@@ -2497,17 +1920,6 @@ nrm2(sycl::queue &q, int n, const void *x, library_data_t x_type, int incx,
   blas::nrm2(&desc, n, x, x_type, incx, result, result_type);
 }
 
-/// Computes the dot product of two vectors.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [in] y Input vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
-/// \param [out] result The result scalar.
-/// \param [in] result_type Data type of the result.
 [[deprecated("Please use dpct::blas::dot(...) instead.")]] inline void
 dot(sycl::queue &q, int n, const void *x, library_data_t x_type, int incx,
     const void *y, library_data_t y_type, int incy, void *result,
@@ -2517,17 +1929,6 @@ dot(sycl::queue &q, int n, const void *x, library_data_t x_type, int incx,
   blas::dot(&desc, n, x, x_type, incx, y, y_type, incy, result, result_type);
 }
 
-/// Computes the dot product of two vectors, conjugating the first vector.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [in] y Input vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
-/// \param [out] result The result scalar.
-/// \param [in] result_type Data type of the result.
 [[deprecated("Please use dpct::blas::dotc(...) instead.")]] inline void
 dotc(sycl::queue &q, int n, const void *x, library_data_t x_type, int incx,
      const void *y, library_data_t y_type, int incy, void *result,
@@ -2537,14 +1938,6 @@ dotc(sycl::queue &q, int n, const void *x, library_data_t x_type, int incx,
   blas::dotc(&desc, n, x, x_type, incx, y, y_type, incy, result, result_type);
 }
 
-/// Computes the product of a vector by a scalar.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] alpha The scale factor alpha.
-/// \param [in] alpha_type The data type of alpha.
-/// \param [in, out] x Input/Output vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
 [[deprecated("Please use dpct::blas::scal(...) instead.")]] inline void
 scal(sycl::queue &q, int n, const void *alpha, library_data_t alpha_type,
      void *x, library_data_t x_type, int incx) {
@@ -2553,17 +1946,6 @@ scal(sycl::queue &q, int n, const void *alpha, library_data_t alpha_type,
   blas::scal(&desc, n, alpha, alpha_type, x, x_type, incx);
 }
 
-/// Computes a vector-scalar product and adds the result to a vector.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] n Number of elements in vector x.
-/// \param [in] alpha The scale factor alpha.
-/// \param [in] alpha_type The data type of alpha.
-/// \param [in] x Input vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [in, out] y Input/Output vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
 [[deprecated("Please use dpct::blas::axpy(...) instead.")]] inline void
 axpy(sycl::queue &q, int n, const void *alpha, library_data_t alpha_type,
      const void *x, library_data_t x_type, int incx, void *y,
@@ -2573,18 +1955,6 @@ axpy(sycl::queue &q, int n, const void *alpha, library_data_t alpha_type,
   blas::axpy(&desc, n, alpha, alpha_type, x, x_type, incx, y, y_type, incy);
 }
 
-/// Performs rotation of points in the plane.
-/// \param [in] q The queue where the routine should be executed.
-/// \param [in] n Number of elements in vector x.
-/// \param [in, out] x Input/Output vector x.
-/// \param [in] x_type Data type of the vector x.
-/// \param [in] incx Stride of vector x.
-/// \param [in, out] y Input/Output vector y.
-/// \param [in] y_type Data type of the vector y.
-/// \param [in] incy Stride of vector y.
-/// \param [in] c Scaling factor.
-/// \param [in] s Scaling factor.
-/// \param [in] cs_type Data type of the scaling factors.
 [[deprecated("Please use dpct::blas::rot(...) instead.")]] inline void
 rot(sycl::queue &q, int n, void *x, library_data_t x_type, int incx, void *y,
     library_data_t y_type, int incy, const void *c, const void *s,
@@ -2593,7 +1963,7 @@ rot(sycl::queue &q, int n, void *x, library_data_t x_type, int incx, void *y,
   desc.set_queue(&q);
   blas::rot(&desc, n, x, x_type, incx, y, y_type, incy, c, s, cs_type);
 }
-} // namespace dpct
+}
 #undef DPCT_COMPUTE_MODE_ARG
 #undef DPCT_COMPUTE_MODE_PARAM
-#endif // __DPCT_BLAS_UTILS_HPP__
+#endif

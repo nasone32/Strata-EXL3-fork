@@ -21,7 +21,7 @@ from collections import defaultdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import make_profile as mp  # noqa: E402
+import make_profile as mp
 
 
 def main():
@@ -35,7 +35,7 @@ def main():
     for spec in a.traces:
         path, weight = spec, 1.0
         head, sep, tail = spec.rpartition(":")
-        if sep:   # TRACE:WEIGHT (a Windows drive letter's colon is not followed by a number)
+        if sep:
             try:
                 path, weight = head, float(tail)
             except ValueError:
@@ -49,7 +49,7 @@ def main():
             score[p] += weight * c / total
     ranked = [p for p, _ in sorted(score.items(), key=lambda kv: (-kv[1], kv[0]))]
     seen = set(ranked)
-    for e in range(ne):          # the fill, as make_profile.py: the pairs no trace used
+    for e in range(ne):
         for layer in range(mp.N_LAYER):
             if (layer, e) not in seen:
                 ranked.append((layer, e))

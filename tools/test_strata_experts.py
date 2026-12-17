@@ -31,7 +31,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import strata_experts as se  # noqa: E402
+import strata_experts as se
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = next((c for c in se.helper_candidates(ROOT) if c.is_file() and os.access(c, os.X_OK)),
@@ -107,7 +107,6 @@ def make_qwen_model(dir_path: Path, layers: int = 2, experts: int = 3) -> None:
                            QWEN_PREFIX.format(l=l, e=e, proj=proj), ki, nj,
                            64 if (l + e) % 2 == 0 else 32, shards[which])
                 which ^= 1
-    # traps: dense projection, a norm, an ngram table, an MTP-block expert trio
     tensors["model.language_model.layers.0.self_attn.q_proj.trellis"] = \
         ("I16", [8, 8, 32], synth_bytes("dense-q", 8 * 8 * 32 * 2))
     tensors["model.language_model.layers.0.self_attn.q_proj.suh"] = ("F16", [128], b"x" * 256)
@@ -145,7 +144,7 @@ def make_mimo_model(dir_path: Path, layers: int = 3, experts: int = 2) -> None:
     tensors: dict = {}
     weight_map: dict = {}
     shard = "mimo-fix-00001-of-00001.safetensors"
-    for l in range(1, layers):  # MoE layers are 1..layers-1
+    for l in range(1, layers):
         for e in range(experts):
             for proj in ("gate", "up", "down"):
                 add_expert(tensors, weight_map, MIMO_PREFIX.format(l=l, e=e, proj=proj),
@@ -212,10 +211,8 @@ class RepackWithRealHelper(Fixtures):
         gen = Path(d["cache_root"]) / d["generation"]
         self.assertTrue((gen / "payload.bin").is_file())
         self.assertEqual((gen / "payload.bin").stat().st_size, d["payload_bytes"])
-        # the exact estimate formula: 256 reserved + every record 256-aligned
         m = se.parse_manifest(str(gen / "manifest.bin"))
         self.assertEqual(m["payload_bytes"], d["payload_bytes"])
-        # STRICT routed-expert names only: no dense, ngram, MTP-block or marker tensors
         names = {rec["name"] for rec in m["records"]}
         expected = {QWEN_PREFIX.format(l=l, e=e, proj=p) + s
                     for l in range(2) for e in range(3)
@@ -229,10 +226,8 @@ class RepackWithRealHelper(Fixtures):
             self.assertNotIn(trap, names)
         for name in names:
             self.assertTrue(se.STRICT_EXPERT_TENSOR.match(name), name)
-        # validate passes against the same model
         rv = run_cli("validate", str(out), "--model", str(self.qwen))
         self.assertEqual(rv.returncode, 0, rv.stderr)
-        # env prints exactly the two engine lines
         re_ = run_cli("env", str(out), "--model", str(self.qwen))
         self.assertEqual(re_.returncode, 0, re_.stderr)
         lines = sorted(re_.stdout.strip().splitlines())
@@ -246,13 +241,11 @@ class RepackWithRealHelper(Fixtures):
         d = json.loads(out.read_text())
         payload = Path(d["cache_root"]) / d["generation"] / "payload.bin"
         first = (payload.stat().st_mtime_ns, payload.stat().st_size)
-        # a second repack (forced descriptor replace) must REUSE the generation
         r2 = run_cli("repack", "--model", str(self.qwen), "--output", str(out),
                      "--force")
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertIn("reused", r2.stdout)
         self.assertEqual((payload.stat().st_mtime_ns, payload.stat().st_size), first)
-        # a DIFFERENT descriptor name sharing the cache root also reuses it
         out2 = self.out("reuse adopt.strata-experts.json")
         r3 = run_cli("repack", "--model", str(self.qwen), "--output", str(out2),
                      "--cache-root", d["cache_root"])
@@ -260,7 +253,7 @@ class RepackWithRealHelper(Fixtures):
         d3 = json.loads(out2.read_text())
         self.assertEqual(d3["generation"], d["generation"])
         gens = [p.name for p in Path(d["cache_root"]).iterdir() if p.is_dir()]
-        self.assertEqual(gens, [d["generation"]])  # no second 80-GiB-style copy
+        self.assertEqual(gens, [d["generation"]])
 
     def test_mimo_dense_layer0_skipped_engine_list_parity(self):
         out = self.out("mimo test.strata-experts.json")
@@ -268,12 +261,12 @@ class RepackWithRealHelper(Fixtures):
         self.assertEqual(r.returncode, 0, r.stderr)
         d = json.loads(out.read_text())
         self.assertEqual(d["family"], "mimo_v2")
-        self.assertEqual(d["moe_layers"], 2)  # layers 1 and 2; layer 0 is dense
+        self.assertEqual(d["moe_layers"], 2)
         gen = Path(d["cache_root"]) / d["generation"]
         m = se.parse_manifest(str(gen / "manifest.bin"))
         layers = {int(se.STRICT_EXPERT_TENSOR.match(rec["name"]).group(2))
                   for rec in m["records"]}
-        self.assertEqual(layers, {1, 2})  # the ENGINE's list, not 0..count-1
+        self.assertEqual(layers, {1, 2})
         rv = run_cli("validate", str(out), "--model", str(self.mimo))
         self.assertEqual(rv.returncode, 0, rv.stderr)
         re_ = run_cli("env", str(out), "--model", str(self.mimo))
@@ -299,7 +292,6 @@ class RepackWithRealHelper(Fixtures):
         self.assertEqual(rv.returncode, 2)
         self.assertTrue("fingerprints as" in rv.stderr or "source mismatch" in rv.stderr,
                         rv.stderr)
-        # family mismatch, too
         rv2 = run_cli("validate", str(out), "--model", str(self.mimo))
         self.assertEqual(rv2.returncode, 2)
         self.assertIn("family mismatch", rv2.stderr)
@@ -312,7 +304,7 @@ class RepackWithRealHelper(Fixtures):
         payload = Path(d["cache_root"]) / d["generation"] / "payload.bin"
         keep = payload.read_bytes()
         try:
-            payload.write_bytes(keep[:-256])  # truncated
+            payload.write_bytes(keep[:-256])
             rv = run_cli("validate", str(out), "--model", str(self.qwen))
             self.assertEqual(rv.returncode, 2)
             self.assertIn("!= manifest", rv.stderr)
@@ -333,7 +325,7 @@ class CliLogic(Fixtures):
         self.assertIn("dry run", r.stdout)
         self.assertFalse(out.exists())
         assets = se.assets_dir_of(out)
-        self.assertFalse(assets.exists())  # not even the assets dir was created
+        self.assertFalse(assets.exists())
 
     def test_output_suffix_enforced(self):
         out = self.out("plain.json")
@@ -351,7 +343,7 @@ class CliLogic(Fixtures):
         self.assertEqual(r.returncode, 2)
         self.assertIn("already exists", r.stderr)
         self.assertIn("--force", r.stderr)
-        self.assertEqual(out.read_text(), "{}\n")  # untouched
+        self.assertEqual(out.read_text(), "{}\n")
 
     def test_helper_failure_publishes_no_descriptor(self):
         stub = fail_helper_script(self.tmp / "helper-exit3", 3)
@@ -381,7 +373,6 @@ class CliLogic(Fixtures):
                     "--helper", str(not_exec))
         self.assertEqual(r.returncode, 2)
         self.assertIn("is not an executable file", r.stderr)
-        # the discovery path (no --helper, no default candidate) prints the build command
         empty_root = self.tmp / "empty-root"
         empty_root.mkdir(exist_ok=True)
         prev = os.environ.pop("STRATA_EXPERTS_HELPER", None)
@@ -420,7 +411,6 @@ class CliLogic(Fixtures):
         self.assertIn("neither family detected", r.stderr)
 
     def test_malformed_descriptors(self):
-        # a structurally valid descriptor for the mimo fixture, mutated case by case
         weight_map = se.read_weight_map(str(self.mimo))
         family, geometry = se.detect_family(str(self.mimo), weight_map)
         prefixes, summary = se.expert_prefixes(family, geometry)
@@ -452,7 +442,6 @@ class CliLogic(Fixtures):
                                                           "STRATA_EXL3_BAND8_CACHE": "/x"}}),
             "count-mismatch": json.dumps({**base, "record_count": 7}),
             "size-mismatch": json.dumps({**base, "expected_payload_bytes": 5}),
-            # wrong TYPES must refuse cleanly (exit 2, a message - never a traceback)
             "type-cache-root-int": json.dumps({**base, "cache_root": 5,
                                                "engine_env": {**base["engine_env"],
                                                               "STRATA_EXL3_BAND8_CACHE": 5}}),
@@ -501,7 +490,6 @@ class CliLogic(Fixtures):
         self.assertIn("missing", r.stderr.lower())
 
     def test_windows_refused_in_process(self):
-        # main() turns Refused into exit code 2 with the platform message on stderr
         saved = sys.platform
         try:
             se.sys.platform = "win32"
@@ -517,10 +505,9 @@ class CliLogic(Fixtures):
         out.write_text("ORIGINAL\n")
         with self.assertRaises(se.Refused):
             se.publish_descriptor(out, {"schema": "x"}, force=False)
-        self.assertEqual(out.read_text(), "ORIGINAL\n")  # untouched, no TOCTOU window
-        se.publish_descriptor(out, {"schema": "y"}, force=True)  # explicit replace
+        self.assertEqual(out.read_text(), "ORIGINAL\n")
+        se.publish_descriptor(out, {"schema": "y"}, force=True)
         self.assertIn('"schema": "y"', out.read_text())
-        # a real race: N concurrent no-clobber publishes to a fresh name, one winner
         import threading
         target = self.out("race fresh.strata-experts.json")
         results = []
@@ -554,7 +541,7 @@ class CliLogic(Fixtures):
                 self.assertIn("--single-gpu", r.stdout)
             else:
                 self.assertNotIn("--single-gpu", r.stdout)
-            self.assertNotIn("run-peer.sh", r.stdout)  # no misleading wrong-model hint
+            self.assertNotIn("run-peer.sh", r.stdout)
 
     def test_fingerprint_matches_helper_generation(self):
         """The Python fingerprint and the helper's generation dir must agree (guards

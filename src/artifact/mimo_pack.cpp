@@ -1,23 +1,6 @@
-// src/artifact/mimo_pack.cpp - the MiMo v2 EXL3 pack (notes/MIMO-V2-PORT.md, include/strata/artifact/
-// mimo_pack.hpp is the contract).
-//
-// MiMo's dense tensors are RECONSTRUCTED to F16 on the host at load and uploaded once; the experts
-// stay trellis on disk for the existing EXL3 expert machinery (Exl3ExpertStore/stream opened with
-// the `model.layers.` prefix - mimo_expert_tensor below is the one spelling of that name).  Two
-// load-time conversions live here and nowhere else: the BF16 embed to F16.  The o_proj
-// attention_value_scale fold is NOT applied: the checkpoint's trellis is already pre-folded (the
-// converter quantizes exllamav3's loaded - folded - weights; the dflash dir measured 0.997 vs its bf16
-// twin with NO fold and 0.610 with one, and this model went through the same pipeline - measured below,
-// the fold-on arm of the A/B degraded "The capital of France is" from " Paris, ..." to mush).
-// STRATA_MIMO_O_FOLD=1 re-applies it on the upload copy for an A/B; the dense cache always stores
-// UNFOLDED bytes, so one cache serves both arms.
 #include "strata/artifact/mimo_pack.hpp"
 
 #include "strata/artifact/exl3_model.hpp"
-// STRATA_MIMO_DENSE_F16=1 builds the reconstructed-F16 pack (the parity oracle, ~13.2 GiB dense);
-// the DEFAULT keeps the dense linears as TRELLIS on the device (~4 GiB: the attention projections,
-// layer-0 MLP and lm_head through the on-device exl3_gemv_f32 / exl3_dense_gemv_multi kernels; the
-// embed and the MTP heads stay F16 - no trellis for the embed, and the MTP module reads F16).
 #include "strata/kernels/cpu/exl3.hpp"
 
 #include <cuda_runtime.h>
@@ -35,7 +18,6 @@
 #include <stdexcept>
 #include <fcntl.h>
 #ifdef _WIN32
-// Windows: the pack cache's read-only mapping (mmap PROT_READ MAP_PRIVATE of a whole file) over CreateFileMapping
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -72,7 +54,6 @@ namespace {
 using core::MimoGeometry;
 using kernels::cpu::Exl3Codebook;
 
-// ---- fp16/bf16 <-> fp32 (the same round-to-nearest-even as the codecs) ----
 float h2f(uint16_t h) {
     uint32_t sign = (uint32_t)(h >> 15) << 31, exp = (h >> 10) & 0x1F, man = h & 0x3FF, f;
     if (exp == 0) {
@@ -102,14 +83,10 @@ uint16_t f2h(float x) {
 }
 float bf2f(uint16_t h) { uint32_t f = (uint32_t)h << 16; float o; std::memcpy(&o, &f, 4); return o; }
 
-/// A tensor read through the model's index: dtype/shape from Exl3Model::meta, bytes from this
-/// pack's own mmap of the shard (Exl3Model mmaps shards lazily for linear(); the raw handles here
-/// keep exl3_model.hpp's surface at `meta`).
 class TensorReader {
 public:
     explicit TensorReader(const Exl3Model& model) : model_(model) {}
     const StTensor* meta(const std::string& name) const { return model_.meta(name); }
-    /// nullptr when absent; the pointer stays valid for this reader's lifetime (the shard stays mapped).
     const uint8_t* bytes(const std::string& name, const StTensor** t_out = nullptr) {
         const StTensor* t = model_.meta(name);
         if (t == nullptr) { if (t_out) *t_out = nullptr; return nullptr; }
@@ -133,28 +110,20 @@ private:
     std::map<std::string, std::unique_ptr<SafetensorsFile>> shards_;
 };
 
-/// One reconstructed EXL3 linear: banded jobs of whole 128-row blocks (8 i-tiles) so the Hadamard's
-/// 128-point column blocks never straddle a band - a band is exactly exl3_reconstruct_weight on a
-/// trellis slice, and two bands of the same tensor never share a 128-row group.
 struct ReconstructJob {
     const Exl3Linear* L;
-    uint16_t* out;            ///< the tensor's host F16 buffer (UNFOLDED - the fold is an upload-time act)
-    int i0, i1;               ///< i-tile range [i0, i1)
-    std::string name;         ///< diagnostics
+    uint16_t* out;
+    int i0, i1;
+    std::string name;
 };
 
 void run_reconstruct_job(const ReconstructJob& j) {
     const int nj = j.L->nj, words = j.L->words(), n = nj * 16, ki = j.i1 - j.i0;
-    // ONE call per band: the row Hadamard mixes 128-row blocks, and a band boundary is always a
-    // 128-row boundary, so the band sees exactly its own complete blocks
     kernels::cpu::exl3_reconstruct_weight(j.L->trellis + (size_t)j.i0 * nj * words, ki, nj, j.L->bits,
                                           (Exl3Codebook)j.L->cb, j.L->suh + (size_t)j.i0 * 16,
                                           j.L->svh, j.out + (size_t)j.i0 * 16 * n, j.L->frac);
 }
 
-/// The host-side band pool: every tensor's bands are independent jobs; STRATA_MIMO_THREADS (default
-/// min(hardware_concurrency, 8), the exl3_pack requantizer's convention) threads drain them.  The
-/// first worker error stops new claims and is rethrown after the join.
 void run_reconstruct_jobs(std::vector<ReconstructJob>& jobs) {
     std::atomic<int> next{0};
     std::atomic<int> completed{0};
@@ -199,10 +168,6 @@ void run_reconstruct_jobs(std::vector<ReconstructJob>& jobs) {
     if (!err.empty()) throw std::runtime_error(err);
 }
 
-/// exl3_reconstruct_weight emits [in x out] row-major (its `out[i*n + j]` has i over the suh/in dim,
-/// j over the svh/out dim - what exl3_transpose_f16 exists to convert on the device); the pack's contract
-/// and Gemm::f16 want [out x in].  This is the host twin: dst[o*in + i] = src[i*out + o], threaded over
-/// out-row blocks with the same STRATA_MIMO_THREADS count as the band pool.
 void transpose_linear_f16(const uint16_t* src, uint16_t* dst, int64_t rows_in, int64_t cols_out) {
     const char* env = std::getenv("STRATA_MIMO_THREADS");
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
@@ -222,15 +187,6 @@ void transpose_linear_f16(const uint16_t* src, uint16_t* dst, int64_t rows_in, i
     for (std::thread& t : pool) t.join();
 }
 
-/// The DENSE-Q8 mode's load-time quantizer: a [out x in] F16 host tensor -> GGUF Q8_0 blocks, the
-/// byte layout `kernels::native_q8_0_f32` decodes (`{ fp16 d ; int8 qs[32] }`, 34 bytes per 32
-/// weights, blocks packed in row-major order over the out rows - the same blocks a GGUF Q8_0 tensor
-/// carries; the canonical S8 form of it is codes + a fp32 scale per 32 with code bias -128, per
-/// tools/canonical_xcheck.py's Q8_0 mapping).  ggml's `quantize_row_q8_0` arithmetic: per block
-/// d = amax / 127, q = round(w / d), d stored fp16 - here the quantizer is keyed to the STORED fp16
-/// d (id = 1 / f32(fp16(d))) so what the kernel decodes is the exact reference the rounding aimed
-/// at, and a final clamp to [-127, 127] covers the one-ulp fp16 rounding cases.  Threaded over
-/// out-row blocks with the same STRATA_MIMO_THREADS count as the band pool.
 void quantize_linear_q8_0(const uint16_t* w, uint8_t* out_blocks, int64_t n_in, int64_t n_out) {
     if (n_in <= 0 || n_in % 32 != 0)
         throw std::runtime_error("mimo: q8_0 needs n_in a positive multiple of 32 (got " +
@@ -270,11 +226,6 @@ void quantize_linear_q8_0(const uint16_t* w, uint8_t* out_blocks, int64_t n_in, 
     for (std::thread& t : pool) t.join();
 }
 
-// ---- v_proj's padded lanes: the checkpoint zero-pads V from head_dim_v to head_dim_qk columns
-// per head BEFORE quantizing, so the dequantized padding carries the trellis's noise of a zero
-// target, not zeros.  Measured mean |w| ratios (padded / live): 0.10 for the real K=2/2.5 encoder
-// (Viterbi, random targets), 0.21 for a 1-step greedy zero encode, ~1.0 when the lanes hold real
-// weights (a geometry misunderstanding).  0.4 separates the three with margin.
 bool v_padded_lanes_look_zero(const uint16_t* w, int64_t n_embd, int64_t kv, int64_t head_dim_qk,
                               int64_t head_dim_v) {
     const int64_t per_head = head_dim_qk, live = head_dim_v;
@@ -294,7 +245,6 @@ bool v_padded_lanes_look_zero(const uint16_t* w, int64_t n_embd, int64_t kv, int
     return ratio <= 0.4;
 }
 
-/// Read one plain (non-EXL3) tensor as F32; F32/F16/BF16 in, exactly `expect` elements.
 void read_f32(TensorReader& rd, const std::string& name, size_t expect, float* out) {
     const StTensor* t = nullptr;
     const uint8_t* p = rd.bytes(name, &t);
@@ -309,10 +259,6 @@ void read_f32(TensorReader& rd, const std::string& name, size_t expect, float* o
     } else throw std::runtime_error("mimo: " + name + ": unsupported dtype " + t->dtype);
 }
 
-/// The contract's MimoPack is a table of raw device pointers with no destructor, so the
-/// allocations mimo_pack_build made for the CURRENT pack live here: the next build retires them
-/// (an engine process builds one pack and holds it for its lifetime; the tests rebuild small ones),
-/// and an atexit handler releases whatever the process still holds at the end.
 struct DeviceAllocs {
     int device = -1;
     std::vector<void*> p;
@@ -334,7 +280,6 @@ void retire_previous_allocs() {
 }
 
 struct Histogram {
-    /// index = K*2 (2 -> K1, 5 -> K2.5); 17 entries cover K=0.5..8
     std::vector<int> counts = std::vector<int>(17, 0);
     void add(const Exl3Linear& L) {
         const int k2 = L.bits * 2 + L.frac;
@@ -342,7 +287,7 @@ struct Histogram {
     }
 };
 
-}  // namespace
+}
 
 std::string mimo_expert_tensor(int layer, int expert, const char* proj) {
     return "model.layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(expert) + "." + proj +
@@ -370,11 +315,8 @@ bool mimo_validate_checkpoint(const std::string& exl3_dir, const core::MimoGeome
         Exl3Model model(exl3_dir);
         TensorReader rd(model);
         Histogram hist;
-        Histogram expert_hist;   // the routed experts apart from the dense/MTP linears
+        Histogram expert_hist;
 
-        // ---- the per-layer attention contract.  k_proj's row count IS the layer kind: the config's
-        // hybrid_layer_pattern has lied before (the first group carries four SWA layers, not five),
-        // so the tensors are the authority the parsed list is checked against.
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const std::string p = "model.layers." + std::to_string(l) + ".";
             const int64_t kv = g.kv_heads(l);
@@ -408,7 +350,7 @@ bool mimo_validate_checkpoint(const std::string& exl3_dir, const core::MimoGeome
                     return false;
                 }
             }
-            for (const char* proj : {"q_proj", "k_proj", "v_proj"}) {   // o reads the trimmed v_dim
+            for (const char* proj : {"q_proj", "k_proj", "v_proj"}) {
                 const Exl3Linear L = model.linear(p + "self_attn." + proj);
                 if (L.in() != g.n_embd) {
                     error = "mimo: layer " + std::to_string(l) + " " + proj + " input dim " +
@@ -418,8 +360,6 @@ bool mimo_validate_checkpoint(const std::string& exl3_dir, const core::MimoGeome
                 hist.add(L);
             }
             hist.add(model.linear(p + "self_attn.o_proj"));
-            // sinks: present on exactly the SWA layers is the config's contract; a full layer
-            // carrying one is a warning (the header's rule), a missing SWA sink is a hard error
             {
                 const StTensor* sink = rd.meta(p + "self_attn.attention_sink_bias");
                 if (g.is_full(l)) {
@@ -456,7 +396,6 @@ bool mimo_validate_checkpoint(const std::string& exl3_dir, const core::MimoGeome
                             " mlp.gate.e_score_correction_bias missing, not F32 or not [n_expert]";
                     return false;
                 }
-                // every expert tensor of every projection must exist; trellis/suh/svh each
                 for (int64_t e = 0; e < g.n_expert; ++e)
                     for (const char* proj : {"gate", "up", "down"}) {
                         const std::string b = mimo_expert_tensor((int)l, (int)e, proj);
@@ -485,7 +424,6 @@ bool mimo_validate_checkpoint(const std::string& exl3_dir, const core::MimoGeome
             }
         }
 
-        // ---- the MTP heads: one full SWA-geometry block each, eh_proj and five norms ----
         for (int64_t k = 0; k < g.n_mtp_layers; ++k) {
             const std::string p = "model.mtp.layers." + std::to_string(k) + ".";
             const Exl3Linear eh = model.linear(p + "eh_proj");
@@ -507,8 +445,6 @@ bool mimo_validate_checkpoint(const std::string& exl3_dir, const core::MimoGeome
             }
             for (const char* proj : {"q_proj", "k_proj", "v_proj", "o_proj"})
                 hist.add(model.linear(p + "self_attn." + proj));
-            // attention_sink_bias presence is PER TENSOR in the checkpoint (the port note): checked,
-            // not required
             (void)rd.meta(p + "self_attn.attention_sink_bias");
             for (const char* n : {"hnorm.weight", "enorm.weight", "input_layernorm.weight",
                                   "pre_mlp_layernorm.weight", "final_layernorm.weight"}) {
@@ -527,7 +463,6 @@ bool mimo_validate_checkpoint(const std::string& exl3_dir, const core::MimoGeome
             }
         }
 
-        // ---- global tensors ----
         {
             const StTensor* emb = rd.meta("model.embed_tokens.weight");
             if (emb == nullptr || emb->dtype != "BF16" ||
@@ -570,7 +505,7 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                                           int device, std::string& error,
                                           void (*progress)(const char*), MimoInventory* inventory) {
     std::unique_ptr<MimoPack> pack;
-    DeviceAllocs allocs;   // declared outside the try: the failure path frees what it allocated
+    DeviceAllocs allocs;
     try {
         MimoInventory inv;
         std::string verr;
@@ -594,8 +529,6 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
         pack->mtp.resize((size_t)g.n_mtp_layers);
         uint64_t vram = 0;
 
-        // a failed build retires its own allocations on the way out (the registry only adopts
-        // them once the pack is being returned); a successful build leaves them for its pack
         allocs.device = device;
         allocs.p.clear();
         auto upload = [&](const void* src, size_t bytes) -> void* {
@@ -610,33 +543,22 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
         };
         auto say = [&](const char* line) { if (progress != nullptr) progress(line); };
 
-        // ---------------------------------------------------------------- the staging plan
-        // Every dense tensor the pack uploads, in ONE canonical order - the same walk builds the
-        // fresh host set and reads/writes the dense cache below.  `host` holds the tensor's
-        // UNFOLDED bytes (the o_proj fold is applied on the upload copy, so one cache serves both
-        // arms of the fold A/B); linears keep their Exl3Linear in `keep` for the band pool.
         struct Staged {
             std::string name;
-            bool is_f32 = false;      // false: F16 bytes
-            bool foldable = false;    // o_proj (the attention_value_scale candidate)
+            bool is_f32 = false;
+            bool foldable = false;
             bool check_v_pad = false;
-            int linear = -1;          // index into `keep`, when a reconstructed linear
-            int trellis_linear = -1;  // index into `keep`, when a TRELLIS-planes entry (three uploads)
-            // what the engine SERVES the tensor as (the cache always stores the F16 bytes):
-            //   F16 - the reconstructed weight uploaded as F16 (the --dense-f16 arm)
-            //   Q8  - the F16 quantized at upload to GGUF q8_0 blocks (--dense-q8 arm)
-            //   TRELLIS - the raw planes; with `linear >= 0` the F16 bytes are still reconstructed
-            //             and cached (q8 mode's layer-0 MLP: the trellis is smaller AND at M = 1 the
-            //             decode reads 3 x 25 MB of planes against 3 x 71 MB of q8 blocks)
+            int linear = -1;
+            int trellis_linear = -1;
             enum Serve { F16, Q8, TRELLIS } serve = F16;
-            size_t bytes = 0;         // the tensor's size in bytes (the planes' total, trellis kind)
+            size_t bytes = 0;
             std::vector<uint8_t> host;
             std::function<void(void*)> place;
-            std::function<void(void*)> place_q8;     // the Q8 arm's placement (blocks pointer)
-            std::function<void(MimoTrellis&)> place_t;   // the trellis kind's placement
+            std::function<void(void*)> place_q8;
+            std::function<void(MimoTrellis&)> place_t;
         };
         std::vector<Staged> staged;
-        std::vector<Exl3Linear> keep;   // the mmaps outlive this function; the structs must too
+        std::vector<Exl3Linear> keep;
         auto add_linear = [&](const std::string& name, Exl3Linear L, bool fold_scale, bool check_v_pad,
                               std::function<void(void*)> place) {
             keep.push_back(std::move(L));
@@ -649,12 +571,6 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
             t.place = std::move(place);
             staged.push_back(std::move(t));
         };
-        // TRELLIS-DENSE (the default mode): the raw planes of the non-MTP dense linears, uploaded as
-        // stored - no reconstruction, no cache (the F16 path's cache stores F16 bytes), no fold (the
-        // trellis is pre-folded).  STRATA_MIMO_DENSE_F16=1 takes the reconstructed-F16 route instead,
-        // with the trellis views left null.  STRATA_MIMO_DENSE_Q8=1 reconstructs the SAME F16 bytes
-        // (one dense cache serves F16 and q8 - the plan is identical) and quantizes them to GGUF q8_0
-        // blocks at upload for `q8_serve` tensors; the rest keep their trellis planes.
         const bool dense_f16 = [] {
             const char* e = std::getenv("STRATA_MIMO_DENSE_F16");
             return e != nullptr && e[0] == '1';
@@ -663,12 +579,6 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
             const char* e = std::getenv("STRATA_MIMO_DENSE_Q8");
             return e != nullptr && e[0] == '1';
         }();
-        // WHICH dense linears the q8 arm quantizes (STRATA_MIMO_Q8_SET, a comma list of
-        // q,k,v,o,lm; default all): the trade-curve knob - every subset keeps the rest on their
-        // trellis planes, so the arena gives back the difference.  Measured per-tensor value at
-        // M = 1 (gfx1100, the A/C arms of the 2026-10-28 experiment): the lm_head is the best
-        // byte ever spent (2.07 -> 0.79 ms/token for +0.19 GiB net), o_proj next (6.2 -> 2.7 for
-        // +0.89), the qkv set last (12.0 -> 5.9 for +1.6).
         const auto q8_want = [dense_q8](char which) {
             if (!dense_q8) return false;
             const char* e = std::getenv("STRATA_MIMO_Q8_SET");
@@ -684,11 +594,11 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                                const std::function<void(void*)>& place16,
                                const std::function<void(void*)>& place_q8 = nullptr, bool q8_serve = false) {
             if (dense_f16 || dense_q8) {
-                add_linear(name, L, fold_scale, /*check_v_pad=*/false, place16);   // views stay null
+                add_linear(name, L, fold_scale, false, place16);
                 if (dense_q8 && q8_serve) {
                     staged.back().serve = Staged::Q8;
                     staged.back().place_q8 = place_q8;
-                } else if (dense_q8) {   // keeps the trellis planes; the F16 bytes feed the cache only
+                } else if (dense_q8) {
                     staged.back().serve = Staged::TRELLIS;
                     staged.back().trellis_linear = staged.back().linear;
                     staged.back().place_t = place_t;
@@ -724,19 +634,19 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
         for (int64_t l = 0; l < g.n_layers; ++l) {
             const std::string p = "model.layers." + std::to_string(l) + ".";
             const bool moe = g.is_moe(l);
-            add_trellis(p + "self_attn.q_proj", model.linear(p + "self_attn.q_proj"), /*fold=*/false,
+            add_trellis(p + "self_attn.q_proj", model.linear(p + "self_attn.q_proj"), false,
                         [pck = pack.get(), idx = (size_t)l](MimoTrellis& t) { pck->layers[idx].tq = t; },
                         [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].q = q; },
                         [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].q8q.w = q; }, q8_want('q'));
-            add_trellis(p + "self_attn.k_proj", model.linear(p + "self_attn.k_proj"), /*fold=*/false,
+            add_trellis(p + "self_attn.k_proj", model.linear(p + "self_attn.k_proj"), false,
                         [pck = pack.get(), idx = (size_t)l](MimoTrellis& t) { pck->layers[idx].tk = t; },
                         [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].k = q; },
                         [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].q8k.w = q; }, q8_want('k'));
-            add_trellis(p + "self_attn.v_proj", model.linear(p + "self_attn.v_proj"), /*fold=*/false,
+            add_trellis(p + "self_attn.v_proj", model.linear(p + "self_attn.v_proj"), false,
                         [pck = pack.get(), idx = (size_t)l](MimoTrellis& t) { pck->layers[idx].tv = t; },
                         [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].v = q; },
                         [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].q8v.w = q; }, q8_want('v'));
-            add_trellis(p + "self_attn.o_proj", model.linear(p + "self_attn.o_proj"), /*fold=*/true,
+            add_trellis(p + "self_attn.o_proj", model.linear(p + "self_attn.o_proj"), true,
                         [pck = pack.get(), idx = (size_t)l](MimoTrellis& t) { pck->layers[idx].to = t; },
                         [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].o = q; },
                         [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].q8o.w = q; }, q8_want('o'));
@@ -744,7 +654,7 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                 const StTensor* t = rd.meta(p + "mlp.gate.weight");
                 const uint8_t* raw = rd.bytes(p + "mlp.gate.weight");
                 std::vector<uint8_t> gate((size_t)t->nelem() * 2);
-                std::memcpy(gate.data(), raw, gate.size());   // F16, as stored
+                std::memcpy(gate.data(), raw, gate.size());
                 add_bytes(p + "mlp.gate.weight", false, std::move(gate),
                           [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].router = q; });
                 std::vector<float> bias((size_t)g.n_expert);
@@ -752,17 +662,17 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                 add_bytes(p + "mlp.gate.e_score_correction_bias", true, f32_bytes(bias.data(), bias.size()),
                           [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].e_score = q; });
             } else {
-                add_trellis(p + "mlp.gate_proj", model.linear(p + "mlp.gate_proj"), /*fold=*/false,
+                add_trellis(p + "mlp.gate_proj", model.linear(p + "mlp.gate_proj"), false,
                             [pck = pack.get(), idx = (size_t)l](MimoTrellis& t) {
                                 pck->layers[idx].tffn_gate = t;
                             },
                             [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].ffn_gate = q; });
-                add_trellis(p + "mlp.up_proj", model.linear(p + "mlp.up_proj"), /*fold=*/false,
+                add_trellis(p + "mlp.up_proj", model.linear(p + "mlp.up_proj"), false,
                             [pck = pack.get(), idx = (size_t)l](MimoTrellis& t) {
                                 pck->layers[idx].tffn_up = t;
                             },
                             [pck = pack.get(), idx = (size_t)l](void* q) { pck->layers[idx].ffn_up = q; });
-                add_trellis(p + "mlp.down_proj", model.linear(p + "mlp.down_proj"), /*fold=*/false,
+                add_trellis(p + "mlp.down_proj", model.linear(p + "mlp.down_proj"), false,
                             [pck = pack.get(), idx = (size_t)l](MimoTrellis& t) {
                                 pck->layers[idx].tffn_down = t;
                             },
@@ -813,7 +723,7 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
             norm_stage("input_layernorm.weight", &MimoPack::MtpHead::norm_attn);
             norm_stage("pre_mlp_layernorm.weight", &MimoPack::MtpHead::norm_mlp);
             norm_stage("final_layernorm.weight", &MimoPack::MtpHead::norm_final);
-            if (rd.meta(p + "self_attn.attention_sink_bias") != nullptr) {   // presence is per tensor
+            if (rd.meta(p + "self_attn.attention_sink_bias") != nullptr) {
                 std::vector<float> sink((size_t)g.n_q_head);
                 read_f32(rd, p + "self_attn.attention_sink_bias", sink.size(), sink.data());
                 add_bytes(p + "self_attn.attention_sink_bias", true, f32_bytes(sink.data(), sink.size()),
@@ -822,9 +732,6 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
         }
 
         {
-            // STRATA_MIMO_LM_F16=1 keeps the lm_head RECONSTRUCTED F16 as well as (not instead of)
-            // the trellis planes: the MTP module argmaxes through the pack's F16 lm_head directly
-            // (the engine sets this when --mtp is on; +1.25 GiB, the arena auto-fills around it)
             const bool lm_f16 = [] {
                 const char* e = std::getenv("STRATA_MIMO_LM_F16");
                 return e != nullptr && e[0] == '1';
@@ -832,7 +739,7 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
             if (lm_f16)
                 add_linear("lm_head", model.linear("lm_head"), false, false,
                            [pck = pack.get()](void* q) { pck->lm_head = q; });
-            add_trellis("lm_head", model.linear("lm_head"), /*fold=*/false,
+            add_trellis("lm_head", model.linear("lm_head"), false,
                         [pck = pack.get()](MimoTrellis& t) { pck->tlm = t; },
                         [pck = pack.get()](void* q) { pck->lm_head = q; },
                         [pck = pack.get()](void* q) { pck->lm_q8.w = q; }, q8_want('l'));
@@ -851,22 +758,10 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                       [pck = pack.get()](void* q) { pck->norm_final = q; });
         }
 
-        // ---------------------------------------------------------------- the dense cache
-        // <dir>/strata-mimo-dense-cache[-lmf16].bin: every staged tensor's UNFOLDED bytes, plan order,
-        // contiguous; <dir>/strata-mimo-dense-cache[-lmf16].manifest: format, the fingerprint (config.json's
-        // bytes + the geometry that shapes the tensors) and one "name f16|f32 elems" line per tensor.
-        // Read via mmap PROT_READ MAP_PRIVATE only; written once through temp names + rename.
-        // STRATA_MIMO_DENSE_CACHE=0 disables both sides.  A cache hit still runs the validator above
-        // (the index cross-check) and uploads from the map; a miss rebuilds and rewrites the cache.
-        // The -lmf16 suffix separates the STRATA_MIMO_LM_F16=1 plan (the engine sets it with --mtp:
-        // one extra staged lm_head F16) from the default plan - two valid plans must not thrash one
-        // cache file (each switch would pay the full ~8-minute rebuild).
         const bool cache_enabled = [] {
             const char* e = std::getenv("STRATA_MIMO_DENSE_CACHE");
             return e == nullptr || e[0] != '0';
-        }() && (dense_f16 || dense_q8);   // the cache stores the reconstructed-F16 bytes; the trellis
-                                         // mode has nothing to cache (the planes upload as stored), and
-                                         // the q8 mode stages the SAME F16 plan (it quantizes at upload)
+        }() && (dense_f16 || dense_q8);
         const bool lm_f16_cache = [] {
             const char* e = std::getenv("STRATA_MIMO_LM_F16");
             return e != nullptr && e[0] == '1';
@@ -901,8 +796,6 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
             return h;
         };
 
-        // the o_proj fold: env-gated while its convention is being settled (see the header).  The
-        // cache stores unfolded bytes; the fold is applied to the UPLOAD COPY only.
         const bool fold_o = [] {
             const char* e = std::getenv("STRATA_MIMO_O_FOLD");
             return e != nullptr && e[0] == '1';
@@ -918,7 +811,6 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                 t.place(upload(bytes, t.bytes));
             }
         };
-        /// the Q8 arm's upload: (optionally folded) [out x in] F16 bytes -> GGUF q8_0 blocks -> device
         auto upload_staged_q8 = [&](const Staged& t, const void* bytes) {
             std::vector<uint16_t> folded;
             if (t.foldable && fold_o) {
@@ -933,8 +825,6 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
             quantize_linear_q8_0((const uint16_t*)bytes, blocks.data(), L.in(), L.out());
             t.place_q8(upload(blocks.data(), blocks.size()));
         };
-        /// the raw trellis planes of one entry, as stored (the default mode's dense path and the q8
-        /// mode's layer-0 MLP; no fold - the trellis is pre-folded)
         auto upload_staged_trellis = [&](const Staged& t) {
             const Exl3Linear& L = keep[(size_t)t.trellis_linear];
             MimoTrellis v;
@@ -972,7 +862,7 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                 long count = 0;
                 bool ok = std::sscanf(man.c_str(), "strata-mimo-dense-cache 2 %llx %ld", &fp_file, &count) == 2 &&
                           count == (long)staged.size() && fp_file == fingerprint();
-                if (ok) {   // two header lines, then one "name f16|f32 elems" line per tensor
+                if (ok) {
                     size_t pos = 0;
                     for (int i = 0; i < 2 && pos != std::string::npos; ++i) pos = man.find('\n', pos) + 1;
                     for (long i = 0; ok && i < count; ++i) {
@@ -1013,13 +903,12 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                 if (t.serve == Staged::Q8)
                     upload_staged_q8(t, (const uint8_t*)cache_map + off);
                 else if (t.serve == Staged::TRELLIS)
-                    upload_staged_trellis(t);   // q8 mode's layer-0 MLP: the planes, not the cached F16
+                    upload_staged_trellis(t);
                 else
                     upload_staged(t, (const uint8_t*)cache_map + off);
                 off += t.bytes;
             }
         } else {
-            // ---- the fresh build: fill every staged tensor's host bytes, then upload + write the cache
             say("mimo: staging norms, routers, sinks and the embedding");
             std::vector<ReconstructJob> jobs;
             for (Staged& t : staged) {
@@ -1032,14 +921,13 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                                                  std::to_string(L.ki) + " nj " + std::to_string(L.nj) + ": " +
                                                  e.what());
                     }
-                    if (t.linear < 0) continue;   // the default mode: no F16 bytes exist for this entry
-                    // q8 mode's layer-0 MLP falls through: the F16 bytes below feed the cache only
+                    if (t.linear < 0) continue;
                 }
                 if (t.linear < 0) continue;
                 const Exl3Linear& L = keep[(size_t)t.linear];
                 t.host.resize(t.bytes);
                 uint16_t* out = (uint16_t*)t.host.data();
-                const int band = 8;   // i-tiles per band = 128 rows = one Hadamard block
+                const int band = 8;
                 for (int i0 = 0; i0 < L.ki; i0 += band)
                     jobs.push_back({&L, out, i0, std::min(i0 + band, L.ki), t.name});
             }
@@ -1054,8 +942,8 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                 cache_out = std::fopen(cache_tmp.c_str(), "wb");
             }
             for (Staged& t : staged) {
-                if (t.trellis_linear >= 0 && t.linear < 0) continue;   // the planes went up above
-                if (t.linear >= 0) {   // recon is [in x out]; the pack serves [out x in]
+                if (t.trellis_linear >= 0 && t.linear < 0) continue;
+                if (t.linear >= 0) {
                     const Exl3Linear& L = keep[(size_t)t.linear];
                     if (t.check_v_pad &&
                         !v_padded_lanes_look_zero((const uint16_t*)t.host.data(), L.in(),
@@ -1075,7 +963,7 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
                     upload_staged_q8(t, t.host.data());
                 else if (t.serve != Staged::TRELLIS)
                     upload_staged(t, t.host.data());
-                std::vector<uint8_t>().swap(t.host);   // free the host copy right after its upload
+                std::vector<uint8_t>().swap(t.host);
             }
             if (cache_out != nullptr) {
                 std::fclose(cache_out);
@@ -1100,7 +988,7 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
         }
         pack->vram_bytes = vram;
         say("mimo: pack built");
-        {   // the pack owns the registry now; the previous pack's memory (if any) retires
+        {
             std::lock_guard<std::mutex> lk(g_allocs_mu);
             if (!g_allocs_atexit) {
                 g_allocs_atexit = true;
@@ -1114,7 +1002,7 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
         }
         return pack;
     } catch (const std::exception& e) {
-        {   // a failed build frees everything it allocated
+        {
             for (void* q : allocs.p) (void)cudaFree(q);
             allocs.p.clear();
         }
@@ -1123,4 +1011,4 @@ std::unique_ptr<MimoPack> mimo_pack_build(const std::string& exl3_dir, const cor
     }
 }
 
-}  // namespace strata
+}

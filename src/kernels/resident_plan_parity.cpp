@@ -1,14 +1,3 @@
-// src/kernels/resident_plan_parity.cpp - the verify window's device-built expert plan (#783 PR-e: the parallel
-// grouping and the prefix scan that replaced thread 0's serial pass) against a host replay of its contract:
-// distinct experts in routing order, each with its entries ascending, `ptr[g]` = the expert's slot, counts / start /
-// dst / tok / start2 in the host pool's layout.
-//
-// n = 1..80 entries (a window of up to kVerifyMaxT tokens x 10 experts), ids drawn from pools of 3..512 experts so
-// duplicates run from "every entry the same expert" to "all distinct", with and without a slot table (`slot_off`).
-// Both modes are run: with a `skip` word (ring when the plan was built, 0 when an expert was not resident - and
-// then the plan is untouched) and without one (the all-resident graph: a non-resident expert gives an empty plan and
-// sets *plan_err).
-// Every word of the plan the host pool would read is compared with memcmp. GPU, synthetic, no model.
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -29,7 +18,7 @@ void ck(cudaError_t e, const char* w) {
         std::exit(2);
     }
 }
-}  // namespace
+}
 
 int main() {
     const int K = 10, NE = 512;
@@ -38,7 +27,7 @@ int main() {
     const size_t plan_words = (size_t) (ptr_off + 4 * capx + capx + 16);
     std::mt19937 rng(783);
     const long long blob = 1337;
-    uint8_t* const cache_base = reinterpret_cast<uint8_t*>(uintptr_t(0x40000000));   // never dereferenced
+    uint8_t* const cache_base = reinterpret_cast<uint8_t*>(uintptr_t(0x40000000));
 
     int32_t *d_ids, *d_res, *d_plan;
     unsigned long long* d_off;
@@ -52,7 +41,7 @@ int main() {
     ck(cudaMalloc(&d_err, 4), "err");
 
     std::vector<int32_t> res(NE);
-    for (int e = 0; e < NE; ++e) res[e] = (e * 37 + 11) % 1000;      // distinct slots, not the identity
+    for (int e = 0; e < NE; ++e) res[e] = (e * 37 + 11) % 1000;
     std::vector<unsigned long long> off(1024);
     for (int s = 0; s < 1024; ++s) off[s] = (unsigned long long) s * 4096 + (s % 7) * 64;
     ck(cudaMemcpy(d_res, res.data(), NE * 4, cudaMemcpyHostToDevice), "res");
@@ -67,10 +56,9 @@ int main() {
             const bool use_off = (n + variant) % 2 == 1;
             ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "ids");
 
-            // host replay
             std::vector<int32_t> counts = {0, n, 0}, start, dst(n), tok(n);
             std::vector<unsigned long long> ptr;
-            std::vector<int> first_seen;     // group -> expert
+            std::vector<int> first_seen;
             for (int i = 0; i < n; ++i) {
                 int g = -1;
                 for (size_t q = 0; q < first_seen.size(); ++q)
@@ -90,7 +78,7 @@ int main() {
             }
             start[groups] = n;
 
-            for (int mode = 0; mode < 2; ++mode) {   // 0: general kernel with a skip word, 1: all resident
+            for (int mode = 0; mode < 2; ++mode) {
                 ck(cudaMemset(d_plan, 0xAB, plan_words * 4), "fill");
                 ck(cudaMemset(d_skip, 0, 4), "skip0");
                 ck(cudaMemset(d_err, 0, 4), "err0");
@@ -119,7 +107,6 @@ int main() {
         }
     }
 
-    // a routed expert that is not resident: the general kernel leaves the plan alone and zeroes *skip
     {
         std::vector<int32_t> res2 = res;
         res2[5] = -1;

@@ -1,23 +1,3 @@
-// src/kernels/gdn_parity.cpp - P2.S2's test for the GDN recurrence, the conv and the two norms.
-//
-// `ref/gdn.py` carries eleven PROPERTY checks, several of which exist because a rival reading of the SOURCE
-// produces well-formed output.  The four that the kernels here can be wrong about are re-pinned below, each
-// asserted OBSERVABLE against a deliberately-wrong computation before the kernel is judged:
-//
-//   1. MODULO head pairing, h % h_k, not INTERLEAVE.  With H_k=2 and H_v=4 the two give [0,1,0,1] and
-//      [0,0,1,1]: they differ at h=1 and h=2.  Both produce a full-rank state of the right shape.
-//   2. Decay applied BEFORE the rank-1 update.  Applying it after is a one-line move that keeps every shape
-//      and every magnitude.
-//   3. The conv's SLIDE DIRECTION.  `kernel[0]` must read the OLDEST state row and the new input must land in
-//      the LAST state row; reversing either is invisible on a symmetric state, so the state rows here are
-//      labelled so each position is identifiable.
-//   4. `l2_norm`'s `+ eps` is an absolute floor on the SQUARED NORM, not on the mean.  The mean reading
-//      differs by sqrt(S) = 11.3x at S = 128.  `ref/gdn.py` PROPERTY 1 instruments the derivation, so it is
-//      not taken on trust there either.
-//
-// It also checks the STATE LAYOUT, which is the one place these kernels intentionally differ from the
-// reference: (S, h_v, S) with j fastest instead of (S, S, h_v).  A layout mix-up is silent, so the state is
-// filled with a value that encodes its own coordinates.
 #include "strata/kernels/gdn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -43,10 +23,6 @@ void check(cudaError_t e, const char* what) {
 
 float sigmoid_f(float x) { return 1.0f / (1.0f + std::exp(-x)); }
 
-/// The reference's `gdn_step`, with switches for the rival readings.
-///
-/// `state` is passed in the REFERENCE layout (S, S, h_v) - i.e. (i, j, h) - so that this function is a
-/// transcription of `ref/gdn.py` and not of the kernel.
 void ref_step(std::vector<double>& state, const std::vector<float>& q, const std::vector<float>& k,
               const std::vector<float>& v, const std::vector<float>& gate, const std::vector<float>& beta,
               int S, int h_k, int h_v, std::vector<float>& o, bool modulo_heads, bool decay_first) {
@@ -71,7 +47,6 @@ void ref_step(std::vector<double>& state, const std::vector<float>& q, const std
     o = oo;
 }
 
-/// `ref/gdn.py::conv_step` in its own (d_conv, C) row-major orientation.
 void ref_conv(std::vector<float>& cs, const std::vector<float>& x, const std::vector<float>& kern, int C,
               int dc, std::vector<float>& out) {
     out.assign((size_t) C, 0.0f);
@@ -94,7 +69,7 @@ double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
     return d / (m > 1e-30 ? m : 1e-30);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool selftest = false;
@@ -103,15 +78,12 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: gdn_parity [--selftest]\n"); return 2; }
     }
 
-    const int S = 128, h_k = 16, h_v = 48;      // the artifact's real geometry
+    const int S = 128, h_k = 16, h_v = 48;
     std::mt19937 rng(2024);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
     int bad = 0;
 
-    // ================= 1. the recurrence =================
     {
-        // The state encodes its own coordinates, so a layout mix-up cannot pass: reading (i,j,h) where the
-        // buffer holds (i,h,j) gives a DIFFERENT number, not a wrong-but-plausible one.
         std::vector<double> st_ref((size_t) S * S * h_v);
         std::vector<float> st_dev((size_t) S * h_v * S);
         for (int i = 0; i < S; ++i)
@@ -119,7 +91,7 @@ int main(int argc, char** argv) {
                 for (int h = 0; h < h_v; ++h) {
                     const float val = (float) (0.001 * (i + 2 * j + 3 * h) - 1.0);
                     st_ref[(size_t) (i * S + j) * h_v + h] = val;
-                    st_dev[(size_t) (i * h_v + h) * S + j] = val;   // (S, h_v, S), j fastest
+                    st_dev[(size_t) (i * h_v + h) * S + j] = val;
                 }
 
         std::vector<float> q((size_t) h_k * S), k((size_t) h_k * S), v((size_t) h_v * S), gate((size_t) h_v),
@@ -127,14 +99,13 @@ int main(int argc, char** argv) {
         for (auto& x : q) x = gauss(rng) * 0.1f;
         for (auto& x : k) x = gauss(rng) * 0.1f;
         for (auto& x : v) x = gauss(rng);
-        for (auto& x : gate) x = -(2.0f + 4.0f * (float) (rng() % 100) / 100.0f);   // dec in (0.0025, 0.135]
+        for (auto& x : gate) x = -(2.0f + 4.0f * (float) (rng() % 100) / 100.0f);
         for (auto& x : beta) x = (float) (rng() % 100) / 100.0f;
 
         std::vector<float> want_o;
         std::vector<double> st_mod = st_ref;
         ref_step(st_mod, q, k, v, gate, beta, S, h_k, h_v, want_o, true, true);
 
-        // the traps
         {
             std::vector<double> a = st_ref;
             std::vector<float> oo;
@@ -151,15 +122,9 @@ int main(int argc, char** argv) {
             const double rel = rel_l1(want_o, oo);
             std::printf("  %-42s %-4s (%.2f%% apart)\n", "decay before vs after the update",
                         rel > 0.05 ? "yes" : "*** NO ***", rel * 100);
-            // The two readings differ by exactly `k (x) (beta * v * (1 - dec))`, so the fixture is only able
-            // to see the trap when `dec` is far from 1 and `beta` is far from 0.  The first version used
-            // gate in [-0.99, 0] - dec in [0.37, 1] - and managed 3.25%, which is a threshold the wrong
-            // reading nearly clears.  Deep decay is also the realistic regime: `ssm_a = -exp(A_log) < 0` and
-            // softplus is positive, so gate is comfortably negative in the real model.
             if (!(rel > 0.05)) ++bad;
         }
 
-        // the kernel
         float *d_st = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_g = nullptr, *d_b = nullptr,
               *d_o = nullptr;
         check(cudaMalloc(&d_st, st_dev.size() * 4), "st");
@@ -183,7 +148,6 @@ int main(int argc, char** argv) {
         check(cudaMemcpy(got_o.data(), d_o, got_o.size() * 4, cudaMemcpyDeviceToHost), "cgo");
         check(cudaMemcpy(got_st.data(), d_st, got_st.size() * 4, cudaMemcpyDeviceToHost), "cgst");
 
-        // o, and the STATE read back through the declared layout
         const double rel_o = rel_l1(want_o, got_o);
         double rel_st = 0, mag_st = 0;
         for (int i = 0; i < S; ++i)
@@ -197,13 +161,9 @@ int main(int argc, char** argv) {
         rel_st /= (mag_st > 1e-30 ? mag_st : 1e-30);
         std::printf("\n  %-42s rel %.3e\n", "o vs reference", rel_o);
         std::printf("  %-42s rel %.3e\n", "state (read via (S,h_v,S)) vs reference", rel_st);
-        // The kernel accumulates in f32 and the reference in f64, and the state is a RECURRENCE over 128
-        // terms, so 1e-5 is the arithmetic's floor here and not a structural allowance.
         if (!(rel_o <= 1e-5)) { std::printf("    *** o over 1e-5 ***\n"); ++bad; }
         if (!(rel_st <= 1e-5)) { std::printf("    *** state over 1e-5 ***\n"); ++bad; }
 
-        // a zero state stays zero, and a zero gate/beta leaves the state untouched (the reference's
-        // PROPERTY 4 setup) - a cheap independent invariant that no layout can fake
         {
             std::vector<float> zero(st_dev.size(), 0.0f), zg((size_t) h_v, 0.0f), zb((size_t) h_v, 0.0f);
             check(cudaMemcpy(d_st, zero.data(), zero.size() * 4, cudaMemcpyHostToDevice), "z0");
@@ -219,21 +179,14 @@ int main(int argc, char** argv) {
             if (!ok) ++bad;
         }
 
-        // ephemeral state: unchanged when the state is untouched but beta=1 — the delta rule writing k*d
         cudaFree(d_st); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_g); cudaFree(d_b); cudaFree(d_o);
     }
 
-    // ================= 2. the conv =================
     {
-        const int C = 24, dc = 4;      // small, so the host reference is a plain loop
-        // TWO DIFFERENT LAYOUTS MEET HERE, and this is where the first version of this test failed at 0.136.
-        // `ref/gdn.py` carries the conv state as (d_conv-1, C) ROW-MAJOR - (i, c) at i*C + c - because it is
-        // numpy.  The kernel carries it as (C, d_conv-1) with c fastest - c*(dc-1) + i - because that is
-        // ggml's `ne = {d_conv-1, C}` with ne0 fast, and it is a runtime buffer so either is legal.  The
-        // mapping between them is written out below rather than assumed, in both directions.
+        const int C = 24, dc = 4;
         std::vector<float> cs_ref((size_t) (dc - 1) * C), x((size_t) C), kern((size_t) dc * C);
         for (int i = 0; i < dc - 1; ++i)
-            for (int c = 0; c < C; ++c) cs_ref[(size_t) (i * C + c)] = (float) (10 * (i + 1) + c);  // labelled
+            for (int c = 0; c < C; ++c) cs_ref[(size_t) (i * C + c)] = (float) (10 * (i + 1) + c);
         for (int c = 0; c < C; ++c) x[(size_t) c] = (float) (100 + c);
         for (size_t i = 0; i < kern.size(); ++i) kern[i] = gauss(rng);
 
@@ -256,17 +209,12 @@ int main(int argc, char** argv) {
         ref_conv(cs_want_ref, x, kern, C, dc, want);
         const std::vector<float> cs_want = to_dev_layout(cs_want_ref);
 
-        // THE LAYOUT: the manifest's `ssm_conv1d.weight` has ne = [d_conv, C], so ne0 = d_conv is fast.
-        // The kernel takes `kW[c*dc + i]`; the reference's `kern` is (dc, C) row-major.  The transcription
-        // below is the ONLY place the two meet.
         std::vector<float> kW((size_t) C * dc);
         for (int c = 0; c < C; ++c)
             for (int i = 0; i < dc; ++i) kW[(size_t) (c * dc + i)] = kern[(size_t) (i * C + c)];
-        // and the rival reading, which must differ or the fixture cannot see a transposed weight
         std::vector<float> kW_wrong((size_t) C * dc);
         for (size_t i = 0; i < kern.size(); ++i) kW_wrong[i] = kern[i];
         {
-            // apply the WRONG layout by hand: tap i of channel c is kW[c*dc+i] read as kW[i*C+c]
             std::vector<float> cs2 = cs;
             std::vector<float> out_bad((size_t) C, 0.0f);
             for (int c = 0; c < C; ++c) {
@@ -301,7 +249,6 @@ int main(int argc, char** argv) {
         cudaFree(d_cs); cudaFree(d_x); cudaFree(d_w); cudaFree(d_o);
     }
 
-    // ================= 3. l2_norm =================
     {
         const int rows = 16, cols = 128;
         std::vector<float> x((size_t) rows * cols), x_ref;
@@ -314,10 +261,6 @@ int main(int argc, char** argv) {
             const float inv = (float) (1.0 / std::sqrt(acc + (double) eps));
             for (int i = 0; i < cols; ++i) x_ref[(size_t) (r * cols + i)] *= inv;
         }
-        // The rival reading puts THE SAME eps on the MEAN instead of on the squared norm, which at
-        // ||x||^2 ~ 1152 and cols = 128 changes the divisor from sqrt(1152) to sqrt(9) - a factor of 11.3, so
-        // the trap is large here.  It would be a much smaller correction on a near-zero row, where the floor
-        // is the whole answer; that regime is not what this fixture exercises.
         std::vector<float> x_mean = x;
         for (int r = 0; r < rows; ++r) {
             double acc = 0;
@@ -342,7 +285,6 @@ int main(int argc, char** argv) {
         cudaFree(d_x);
     }
 
-    // ================= 4. the closing norm =================
     {
         const int S2 = 128, hv2 = 8;
         std::vector<float> o((size_t) hv2 * S2), z((size_t) hv2 * S2), sn((size_t) S2), y_ref((size_t) hv2 * S2);
@@ -373,7 +315,6 @@ int main(int argc, char** argv) {
         std::printf("\n  %-42s rel %.3e\n", "out norm (rms * ssm_norm * sigmoid z)", rel);
         if (!(rel <= 1e-6)) ++bad;
 
-        // SiLU instead of sigmoid is the qwen3.5 reading; `ref/gdn.py` says this artifact does NOT use it
         std::vector<float> y_silu(y_ref.size());
         for (int h = 0; h < hv2; ++h) {
             double acc = 0;
@@ -392,10 +333,6 @@ int main(int argc, char** argv) {
         cudaFree(d_o); cudaFree(d_z); cudaFree(d_sn); cudaFree(d_y);
     }
 
-    // ================= 5. the verify-window kernels, T = 1..8, bitwise against the single-token kernels =================
-    // gdn_ab_multi and gdn_step_norm_multi are documented as bitwise `fused_gdn_ab` / `fused_gdn_step_norm` per
-    // token (verify_kernels.hpp). Every T from 1 to kVerifyMaxT is its own exact-T instantiation, so each is run,
-    // and every output and the state are compared with memcmp (not a tolerance).
     {
         const int n_embd = 2560, qk = S * h_k, C = 2 * qk + S * h_v, vd = S * h_v;
         const float eps = 1e-6f;
@@ -434,7 +371,6 @@ int main(int argc, char** argv) {
         auto d_gm = (float*) up(gamma.data(), gamma.size() * 4);
         int ab_bad = 0, sn_bad = 0, ab_n = 0, sn_n = 0;
         for (int T = 1; T <= strata::kernels::kVerifyMaxT; ++T) {
-            // --- alpha/beta
             std::vector<float> x((size_t) T * n_embd);
             for (auto& v : x) v = gauss(rng);
             auto d_x = (float*) up(x.data(), x.size() * 4);
@@ -453,7 +389,6 @@ int main(int argc, char** argv) {
             }
             cudaFree(d_x); cudaFree(d_g); cudaFree(d_b); cudaFree(d_gr); cudaFree(d_br);
 
-            // --- the recurrence + output norm
             std::vector<float> h((size_t) T * C), gate((size_t) T * h_v), beta((size_t) T * h_v), z((size_t) T * vd);
             for (auto& v : h) v = gauss(rng) * 0.1f;
             for (auto& v : gate) v = -(0.5f + 3.0f * (float) (rng() % 100) / 100.0f);
@@ -468,7 +403,6 @@ int main(int argc, char** argv) {
             auto d_st = (float*) dev(st0.size() * 4);
             auto d_sr = (float*) dev(st0.size() * 4);
             int32_t* d_nk = (int32_t*) dev(4);
-            // the reference chain (the single-token kernel), n tokens, into d_sr / d_yr
             auto run_ref = [&](int n) {
                 check(cudaMemcpy(d_sr, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice), "r0");
                 for (int t = 0; t < n; ++t)
@@ -478,7 +412,6 @@ int main(int argc, char** argv) {
                                                          d_yr + (size_t) t * vd, h_k, h_v, nullptr);
             };
             std::vector<float> y((size_t) T * vd), yr(y.size()), st(st0.size()), sr(st0.size());
-            // (name, n_keep tokens or -1 = verify half, t_out_begin)
             struct Case { const char* name; int n_keep; int tb; };
             std::vector<Case> cases = {{"verify", -1, 0}, {"verify tb", -1, T > 1 ? T / 2 : 0}, {"commit", T, 0},
                                        {"commit tb", T, T / 2}, {"commit state only", T, T}};
@@ -500,7 +433,6 @@ int main(int argc, char** argv) {
                         if (std::memcmp(&y[(size_t) t * vd + i], &yr[(size_t) t * vd + i], 4) != 0) ++y_bad;
                 }
                 if (y_bad) ok = false;
-                // the verify half leaves the state untouched; the commit half writes the state after n tokens
                 const std::vector<float>& want_st = c.n_keep < 0 ? st0 : sr;
                 if (std::memcmp(st.data(), want_st.data(), st.size() * 4) != 0) ok = false;
                 ++sn_n;
@@ -520,10 +452,6 @@ int main(int argc, char** argv) {
         bad += ab_bad + sn_bad;
     }
 
-    // ================= 6. the layer-batched commit (engine-latency), bitwise against the per-layer calls =================
-    // gdn_commit_layers runs every layer's conv-history commit and state commit in one launch each; the per-layer loop
-    // (gdn_conv_commit + gdn_step_norm_multi with n_keep, no outputs) is the reference.  Several layers with their own
-    // state, rows and gate/beta; n_keep 1..T; memcmp on the whole state arena (states and conv histories).
     {
         const int qk = S * h_k, C = 2 * qk + S * h_v, L = 5, MT = strata::kernels::kVerifyMaxT;
         const int64_t conv_off = (int64_t) S * h_v * S, stride = conv_off + (int64_t) C * 3;
@@ -554,7 +482,7 @@ int main(int argc, char** argv) {
             check(cudaMemcpy(d_nk, &nk, 4, cudaMemcpyHostToDevice), "lnk1");
             check(cudaMemcpy(d_a, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice), "lca");
             check(cudaMemcpy(d_b, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice), "lcb2");
-            for (int l = 0; l < L; ++l) {   // the reference: the per-layer calls
+            for (int l = 0; l < L; ++l) {
                 float* stl = d_a + (size_t) l * stride;
                 strata::kernels::gdn_conv_commit(stl + conv_off, d_qkv + (size_t) l * MT * C, C, d_nk, nullptr);
                 strata::kernels::gdn_step_norm_multi(stl, d_h + (size_t) l * MT * C, C, d_g + (size_t) l * MT * h_v,

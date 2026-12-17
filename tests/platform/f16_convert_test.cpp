@@ -5,7 +5,6 @@
 #include <vector>
 
 int main() {
-    // Scramble the complete fp16 space so exceptional and ordinary lanes mix.
     std::vector<uint16_t> src(65540);
     std::vector<float> dst(src.size() + 2, 123.0f);
     for (size_t i = 0; i < src.size(); ++i) src[i] = (uint16_t) (i * 40503u);

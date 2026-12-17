@@ -47,7 +47,7 @@ if os.name == "nt":
     _k32.AssignProcessToJobObject.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
 
     def _make_job():
-        job = _k32.CreateJobObjectW(None, None)     # no security attributes: the handle is not inherited
+        job = _k32.CreateJobObjectW(None, None)
         if not job:
             return None
         info = _ExtendedLimits()
@@ -68,13 +68,13 @@ if os.name == "nt":
         """Opt a process out of Windows power throttling (EcoQoS).  Without it Windows 11 treats a process whose console
         window is minimized as background work and, on a hybrid CPU, moves its threads to the E-cores: generation
         slowed by about 20% while the server window was minimized (#691, i9-13980HX: 36.6 -> 43.2 tok/s)."""
-        for mask in (0x1 | 0x4, 0x1):               # EXECUTION_SPEED and IGNORE_TIMER_RESOLUTION, both off (Windows 11);
-            info = _PowerThrottling(1, mask, 0)     # Windows 10 knows the first only: ERROR_INVALID_PARAMETER for both
-            if _k32.SetProcessInformation(handle, 4, ctypes.byref(info), ctypes.sizeof(info)):   # ProcessPowerThrottling
+        for mask in (0x1 | 0x4, 0x1):
+            info = _PowerThrottling(1, mask, 0)
+            if _k32.SetProcessInformation(handle, 4, ctypes.byref(info), ctypes.sizeof(info)):
                 return True
         return False
 
-    no_throttle(_k32.GetCurrentProcess())           # the server itself (tokenizing, streaming) too
+    no_throttle(_k32.GetCurrentProcess())
 else:
     def no_throttle(handle) -> bool:
         return False

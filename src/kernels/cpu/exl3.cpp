@@ -1,7 +1,3 @@
-// src/kernels/cpu/exl3.cpp - portable reference implementation of the EXL3 decode (see docs/EXL3.md).
-//
-// This file is the C++ twin of tools/exl3 (codebook.py, reconstruct.py).  It is deliberately scalar and
-// dependency-free so it can run on any x86-64 and serve as the oracle for the AVX2 and HIP kernels.
 #include "strata/kernels/cpu/exl3.hpp"
 
 #include <cmath>
@@ -11,8 +7,6 @@
 namespace strata::kernels::cpu {
 namespace {
 
-// ---- fp16 bit patterns <-> float (round to nearest even), so the codebook matches the numpy spec ----
-
 float h2f(uint16_t h) {
     uint32_t sign = (uint32_t)(h >> 15) << 31;
     uint32_t exp = (h >> 10) & 0x1F;
@@ -21,14 +15,14 @@ float h2f(uint16_t h) {
     if (exp == 0) {
         if (man == 0) {
             f = sign;
-        } else {                                   // subnormal half -> normal float
+        } else {
             exp = 127 - 15 + 1;
             while (!(man & 0x400)) { man <<= 1; --exp; }
             man &= 0x3FF;
             f = sign | (exp << 23) | (man << 13);
         }
     } else if (exp == 0x1F) {
-        f = sign | 0x7F800000u | (man << 13);      // inf / nan
+        f = sign | 0x7F800000u | (man << 13);
     } else {
         f = sign | ((exp + 127 - 15) << 23) | (man << 13);
     }
@@ -62,8 +56,6 @@ uint16_t f2h(float x) {
     return (uint16_t)(sign | h);
 }
 
-// ---- the procedural codebook (codebook.cuh) ----
-
 uint32_t lop3(uint32_t a, uint32_t b, uint32_t c, uint32_t imm) {
     uint32_t r = 0;
     for (int i = 0; i < 8; ++i) {
@@ -95,27 +87,16 @@ uint16_t decode_window(Exl3Codebook cb, uint16_t window) {
     return f2h(h2f((uint16_t)(x & 0xFFFF)) + h2f((uint16_t)(x >> 16)));
 }
 
-// ---- 16-bit sliding windows over one packed tile ----
-
-// The bit the window of stored position `v` ENDS at inside the tile's ring.  Integer K: every
-// position contributes K new bits, so the end is (v+1)*K.  Half-integer K = KA + 0.5 (exllamav3
-// frac.cuh, mul1-only): positions alternate KA / KA+1 bits within each group of 16 (MASK 0xAAAA -
-// odd positions take the extra bit), so a 16-position group spans 16*KA+8 bits and position v,
-// m = v%16 into its group, ends at (v/16)*(16*KA+8) + KA*(m+1) + (m+1)/2.
 int window_end(int v, int bits, int frac) {
     if (frac == 0) return (v + 1) * bits;
     const int m = v & 15;
     return (v >> 4) * (16 * bits + 8) + bits * (m + 1) + ((m + 1) >> 1);
 }
 
-// The window for stored position `v`: the 16 bits ending at window_end(v), read with ExLlamaV3's funnel
-// shift over the packed uint32 words (unpack_trellis / unpack_trellis_frac / dq).  NOT a linear LSB
-// bitstream read - the encoder packs per 16-value span, MSB-first, then byte-swaps, so the linear
-// read did not reproduce the weights.
 uint16_t window16(const uint16_t* words, int nwords, int bits, int frac, int v) {
     const uint32_t* p32 = (const uint32_t*) words;
-    const int nw = nwords / 2;                          // == ring bits / 32
-    const int b0 = window_end(v, bits, frac) - 16 + nwords * 16;   // + ring keeps b0 positive
+    const int nw = nwords / 2;
+    const int b0 = window_end(v, bits, frac) - 16 + nwords * 16;
     const int b2 = b0 + 16;
     const int i0r = b0 >> 5, i1r = (b2 - 1) >> 5;
     const int s1 = (i1r + 1) * 32 - b2;
@@ -124,7 +105,6 @@ uint16_t window16(const uint16_t* words, int nwords, int bits, int frac, int v) 
     return (uint16_t)((m >> s1) & 0xFFFF);
 }
 
-// tensor_core_perm: tc[j] == row_major[perm[j]] (quantize.py).
 void build_perm(int* perm) {
     for (int t = 0; t < 32; ++t) {
         int r0 = (t % 4) * 2, r1 = r0 + 1, r2 = r0 + 8, r3 = r0 + 9;
@@ -140,11 +120,6 @@ void build_perm(int* perm) {
     }
 }
 
-// ---- Hadamard 128 (natural-order Sylvester, scaled 1/sqrt(128)) ----
-
-// The tables are function-local statics on purpose: C++11 initializes them exactly once, and the
-// mimo pack reconstructs several tensors in parallel worker threads through these paths, so a
-// hand-rolled "if (!built) build()" here would hand one thread a half-filled table.
 const float (*had128())[128] {
     static const auto h = [] {
         auto table = new float[128][128];
@@ -160,9 +135,6 @@ const float (*had128())[128] {
 void had_rows(std::vector<float>& m, int rows, int cols) {
     const float(*h)[128] = had128();
     std::vector<float> tmp(128);
-    // a tail block shorter than 128 transforms its live rows correctly on zero padding: the padded
-    // lanes are read as zero and never written (without the guard this wrote past the buffer for any
-    // row count not a multiple of 128)
     for (int b = 0; b < rows; b += 128) {
         const int live = std::min(128, rows - b);
         for (int c = 0; c < cols; ++c) {
@@ -193,8 +165,6 @@ void had_cols(std::vector<float>& m, int rows, int cols) {
 }
 
 const uint16_t* lut_for(Exl3Codebook cb) {
-    // one magic static per codebook (see had128): parallel reconstructors must never see a
-    // half-filled lookup table
     static const std::vector<uint16_t> luts[3] = {
         std::vector<uint16_t>(1u << 16), std::vector<uint16_t>(1u << 16), std::vector<uint16_t>(1u << 16),
     };
@@ -210,7 +180,7 @@ const uint16_t* lut_for(Exl3Codebook cb) {
     return luts[(int)cb].data();
 }
 
-}  // namespace
+}
 
 void exl3_codebook_lut(Exl3Codebook cb, uint16_t* lut) {
     for (int w = 0; w < (1 << 16); ++w) lut[w] = decode_window(cb, (uint16_t)w);
@@ -221,7 +191,7 @@ void exl3_decode_tile(const uint16_t* trellis_words, int bits, const uint16_t* l
     int perm[256];
     build_perm(perm);
     uint16_t tc[256];
-    const int words = 16 * bits + 8 * frac;             // uint16 words per 256-weight tile (16*K)
+    const int words = 16 * bits + 8 * frac;
     for (int t = 0; t < 256; ++t) {
         tc[t] = lut[window16(trellis_words, words, bits, frac, t)];
     }
@@ -286,8 +256,6 @@ void exl3_folded_gemv(const uint16_t* trellis, int ki, int nj, int bits, Exl3Cod
 
 void exl3_ngram_decode_row(const uint16_t* ring, int K, const uint16_t* lut, int dim,
                            const float* bias, float* out) {
-    // word 0 is the fp16 scale; words 1.. hold the dim*K-bit ring.  Stream bits [p*K, (p+1)*K) are
-    // the low K bits of position p's symbol; position i's 16-bit state stacks symbols i, i-1, ...
     const uint16_t* stream = ring + 1;
     const float scale = h2f(ring[0]);
     const int nsym = (15 + K) / K;
@@ -339,4 +307,4 @@ void exl3_ngram_decode_row(const uint16_t* ring, int K, const uint16_t* lut, int
     }
 }
 
-}  // namespace strata::kernels::cpu
+}

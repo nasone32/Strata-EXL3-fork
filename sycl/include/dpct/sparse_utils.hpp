@@ -15,11 +15,6 @@
 namespace dpct::sparse {
 class matrix_info {
 public:
-  /// Matrix types are:
-  /// ge: General matrix
-  /// sy: Symmetric matrix
-  /// he: Hermitian matrix
-  /// tr: Triangular matrix
   enum class matrix_type : int { ge = 0, sy, he, tr };
 
   auto get_matrix_type() const { return _matrix_type; }
@@ -38,38 +33,27 @@ private:
   oneapi::mkl::index_base _index_base = oneapi::mkl::index_base::zero;
 };
 
-/// Sparse matrix data format
 enum matrix_format : int { csr = 1, coo = 2 };
 
-/// Sparse matrix attribute
 enum matrix_attribute : int { uplo = 0, diag };
 
 enum class conversion_scope : int { index = 0, index_and_value };
 
-#ifdef __INTEL_MKL__ // The oneMKL Interfaces Project does not support this.
-// Forward declaration
+#ifdef __INTEL_MKL__
 namespace detail {
 template <typename T> struct optimize_csrsv_impl;
 template <typename T> struct optimize_csrsm_impl;
 }
 
-/// Saving the optimization information for solving a system of linear
-/// equations.
 class optimize_info {
 public:
-  /// Constructor
   optimize_info() { oneapi::mkl::sparse::init_matrix_handle(&_matrix_handle); }
-  /// Destructor
   ~optimize_info() {
     oneapi::mkl::sparse::release_matrix_handle(::dpct::cs::get_default_queue(),
                                                &_matrix_handle, _deps)
         .wait();
   }
-  /// Add dependency for the destructor.
-  /// \param [in] e The event which the destructor depends on.
   void add_dependency(sycl::event e) { _deps.push_back(e); }
-  /// Get the internal saved matrix handle.
-  /// \return Returns the matrix handle.
   oneapi::mkl::sparse::matrix_handle_t get_matrix_handle() const noexcept {
     return _matrix_handle;
   }
@@ -97,25 +81,8 @@ private:
 #endif
 };
 
-/// Structure for describe a sparse matrix
 class sparse_matrix_desc {
 public:
-  /// Constructor
-  /// \param [out] desc The descriptor to be created
-  /// \param [in] row_num Number of rows of the sparse matrix.
-  /// \param [in] col_num Number of colums of the sparse matrix.
-  /// \param [in] nnz Non-zero elements in the sparse matrix.
-  /// \param [in] row_ptr An array of length \p row_num + 1. If the \p row_ptr is
-  /// NULL, the sparse_matrix_desc will allocate internal memory for it. This
-  /// internal memory can be gotten from get_shadow_row_ptr().
-  /// \param [in] col_ind An array containing the column indices in index-based
-  /// numbering.
-  /// \param [in] value An array containing the non-zero elements of the sparse matrix.
-  /// \param [in] row_ptr_type Data type of the \p row_ptr .
-  /// \param [in] col_ind_type Data type of the \p col_ind .
-  /// \param [in] base Indicates how input arrays are indexed.
-  /// \param [in] value_type Data type of the \p value .
-  /// \param [in] data_format The matrix data format.
   sparse_matrix_desc(std::int64_t row_num, std::int64_t col_num,
                      std::int64_t nnz, void *row_ptr, void *col_ind,
                      void *value, library_data_t row_ptr_type,
@@ -132,33 +99,16 @@ public:
     oneapi::mkl::sparse::init_matrix_handle(&_matrix_handle);
     set_data();
   }
-  /// Destructor
   ~sparse_matrix_desc() {
     oneapi::mkl::sparse::release_matrix_handle(::dpct::cs::get_default_queue(),
                                                &_matrix_handle, _deps)
         .wait();
   }
 
-  /// Add dependency for the destroy method.
-  /// \param [in] e The event which the destroy method depends on.
   void add_dependency(sycl::event e) { _deps.push_back(e); }
-  /// Get the internal saved matrix handle.
-  /// \return Returns the matrix handle.
   oneapi::mkl::sparse::matrix_handle_t get_matrix_handle() const noexcept {
     return _matrix_handle;
   }
-  /// Get the values saved in the descriptor
-  /// \param [out] row_num Number of rows of the sparse matrix.
-  /// \param [out] col_num Number of colums of the sparse matrix.
-  /// \param [out] nnz Non-zero elements in the sparse matrix.
-  /// \param [out] row_ptr An array of length \p row_num + 1.
-  /// \param [out] col_ind An array containing the column indices in index-based
-  /// numbering.
-  /// \param [out] value An array containing the non-zero elements of the sparse matrix.
-  /// \param [out] row_ptr_type Data type of the \p row_ptr .
-  /// \param [out] col_ind_type Data type of the \p col_ind .
-  /// \param [out] base Indicates how input arrays are indexed.
-  /// \param [out] value_type Data type of the \p value .
   void get_desc(int64_t *row_num, int64_t *col_num, int64_t *nnz,
                 void **row_ptr, void **col_ind, void **value,
                 library_data_t *row_ptr_type, library_data_t *col_ind_type,
@@ -175,19 +125,11 @@ public:
     *base = _base;
     *value_type = _value_type;
   }
-  /// Get the sparse matrix data format of this descriptor
-  /// \param [out] format The matrix data format result
   void get_format(matrix_format *data_format) const noexcept {
     *data_format = _data_format;
   }
-  /// Get the index base of this descriptor
-  /// \param [out] base The index base result
   void get_base(oneapi::mkl::index_base *base) const noexcept { *base = _base; }
-  /// Get the value pointer of this descriptor
-  /// \param [out] value The value pointer result
   void get_value(void **value) const noexcept { *value = _value; }
-  /// Set the value pointer of this descriptor
-  /// \param [in] value The input value pointer
   void set_value(void *value) {
     if (!value) {
       throw std::runtime_error(
@@ -202,20 +144,12 @@ public:
     _value = value;
     set_data();
   }
-  /// Get the size of the sparse matrix
-  /// \param [out] row_num Number of rows of the sparse matrix.
-  /// \param [out] col_num Number of colums of the sparse matrix.
-  /// \param [out] nnz Non-zero elements in the sparse matrix.
   void get_size(int64_t *row_num, int64_t *col_num,
                 int64_t *nnz) const noexcept {
     *row_num = _row_num;
     *col_num = _col_num;
     *nnz = _nnz;
   }
-  /// Set the sparse matrix attribute
-  /// \param [in] attribute The attribute type
-  /// \param [in] data The attribute value
-  /// \param [in] data_size The data size of the attribute value
   void set_attribute(matrix_attribute attribute, const void *data,
                      size_t data_size) {
     if (attribute == matrix_attribute::diag) {
@@ -242,10 +176,6 @@ public:
       throw std::runtime_error("unsupported attribute");
     }
   }
-  /// Get the sparse matrix attribute
-  /// \param [out] attribute The attribute type
-  /// \param [out] data The attribute value
-  /// \param [out] data_size The data size of the attribute value
   void get_attribute(matrix_attribute attribute, void *data,
                      size_t data_size) const {
     if (attribute == matrix_attribute::diag) {
@@ -266,11 +196,6 @@ public:
       throw std::runtime_error("unsupported attribute");
     }
   }
-  /// Set the pointers for describing the sparse matrix
-  /// \param [in] row_ptr An array of length \p row_num + 1.
-  /// \param [in] col_ind An array containing the column indices in index-based
-  /// numbering.
-  /// \param [in] value An array containing the non-zero elements of the sparse matrix.
   void set_pointers(void *row_ptr, void *col_ind, void *value) {
     if (!row_ptr) {
       throw std::runtime_error(
@@ -295,35 +220,16 @@ public:
     _row_ptr = row_ptr;
     _col_ind = col_ind;
 
-    // The descriptor will be updated in the set_value function
     set_value(value);
   }
 
-  /// Get the diag attribute
-  /// \return diag value
   std::optional<oneapi::mkl::diag> get_diag() const noexcept { return _diag; }
-  /// Get the uplo attribute
-  /// \return uplo value
   std::optional<oneapi::mkl::uplo> get_uplo() const noexcept { return _uplo; }
-  /// Set the number of non-zero elements
-  /// \param nnz [in] The number of non-zero elements.
   void set_nnz(std::int64_t nnz) noexcept { _nnz = nnz; }
-  /// Get the type of the value pointer.
-  /// \return The type of the value pointer.
   library_data_t get_value_type() const noexcept { return _value_type; }
-  /// Get the row_ptr.
-  /// \return The row_ptr.
   void *get_row_ptr() const noexcept { return _row_ptr; }
-  /// If the internal _row_ptr is NULL, the sparse_matrix_desc will allocate
-  /// internal memory for it in the constructor. The internal memory can be gotten
-  /// from this interface.
-  /// \return The shadow row_ptr.
   void *get_shadow_row_ptr() const noexcept { return _shadow_row_ptr.get(); }
-  /// Get the type of the col_ind pointer.
-  /// \return The type of the col_ind pointer.
   library_data_t get_col_ind_type() const noexcept { return _col_ind_type; }
-  /// Get the row_num.
-  /// \return The row_num.
   std::int64_t get_row_num() const noexcept { return _row_num; }
 
 private:
@@ -465,7 +371,6 @@ private:
 class sparse_matrix_desc;
 using sparse_matrix_desc_t = std::shared_ptr<sparse_matrix_desc>;
 
-/// Structure for describe a dense vector
 class dense_vector_desc {
 public:
   dense_vector_desc(std::int64_t ele_num, void *value,
@@ -492,7 +397,6 @@ private:
   library_data_t _value_type;
 };
 
-/// Structure for describe a dense matrix
 class dense_matrix_desc {
 public:
   dense_matrix_desc(std::int64_t row_num, std::int64_t col_num,
@@ -525,7 +429,7 @@ private:
   library_data_t _value_type;
   oneapi::mkl::layout _layout;
 };
-} // namespace dpct::sparse
+}
 
 #include "detail/sparse_utils_detail.hpp"
 
@@ -586,22 +490,6 @@ private:
 
 using descriptor_ptr = descriptor *;
 
-/// Computes a CSR format sparse matrix-dense vector product.
-/// y = alpha * op(A) * x + beta * y
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans The operation applied to the matrix A.
-/// \param [in] num_rows Number of rows of the matrix A.
-/// \param [in] num_cols Number of columns of the matrix A.
-/// \param [in] alpha Scaling factor for the matrix A.
-/// \param [in] info Matrix info of the matrix A.
-/// \param [in] val An array containing the non-zero elements of the matrix A.
-/// \param [in] row_ptr An array of length \p num_rows + 1.
-/// \param [in] col_ind An array containing the column indices in index-based
-/// numbering.
-/// \param [in] x Data of the vector x.
-/// \param [in] beta Scaling factor for the vector x.
-/// \param [in, out] y Data of the vector y.
 template <typename T>
 void csrmv(sycl::queue &queue, oneapi::mkl::transpose trans, int num_rows,
            int num_cols, const T *alpha,
@@ -612,18 +500,6 @@ void csrmv(sycl::queue &queue, oneapi::mkl::transpose trans, int num_rows,
                           row_ptr, col_ind, x, beta, y);
 }
 
-/// Computes a CSR format sparse matrix-dense vector product. y = A * x
-///
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] values An array containing the non-zero elements of the matrix.
-/// \param [in] row_offsets An array of length \p num_rows + 1.
-/// \param [in] column_indices An array containing the column indices in
-/// index-based numbering.
-/// \param [in] vector_x Data of the vector x.
-/// \param [in, out] vector_y Data of the vector y.
-/// \param [in] num_rows Number of rows of the matrix A.
-/// \param [in] num_cols Number of columns of the matrix A.
 template <typename T>
 void csrmv(sycl::queue &queue, const T *values, const int *row_offsets,
            const int *column_indices, const T *vector_x, T *vector_y,
@@ -637,27 +513,6 @@ void csrmv(sycl::queue &queue, const T *values, const int *row_offsets,
                           column_indices, vector_x, &beta, vector_y);
 }
 
-/// Computes a CSR format sparse matrix-dense vector product.
-/// y = alpha * op(A) * x + beta * y
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans The operation applied to the matrix A.
-/// \param [in] num_rows Number of rows of the matrix A.
-/// \param [in] num_cols Number of columns of the matrix A.
-/// \param [in] alpha Scaling factor for the matrix A.
-/// \param [in] alpha_type Data type of \p alpha .
-/// \param [in] info Matrix info of the matrix A.
-/// \param [in] val An array containing the non-zero elements of the matrix A.
-/// \param [in] val_type Data type of \p val .
-/// \param [in] row_ptr An array of length \p num_rows + 1.
-/// \param [in] col_ind An array containing the column indices in index-based
-/// numbering.
-/// \param [in] x Data of the vector x.
-/// \param [in] x_type Data type of \p x .
-/// \param [in] beta Scaling factor for the vector x.
-/// \param [in] beta_type Data type of \p beta .
-/// \param [in, out] y Data of the vector y.
-/// \param [in] y_type Data type of \p y .
 inline void csrmv(sycl::queue &queue, oneapi::mkl::transpose trans,
                   int num_rows, int num_cols, const void *alpha,
                   library_data_t alpha_type,
@@ -671,26 +526,6 @@ inline void csrmv(sycl::queue &queue, oneapi::mkl::transpose trans,
                                           col_ind, x, beta, y);
 }
 
-/// Computes a CSR format sparse matrix-dense matrix product.
-/// C = alpha * op(A) * op(B) + beta * C
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans_a The operation applied to the matrix A.
-/// \param [in] trans_b The operation applied to the matrix B.
-/// \param [in] sparse_rows Number of rows of the matrix A.
-/// \param [in] dense_cols Number of columns of the matrix B or C.
-/// \param [in] sparse_cols Number of columns of the matrix A.
-/// \param [in] alpha Scaling factor for the matrix A.
-/// \param [in] info Matrix info of the matrix A.
-/// \param [in] val An array containing the non-zero elements of the matrix A.
-/// \param [in] row_ptr An array of length \p num_rows + 1.
-/// \param [in] col_ind An array containing the column indices in index-based
-/// numbering.
-/// \param [in] b Data of the matrix B.
-/// \param [in] ldb Leading dimension of the matrix B.
-/// \param [in] beta Scaling factor for the matrix B.
-/// \param [in, out] c Data of the matrix C.
-/// \param [in] ldc Leading dimension of the matrix C.
 template <typename T>
 void csrmm(sycl::queue &queue, oneapi::mkl::transpose trans_a,
            oneapi::mkl::transpose trans_b, int sparse_rows, int dense_cols,
@@ -749,25 +584,6 @@ void csrmm(sycl::queue &queue, oneapi::mkl::transpose trans_a,
 #endif
 }
 
-/// Computes a CSR format sparse matrix-dense matrix product.
-/// C = alpha * op(A) * B + beta * C
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans The operation applied to the matrix A.
-/// \param [in] sparse_rows Number of rows of the matrix A.
-/// \param [in] dense_cols Number of columns of the matrix op(B) or C.
-/// \param [in] sparse_cols Number of columns of the matrix A.
-/// \param [in] alpha Scaling factor for the matrix A.
-/// \param [in] info Matrix info of the matrix A.
-/// \param [in] val An array containing the non-zero elements of the matrix A.
-/// \param [in] row_ptr An array of length \p num_rows + 1.
-/// \param [in] col_ind An array containing the column indices in index-based
-/// numbering.
-/// \param [in] b Data of the matrix B.
-/// \param [in] ldb Leading dimension of the matrix B.
-/// \param [in] beta Scaling factor for the matrix B.
-/// \param [in, out] c Data of the matrix C.
-/// \param [in] ldc Leading dimension of the matrix C.
 template <typename T>
 void csrmm(sycl::queue &queue, oneapi::mkl::transpose trans, int sparse_rows,
            int dense_cols, int sparse_cols, const T *alpha,
@@ -779,19 +595,7 @@ void csrmm(sycl::queue &queue, oneapi::mkl::transpose trans, int sparse_rows,
            beta, c, ldc);
 }
 
-#ifdef __INTEL_MKL__ // The oneMKL Interfaces Project does not support this.
-/// Performs internal optimizations for solving a system of linear equations for
-/// a CSR format sparse matrix.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans The operation applied to the sparse matrix.
-/// \param [in] row_col Number of rows of the sparse matrix.
-/// \param [in] info Matrix info of the sparse matrix.
-/// \param [in] val An array containing the non-zero elements of the sparse matrix.
-/// \param [in] row_ptr An array of length \p num_rows + 1.
-/// \param [in] col_ind An array containing the column indices in index-based
-/// numbering.
-/// \param [out] optimize_info The result of the optimizations.
+#ifdef __INTEL_MKL__
 template <typename T>
 void optimize_csrsv(sycl::queue &queue, oneapi::mkl::transpose trans,
                     int row_col, const std::shared_ptr<matrix_info> info,
@@ -832,21 +636,6 @@ inline void csrsv(sycl::queue &queue, oneapi::mkl::transpose trans, int row_col,
                                           optimize_info, x, y);
 }
 
-/// Performs internal optimizations for dpct::sparse::csrsm by analyzing
-/// the provided matrix structure and operation parameters. The matrix A must be
-/// a triangular sparse matrix with the CSR format.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] transa The operation applied to A.
-/// \param [in] transb The operation applied to B and X.
-/// \param [in] row_col Number of rows and columns of A.
-/// \param [in] nrhs Number of columns op_b(B).
-/// \param [in] info Matrix info of A.
-/// \param [in] val An array containing the non-zero elements of A.
-/// \param [in] row_ptr An array of length \p num_rows + 1.
-/// \param [in] col_ind An array containing the column indices in index-based
-/// numbering.
-/// \param [out] optimize_info The result of the optimizations.
 template <typename T>
 void optimize_csrsm(sycl::queue &queue, oneapi::mkl::transpose transa,
                     oneapi::mkl::transpose transb, int row_col, int nrhs,
@@ -857,27 +646,6 @@ void optimize_csrsm(sycl::queue &queue, oneapi::mkl::transpose transa,
                                    val, row_ptr, col_ind, optimize_info);
 }
 
-/// Solves the sparse triangular system op_a(A) * op_b(X) = alpha * op_b(B).
-/// A is a sparse triangular matrix with the CSR format of size \p row_col
-/// by \p row_col .
-/// B is a dense matrix of size \p row_col by \p nrhs ( \p transb is nontrans)
-/// or \p nrhs by \p row_col ( \p transb isn't nontrans).
-/// X is the solution dense matrix.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] transa The operation applied to A.
-/// \param [in] transb The operation applied to B and X.
-/// \param [in] row_col Number of rows and columns of A.
-/// \param [in] nrhs Number of columns op_b(B).
-/// \param [in] alpha Specifies the scalar.
-/// \param [in] info Matrix info of A.
-/// \param [in] val An array containing the non-zero elements of A.
-/// \param [in] row_ptr An array of length \p num_rows + 1.
-/// \param [in] col_ind An array containing the column indices in index-based
-/// numbering.
-/// \param [in, out] b The RHS matrix. It will be overwritten by the X.
-/// \param [in] ldb The leading dimension of B and X.
-/// \param [in] optimize_info The result of the optimizations.
 template <typename T>
 void csrsm(sycl::queue &queue, oneapi::mkl::transpose transa,
            oneapi::mkl::transpose transb, int row_col, int nrhs, const T *alpha,
@@ -888,16 +656,6 @@ void csrsm(sycl::queue &queue, oneapi::mkl::transpose transa,
                           val, row_ptr, col_ind, b, ldb, optimize_info);
 }
 
-/// Computes a sparse matrix-dense vector product: y = alpha * op(a) * x + beta * y.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans Specifies operation on input matrix.
-/// \param [in] alpha Specifies the scalar alpha.
-/// \param [in] a Specifies the sparse matrix a.
-/// \param [in] x Specifies the dense vector x.
-/// \param [in] beta Specifies the scalar beta.
-/// \param [in, out] y Specifies the dense vector y.
-/// \param [in] data_type Specifies the data type of \param a, \param x and \param y .
 inline void spmv(sycl::queue queue, oneapi::mkl::transpose trans,
                  const void *alpha, sparse_matrix_desc_t a,
                  std::shared_ptr<dense_vector_desc> x, const void *beta,
@@ -907,17 +665,6 @@ inline void spmv(sycl::queue queue, oneapi::mkl::transpose trans,
                                          beta, y);
 }
 
-/// Computes a sparse matrix-dense matrix product: c = alpha * op(a) * op(b) + beta * c.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans_a Specifies operation on input matrix a.
-/// \param [in] trans_b Specifies operation on input matrix b.
-/// \param [in] alpha Specifies the scalar alpha.
-/// \param [in] a Specifies the sparse matrix a.
-/// \param [in] b Specifies the dense matrix b.
-/// \param [in] beta Specifies the scalar beta.
-/// \param [in, out] c Specifies the dense matrix c.
-/// \param [in] data_type Specifies the data type of \param a, \param b and \param c .
 inline void spmm(sycl::queue queue, oneapi::mkl::transpose trans_a,
                  oneapi::mkl::transpose trans_b, const void *alpha,
                  sparse_matrix_desc_t a, std::shared_ptr<dense_matrix_desc> b,
@@ -929,21 +676,6 @@ inline void spmm(sycl::queue queue, oneapi::mkl::transpose trans_a,
                                          alpha, a, b, beta, c);
 }
 
-/// Do initial estimation of work and load balancing of computing a sparse
-/// matrix-sparse matrix product.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans_a Specifies operation on input matrix a.
-/// \param [in] trans_b Specifies operation on input matrix b.
-/// \param [in] alpha Specifies the scalar alpha.
-/// \param [in] a Specifies the sparse matrix a.
-/// \param [in] b Specifies the sparse matrix b.
-/// \param [in] beta Specifies the scalar beta.
-/// \param [in, out] c Specifies the sparse matrix c.
-/// \param [in] matmat_descr Describes the sparse matrix-sparse matrix operation
-/// to be executed.
-/// \param [in, out] size_temp_buffer Specifies the size of workspace.
-/// \param [in] temp_buffer Specifies the memory of the workspace.
 inline void
 spgemm_work_estimation(sycl::queue queue, oneapi::mkl::transpose trans_a,
                        oneapi::mkl::transpose trans_b, const void *alpha,
@@ -983,21 +715,6 @@ spgemm_work_estimation(sycl::queue queue, oneapi::mkl::transpose trans_a,
   }
 }
 
-/// Do internal products for computing the C matrix of computing a sparse
-/// matrix-sparse matrix product.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans_a Specifies operation on input matrix a.
-/// \param [in] trans_b Specifies operation on input matrix b.
-/// \param [in] alpha Specifies the scalar alpha.
-/// \param [in] a Specifies the sparse matrix a.
-/// \param [in] b Specifies the sparse matrix b.
-/// \param [in] beta Specifies the scalar beta.
-/// \param [in, out] c Specifies the sparse matrix c.
-/// \param [in] matmat_descr Describes the sparse matrix-sparse matrix operation
-/// to be executed.
-/// \param [in, out] size_temp_buffer Specifies the size of workspace.
-/// \param [in] temp_buffer Specifies the memory of the workspace.
 inline void spgemm_compute(sycl::queue queue, oneapi::mkl::transpose trans_a,
                            oneapi::mkl::transpose trans_b, const void *alpha,
                            sparse_matrix_desc_t a, sparse_matrix_desc_t b,
@@ -1046,19 +763,6 @@ inline void spgemm_compute(sycl::queue queue, oneapi::mkl::transpose trans_a,
   }
 }
 
-/// Do any remaining internal products and accumulation and transfer into final
-/// C matrix arrays of computing a sparse matrix-sparse matrix product.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans_a Specifies operation on input matrix a.
-/// \param [in] trans_b Specifies operation on input matrix b.
-/// \param [in] alpha Specifies the scalar alpha.
-/// \param [in] a Specifies the sparse matrix a.
-/// \param [in] b Specifies the sparse matrix b.
-/// \param [in] beta Specifies the scalar beta.
-/// \param [in, out] c Specifies the sparse matrix c.
-/// \param [in] matmat_descr Describes the sparse matrix-sparse matrix operation
-/// to be executed.
 inline void spgemm_finalize(sycl::queue queue, oneapi::mkl::transpose trans_a,
                             oneapi::mkl::transpose trans_b, const void *alpha,
                             sparse_matrix_desc_t a, sparse_matrix_desc_t b,
@@ -1096,12 +800,6 @@ inline void spgemm_finalize(sycl::queue queue, oneapi::mkl::transpose trans_a,
   }
 }
 
-/// Performs internal optimizations for spsv by analyzing the provided matrix
-/// structure and operation parameters.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans_a Specifies operation on input matrix a.
-/// \param [in] a Specifies the sparse matrix a.
 inline void spsv_optimize(sycl::queue queue, oneapi::mkl::transpose trans_a,
                           sparse_matrix_desc_t a) {
   if (!a->get_uplo() || !a->get_diag()) {
@@ -1114,16 +812,6 @@ inline void spsv_optimize(sycl::queue queue, oneapi::mkl::transpose trans_a,
       a->get_diag().value(), a->get_matrix_handle());
 }
 
-/// Solves a system of linear equations for a sparse matrix.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans_a Specifies operation on input matrix a.
-/// \param [in] alpha Specifies the scalar alpha.
-/// \param [in] a Specifies the sparse matrix a.
-/// \param [in] x Specifies the dense vector x.
-/// \param [in, out] y Specifies the dense vector y.
-/// \param [in] data_type Specifies the data type of \param a, \param x and
-/// \param y .
 inline void spsv(sycl::queue queue, oneapi::mkl::transpose trans_a,
                  const void *alpha, sparse_matrix_desc_t a,
                  std::shared_ptr<dense_vector_desc> x,
@@ -1140,14 +828,6 @@ inline void spsv(sycl::queue queue, oneapi::mkl::transpose trans_a,
                                          trans_a, alpha, a, x, y);
 }
 
-/// Performs internal optimizations for spsm by analyzing the provided matrix
-/// structure and operation parameters.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans_a Specifies operation on input matrix a.
-/// \param [in] a Specifies the sparse matrix a.
-/// \param [in] a Specifies the dense matrix b.
-/// \param [in] a Specifies the dense matrix c.
 inline void spsm_optimize(sycl::queue queue, oneapi::mkl::transpose trans_a,
                           sparse_matrix_desc_t a,
                           std::shared_ptr<dense_matrix_desc> b,
@@ -1162,18 +842,6 @@ inline void spsm_optimize(sycl::queue queue, oneapi::mkl::transpose trans_a,
       a->get_diag().value(), a->get_matrix_handle(), c->get_col_num());
 }
 
-/// Solves a system of linear equations with multiple right-hand sides (RHS)
-/// for a triangular sparse matrix.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] trans_a Specifies operation on input matrix a.
-/// \param [in] trans_b Specifies operation on input matrix b.
-/// \param [in] alpha Specifies the scalar alpha.
-/// \param [in] a Specifies the sparse matrix a.
-/// \param [in] b Specifies the dense matrix b.
-/// \param [in, out] c Specifies the dense matrix c.
-/// \param [in] data_type Specifies the data type of \param a, \param b and
-/// \param c .
 inline void spsm(sycl::queue queue, oneapi::mkl::transpose trans_a,
                  oneapi::mkl::transpose trans_b, const void *alpha,
                  sparse_matrix_desc_t a, std::shared_ptr<dense_matrix_desc> b,
@@ -1190,24 +858,6 @@ inline void spsm(sycl::queue queue, oneapi::mkl::transpose trans_a,
                                          uplo, diag, alpha, a, b, c);
 }
 
-/// Convert a CSR sparse matrix to a CSC sparse matrix.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] m Number of rows of the matrix.
-/// \param [in] n Number of columns of the matrix.
-/// \param [in] nnz Number of non-zero elements.
-/// \param [in] from_val An array containing the non-zero elements of the input
-/// matrix.
-/// \param [in] from_row_ptr An array of length \p m + 1.
-/// \param [in] from_col_ind An array containing the column indices in
-/// index-based numbering.
-/// \param [out] to_val An array containing the non-zero elements of the output
-/// matrix.
-/// \param [out] to_col_ptr An array of length \p n + 1.
-/// \param [out] to_row_ind An array containing the row indices in index-based
-/// numbering.
-/// \param [in] range Specifies the conversion scope.
-/// \param [in] base Specifies the index base.
 template <typename T>
 inline void csr2csc(sycl::queue queue, int m, int n, int nnz, const T *from_val,
                     const int *from_row_ptr, const int *from_col_ind, T *to_val,
@@ -1218,25 +868,6 @@ inline void csr2csc(sycl::queue queue, int m, int n, int nnz, const T *from_val,
                             base);
 }
 
-/// Convert a CSR sparse matrix to a CSC sparse matrix.
-/// \param [in] queue The queue where the routine should be executed. It must
-/// have the in_order property when using the USM mode.
-/// \param [in] m Number of rows of the matrix.
-/// \param [in] n Number of columns of the matrix.
-/// \param [in] nnz Number of non-zero elements.
-/// \param [in] from_val An array containing the non-zero elements of the input
-/// matrix.
-/// \param [in] from_row_ptr An array of length \p m + 1.
-/// \param [in] from_col_ind An array containing the column indices in
-/// index-based numbering.
-/// \param [out] to_val An array containing the non-zero elements of the output
-/// matrix.
-/// \param [out] to_col_ptr An array of length \p n + 1.
-/// \param [out] to_row_ind An array containing the row indices in index-based
-/// numbering.
-/// \param [in] value_type Data type of \p from_val and \p to_val .
-/// \param [in] range Specifies the conversion scope.
-/// \param [in] base Specifies the index base.
 inline void csr2csc(sycl::queue queue, int m, int n, int nnz,
                     const void *from_val, const int *from_row_ptr,
                     const int *from_col_ind, void *to_val, int *to_col_ptr,
@@ -1247,30 +878,6 @@ inline void csr2csc(sycl::queue queue, int m, int n, int nnz,
       to_val, to_col_ptr, to_row_ind, range, base);
 }
 
-/// Calculate the non-zero elements number of the result of a
-/// sparse matrix (CSR format)-sparse matrix (CSR format) product:
-/// C = op(A) * op(B)
-/// \param [in] desc The descriptor of this calculation.
-/// \param [in] trans_a The operation applied to the matrix A.
-/// \param [in] trans_b The operation applied to the matrix B.
-/// \param [in] m The rows number of op(A) and C.
-/// \param [in] n The columns number of op(B) and C.
-/// \param [in] k The columns number of op(A) and rows number of op(B).
-/// \param [in] info_a Matrix info of the matrix A.
-/// \param [in] nnz_a Non-zero elements number of matrix A.
-/// \param [in] val_a An array containing the non-zero elements of the matrix A.
-/// \param [in] row_ptr_a An array of length row number + 1.
-/// \param [in] col_ind_a An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info_b Matrix info of the matrix B.
-/// \param [in] nnz_b Non-zero elements number of matrix B.
-/// \param [in] val_b An array containing the non-zero elements of the matrix B.
-/// \param [in] row_ptr_b An array of length row number + 1.
-/// \param [in] col_ind_b An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info_c Matrix info of the matrix C.
-/// \param [in] row_ptr_c An array of length row number + 1.
-/// \param [out] nnz_host_ptr Non-zero elements number of matrix C.
 template <typename T>
 void csrgemm_nnz(descriptor_ptr desc, oneapi::mkl::transpose trans_a,
                  oneapi::mkl::transpose trans_b, int m, int n, int k,
@@ -1301,9 +908,6 @@ void csrgemm_nnz(descriptor_ptr desc, oneapi::mkl::transpose trans_a,
         rows_a, cols_a, info_a->get_index_base(), row_ptr_a, col_ind_a, val_a);
     info.matrix_handle_b.set_matrix_data<Ty>(
         rows_b, cols_b, info_b->get_index_base(), row_ptr_b, col_ind_b, val_b);
-    // In the future, oneMKL will allow nullptr to be passed in for row_ptr_c in
-    // the initial calls before matmat. But currently, it needs an array of
-    // length row_number + 1.
     info.matrix_handle_c.set_matrix_data<Ty>(
         rows_c, cols_c, info_c->get_index_base(), row_ptr_c, nullptr, nullptr);
 
@@ -1350,30 +954,6 @@ void csrgemm_nnz(descriptor_ptr desc, oneapi::mkl::transpose trans_a,
   }
 }
 
-/// Computes a sparse matrix (CSR format)-sparse matrix (CSR format) product:
-/// C = op(A) * op(B)
-/// \param [in] desc The descriptor of this calculation.
-/// \param [in] trans_a The operation applied to the matrix A.
-/// \param [in] trans_b The operation applied to the matrix B.
-/// \param [in] m The rows number of op(A) and C.
-/// \param [in] n The columns number of op(B) and C.
-/// \param [in] k The columns number of op(A) and rows number of op(B).
-/// \param [in] info_a Matrix info of the matrix A.
-/// \param [in] val_a An array containing the non-zero elements of the matrix A.
-/// \param [in] row_ptr_a An array of length row number + 1.
-/// \param [in] col_ind_a An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info_b Matrix info of the matrix B.
-/// \param [in] val_b An array containing the non-zero elements of the matrix B.
-/// \param [in] row_ptr_b An array of length row number + 1.
-/// \param [in] col_ind_b An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info_c Matrix info of the matrix C.
-/// \param [out] val_c An array containing the non-zero elements of the matrix
-/// C.
-/// \param [in] row_ptr_c An array of length row number + 1.
-/// \param [out] col_ind_c An array containing the column indices in index-based
-/// numbering.
 template <typename T>
 void csrgemm(descriptor_ptr desc, oneapi::mkl::transpose trans_a,
              oneapi::mkl::transpose trans_b, int m, int n, int k,
@@ -1411,8 +991,6 @@ void csrgemm(descriptor_ptr desc, oneapi::mkl::transpose trans_a,
   desc->get_csrgemm_info_map().erase(args);
 }
 
-/// Contains internal information for csrgemm2 by analyzing the provided
-/// matrix structure and operation parameters.
 class csrgemm2_info {
   detail::matrix_handle_manager matrix_handle_a;
   detail::matrix_handle_manager matrix_handle_b;
@@ -1514,31 +1092,6 @@ class csrgemm2_info {
            std::shared_ptr<csrgemm2_info> info, void *buffer);
 };
 
-/// Calculate the required workspace size of the following operation:
-/// C = alpha * A * B + beta * D
-/// \param [in] desc The descriptor of this calculation.
-/// \param [in] m The rows number of A, D and C.
-/// \param [in] n The columns number of B, D and C.
-/// \param [in] k The columns number of A and rows number of B.
-/// \param [in] alpha Scaling factor.
-/// \param [in] info_a Matrix info of the matrix A.
-/// \param [in] nnz_a Non-zero elements number of matrix A.
-/// \param [in] row_ptr_a An array of length \p m + 1.
-/// \param [in] col_ind_a An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info_b Matrix info of the matrix B.
-/// \param [in] nnz_b Non-zero elements number of matrix B.
-/// \param [in] row_ptr_b An array of length \p k + 1.
-/// \param [in] col_ind_b An array containing the column indices in index-based
-/// numbering.
-/// \param [in] beta Scaling factor.
-/// \param [in] info_d Matrix info of the matrix D.
-/// \param [in] nnz_d Non-zero elements number of matrix D.
-/// \param [in] row_ptr_d An array of length \p m + 1.
-/// \param [in] col_ind_d An array containing the column indices in index-based
-/// numbering.
-/// \param [in, out] info The information of csrgemm2 operation.
-/// \param [out] buffer_size_in_bytes Workspace memory size in bytes.
 template <typename T>
 void csrgemm2_get_buffer_size(
     descriptor_ptr desc, int m, int n, int k, const T *alpha,
@@ -1643,32 +1196,6 @@ void csrgemm2_get_buffer_size(
   *buffer_size_in_bytes = ws_size;
 }
 
-/// Calculate the non-zero elements number of the matrix C in following operation:
-/// C = alpha * A * B + beta * D
-/// \param [in] desc The descriptor of this calculation.
-/// \param [in] m The rows number of A, D and C.
-/// \param [in] n The columns number of B, D and C.
-/// \param [in] k The columns number of A and rows number of B.
-/// \param [in] info_a Matrix info of the matrix A.
-/// \param [in] nnz_a Non-zero elements number of matrix A.
-/// \param [in] row_ptr_a An array of length \p m + 1.
-/// \param [in] col_ind_a An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info_b Matrix info of the matrix B.
-/// \param [in] nnz_b Non-zero elements number of matrix B.
-/// \param [in] row_ptr_b An array of length \p k + 1.
-/// \param [in] col_ind_b An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info_d Matrix info of the matrix D.
-/// \param [in] nnz_d Non-zero elements number of matrix D.
-/// \param [in] row_ptr_d An array of length \p m + 1.
-/// \param [in] col_ind_d An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info_c Matrix info of the matrix C.
-/// \param [in] row_ptr_c An array of length \p m + 1.
-/// \param [out] nnz_ptr Non-zero elements number of matrix C.
-/// \param [in] info The information of csrgemm2 operation.
-/// \param [in] buffer Workspace memory.
 inline void csrgemm2_nnz(descriptor_ptr desc, int m, int n, int k,
                          const std::shared_ptr<matrix_info> info_a, int nnz_a,
                          const int *row_ptr_a, const int *col_ind_a,
@@ -1728,40 +1255,6 @@ inline void csrgemm2_nnz(descriptor_ptr desc, int m, int n, int k,
   ::dpct::cs::memcpy(queue, row_ptr_c, &row_ptr_c_0, sizeof(int)).wait();
 }
 
-/// Computes the matrix C in the following operation:
-/// C = alpha * A * B + beta * D
-/// \param [in] desc The descriptor of this calculation.
-/// \param [in] m The rows number of A, D and C.
-/// \param [in] n The columns number of B, D and C.
-/// \param [in] k The columns number of A and rows number of B.
-/// \param [in] alpha Scaling factor.
-/// \param [in] info_a Matrix info of the matrix A.
-/// \param [in] nnz_a Non-zero elements number of matrix A.
-/// \param [in] val_a An array containing the non-zero elements of the matrix A.
-/// \param [in] row_ptr_a An array of length \p m + 1.
-/// \param [in] col_ind_a An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info_b Matrix info of the matrix B.
-/// \param [in] nnz_b Non-zero elements number of matrix B.
-/// \param [in] val_b An array containing the non-zero elements of the matrix B.
-/// \param [in] row_ptr_b An array of length \p k + 1.
-/// \param [in] col_ind_b An array containing the column indices in index-based
-/// numbering.
-/// \param [in] beta Scaling factor.
-/// \param [in] info_d Matrix info of the matrix D.
-/// \param [in] nnz_d Non-zero elements number of matrix D.
-/// \param [in] val_d An array containing the non-zero elements of the matrix D.
-/// \param [in] row_ptr_d An array of length \p m + 1.
-/// \param [in] col_ind_d An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info_c Matrix info of the matrix C.
-/// \param [out] val_c An array containing the non-zero elements of the matrix
-/// C.
-/// \param [in] row_ptr_c An array of length \p m + 1.
-/// \param [out] col_ind_c An array containing the column indices in index-based
-/// numbering.
-/// \param [in] info The information of csrgemm2 operation.
-/// \param [in] buffer Workspace memory.
 template <typename T>
 void csrgemm2(descriptor_ptr desc, int m, int n, int k, const T *alpha,
               const std::shared_ptr<matrix_info> info_a, int nnz_a,
@@ -1833,6 +1326,6 @@ void csrgemm2(descriptor_ptr desc, int m, int n, int k, const T *alpha,
 }
 
 #endif
-} // namespace dpct::sparse
+}
 
-#endif // __DPCT_SPARSE_UTILS_HPP__
+#endif

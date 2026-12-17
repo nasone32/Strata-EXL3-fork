@@ -1,9 +1,3 @@
-// metal/tests/gemv_parity.cpp - the dense GEMV (gemv.metal) per format: parity against double, and speed per tile
-// shape on the model's projection shapes.
-//
-//   gemv_parity                         parity: every format, n_in 2560/640/10240, 1..8 tokens
-//   gemv_parity --bench [--pack Q2_0|IQ3_XXS] [--ntok N] [--all]   speed on the pack's shapes (best tile per shape)
-//   gemv_parity --one TYPE NIN NOUT [--ntok N]                      sweep one shape
 #include "gguf_lite.h"
 #include "mtl_rt.h"
 #include "ref_quant.h"
@@ -41,7 +35,6 @@ std::string kname(int t, Cfg c) {
            std::to_string(c.S) + "_" + std::to_string(c.K);
 }
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
-// which prepared x a format reads (units.metal XK_*)
 int xkind(int t) {
     switch (t) {
         case ref::Q2_0: return 1;
@@ -50,7 +43,6 @@ int xkind(int t) {
         default: return 0;
     }
 }
-// x [MAXT][n] -> XP [4][MAXT][n] + S16 [MAXT][n/16]
 mtl::Dispatch xprep_dispatch(const mtl::Pipeline& p, const mtl::Buffer& x, const mtl::Buffer& xp, uint32_t n, uint32_t nt) {
     mtl::Dispatch d;
     d.p = &p;
@@ -68,9 +60,9 @@ int type_of(const std::string& s) {
     std::exit(2);
 }
 
-struct Shape { const char* name; int type, n_in, n_out, per_token; };   // per_token: calls per decoded token
+struct Shape { const char* name; int type, n_in, n_out, per_token; };
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool bench = false, all = false;
@@ -100,7 +92,6 @@ int main(int argc, char** argv) {
     mtl::Pipeline pprep = cx.pipeline(lib, "xprep");
 
     if (!gguf_path.empty()) {
-        // real tensors: the first type-distinct ones of the file (experts: expert 0's matrix), 1 and 3 tokens
         gguf::File f;
         std::string err;
         if (!f.open(gguf_path, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
@@ -167,7 +158,7 @@ int main(int argc, char** argv) {
                       ref::Q3_K, ref::Q4_K, ref::Q5_K, ref::Q6_K}) {
             for (int n_in : {2560, 640, 10240}) {
                 if (n_in % ref::block_elems(t)) continue;
-                const int n_out = 100;   // not a multiple of the rows per threadgroup on purpose
+                const int n_out = 100;
                 const size_t rb = ref::row_bytes(t, n_in);
                 mtl::Buffer W = cx.alloc(rb * n_out), x = cx.alloc(4 * n_in * MAXT), y = cx.alloc(4 * n_out * MAXT);
                 mtl::Buffer xp = cx.alloc(4 * (4 * n_in * MAXT + n_in / 16 * MAXT));
@@ -207,7 +198,6 @@ int main(int argc, char** argv) {
                         const double rel = std::sqrt(se / sr);
                         if (rel > worst) { worst = rel; worst_cfg = kname(t, c); }
                         if (nt > 1) {
-                            // every token of a window must be bitwise what a one-token call gives
                             std::vector<float> ywin((float*)y.ptr, (float*)y.ptr + nt * n_out);
                             mtl::Pipeline p1 = cx.pipeline(lib, kname(t, c), mtl::Constants().i(0, 1));
                             GemvArgs a1 = a;
@@ -240,7 +230,6 @@ int main(int argc, char** argv) {
         return fails ? 1 : 0;
     }
 
-    // ---- bench
     std::vector<Shape> shapes = one;
     if (shapes.empty()) {
         if (pack == "Q2_0")
@@ -287,7 +276,7 @@ int main(int argc, char** argv) {
         for (int nt : ntoks) {
             double best = 1e9;
             Cfg bc{};
-            const bool gx = std::getenv("GEMV_X") != nullptr;   // gemvx_* (x staged in threadgroup memory)
+            const bool gx = std::getenv("GEMV_X") != nullptr;
             const uint32_t tgm = (uint32_t)(4 * nt * (s.n_in + s.n_in / 16) + 15) / 16 * 16;
             for (Cfg c : gx ? std::vector<Cfg>{{32, 1, 4, 1}, {32, 2, 4, 1}, {16, 1, 4, 1}, {16, 2, 4, 1}, {8, 1, 4, 1},
                                                {8, 2, 4, 1}, {4, 2, 4, 1}, {16, 2, 8, 1}, {8, 2, 8, 1}, {16, 4, 4, 1},

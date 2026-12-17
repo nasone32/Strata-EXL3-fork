@@ -1,13 +1,3 @@
-// src/program/hy4_dfly_hip.hip - the HIP implementation of hy4_dfly.hpp's opt-in projection
-// accelerator.  Compiled by amdclang++ (see tools/test_hy4_dfly.py --build-hip; CMake wiring is
-// integration-owned).  Nothing here runs unless Drafter::Options::hip_device >= 0.
-//
-// One kernel does all the work: a row-major BF16 [rows][cols] weight matrix times a [batch][cols]
-// F32 activation block -> [batch][rows] F32.  32 lanes cooperate per row so one weight read
-// serves the whole batch (the weight traffic dominates; the block is at most 17 rows), with the
-// lane-strided partial sums reduced by a shuffle tree - the same arithmetic shape as hy4_hip.hip's
-// type-30 dense kernel, so results carry the same accepted rounding drift class as the CPU
-// reference's AVX2 tree rather than any deeper reordering.
 #include "hy4_dfly_hip.hpp"
 
 #include <hip/hip_runtime.h>
@@ -21,9 +11,9 @@
 namespace strata::hy4dfly {
 namespace {
 
-constexpr int kLanes = 32;      // one warp per weight row
+constexpr int kLanes = 32;
 constexpr int kRowsPerBlock = 4;
-constexpr int kMaxBatch = 32;   // covers the official block width 2..17 with headroom
+constexpr int kMaxBatch = 32;
 
 void check(hipError_t code, const char* op) {
     if (code != hipSuccess)
@@ -67,8 +57,6 @@ void launch(const HipProjections::Gemm& g, const float* x, float* y, hipStream_t
 
 void dispatch(const HipProjections::Gemm& g, const float* x, float* y, int batch,
               hipStream_t stream) {
-    // The template width is the next power of two >= batch: the extra lanes' work is masked off,
-    // and one specialization covers every official block width in 2..17.
     if (batch <= 1) launch<1>(g, x, y, stream);
     else if (batch <= 2) launch<2>(g, x, y, stream);
     else if (batch <= 4) launch<4>(g, x, y, stream);
@@ -77,16 +65,16 @@ void dispatch(const HipProjections::Gemm& g, const float* x, float* y, int batch
     else launch<kMaxBatch>(g, x, y, stream);
 }
 
-}  // namespace
+}
 
 struct HipProjections::Impl {
     int device = -1;
     hipStream_t stream = nullptr;
     uint8_t* arena = nullptr;
     uint64_t arena_bytes = 0;
-    float *x = nullptr, *y = nullptr;  // H2D/D2H staging, packed per run() group
+    float *x = nullptr, *y = nullptr;
     uint64_t x_bytes = 0, y_bytes = 0;
-    std::vector<const void*> handles;  // device pointers handed out by setup(), in upload order
+    std::vector<const void*> handles;
     std::atomic<uint64_t> h2d{0}, d2h{0}, kernels{0};
 };
 
@@ -121,8 +109,6 @@ bool HipProjections::setup(int device, const Upload* matrices, int count,
     }
     uint64_t total = 0;
     for (int i = 0; i < count; ++i) total += size_t(matrices[i].rows) * matrices[i].cols * 2;
-    // The staging bound: the largest group is the MLP pair, [batch][9216] in and
-    // 2 * [batch][9216] out; 8 MiB each side leaves room for any grouping used by propose().
     constexpr uint64_t kScratch = uint64_t(2) * 8 * 1024 * 1024;
     Impl* impl = nullptr;
     auto teardown = [&impl] {
@@ -165,7 +151,7 @@ bool HipProjections::setup(int device, const Upload* matrices, int count,
             impl->handles.push_back(impl->arena + at);
             at += bytes;
         }
-        impl_ = impl;  // ownership moves only on full success
+        impl_ = impl;
         return true;
     } catch (const std::exception& e) {
         err = e.what();
@@ -223,4 +209,4 @@ bool HipProjections::run(const Gemm* gemms, int count, int batch, std::string& e
     }
 }
 
-}  // namespace strata::hy4dfly
+}

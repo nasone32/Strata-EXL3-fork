@@ -1,4 +1,3 @@
-// metal/src/mtl_rt.mm - see mtl_rt.h.  Built with ARC (-fobjc-arc).
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -31,7 +30,7 @@ struct Context::Impl {
     id<MTLDevice> dev;
     id<MTLCommandQueue> q;
     std::vector<id<MTLLibrary>> libs;
-    id<MTLSharedEvent> ev = nil;   // run_graph_seg's handshake timeline
+    id<MTLSharedEvent> ev = nil;
     uint64_t ev_v = 0;
 };
 
@@ -77,8 +76,6 @@ int Context::compile(const std::vector<std::string>& files, const std::string& p
         src += "#line 1 \"" + f + "\"\n" + read_file(p) + "\n";
     }
     MTLCompileOptions* o = [MTLCompileOptions new];
-    // Safe math by default: no reassociation, so every token of a window is bitwise what a one-token call gives
-    // (the kernels write their contractions as explicit fma).  Measured free on the M5 Max.
     fast_math = false;
     if (const char* m = std::getenv("STRATA_METAL_MATH")) fast_math = std::string(m) == "fast";
     if (@available(macOS 15.0, *)) {
@@ -104,7 +101,6 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
     NSString* name = [NSString stringWithUTF8String:fn.c_str()];
     if (c.vals.empty()) {
         f = [impl_->libs[lib] newFunctionWithName:name];
-        // a function with (optional) function constants needs a specialization even when none is set
         if (f && f.functionConstantsDictionary.count > 0)
             f = [impl_->libs[lib] newFunctionWithName:name constantValues:[MTLFunctionConstantValues new] error:&err];
     } else {
@@ -139,7 +135,7 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
     Pipeline p;
     p.handle = (__bridge_retained void*)ps;
     p.max_threads = (int)ps.maxTotalThreadsPerThreadgroup;
-    if (const char* cap = std::getenv("STRATA_METAL_MAX_THREADS_CAP")) {   // test hook, see require_fit
+    if (const char* cap = std::getenv("STRATA_METAL_MAX_THREADS_CAP")) {
         const int lim = std::atoi(cap);
         if (lim > 0 && lim < p.max_threads) p.max_threads = lim;
     }
@@ -291,7 +287,7 @@ double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector
         for (size_t s = 0; s < cuts.size(); ++s) {
             const uint64_t want = base + 2 * s + 1;
             while (ev.signaledValue < want) {
-                if (cb.status >= MTLCommandBufferStatusCompleted) break;   // an error: the wait below reports it
+                if (cb.status >= MTLCommandBufferStatusCompleted) break;
             }
             at_cut(user, (int) s);
             ev.signaledValue = base + 2 * s + 2;
@@ -378,4 +374,4 @@ double Context::run_icb(const std::vector<Dispatch>& ds, int reps, bool barrier_
     }
 }
 
-}  // namespace mtl
+}

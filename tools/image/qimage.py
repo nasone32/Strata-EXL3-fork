@@ -21,26 +21,23 @@ import shutil
 import zipfile
 from pathlib import Path
 
-SD_CPP_COMMIT = "2988060a4338a5dcd94721c964a8e87003c1ac8b"     # "add TAEQI2.1 support for Qwen Image 2.1" (#2123)
-SD_GGML_COMMIT = "d25b121ce1d6ae0c7e62ad080460d9fc1e46dd93"    # its ggml submodule (leejet/ggml)
+SD_CPP_COMMIT = "2988060a4338a5dcd94721c964a8e87003c1ac8b"
+SD_GGML_COMMIT = "d25b121ce1d6ae0c7e62ad080460d9fc1e46dd93"
 SD_CPP_ZIP = f"https://github.com/leejet/stable-diffusion.cpp/archive/{SD_CPP_COMMIT}.zip"
 SD_GGML_ZIP = f"https://github.com/leejet/ggml/archive/{SD_GGML_COMMIT}.zip"
 
-# the LunarG Vulkan SDK for a Linux PC without Vulkan development files (headers, glslc): unpacked into third_party,
-# no sudo; the version the 780M builds were made with
 VULKAN_SDK_VERSION = "1.4.363.0"
 VULKAN_SDK_URL = (f"https://sdk.lunarg.com/sdk/download/{VULKAN_SDK_VERSION}/linux/"
                   f"vulkansdk-linux-x86_64-{VULKAN_SDK_VERSION}.tar.xz")
 VULKAN_SDK_SIZE = 366_564_872
 VULKAN_SDK_SHA256 = "197962f5cbf80baf2775a03336a01cee7c8745686c65aaa70d3f751ade4d7e43"
 
-REVISIONS = {                                       # the `sha` of https://huggingface.co/api/models/<repo>, 2026-10-12
+REVISIONS = {
     "unsloth/Qwen-Image-2.1-Turbo-GGUF": "5d1f9f759ea877ae556cda88dbec958b62ad3809",
     "unsloth/Qwen-Image-2.1-FP8": "bb21a8ba7f0371c19ad1f72c82a5e8fc10f39939",
     "unsloth/Qwen3-VL-8B-Instruct-GGUF": "b93a7ee713758252c555be4210c00540df954dc2",
 }
 _DIT = "unsloth/Qwen-Image-2.1-Turbo-GGUF"
-# name -> (repo, path in the repo, bytes, sha256): the Hub's LFS pointers at the pinned revisions
 FILES = {
     "Q4_K_M": (_DIT, "qwen-image-2.1-turbo-Q4_K_M.gguf", 4_199_565_120,
                "8940e8b522af886e0c0f5afddf720e82dd223cb9a43580b5f61c4d740452ac20"),
@@ -71,8 +68,6 @@ def pick_quant(gpu_gb: float) -> str:
     return "Q8_0"
 
 
-# AMD APUs (integrated GPUs on shared memory) by gfx target: Rembrandt 680M/660M, Mendocino 610M, Phoenix 780M/760M/
-# 740M, Strix Point 890M/880M, Strix Halo 8060S, Krackan, Raven/Renoir/Cezanne
 APU_ARCHS = ("gfx1035", "gfx1036", "gfx1037", "gfx1103", "gfx1150", "gfx1151", "gfx1152", "gfx1153",
              "gfx902", "gfx909", "gfx90c")
 
@@ -94,13 +89,11 @@ def pick_backend(gpu: dict | None, win: bool) -> str:
         return "cuda"
     if vendor == "amd":
         return "vulkan" if is_apu(gpu) or win else "hip"
-    return "vulkan"                                   # Intel (Arc) and others
+    return "vulkan"
 
 
 def default_args(backend: str) -> list[str]:
     """sd-cli's fixed arguments besides the ones serve/images.py writes per request."""
-    # Vulkan: 256-pixel tiles at a quarter's overlap, not sd.cpp's half: the 780M's 1024x1024 decode takes 23 s instead
-    # of 45 s, at an LPIPS of 0.012 against the half-overlap image (Q8_0's own distance to bf16 is ~0.03)
     return ["--diffusion-fa"] + (["--vae-tiling", "--vae-tile-overlap", "0.25"] if backend == "vulkan" else [])
 
 
@@ -167,7 +160,7 @@ def source_ok(src: Path) -> bool:
 
 
 NATIVE_DIR = Path(__file__).resolve().parent / "sdcpp_native"
-NATIVE_BACKENDS = ("cuda", "hip")      # where the native DiT runner (I2) is built in
+NATIVE_BACKENDS = ("cuda", "hip")
 
 
 def native_hash() -> str:
@@ -195,7 +188,7 @@ def image_config(backend: str, quant: str, exe: Path, models_dir: Path, *, uma: 
            "llm": str(local_path(models_dir, "llm")), "args": default_args(backend), "gpu_policy": policy,
            "uma": bool(uma), "sd_cpp": SD_CPP_COMMIT[:7]}
     if backend in NATIVE_BACKENDS:
-        cfg["native"] = bool(native)       # Strata's DiT runner (--model-args qwen_image_2_1_native=1)
+        cfg["native"] = bool(native)
     if gpu is not None:
         cfg["gpu"] = gpu
     if lib_dirs:

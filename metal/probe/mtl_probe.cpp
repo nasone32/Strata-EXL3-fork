@@ -1,10 +1,3 @@
-// mtl_probe.cpp - M5 Max checks for the Metal device-interface design (mac-design stream).
-//  1. device facts: unified memory, maxBufferLength, recommendedMaxWorkingSetSize, GPU families
-//  2. MSL compiled at run time (no offline `metal` tool in the Command Line Tools)
-//  3. a hello kernel that takes RAW GPU ADDRESSES in a setBytes struct (the CUDA "void* device pointer" model)
-//  4. gpuAddress vs contents(): are they equal?
-//  5. newBufferWithBytesNoCopy over an mmapped file > 30 GB: alignment, max length, split into chunks, GPU reads it
-// Build: clang++ -std=c++20 -O2 -I metal-cpp mtl_probe.cpp -framework Metal -framework Foundation -framework QuartzCore
 #define NS_PRIVATE_IMPLEMENTATION
 #define MTL_PRIVATE_IMPLEMENTATION
 #include <Foundation/Foundation.hpp>
@@ -68,7 +61,6 @@ int main(int argc, char** argv) {
                 (int) dev->supportsFamily(MTL::GPUFamilyMetal4));
     std::printf("page size: %ld\n", sysconf(_SC_PAGESIZE));
 
-    // ---- 2. run-time MSL compile
     NS::Error* e = nullptr;
     double t0 = now_ms();
     MTL::CompileOptions* co = MTL::CompileOptions::alloc()->init();
@@ -86,7 +78,6 @@ int main(int argc, char** argv) {
     MTL::ComputePipelineState* p_sum = pipe("sum");
     MTL::CommandQueue* q = dev->newCommandQueue();
 
-    // ---- 3/4. hello kernel through raw GPU addresses; residency through a residency set
     const uint32_t N = 1 << 20;
     MTL::Buffer* bx = dev->newBuffer(N * 4, MTL::ResourceStorageModeShared);
     MTL::Buffer* by = dev->newBuffer(N * 4, MTL::ResourceStorageModeShared);
@@ -114,7 +105,6 @@ int main(int argc, char** argv) {
         for (uint32_t i = 0; i < N; ++i) if (hy[i] != 2.0f * i + 1.0f) ++bad;
         std::printf("hello axpy via raw GPU addresses + residency set: %s (%d bad)\n", bad ? "FAIL" : "OK", bad);
     }
-    // MTLSharedEvent as the CUDA event: signal from the GPU, poll from the host
     {
         MTL::SharedEvent* ev = dev->newSharedEvent();
         MTL::CommandBuffer* cb = q->commandBuffer();
@@ -132,7 +122,6 @@ int main(int argc, char** argv) {
         std::printf("shared event: signalled after %.3f ms, %ld host polls\n", now_ms() - ts, spins);
         ev->release();
     }
-    // dispatch cost: 1,000 tiny dispatches in one command buffer (the window-replay cost model)
     {
         AxpyArgs a{bx->gpuAddress(), by->gpuAddress(), 0.0f, 256};
         for (int rep = 0; rep < 3; ++rep) {
@@ -152,7 +141,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- 5. a > 30 GB mmapped file wrapped with newBufferWithBytesNoCopy
     if (argc < 2) { pool->release(); return 0; }
     const char* path = argv[1];
     const int fd = open(path, O_RDONLY);
@@ -160,10 +148,9 @@ int main(int argc, char** argv) {
     struct stat sb; fstat(fd, &sb);
     const uint64_t fsize = (uint64_t) sb.st_size;
     const uint64_t pg = (uint64_t) sysconf(_SC_PAGESIZE);
-    const uint64_t mlen = (fsize + pg - 1) / pg * pg;   // NoCopy wants a page-multiple length
+    const uint64_t mlen = (fsize + pg - 1) / pg * pg;
     std::printf("file %s: %.2f GiB\n", path, fsize / 1073741824.0);
     for (int mode = 0; mode < 2; ++mode) {
-        // mode 0: PROT_READ MAP_SHARED (read-only, what the engine wants); mode 1: PROT_READ|PROT_WRITE MAP_PRIVATE
         const int prot = mode == 0 ? PROT_READ : (PROT_READ | PROT_WRITE);
         const int flags = mode == 0 ? MAP_SHARED : MAP_PRIVATE;
         void* m = mmap(nullptr, mlen, prot, flags, fd, 0);
@@ -173,7 +160,6 @@ int main(int argc, char** argv) {
         double ts = now_ms();
         MTL::Buffer* whole = dev->newBuffer(m, mlen, MTL::ResourceStorageModeShared, nullptr);
         std::printf("   one NoCopy buffer of %.2f GiB: %s (%.1f ms)\n", mlen / 1073741824.0, whole ? "OK" : "nil", now_ms() - ts);
-        // chunks of at most maxBufferLength / 2 (and a 4 GiB variant: one chunk per few layers)
         std::vector<MTL::Buffer*> chunks;
         const uint64_t chunk = argc > 2 ? (std::strtoull(argv[2], nullptr, 10) << 20) : (4ull << 30);
         ts = now_ms();
@@ -185,15 +171,12 @@ int main(int argc, char** argv) {
             chunks.push_back(b);
         }
         std::printf("   %zu NoCopy chunks of %.2f GiB: %s (%.1f ms)\n", chunks.size(), chunk / 1073741824.0, all ? "OK" : "FAILED", now_ms() - ts);
-        // GPU probe reads at 64 offsets spread over the file (the file's pattern: uint32 at offset o equals (o>>12) ^ 0x5a5a5a5a
-        // where written; holes read 0)
         const uint32_t NP = 64;
         MTL::Buffer* boffs = dev->newBuffer(NP * 8, MTL::ResourceStorageModeShared);
         MTL::Buffer* bout = dev->newBuffer(NP * 4, MTL::ResourceStorageModeShared);
         uint64_t* offs = (uint64_t*) boffs->contents();
         for (uint32_t i = 0; i < NP; ++i) offs[i] = ((fsize / NP) * i) & ~(uint64_t) 4095;
         auto run_probe = [&](MTL::Buffer* b, uint64_t base_off, const char* what) {
-            // offsets relative to this buffer's base
             std::vector<uint64_t> keep(offs, offs + NP);
             uint32_t n = 0;
             std::vector<uint32_t> idx;
@@ -231,7 +214,6 @@ int main(int argc, char** argv) {
         };
         if (whole) run_probe(whole, 0, "whole buffer");
         if (all && !chunks.empty()) run_probe(chunks.back(), (chunks.size() - 1) * chunk, "last chunk");
-        // a streaming GPU read over one chunk, cold then warm (page cache)
         if (all && !chunks.empty()) {
             MTL::Buffer* b = chunks[chunks.size() / 2];
             MTL::Buffer* bs = dev->newBuffer(4, MTL::ResourceStorageModeShared);

@@ -1,23 +1,3 @@
-// src/kernels/cpu/iq_avx1.cpp - the i-quant expert rows for CPUs without AVX2 (STRATA_ISA_FLOOR=avx:
-// Sandy/Ivy Bridge, Xeon E5 v1/v2, Bulldozer).  See iq_avx1.hpp.
-//
-// iq_avx2.cpp's multi-token scheme in 128-bit lanes: each 32-value chunk is decoded once per verify window
-// (grid lookups, one sign vector, one scale vector) and every token applies it with a load, a sign, a
-// maddubs, a madd and an add - all SSSE3/SSE2, all available since Core 2.  The 256-bit integer ops of the
-// AVX2 kernel (pshufb/maddubs/sign_epi8 in __m256i, vpgather, vpdpbusd) have no AVX1 form and no FMA exists
-// there, so the float accumulation is a plain SSE2 mul+add.  Without these kernels such a CPU runs every
-// expert on ggml-cpu's scalar `_generic` dots (every x86 i-quant dot is #if defined(__AVX2__)).
-//
-// The arithmetic is ggml's (ggml-cpu/quants.c, the `_generic` references) - only the order of the float
-// additions differs; the integer sums are exact.  iq_avx1_parity checks: rows vs ggml-cpu's dot rel <= 1e-5,
-// and a multi-token row bit for bit the same kernel's single-token row for that token (#152).
-//
-// Formats: gate/up IQ3_XXS (18), IQ3_S (21), IQ2_S (22), IQ4_XS (23); down IQ4_NL (20) and Q2_0 (42, the
-// fork's type).  IQ2_XXS/IQ2_XS have no layer in the packs that need this and stay on ggml-cpu's dot.
-//
-// This file is compiled for SSE4.2 + AVX with AVX2/FMA/F16C explicitly off (CMakeLists.txt), and the engine
-// calls it only behind cpu_avx1_ok().  No static constructors at namespace scope (#391): the tables below
-// are constexpr, like iq_avx2.cpp's.
 #include "strata/kernels/cpu/iq_avx1.hpp"
 
 #include "ggml.h"
@@ -42,7 +22,6 @@
 namespace strata::kernels::cpu {
 namespace {
 
-// fp16 -> fp32 without F16C (expert.cpp's h2f: the conversion written out, subnormals included).
 inline float h2f(uint16_t h) {
     const uint32_t sign = (uint32_t) (h >> 15) & 1u;
     uint32_t exp = (h >> 10) & 0x1Fu, man = h & 0x3FFu, f;
@@ -69,10 +48,7 @@ inline uint32_t u32(const uint8_t* p) { uint32_t v; std::memcpy(&v, p, 4); retur
 inline uint16_t u16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
 inline uint64_t u64(const uint8_t* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 
-// The sign-vector pattern of iq_avx2.cpp's sgn_vec_at in 128-bit: 16 values from two sign bytes.
-// bits = the two bytes broadcast over the 16 lanes, sel = bit k of each byte per lane, -> 16 bytes of
-// -1 (bit set) / +1.  ggml's bit_selector pattern, same bits.
-inline __m128i sgn16(uint32_t w, int byte_pair) {   // byte_pair 0: bytes 0-1 (values 0-15), 1: bytes 2-3
+inline __m128i sgn16(uint32_t w, int byte_pair) {
     const __m128i bits = _mm_shuffle_epi8(_mm_set1_epi32((int) w),
                                           byte_pair ? _mm_setr_epi8(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3)
                                                     : _mm_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1));
@@ -80,15 +56,13 @@ inline __m128i sgn16(uint32_t w, int byte_pair) {   // byte_pair 0: bytes 0-1 (v
     return _mm_or_si128(_mm_cmpeq_epi8(_mm_and_si128(bits, sel), sel), _mm_set1_epi8(1));
 }
 
-// keven_signs_q2xs as a constexpr table (iq_avx2.cpp's EvenSigns; byte k = 0xFF when bit k of
-// ksigns_iq2xs[i] is set, 0x01 otherwise).  constexpr, not a runtime constructor (#391).
 struct EvenSigns {
     uint64_t v[128];
     constexpr EvenSigns() : v{} {
         for (int i = 0; i < 128; ++i) {
             int par = 0;
             for (int k = 0; k < 7; ++k) par ^= (i >> k) & 1;
-            const int s = i | (par << 7);          // == ksigns_iq2xs[i]
+            const int s = i | (par << 7);
             uint64_t r = 0;
             for (int k = 0; k < 8; ++k) r |= (uint64_t) (((s >> k) & 1) ? 0xFF : 0x01) << (8 * k);
             v[i] = r;
@@ -99,9 +73,6 @@ static constexpr EvenSigns even_signs{};
 static_assert(even_signs.v[0] == 0x0101010101010101ull && even_signs.v[1] == 0xFF010101010101FFull,
               "keven_signs_q2xs: byte k = 0xFF when bit k of ksigns_iq2xs[i] is set");
 
-// The high index bits of a 32-value half spread one per byte (iq_avx2.cpp's HiSpread): punpcklbw puts them
-// next to the low index bytes, so every grid index is a 16-bit load.  IQ3_S: byte k = bit k (the 9th bit of
-// index k).  IQ2_S: byte k = bits 2k,2k+1 (bits 8-9 of index k), k < 4.
 struct HiSpread {
     uint64_t iq3s[256];
     uint64_t iq2s[256];
@@ -119,9 +90,6 @@ static constexpr HiSpread hi_spread{};
 static_assert(hi_spread.iq3s[0x81] == 0x0100000000000001ull && hi_spread.iq2s[0xE4] == 0x0000000003020100ull,
               "hi_spread: one high-bit group per index byte");
 
-// The low index bytes interleaved with the spread high bits: eight 16-bit grid indices in one register.
-// (iq_avx2.cpp's grid_indices stores them to memory; on Ivy Bridge that store -> narrow-load round trip
-// costs a forwarding stall per index, so the decoders below read the lanes with _mm_extract_epi16 instead.)
 inline __m128i grid_idx(const uint8_t* q, uint64_t hi) {
     return _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*) q), _mm_cvtsi64_si128((long long) hi));
 }
@@ -132,7 +100,6 @@ inline float hsum4(__m128 v) {
     return _mm_cvtss_f32(s);
 }
 
-// E-2 prefetching, the same knob as the AVX-2/512 kernels: STRATA_IQ_PREFETCH is the distance in bytes.
 int prefetch_distance() {
     static const int d = [] {
         const char* v = std::getenv("STRATA_IQ_PREFETCH");
@@ -147,11 +114,9 @@ inline void rows_ahead(const uint8_t* blk, int pf) {
     _mm_prefetch((const char*) blk + pf + 64, _MM_HINT_T0);
 }
 
-// ---- per format: one 32-value half (values 64*j + 32*half .. +31) -> grid magnitudes, sign vector and
-// scales as TWO 16-value halves (g0/g1, s0/s1, c0/c1).
 template <int TY> struct Fmt128;
 
-template <> struct Fmt128<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x 7-bit sign index + 4-bit scale)
+template <> struct Fmt128<18> {
     static constexpr int bytes = 98;
     static constexpr float K = 0.25f;
     static inline void decode(const uint8_t* b, int j, int half,
@@ -168,7 +133,7 @@ template <> struct Fmt128<18> {   // IQ3_XXS: d, qs[64] grid bytes, 8 x u32 (4 x
     }
 };
 
-template <> struct Fmt128<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[4]
+template <> struct Fmt128<21> {
     static constexpr int bytes = 110;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, int half,
@@ -187,12 +152,11 @@ template <> struct Fmt128<21> {   // IQ3_S: d, qs[64], qh[8], signs[32], scales[
     }
 };
 
-template <> struct Fmt128<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign bytes), qh[8], scales[8]
+template <> struct Fmt128<22> {
     static constexpr int bytes = 82;
     static constexpr float K = 0.125f;
     static inline void decode(const uint8_t* b, int j, int half,
                               __m128i& g0, __m128i& g1, __m128i& s0, __m128i& s1, __m128i& c0, __m128i& c1) {
-        // only the first 4 index bytes are this half's (the load's rest stays inside the block)
         const __m128i idx = grid_idx(b + 2 + 8 * j + 4 * half, hi_spread.iq2s[b[66 + 2 * j + half]]);
         g0 = _mm_set_epi64x((long long) iq2s_grid[_mm_extract_epi16(idx, 1)],
                             (long long) iq2s_grid[_mm_extract_epi16(idx, 0)]);
@@ -207,11 +171,7 @@ template <> struct Fmt128<22> {   // IQ2_S: d, qs[64] (32 grid bytes, 32 sign by
     }
 };
 
-template <> struct Fmt128<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] - 136 B, 8 signed sub-scales
-    // ggml's ggml_vec_dot_iq4_xs_q8_K: the same 16-value codebook as IQ4_NL, one 6-bit scale per 32-value
-    // sub-block read as two nibbles of scales_l plus two bits of scales_h, used SIGNED as (ls - 32): the
-    // scale folds into the int16 operand of madd_epi16.  The codebook sign rides on sign_epi8, |w| is the
-    // unsigned maddubs operand (a pair is at most 2 * 127 * 128, no saturation).
+template <> struct Fmt128<23> {
     static constexpr int bytes = 136;
     static constexpr float K = 1.0f;
     static inline void decode(const uint8_t* b, int j, int half,
@@ -231,12 +191,10 @@ template <> struct Fmt128<23> {   // IQ4_XS: d, scales_h, scales_l[4], qs[128] -
     }
 };
 
-// acc + madd(maddubs(g, sign(y, sgn)), sc): the AVX2 kernel's per-token application in 128-bit.
 inline __m128i madd_add(__m128i acc, __m128i g, __m128i sgn, __m128i yv, __m128i sc) {
     return _mm_add_epi32(acc, _mm_madd_epi16(_mm_maddubs_epi16(g, _mm_sign_epi8(yv, sgn)), sc));
 }
 
-// ---- the row kernels (iq_avx2_rows.inl's row_dot in 128-bit lanes)
 template <int TY, int NT>
 inline void row_dot(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
     const int pf = prefetch_distance();
@@ -309,8 +267,6 @@ void gu_rows_nt(int nt, const uint8_t* blob, size_t gu_row, size_t up_off, int n
     }
 }
 
-// ---- IQ4_NL (20) down rows against Q8_0: ggml's dot is single-token even where it is vectorized (and
-// scalar here); decode the nibbles once, every token pays a sign, a maddubs, a madd and an fmadd-equivalent.
 template <int NT>
 void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
                 int r0, int r1) {
@@ -329,7 +285,7 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
             const __m128i bits = _mm_loadu_si128((const __m128i*) (blk + 2));
             const __m128i v0 = _mm_shuffle_epi8(values, _mm_and_si128(bits, m4b));
             const __m128i v1 = _mm_shuffle_epi8(values, _mm_and_si128(_mm_srli_epi16(bits, 4), m4b));
-            const __m128i aq0 = _mm_sign_epi8(v0, v0);   // |w|: the unsigned maddubs operand
+            const __m128i aq0 = _mm_sign_epi8(v0, v0);
             const __m128i aq1 = _mm_sign_epi8(v1, v1);
             const float dx = h2f(u16(blk));
             for (int t = 0; t < NT; ++t) {
@@ -344,9 +300,6 @@ void iq4nl_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* con
     }
 }
 
-// ---- Q2_0 (42) down rows against Q8_0: ggml-cpu has only the scalar generic dot for this type on x86.
-// Codes {0,1,2,3} map to {c-1}: unpack to unsigned code bytes, dot them with maddubs, and subtract the
-// activation's pair sums - all integer, so the per-block sum is EXACTLY the generic dot's sumi_block.
 template <int NT>
 void q2_0_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* const* y, float* const* out,
                int r0, int r1) {
@@ -364,7 +317,6 @@ void q2_0_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* cons
             const float dx = h2f(u16(blk));
             const uint8_t* qs = blk + 2;
             for (int k = 0; k < 2; ++k) {
-                // 8 code bytes -> 32 unsigned codes in order (c0..c3 = the four 2-bit groups of each byte)
                 const __m128i q = _mm_cvtsi64_si128((long long) u64(qs + 8 * k));
                 const __m128i c0 = _mm_and_si128(q, m3);
                 const __m128i c1 = _mm_and_si128(_mm_srli_epi16(q, 2), m3);
@@ -372,13 +324,12 @@ void q2_0_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* cons
                 const __m128i c3 = _mm_and_si128(_mm_srli_epi32(q, 6), m3);
                 const __m128i t01 = _mm_unpacklo_epi8(c0, c1);
                 const __m128i t23 = _mm_unpacklo_epi8(c2, c3);
-                const __m128i k0 = _mm_unpacklo_epi16(t01, t23);   // codes 0..15
-                const __m128i k1 = _mm_unpackhi_epi16(t01, t23);   // codes 16..31
+                const __m128i k0 = _mm_unpacklo_epi16(t01, t23);
+                const __m128i k1 = _mm_unpackhi_epi16(t01, t23);
                 for (int t = 0; t < NT; ++t) {
                     const uint8_t* q8 = (const uint8_t*) y[t][i * 2 + k].qs;
                     const __m128i y0 = _mm_loadu_si128((const __m128i*) q8);
                     const __m128i y1 = _mm_loadu_si128((const __m128i*) (q8 + 16));
-                    // (c-1)*qy per pair: c*qy - qy, both at int16 level (|result| <= 508, no saturation)
                     const __m128i d0 = _mm_sub_epi16(_mm_maddubs_epi16(k0, y0), _mm_maddubs_epi16(_mm_set1_epi8(1), y0));
                     const __m128i d1 = _mm_sub_epi16(_mm_maddubs_epi16(k1, y1), _mm_maddubs_epi16(_mm_set1_epi8(1), y1));
                     const __m128 f = _mm_add_ps(_mm_cvtepi32_ps(_mm_madd_epi16(d0, ones)),
@@ -391,13 +342,9 @@ void q2_0_rows(const uint8_t* w, size_t row_bytes, int n, const block_q8_0* cons
     }
 }
 
-}  // namespace
+}
 
 bool iq128_supported(int type) noexcept {
-    // IQ4_XS (23) is deliberately NOT here: its ggml generic dot auto-vectorizes well and beats the 128-bit
-    // grid kernel (0.7-1.0x in iq_avx1_parity --bench on an E5-2470 v2); the generic stays for that format's
-    // gate/up rows.  Its down rows (IQ4_NL/Q2_0) still take iq128_down_rows.  The kernel itself stays built
-    // and parity-tested.
     return type == 18 || type == 21 || type == 22;
 }
 
@@ -432,8 +379,6 @@ void iq128_down_rows(int type, const uint8_t* w, size_t row_bytes, int n, const 
         }
         return;
     }
-    // Q2_0: the same 4-at-a-time chunking (NT is capped at 8 by the pool; prefill chunks larger than 8
-    // loop here, the per-token rows identical either way).
     for (int t0 = 0; t0 < nt; t0 += 4) {
         const int k = nt - t0 < 4 ? nt - t0 : 4;
         switch (k) {
@@ -445,11 +390,6 @@ void iq128_down_rows(int type, const uint8_t* w, size_t row_bytes, int n, const 
     }
 }
 
-// ggml's quantize_row_q8_K_ref in SSE4.2/AVX1: q8k_quant_avx2's arithmetic, 128-bit lanes (its packs need no
-// lane-crossing permute at 128-bit).  The same per-value operations as the scalar reference - one IEEE multiply
-// by the same iscale, the same 1.5*2^23 rounding add, the same clamp - so the bytes are identical
-// (q8k_quant_parity checks it), including the NaN and degenerate-block behavior: `ax > amax` is false for a NaN
-// and max_ps returns its second operand for a NaN first one, and a zero block leaves bsums as the reference does.
 void q8k_quant_avx1(const float* x, void* vy, int64_t k) {
     block_q8_K* y = (block_q8_K*) vy;
     const int64_t nb = k / QK_K;
@@ -486,15 +426,10 @@ void q8k_quant_avx1(const float* x, void* vy, int64_t k) {
             for (int q = 0; q < 4; ++q) {
                 __m128 p = _mm_mul_ps(vis, _mm_loadu_ps(x + j + 4 * q));
 #if defined(__GNUC__) && !defined(__clang__)
-                // GCC fuses a multiply and an add into an FMA by default (-ffp-contract=fast); the reference
-                // rounds the product before the add, so the product must stay a separate value (no FMA under
-                // -mavx, but the barrier keeps the contract if the file is ever built with a newer floor)
                 __asm__("" : "+x"(p));
 #endif
                 const __m128 t = _mm_add_ps(p, magic);
                 v[q] = _mm_min_epi32(_mm_sub_epi32(_mm_and_si128(_mm_castps_si128(t), mant), off), c127);
-                // the reference stores MIN(127, v) into an int8 (keeps the low byte), and its bsums add those
-                // bytes: the same here, so even a degenerate block (iscale overflowing to inf) gives the same bytes
                 v[q] = _mm_srai_epi32(_mm_slli_epi32(v[q], 24), 24);
             }
             __m128i s = _mm_add_epi32(_mm_add_epi32(v[0], v[1]), _mm_add_epi32(v[2], v[3]));
@@ -508,4 +443,4 @@ void q8k_quant_avx1(const float* x, void* vy, int64_t k) {
     }
 }
 
-}  // namespace strata::kernels::cpu
+}

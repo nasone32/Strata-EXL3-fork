@@ -1,9 +1,3 @@
-// metal/tests/gdn_parity.cpp - the fused GDN layer step (gdn.metal) against a double-precision CPU reference of the
-// native contract, the window properties, and its speed.
-//
-//   gdn_parity            parity for windows of 1..4 tokens: y, the committed state and conv history; a verify
-//                         window leaves the state untouched; its first m outputs are bitwise a fold of m
-//   gdn_parity --bench    GPU time per layer: 36 distinct layer states rotated (113 MB, beyond the SLC)
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -24,7 +18,7 @@ struct Err {
     void add(double g, double r) { se += (g - r) * (g - r); sr += r * r; }
     double l2() const { return sr > 0 ? std::sqrt(se / sr) : std::sqrt(se); }
 };
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -63,7 +57,6 @@ int main(int argc, char** argv) {
         return d;
     };
     {
-        // every specialization the engine launches (GDN_NTOK 1..8): an M2 Max gave 448 for ntok >= 2 (#2323)
         const char* kn = std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step";
         const int need = std::getenv("GDN_IB8") ? 1024 : 512;
         int low = 0;
@@ -98,7 +91,6 @@ int main(int argc, char** argv) {
     int fails = 0;
     for (int nt = 1; nt <= 4; ++nt) {
         mtl::Pipeline p = cx.pipeline(lib, std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step", mtl::Constants().i(2, nt));
-        // determinism: the same verify call three times
         {
             std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
             std::memcpy(hist.ptr, h0.ptr, 4 * C * 3);
@@ -111,14 +103,12 @@ int main(int argc, char** argv) {
             }
             if (diff) std::printf("  ntok %d: NOT deterministic (%d of 2 repeats differ)\n", nt, diff);
         }
-        // verify: state untouched
         std::memcpy(state.ptr, st0.ptr, 4 * st_elems);
         std::memcpy(hist.ptr, h0.ptr, 4 * C * 3);
         cx.run({disp(p, 0, 0, y2)});
         const bool untouched = std::memcmp(state.ptr, st0.ptr, 4 * st_elems) == 0 && std::memcmp(hist.ptr, h0.ptr, 4 * C * 3) == 0;
         cx.run({disp(p, 0, 1, y)});
         const bool same_y = std::memcmp(y.ptr, y2.ptr, 4 * HV * S * nt) == 0;
-        // the reference
         std::vector<double> Sd(st_elems), Hd(C * 3);
         for (size_t i = 0; i < st_elems; ++i) Sd[i] = st0.as<float>()[i];
         for (int i = 0; i < C * 3; ++i) Hd[i] = h0.as<float>()[i];
@@ -173,7 +163,6 @@ int main(int argc, char** argv) {
         }
         for (size_t i = 0; i < st_elems; ++i) es.add(state.as<float>()[i], Sd[i]);
         for (int i = 0; i < C * 3; ++i) eh.add(hist2.as<float>()[i], Hd[i]);
-        // fold property: a window of nt + 1 tokens (no commit) gives bitwise the same first nt outputs
         bool prefix = true;
         if (nt < 4) {
             mtl::Pipeline p2 = cx.pipeline(lib, std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step", mtl::Constants().i(2, nt + 1));
@@ -182,8 +171,6 @@ int main(int argc, char** argv) {
             cx.run({disp(p2, 0, 0, y2)});
             prefix = std::memcmp(y.ptr, y2.ptr, 4 * HV * S * nt) == 0;
         }
-        // partial commit (commit = 0x100 | k): the state and history after the first k tokens, bitwise those of a
-        // k-token commit; y bitwise the verify window's
         bool partial = true;
         for (int k = 1; k < nt; ++k) {
             mtl::Pipeline pk = cx.pipeline(lib, std::getenv("GDN_IB8") ? "gdn_step8" : "gdn_step", mtl::Constants().i(2, k));

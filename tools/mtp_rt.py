@@ -21,9 +21,9 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _paths import add_gguf_py  # noqa: E402
+from _paths import add_gguf_py
 add_gguf_py()
-import gguf  # noqa: E402
+import gguf
 
 H, FF, NE = 2560, 640, 512
 BLOB = 3 * (H * FF * 18 // 64)
@@ -83,10 +83,10 @@ def main() -> int:
             short = name[len("mtp."):]
             short = short[len("layers.0."):] if short.startswith("layers.0.") else short
             data = np.asarray(t.data)
-            if int(t.tensor_type) == 0:        # F32 norm weights: raw GemmaRMSNorm w -> 1 + w
+            if int(t.tensor_type) == 0:
                 arr = (data.astype(np.float32) + 1.0)
                 raw, kind, rows, cols = arr.tobytes(), "f32", 1, arr.size
-            else:                              # BF16
+            else:
                 u16 = data.view(np.uint16) if data.dtype != np.uint16 else data
                 u16 = u16.reshape(data.shape[0], -1)
                 rows, cols = u16.shape

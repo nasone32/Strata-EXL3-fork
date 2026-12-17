@@ -75,7 +75,6 @@ def main():
     ap.add_argument('--scenario', choices=('image', 'add', 'project'), required=True)
     ap.add_argument('--run', action='store_true')
     args = ap.parse_args()
-    # the fixtures are passed to an engine that runs in the config's cwd, not this shell's
     args.output = args.output.resolve()
     if not args.run:
         print(f'Dry run: {args.scenario} isolation; no model loaded or files created.')

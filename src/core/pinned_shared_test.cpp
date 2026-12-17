@@ -1,4 +1,3 @@
-// Linux selftest for the optional MAP_SHARED backing of PinnedArena.
 #include "strata/core/pinned.hpp"
 
 #include <cstdio>

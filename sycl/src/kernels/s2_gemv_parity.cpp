@@ -1,14 +1,3 @@
-// src/kernels/s2_gemv_parity.cpp - P2.S2's parity test for the S2 GEMV.
-//
-// The reference is the same CHAIN as the decode test: `strata::dequantize_q2_0` is a scalar transcription that
-// `bench/micro/dequant_xcheck` checks against **ggml's own** dequantizer, so comparing the GPU GEMV against a
-// dot product built on that scalar decode compares against ggml through one proven hop.
-//
-// WHY A TOLERANCE AND NOT BIT EQUALITY.  The decode test is bit-exact because S2's decode is exact
-// integer-to-float arithmetic.  A dot product is not: the compiler is free to contract `a*b + acc` into an
-// FMA, which changes the result in the last bits, and nvcc does.  So this asserts a RELATIVE error, measures
-// what it actually is, and prints the number - the phase spec allows 1e-3 for FP16 paths, and if the measured
-// error were near that the tolerance would be hiding something rather than bounding rounding.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -29,27 +18,17 @@ constexpr int QK = 64;
 void check(dpct::err0 e, const char *what) {
 }
 
-// FP16 patterns, and they are deliberately NOT all powers of two.
-//
-// The first version of this table was {1.0, 0.5, 0.25, ...} - every value a power of two.  The test then
-// reported a worst relative error of EXACTLY zero, which is not a property of the kernel: (code-1) is in
-// {-1,0,1,2} and a power-of-two times an fp16 is exact, so every product was exact and no rounding could
-// occur in either implementation.  A test whose arithmetic cannot round cannot exercise its own tolerance, and
-// it would have hidden an accumulation-order or contraction bug for ever.
-//
-// The added patterns have full 11-bit mantissas, so products round and the two implementations'
-// rounding/contraction behaviour actually matters.
 const uint16_t kScales[] = {
-    0x3C00, 0x3800, 0x3400, 0x3000, 0x2C00, 0x2800, 0x2000,          // 1, 0.5, 0.25, ... powers of two
+    0x3C00, 0x3800, 0x3400, 0x3000, 0x2C00, 0x2800, 0x2000,
     0xBC00, 0xB800, 0xB400, 0xB000, 0xAC00, 0x1800, 0x1400,
-    0x3E00, 0x3555, 0x3C01, 0x4248, 0x4123, 0x2AAA, 0x4A2B,          // 1.75, 0.333.., 1.0009765625, ...
+    0x3E00, 0x3555, 0x3C01, 0x4248, 0x4123, 0x2AAA, 0x4A2B,
     0xBE00, 0xB555, 0xC248, 0x2AAB, 0x4A2C, 0x2AAB};
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
-    long long n_in = 2560;          // the real n_embd, so the row length is the engine's
-    long long n_out = 640;          // the real expert intermediate width
+    long long n_in = 2560;
+    long long n_out = 640;
     double tol = 1e-5;
     bool selftest = false;
     for (int i = 1; i < argc; ++i) {
@@ -68,12 +47,9 @@ int main(int argc, char** argv) {
     std::mt19937 rng(999);
     const int n_scales = (int) (sizeof(kScales) / sizeof(kScales[0]));
 
-    // FP16 activations.  Patterns are drawn from the same finite/exact table as the decode test, because a
-    // random 16-bit pattern can be NaN and a NaN makes the comparison fail for the wrong reason.
     std::vector<uint16_t> x((size_t) n_in);
     for (long long i = 0; i < n_in; ++i) x[(size_t) i] = kScales[rng() % n_scales];
 
-    // S2 weight planes for an [n_in, n_out] matrix: row o occupies a contiguous run of nb blocks.
     std::vector<uint8_t> codes((size_t) n_out * nb * 16);
     std::vector<float> scales((size_t) n_out * nb);
     for (size_t i = 0; i < codes.size(); ++i) codes[i] = (uint8_t) (rng() & 0xFF);
@@ -81,8 +57,6 @@ int main(int argc, char** argv) {
         scales[i] = strata::fp16_to_fp32(kScales[rng() % n_scales]);
     }
 
-    // CPU reference: rebuild each row's RAW Q2_0 blocks from the planes, decode with the scalar path that
-    // dequant_xcheck proved equal to ggml, and accumulate in the same order the kernel does.
     std::vector<float> ref((size_t) n_out, 0.0f);
     std::vector<uint8_t> raw(18);
     std::vector<float> dec(QK);
@@ -90,8 +64,6 @@ int main(int argc, char** argv) {
         float acc = 0.0f;
         for (long long b = 0; b < nb; ++b) {
             const float d = scales[(size_t) (o * nb + b)];
-            // write `d` back as the fp16 pattern the plane came from: the plane stores a WIDENED fp16, so
-            // re-narrowing is exact and the scalar decoder sees the same value the kernel does
             const uint16_t d_bits = (uint16_t) [&] {
                 for (uint16_t c : kScales) {
                     if (strata::fp16_to_fp32(c) == d) return c;
@@ -124,30 +96,12 @@ int main(int argc, char** argv) {
     check(DPCT_CHECK_ERROR(d_y = sycl::malloc_device<float>(
                                (size_t)n_out, dpct::get_in_order_queue())),
           "cudaMalloc y");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               d_x, x.data(), x.size() * sizeof(uint16_t)).wait()),
           "copy x");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               d_codes, codes.data(), codes.size()).wait()),
           "copy codes");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               d_scales, scales.data(), scales.size() * sizeof(float)).wait()),
           "copy scales");
@@ -174,8 +128,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // NON-VACUITY: a zero matrix and a zero activation vector agree at zero.  The reference must actually vary
-    // and its magnitudes must be non-trivial, or the comparison cannot distinguish anything.
     double lo = ref[0], hi = ref[0];
     for (float v : ref) {
         lo = std::fmin(lo, v);

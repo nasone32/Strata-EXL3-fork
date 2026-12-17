@@ -23,18 +23,16 @@
 #define _DPCT_GCC_VERSION                                                      \
   (__GNUC__ * 10000 + __GNUC_MINOR__ * 100 + __GNUC_PATCHLEVEL__)
 
-// Portability "#pragma" definition
 #ifdef _MSC_VER
 #define _DPCT_PRAGMA(x) __pragma(x)
 #else
 #define _DPCT_PRAGMA(x) _Pragma(#x)
 #endif
 
-// Enable loop unrolling pragmas where supported
 #if (__INTEL_COMPILER ||                                                       \
      (!defined(__INTEL_COMPILER) && _DPCT_GCC_VERSION >= 80000))
 #define _DPCT_PRAGMA_UNROLL _DPCT_PRAGMA(unroll)
-#else // no pragma unroll
+#else
 #define _DPCT_PRAGMA_UNROLL
 #endif
 
@@ -42,11 +40,6 @@ namespace dpct {
 
 struct null_type {};
 
-// Function object to wrap user defined functors to provide compile time "const"
-// workaround for user function objects.
-// The SYCL spec (4.12) states that writing to a function object during a SYCL
-// kernel is undefined behavior.  This wrapper is provided as a compile-time
-// work around, but functors used in SYCL kernels must be `const` in practice.
 template <typename _Op> struct mark_functor_const {
   mutable _Op op;
   mark_functor_const() : op() {}
@@ -57,13 +50,8 @@ template <typename _Op> struct mark_functor_const {
   }
 };
 
-// Forward declare key_value_pair to avoid creating cyclic dependency between
-// iterators.h and functional.h.
 template <typename _KeyTp, typename _ValueTp> class key_value_pair;
 
-// Returns the smaller of two key_value_pair objects based on their value
-// member. If value elements compare equal, then the pair with the lower key is
-// returned.
 struct argmin {
   template <typename _ValueTp, typename _KeyTp>
   key_value_pair<_KeyTp, _ValueTp>
@@ -76,9 +64,6 @@ struct argmin {
   }
 };
 
-// Returns the larger of two key_value_pair objects based on their value member.
-// If value elements compare equal, then the pair with the lower key is
-// returned.
 struct argmax {
   template <typename _ValueTp, typename _KeyTp>
   key_value_pair<_KeyTp, _ValueTp>
@@ -143,10 +128,6 @@ template <std::size_t _Np>
 using make_index_sequence = typename make_index_sequence_impl<_Np>::type;
 #endif
 
-// Minimal buffer implementations for temporary storage in mapping rules
-// Some of our algorithms need to start with raw memory buffer,
-// not an initialized array, because initialization/destruction
-// would make the span be at least O(N).
 #if ONEDPL_USE_DPCPP_BACKEND
 template <typename _Tp> class __buffer {
   sycl::buffer<_Tp, 1> __buf;
@@ -156,10 +137,8 @@ template <typename _Tp> class __buffer {
   void operator=(const __buffer &) = delete;
 
 public:
-  // Try to obtain buffer of given size to store objects of _Tp type
   __buffer(std::size_t __n) : __buf(sycl::range<1>(__n)) {}
 
-  // Return pointer to buffer, or  NULL if buffer could not be obtained.
   auto get() -> decltype(oneapi::dpl::begin(__buf)) const {
     return oneapi::dpl::begin(__buf);
   }
@@ -173,16 +152,12 @@ template <typename _Tp> class __buffer {
   void operator=(const __buffer &) = delete;
 
 public:
-  // Try to obtain buffer of given size to store objects of _Tp type
   __buffer(const std::size_t __n) : _M_ptr(new _Tp[__n]) {}
 
-  // Return pointer to buffer, or  NULL if buffer could not be obtained.
   _Tp *get() const { return _M_ptr.get(); }
 };
 #endif
 
-// Implements C++14 std::less<void> specialization to allow parameter type
-// deduction.
 class __less {
 public:
   template <typename _Xp, typename _Yp>
@@ -222,7 +197,6 @@ private:
   T1 source;
 };
 
-// Functor compares first element (key) from tied sequence.
 template <typename Compare = class internal::__less> struct compare_key_fun {
   typedef bool result_of;
   compare_key_fun(Compare _comp = internal::__less()) : comp(_comp) {}
@@ -237,9 +211,6 @@ private:
   mutable Compare comp;
 };
 
-// Functor evaluates second element of tied sequence with predicate.
-// Used by: copy_if, remove_copy_if, stable_partition_copy
-// Lambda:
 template <typename Predicate> struct predicate_key_fun {
   typedef bool result_of;
   predicate_key_fun(Predicate _pred) : pred(_pred) {}
@@ -253,7 +224,6 @@ private:
   mutable Predicate pred;
 };
 
-// Used by: remove_if
 template <typename Predicate> struct negate_predicate_key_fun {
   typedef bool result_of;
   negate_predicate_key_fun(Predicate _pred) : pred(_pred) {}
@@ -280,7 +250,6 @@ private:
   const T step;
 };
 
-//[binary_pred](Ref a, Ref b){ return(binary_pred(get<0>(a),get<0>(b)));
 template <typename Predicate> struct unique_fun {
   typedef bool result_of;
   unique_fun(Predicate _pred) : pred(_pred) {}
@@ -293,8 +262,6 @@ private:
   mutable Predicate pred;
 };
 
-// Lambda: [pred, &new_value](Ref1 a, Ref2 s) {return pred(s) ? new_value : a;
-// });
 template <typename T, typename Predicate> struct replace_if_fun {
 public:
   typedef T result_of;
@@ -310,7 +277,6 @@ private:
   const T new_value;
 };
 
-//[pred,op](Ref a){return pred(a) ? op(a) : a; }
 template <typename T, typename Predicate, typename Operator>
 struct transform_if_fun {
   transform_if_fun(Predicate _pred, Operator _op) : pred(_pred), op(_op) {}
@@ -326,7 +292,6 @@ private:
   mutable Operator op;
 };
 
-//[pred, op](Ref1 a, Ref2 s) { return pred(s) ? op(a) : a; });
 template <typename T, typename Predicate, typename Operator>
 struct transform_if_unary_zip_mask_fun {
   transform_if_unary_zip_mask_fun(Predicate _pred, Operator _op) : pred(_pred), op(_op) {}
@@ -359,22 +324,6 @@ private:
   mutable BinaryOperation op;
 };
 
-// This following code is similar to a section of code in
-// oneDPL/include/oneapi/dpl/pstl/hetero/dpcpp/parallel_backend_sycl_radix_sort.h
-// It has a similar approach, and could be consolidated.
-// Outside of some differences in approach, there are two significant
-// differences in function.
-//
-// 1) This code allows the output type of the bit range translation to be fit
-// into to the minimal type required to provide that many bits. The code in
-// oneDPL to calculate the bucket for the radix is similar but its output is
-// always std::uint32_t.  The assumption that the bit range desired will fit in
-// 32 bits is not true for this code.
-//
-// 2) This code ensures that for floating point type, -0.0f and 0.0f map to the
-// same value.  This allows the output of this translation to be used to provide
-// a sort which ensures the stability of these values for floating point types.
-
 template <int N> struct uint_byte_map {};
 template <> struct uint_byte_map<1> { using type = uint8_t; };
 template <> struct uint_byte_map<2> { using type = uint16_t; };
@@ -391,23 +340,22 @@ template <typename T, typename OutKeyT> class translate_key {
 public:
   translate_key(int begin_bit, int end_bit) {
     shift = begin_bit;
-    mask = ~OutKeyT(0); // all ones
+    mask = ~OutKeyT(0);
     mask = mask >> (sizeof(OutKeyT) * 8 -
-                    (end_bit - begin_bit));           // setup appropriate mask
-    flip_sign = uint_type_t(1) << (sizeof(uint_type_t) * 8 - 1); // sign bit
-    flip_key = ~uint_type_t(0);                       // 0xF...F
+                    (end_bit - begin_bit));
+    flip_sign = uint_type_t(1) << (sizeof(uint_type_t) * 8 - 1);
+    flip_key = ~uint_type_t(0);
   }
 
   inline OutKeyT operator()(const T &key) const {
     uint_type_t intermediate;
     if constexpr (std::is_floating_point<T>::value) {
-        // normal case (both -0.0f and 0.0f equal -0.0f)
         if (key != T(-0.0f)) {
         uint_type_t is_negative = reinterpret_cast<const uint_type_t &>(key) >>
               (sizeof(uint_type_t) * 8 - 1);
           intermediate = reinterpret_cast<const uint_type_t &>(key) ^
                          ((is_negative * flip_key) | flip_sign);
-        } else // special case for -0.0f to keep stability with 0.0f
+        } else
         {
           T negzero = T(-0.0f);
           intermediate = reinterpret_cast<const uint_type_t &>(negzero);
@@ -419,7 +367,7 @@ public:
     }
 
     return static_cast<OutKeyT>(intermediate >> shift) &
-           mask; // shift, cast, and mask
+           mask;
   }
 
 private:
@@ -429,16 +377,12 @@ private:
   uint_type_t flip_key;
 };
 
-// Unary operator that returns reference to its argument. Ported from
-// oneDPL: oneapi/dpl/pstl/utils.h
 struct no_op_fun {
   template <typename Tp> Tp &&operator()(Tp &&a) const {
     return ::std::forward<Tp>(a);
   }
 };
 
-// Unary functor which composes a pair of functors by calling them in succession
-// on an input
 template <typename FunctorInner, typename FunctorOuter>
 struct __composition_functor {
   __composition_functor(FunctorInner in, FunctorOuter out)
@@ -450,7 +394,6 @@ struct __composition_functor {
   FunctorOuter _out;
 };
 
-// Unary functor which maps an index of a ROI into a 2D flattened array
 template <typename OffsetT> struct __roi_2d_index_functor {
   __roi_2d_index_functor(const OffsetT &num_cols,
                          const ::std::size_t &row_stride)
@@ -464,8 +407,6 @@ template <typename OffsetT> struct __roi_2d_index_functor {
   ::std::size_t _row_stride;
 };
 
-// Unary functor which maps and index into an interleaved array by its active
-// channel
 template <typename OffsetT> struct __interleaved_index_functor {
   __interleaved_index_functor(const OffsetT &total_channels,
                               const OffsetT &active_channel)
@@ -479,8 +420,8 @@ template <typename OffsetT> struct __interleaved_index_functor {
   OffsetT _active_channel;
 };
 
-} // end namespace internal
+}
 
-} // end namespace dpct
+}
 
 #endif

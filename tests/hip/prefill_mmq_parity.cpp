@@ -1,8 +1,3 @@
-// Standalone diagnostic harness for strata-prefill's optional MMQ path.
-// Keep this artifact outside the project source until it is reviewed and wired into a HIP test target.
-// It compares GGML's MMQ result (with its intended q8_1 activation rounding) to a CPU FP32 product using
-// GGML's own dequantizer for the exact same weight blocks. The tolerances screen layout/stride/bounds errors;
-// they do not assert bitwise or FP16 parity.
 #include "strata/prefill/moe_mmq.hpp"
 #include "ggml.h"
 #include <hip/hip_runtime.h>
@@ -83,7 +78,6 @@ std::vector<float> make_activations(int rows, int64_t cols, int trial) {
                 0.002f * (float) (((k * 7 + r * 13 + trial * 5) % 19) - 9);
         }
     }
-    // Exercise a complete all-zero row; its expected output is exactly zero even though Q8_1 rounding is enabled.
     std::fill(x.end() - cols, x.end(), 0.0f);
     return x;
 }
@@ -117,7 +111,7 @@ Metrics run_product(Context & ctx, hipStream_t stream, const std::string & name,
         throw std::runtime_error(name + ": invalid test geometry");
     }
     const size_t expert_bytes = matrix_bytes((int) type, out_rows, cols);
-    const size_t tail = 4096; // match the production group's zero guard after its last expert
+    const size_t tail = 4096;
     std::vector<uint8_t> w((size_t) experts * expert_bytes + tail, 0);
     for (int e = 0; e < experts; ++e) {
         if (expert_weights[(size_t) e].size() != expert_bytes) throw std::runtime_error(name + ": expert size mismatch");
@@ -137,8 +131,6 @@ Metrics run_product(Context & ctx, hipStream_t stream, const std::string & name,
     hip_check(hipMemcpy(ddst.p, dst_ids.data(), dst_ids.size() * sizeof(int32_t), hipMemcpyHostToDevice), "copy dst ids");
     hip_check(hipMemcpy(dbounds.p, bounds.data(), bounds.size() * sizeof(int32_t), hipMemcpyHostToDevice), "copy bounds");
     hip_check(hipMemcpy(dw.p, w.data(), w.size(), hipMemcpyHostToDevice), "copy weights and zero tail");
-    // On the product's stream: a plain hipMemset runs on the null stream, which a non-blocking stream does not wait
-    // for - on a Radeon 8060S (gfx1151, Windows) it landed after the MMQ kernel and left only the sentinel
     hip_check(hipMemsetAsync(dy.p, 0xff, (size_t) rows * (size_t) out_rows * sizeof(float), stream),
               "initialize output sentinel");
 
@@ -192,8 +184,6 @@ Metrics run_product(Context & ctx, hipStream_t stream, const std::string & name,
     std::cout << name << ": type=" << (int) type << " rows=" << rows << " experts=" << experts
               << " ref_rms=" << m.ref_rms << " rel_l2=" << m.rel_l2
               << " max_abs/ref_rms=" << m.max_over_rms << " zero_row_max=" << m.zero_row_max << '\n';
-    // Q8_1 rounding is expected. These deliberately broad limits catch wrong block order, row strides, ids,
-    // expert bounds, or stale output while allowing ordinary activation-quantization error.
     if (m.rel_l2 > 0.04 || m.max_over_rms > 0.35 || m.zero_row_max > std::max(1e-5, 1e-4 * rms))
         throw std::runtime_error(name + ": parity screen failed");
     return m;
@@ -205,9 +195,6 @@ std::vector<std::vector<uint8_t>> synthetic_q2(int experts, int64_t out_rows, in
     return w;
 }
 
-// A synthetic matrix of any ggml type with a host quantizer (the K-quants: the dense GGUF tensors the
-// STRATA_DENSE_MMQ path multiplies on HIP).  K stays a 256-value multiple: the dense path only takes
-// such K, and a partial 256-value chunk would read past the synthetic tensor's end.
 std::vector<std::vector<uint8_t>> synthetic_of_type(ggml_type type, int experts, int64_t out_rows, int64_t cols,
                                                      int trial) {
     const auto * tr = ggml_get_type_traits(type);
@@ -269,7 +256,7 @@ bool run_real_iq3_first_expert(Context & ctx, hipStream_t stream, const std::str
     std::cout << "real first expert tested: layer=0 expert=0 blob_bytes=" << blob_bytes << '\n';
     return true;
 }
-} // namespace
+}
 
 int main(int argc, char ** argv) {
     try {
@@ -279,7 +266,7 @@ int main(int argc, char ** argv) {
         hip_check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "create stream");
         int failures = 0;
         {
-            Context ctx; // reuse one MMQ context/pool across every pass below
+            Context ctx;
             const std::vector<std::vector<int>> batches{{1, 3, 3}, {4, 1, 2}, {2, 3}};
             int trial = 0;
             for (const auto & counts : batches) {
@@ -295,8 +282,6 @@ int main(int argc, char ** argv) {
                             make_activations(rows, 640, trial + 3), src, dst);
                 ++trial;
             }
-            // The K-quant instances a STRATA_MMQ_KQUANTS build adds (the dense GGUF projections of the
-            // mixed-quant packs through Gemm::native).  Skipped when the build does not have them.
             for (const auto & [name, type] : std::initializer_list<std::pair<const char *, ggml_type>>{
                      {"Q4_K", GGML_TYPE_Q4_K}, {"Q5_K", GGML_TYPE_Q5_K}, {"Q6_K", GGML_TYPE_Q6_K},
                      {"Q5_1", GGML_TYPE_Q5_1}}) {

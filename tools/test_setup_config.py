@@ -17,8 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import setup  # noqa: E402
-from test_setup_golden import PROFILES, install  # noqa: E402
+import setup
+from test_setup_golden import PROFILES, install
 
 
 def quiet(fn, *args, **kw):
@@ -52,19 +52,19 @@ class CarryOver(unittest.TestCase):
         for k, v in USER.items():
             self.assertEqual(cfg[k], v, k)
         a = cfg["args"]
-        self.assertEqual(a[a.index("--max-context") + 1], "131072")       # the new choice is used
-        self.assertNotIn("--hand-option", a)                               # setup chooses the engine options...
+        self.assertEqual(a[a.index("--max-context") + 1], "131072")
+        self.assertNotIn("--hand-option", a)
         self.assertIn("kept from your earlier strata-q2_0.json: sampling, mcp_servers, mcp, cors_origins, "
                       "reasoning_effort", out)
         self.assertIn("kept as strata-q2_0.json.bak", out)
-        self.assertIn("--hand-option", out)                                # ...and says which ones it did not keep
+        self.assertIn("--hand-option", out)
 
     def test_a_first_install_is_unchanged(self):
         code, out, cfg, _ = self.run_setup()
         self.assertEqual(code, 0, out)
         self.assertNotIn("kept from", out)
         self.assertNotIn(".bak", out)
-        self.assertFalse(set(cfg) - setup.SETUP_KEYS)                     # setup writes only its own keys
+        self.assertFalse(set(cfg) - setup.SETUP_KEYS)
 
     def test_setup_keys_are_rewritten(self):
         code, out, first, _ = self.run_setup()
@@ -73,8 +73,8 @@ class CarryOver(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(cfg["model_name"], first["model_name"])
         self.assertEqual(cfg["port"], first["port"])
-        self.assertNotIn("host", cfg)                                     # as before: --host is given to setup
-        self.assertEqual(cfg["draft_vocab"], "en")                        # kept by its own rule (saved_draft_vocab)
+        self.assertNotIn("host", cfg)
+        self.assertEqual(cfg["draft_vocab"], "en")
         self.assertNotIn("kept from", out)
 
     def test_write_setup_config(self):
@@ -91,13 +91,12 @@ class CarryOver(unittest.TestCase):
             _, out = quiet(setup.write_setup_config, p, new)
             got = json.loads(p.read_text(encoding="utf-8"))
             self.assertEqual(got["sampling"], {"temperature": 0.7})
-            self.assertEqual(got["env"], {"MY_VAR": "1"})                 # setup's own env entry is setup's to write
-            self.assertEqual(got["vision"]["mmproj"], str(mm))            # a Q8_0 mmproj of the user's own (#625)
+            self.assertEqual(got["env"], {"MY_VAR": "1"})
+            self.assertEqual(got["vision"]["mmproj"], str(mm))
             self.assertEqual(got["vision"]["min_tokens"], 64)
             self.assertEqual(got["exe"], "e2")
             self.assertEqual(json.loads((Path(d) / "strata-x.json.bak").read_text(encoding="utf-8")), old)
             self.assertIn("--threads", out)
-            # the same again: nothing changes, so no new copy is made
             (Path(d) / "strata-x.json.bak").unlink()
             again = {"exe": "e2", "args": ["--kv", "int8"],
                      "vision": {"exe": "v2", "mmproj": str(Path(d) / "mmproj-BF16.gguf"), "gpu": False,
@@ -115,7 +114,6 @@ class CarryOver(unittest.TestCase):
             self.assertEqual((Path(d) / "strata-x.json.bak").read_text(encoding="utf-8"), "{cut off")
 
     def test_display_tip_and_typed_ahead_flush(self):
-        # #779: the tip only when nvidia-smi says the card drives a display; #841: typed-ahead keys are dropped on a tty
         with unittest.mock.patch.object(setup, "out", lambda cmd: "Enabled\n"):
             self.assertTrue(setup.gpu_drives_display({"index": 0}))
         with unittest.mock.patch.object(setup, "out", lambda cmd: "Disabled\n"), unittest.mock.patch.object(setup, "out") as o:
@@ -126,11 +124,10 @@ class CarryOver(unittest.TestCase):
             self.assertFalse(setup.gpu_drives_display({"index": 0}))
         with unittest.mock.patch.object(setup.sys, "stdin") as stdin:
             stdin.isatty.return_value = False
-            setup.flush_typed_ahead()                      # a pipe: nothing touched
+            setup.flush_typed_ahead()
             stdin.fileno.assert_not_called()
 
     def test_a_learned_expert_profile_is_carried(self):
-        # #775: --expert-profile / --expert-profile-save added by hand survive a setup run
         with tempfile.TemporaryDirectory() as d:
             mine = Path(d) / "learned.bin"
             mine.write_bytes(b"x")
@@ -139,7 +136,6 @@ class CarryOver(unittest.TestCase):
             self.assertEqual(setup.carry_over(old, new), ["args --expert-profile", "args --expert-profile-save"])
             self.assertEqual(setup.flag_value(new["args"], "--expert-profile"), str(mine))
             self.assertEqual(setup.flag_value(new["args"], "--expert-profile-save"), str(mine))
-            # the shipped profile named again, or a file that is gone: setup's own stays
             gone = {"args": ["--expert-profile", str(Path(d) / "gone.bin")]}
             new = {"args": ["--expert-profile", "/data/expert-profile.bin"]}
             self.assertEqual(setup.carry_over(gone, new), [])
@@ -162,7 +158,7 @@ class CarryOver(unittest.TestCase):
             quiet(setup.write_setup_config, p, {"exe": "new"}, src)
             self.assertEqual(json.loads(p.read_text(encoding="utf-8")),
                              {"exe": "new", "mcp_servers": {"a": {"command": "x"}}})
-            self.assertFalse((Path(d) / "strata-x.json.bak").exists())   # nothing here was replaced
+            self.assertFalse((Path(d) / "strata-x.json.bak").exists())
 
 
 class NoBrowser(unittest.TestCase):
@@ -181,8 +177,7 @@ class NoBrowser(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIs(cfg["open_browser"], False)
         code, out, cfg, _ = self.run_setup()
-        self.assertNotIn("open_browser", cfg)                             # not given: the config as before
-        # setup run again without the flag keeps the choice (#629); --browser undoes it
+        self.assertNotIn("open_browser", cfg)
         code, out, cfg, _ = self.run_setup(configs=[("strata-q2_0.json", {"open_browser": False})])
         self.assertIs(cfg["open_browser"], False)
         code, out, cfg, _ = self.run_setup("--browser", configs=[("strata-q2_0.json", {"open_browser": False})])
@@ -190,7 +185,7 @@ class NoBrowser(unittest.TestCase):
 
     def test_run_script(self):
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(setup, "ROOT", Path(d)):
-            text = lambda p: p.read_text(encoding="utf-8")   # noqa: E731
+            text = lambda p: p.read_text(encoding="utf-8")
             self.assertIn('"--open"', text(setup.write_run_script("Q2_0", Path(d) / "strata-q2_0.json", 8080)))
             script = setup.write_run_script("Q2_0", Path(d) / "strata-q2_0.json", 8080, False)
             self.assertNotIn("--open", text(script))
@@ -212,13 +207,13 @@ class NoBrowser(unittest.TestCase):
 
     def test_on_a_start(self):
         cmd, out, _ = self.start_cmd({})
-        self.assertIn("--open", cmd)                                      # the default, as before
+        self.assertIn("--open", cmd)
         self.assertIn("the browser opens when it is ready", out)
         cmd, out, _ = self.start_cmd({"open_browser": False})
         self.assertNotIn("--open", cmd)
         self.assertNotIn("the browser opens", out)
-        self.assertIn("no browser", out)                                  # the Settings line says so
-        cmd, out, saved = self.start_cmd({}, {"open_browser": False})     # START-HERE --no-browser: kept from now on
+        self.assertIn("no browser", out)
+        cmd, out, saved = self.start_cmd({}, {"open_browser": False})
         self.assertNotIn("--open", cmd)
         self.assertIs(saved["open_browser"], False)
         self.assertIn("saved for this model: no browser", out)
@@ -241,13 +236,13 @@ class VisionTokens(unittest.TestCase):
     def test_the_flag(self):
         code, out, cfg, _ = self.run_setup("--vision", "cpu")
         self.assertEqual(code, 0, out)
-        self.assertEqual(cfg["vision"]["max_tokens"], 300)               # the default, as before
+        self.assertEqual(cfg["vision"]["max_tokens"], 300)
         self.assertNotIn("--vision-tokens", out)
         code, out, cfg, _ = self.run_setup("--vision", "cpu", "--vision-tokens", "768")
         self.assertEqual(code, 0, out)
         self.assertEqual(cfg["vision"]["max_tokens"], 768)
         self.assertIn("up to 768 image tokens", out)
-        self.assertIn("longer to encode", out)                            # a note, not a cap
+        self.assertIn("longer to encode", out)
         code, out, cfg, _ = self.run_setup("--vision", "gpu", "--vision-tokens", "2048")
         self.assertEqual(cfg["vision"]["max_tokens"], 2048)
         self.assertIn("more VRAM", out)
@@ -258,9 +253,9 @@ class VisionTokens(unittest.TestCase):
         code, out, cfg, _ = self.run_setup("--vision", "cpu", "--context", "65536", configs=old)
         self.assertEqual(cfg["vision"]["max_tokens"], 768)
         code, out, cfg, _ = self.run_setup("--vision", "cpu", "--vision-tokens", "300", configs=old)
-        self.assertEqual(cfg["vision"]["max_tokens"], 300)               # given again: the new value
+        self.assertEqual(cfg["vision"]["max_tokens"], 300)
         code, out, cfg, _ = self.run_setup("--vision", "gpu", configs=old)
-        self.assertEqual(cfg["vision"]["max_tokens"], 1024)              # another device: its own default
+        self.assertEqual(cfg["vision"]["max_tokens"], 1024)
 
     def test_refused_and_unused(self):
         with contextlib.redirect_stderr(io.StringIO()) as err:

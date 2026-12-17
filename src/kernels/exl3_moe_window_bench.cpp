@@ -1,5 +1,3 @@
-// Resident EXL3 window compute benchmark at the model's actual 2560/640 geometry.
-// No weight uploads in the timed loop. This is not an end-to-end engine benchmark.
 #include "strata/kernels/exl3.hpp"
 #include "strata/kernels/exl3_experts.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -102,8 +100,6 @@ int main(int argc, char** argv) {
     try {
         check(cudaSetDevice(device));
         if (argc > 3 && std::strcmp(argv[3], "mimo") == 0) {
-            // Actual MiMo decode geometry, distinct resident experts, one shared token. Plans
-            // are device-resident, so the graph timing isolates the kernels from host dispatch.
             if (routes > 8) throw std::runtime_error("MiMo decode bench supports 1..8 routes");
             const int frac = argc > 4 && std::strchr(argv[4], '.') ? 1 : 0;
             std::mt19937 rng(1234);
@@ -151,20 +147,6 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc > 3 && std::strcmp(argv[3], "verify") == 0) {
-            // DFlash VERIFICATION-window shape at MiMo geometry (4096 -> 2048 -> 4096): T = M+1
-            // target rows, k = 8 routed experts per row, only the PEER-OWNED share of the routes
-            // crosses (the engine's kind==2 mask), experts repeat ACROSS rows (never within one
-            // row's top-k), and the pool mixes K2/K2.5 exactly like the model's trellis.  Two arms
-            // replay the peer's ACTUAL enqueue chains on identical routes:
-            //   indexed  (today): f32 x H2D + convert + idx H2D + 3 descriptor H2D (inside
-            //             exl3_moe_rows_indexed) + the native/RDNA kernel chain + rows D2H
-            //   grouped  (candidate, PEER_MULTIROW=2 + frac): ONE pinned plan H2D (x, idx,
-            //             per-group descriptors, group tables) + convert + 3 fused kernels
-            //             (direct output, no D2D) + rows D2H
-            // Parity: an INDEPENDENT per-route scalar oracle (exl3_moe_rows, one route per call -
-            // the exl3_peer_test oracle) is the byte-level ground truth; byte identity between the
-            // arms and against it is REPORTED, never assumed (the indexed-native arm's fdot2
-            // arithmetic and the fused arm's fp32 FMA order are different kernels).
             const char* ms = argc > 4 ? argv[4] : "3,4,5,8";
             const char* shares = argc > 5 ? argv[5] : "10,25,40";
             const char* kmodes = argc > 6 ? argv[6] : "mixed,k2,k25";
@@ -180,14 +162,13 @@ int main(int argc, char** argv) {
                 std::printf("VERIFY_MIMO env %s=%s\n", env, std::getenv(env) ? std::getenv(env) : "unset");
             std::fflush(stdout);
             constexpr int hidden = 4096, intermediate = 2048, topk = 8, pool = 48, shared_pool = 6;
-            constexpr double owner_p = 0.4;   // measured peer share of routed rows (profiling 2026-11-01: ~40%)
+            constexpr double owner_p = 0.4;
             for (const std::string& kmode_s : std::vector<std::string>{"mixed", "k2", "k25"}) {
                 if (!std::strstr(kmodes, kmode_s.c_str())) continue;
                 std::mt19937 rng(kmode_s == "mixed" ? 20261103u : (kmode_s == "k2" ? 20261104u : 20261105u));
-                // resident weight pool: K2/K2.5 interleaved (the model mixes them per expert)
                 std::vector<Matrix*> weights;
                 struct Wcleanup { std::vector<Matrix*>& v; ~Wcleanup() { for (auto* p : v) delete p; } } wc{weights};
-                std::vector<Exl3Mat> pg, pu, pd;   // pool descriptors, expert id -> index
+                std::vector<Exl3Mat> pg, pu, pd;
                 for (int e = 0; e < pool; ++e) {
                     const int frac = kmode_s == "k25" ? 1 : (kmode_s == "k2" ? 0 : (e & 1));
                     weights.push_back(new Matrix(hidden, intermediate, rng, 2, frac));
@@ -198,12 +179,10 @@ int main(int argc, char** argv) {
                     pd.push_back(weights.back()->gpu);
                 }
                 for (int M : list(ms)) {
-                    if (M < 1 || M > 8) continue;   // window rows = M + 1 <= 9 (DFlash block 8 + anchor)
+                    if (M < 1 || M > 8) continue;
                     const int T = M + 1;
                     for (int share : list(shares)) {
                         if (share < 0 || share > 100) continue;
-                        // ---- route generation (deterministic): the window's rows share `share`% of
-                        // their experts through a 6-expert hot pool, the rest are drawn apart
                         std::mt19937 rr((uint32_t) (1000003u * M + 1009 * (uint32_t) share +
                                                     (kmode_s == "mixed" ? 3u : kmode_s == "k2" ? 5u : 7u)));
                         const int n_shared = share * topk / 100;
@@ -231,9 +210,6 @@ int main(int argc, char** argv) {
                             if (owner[(size_t) r]) ++routes;
                         }
                         if (routes < 2) continue;
-                        // ---- the peer's own table build: keep owned routes in route order, then
-                        // sort by (expert, route) and chunk groups at the multirow width (this is
-                        // Exl3Peer::launch's exact sequence)
                         constexpr int width = 2;
                         std::vector<int> row_of;
                         for (int r = 0; r < T * topk; ++r) if (owner[(size_t) r]) row_of.push_back(r);
@@ -258,8 +234,6 @@ int main(int argc, char** argv) {
                         for (int g : grows) two_row += g == 2;
                         int k25 = 0;
                         for (int g = 0; g < groups; ++g) k25 += gg[(size_t) g].frac * grows[(size_t) g];
-                        // ---- buffers: everything the peer uploads/downloads is PINNED (the peer's
-                        // own transport is pinned end to end; pageable copies would dominate timing)
                         std::vector<float> hx((size_t) T * hidden);
                         for (auto& v : hx) v = ((int) (rng() % 2000) - 1000) * 0.001f;
                         Buffer<float> dx32((size_t) T * hidden);
@@ -270,11 +244,10 @@ int main(int argc, char** argv) {
                         check(cudaMemcpy(didx.p, idx.data(), idx.size() * 4, cudaMemcpyHostToDevice));
                         f32_to_f16_bulk(dx32.p, dx16.p, (int64_t) T * hidden, nullptr);
                         cudaStream_t stream; check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
-                        Exl3MoeWorkspace ws;   // one workspace both arms share, like the peer tier
+                        Exl3MoeWorkspace ws;
                         ws.reserve(routes, hidden, intermediate, hidden, true);
                         ws.reserve_small_m(routes, groups, hidden, intermediate, hidden);
                         ws.reserve_runtime_scratch(routes, hidden, intermediate, hidden);
-                        // pinned host transport: x f32, idx, per-route descriptors (indexed), rows f16 back
                         struct Pinned {
                             void* p = nullptr;
                             size_t n = 0;
@@ -290,12 +263,10 @@ int main(int argc, char** argv) {
                         pin_x.alloc(hx.size() * sizeof(float), hx.data(), "x");
                         pin_idx.alloc(idx.size() * sizeof(int), idx.data(), "idx");
                         pin_rows.alloc((size_t) routes * hidden * sizeof(uint16_t), nullptr, "rows");
-                        // indexed arm: the peer's exact indexed chain (pinned x H2D + convert + idx
-                        // H2D + 3 pinned descriptor H2D inside the entry + kernel chain + rows D2H)
                         std::vector<Exl3Mat> hg((size_t) routes), hu((size_t) routes), hd((size_t) routes);
                         for (int q = 0; q < routes; ++q) {
-                            const int e = ids[row_of[(size_t) q]];   // route-major order == sorted order: the peer
-                            hg[(size_t) q] = pg[(size_t) e];         // sorts BEFORE building tables either arm
+                            const int e = ids[row_of[(size_t) q]];
+                            hg[(size_t) q] = pg[(size_t) e];
                             hu[(size_t) q] = pu[(size_t) e];
                             hd[(size_t) q] = pd[(size_t) e];
                         }
@@ -315,8 +286,6 @@ int main(int argc, char** argv) {
                             check(cudaMemcpyAsync(pin_rows.p, dy.p, (size_t) routes * hidden * 2,
                                                   cudaMemcpyDeviceToHost, stream));
                         };
-                        // grouped arm: the peer's packed-plan chain (one pinned slab H2D, convert,
-                        // 3 fused kernels with direct output, rows D2H)
                         struct Slab { size_t x, indices, gate, up, down, first, rows, bytes; } slab{};
                         {
                             size_t at = 0;
@@ -358,7 +327,6 @@ int main(int argc, char** argv) {
                             check(cudaMemcpyAsync(pin_rows.p, dy.p, (size_t) routes * hidden * 2,
                                                   cudaMemcpyDeviceToHost, stream));
                         };
-                        // ---- independent per-route scalar oracle (one route per call)
                         std::vector<uint16_t> oracle((size_t) routes * hidden), got((size_t) routes * hidden);
                         for (int q = 0; q < routes; ++q) {
                             const int e = ids[row_of[(size_t) q]];
@@ -382,7 +350,6 @@ int main(int argc, char** argv) {
                             for (size_t i = 0; i < a.size(); ++i) n += a[i] != b[i];
                             return (double) n / (double) a.size();
                         };
-                        // outputs + byte identity (rows land in the pinned slab like the peer's finish)
                         indexed();
                         check(cudaStreamSynchronize(stream));
                         std::memcpy(got.data(), pin_rows.p, got.size() * 2);
@@ -392,7 +359,6 @@ int main(int argc, char** argv) {
                         std::memcpy(got.data(), pin_rows.p, got.size() * 2);
                         const std::vector<uint16_t> grp = got;
                         const bool idx_eq_grp = idx1 == grp, idx_eq_or = idx1 == oracle, grp_eq_or = grp == oracle;
-                        // ---- timing: eager (full enqueue chain, the peer's regime) + graph replay
                         auto time_arm = [&](auto&& fn) {
                             for (int i = 0; i < 20; ++i) fn();
                             check(cudaStreamSynchronize(stream));
@@ -402,7 +368,7 @@ int main(int argc, char** argv) {
                             check(cudaEventRecord(b, stream)); check(cudaEventSynchronize(b));
                             float ms = 0; check(cudaEventElapsedTime(&ms, a, b));
                             check(cudaEventDestroy(a)); check(cudaEventDestroy(b));
-                            return ms * 1000.0f / 300;   // us per window
+                            return ms * 1000.0f / 300;
                         };
                         const float idx_us = time_arm(indexed);
                         const float grp_us = time_arm(grouped);
@@ -452,8 +418,6 @@ int main(int argc, char** argv) {
         if (group_mode) {
             const bool mimo = std::strcmp(argv[3], "mimo-group") == 0;
             const int hidden = mimo ? 4096 : 2560, intermediate = mimo ? 2048 : 640;
-            // One expert, `routes` token rows: the prefill (>=16) group arms against each other.
-            // argv[4] is K as a decimal ("4", "2", "2.5"): bits + frac for the fixture.
             std::mt19937 rng(7319);
             int bits = 6, frac = 0;
             if (argc > 4) {
@@ -463,7 +427,7 @@ int main(int argc, char** argv) {
                 frac = dot == std::string::npos ? 0 : (std::atoi(k.c_str() + dot + 1) > 0 ? 1 : 0);
             }
             Matrix gate(hidden,intermediate,rng,bits,frac), up(hidden,intermediate,rng,bits,frac), down(intermediate,hidden,rng,bits,frac);
-            const int tokens = argc > 5 ? std::atoi(argv[5]) : routes;   // engine-like: scattered rows into a big x
+            const int tokens = argc > 5 ? std::atoi(argv[5]) : routes;
             Buffer<uint16_t> dx((size_t) tokens*hidden);
             std::vector<int> identity((size_t) routes);
             for (int r=0;r<routes;++r) identity[(size_t) r]=(r*113)%tokens;
@@ -488,10 +452,6 @@ int main(int argc, char** argv) {
             time_arm("gemm(reconstruct+hgemm)", [&] {
                 exl3_moe_group_gemm(gate.gpu,up.gpu,down.gpu,routes,dx.p,dr.p,dy.p,(void*) stream,workspace);
             });
-            // STRATA_EXL3_GEMM_FP16_OUT paired A/B on the same fixture (in-process setter, the
-            // stg_pad pattern): candidate after the baseline, then a baseline recheck so order
-            // effects are visible in the table.  Values are NOT expected to match the baseline
-            // bits (BLAS F16-C kernel selection) - the parity battery covers correctness.
             exl3_gemm_fp16_out_set(true);
             time_arm("gemm_fp16out(reconstruct+hgemm-f16c)", [&] {
                 exl3_moe_group_gemm(gate.gpu,up.gpu,down.gpu,routes,dx.p,dr.p,dy.p,(void*) stream,workspace);
@@ -500,10 +460,6 @@ int main(int argc, char** argv) {
             time_arm("gemm_recheck(reconstruct+hgemm)", [&] {
                 exl3_moe_group_gemm(gate.gpu,up.gpu,down.gpu,routes,dx.p,dr.p,dy.p,(void*) stream,workspace);
             });
-            // The STRATA_EXL3_RECON_BATCH path's own A/B at the same geometry: a 2-expert ragged
-            // batch (dispatcher-eligible members are >= 16 rows, so this arm needs routes >= 32),
-            // destination permutation, scratch pre-reserved.  Full chain: gather+reconstruct+3
-            // strided GEMMs+silu+scatter.
             if (routes >= 32) {
                 const int half = routes / 2;
                 std::vector<int> dest((size_t) routes);
@@ -522,7 +478,7 @@ int main(int argc, char** argv) {
                 exl3_gemm_fp16_out_set(false);
                 time_arm("reconbatch_recheck(f32c)", recon);
             }
-            {   // the indexed GEMV path (the <16 dispatch) on the same one-expert shape
+            {
                 std::vector<Exl3Mat> g((size_t) routes, gate.gpu), u((size_t) routes, up.gpu), d((size_t) routes, down.gpu);
                 Buffer<uint16_t> dy16((size_t) routes*hidden);
                 time_arm("indexed(gemv)", [&] {
@@ -566,8 +522,6 @@ int main(int argc, char** argv) {
                 time_arm("wmma(trellis-in-fragments)", [&] {
                     exl3_moe_group_wmma(gate.gpu,up.gpu,down.gpu,routes,dx.p,dr.p,dy.p,(void*) stream,workspace);
                 });
-                // STRATA_EXL3_WMMA_STG_PAD paired A/B on the same fixture: bytes must be equal
-                // (layout-only), the timing difference is the measurement that matters.
                 std::vector<float> y0((size_t) routes*hidden);
                 check(cudaStreamSynchronize(stream));
                 check(cudaMemcpy(y0.data(),dy.p,y0.size()*4,cudaMemcpyDeviceToHost));
@@ -588,12 +542,11 @@ int main(int argc, char** argv) {
             return 0;
         }
         std::mt19937 rng(7319);
-        const int wbits = argc > 3 ? std::atoi(argv[3]) : 6;   // the decode-window arm's bitrate (K3 on the 3bpw model)
+        const int wbits = argc > 3 ? std::atoi(argv[3]) : 6;
         const bool multirow = argc > 4 && std::strcmp(argv[4], "multirow") == 0;
         const int width = argc > 5 ? std::atoi(argv[5]) : 4;
         if (multirow && (!exl3_fused_multirow_supported() || width < 1 || width > 4))
             throw std::runtime_error("multirow bench requires RDNA=1 FUSE=3 and width 1..4");
-        // Ten experts with shared routes across four tokens. Distinct matrices avoid synthetic cache reuse.
         std::vector<Matrix*> weights;
         struct Cleanup { std::vector<Matrix*>& v; ~Cleanup() { for (auto p : v) delete p; } } cleanup{weights};
         for (int e=0;e<10;++e) {
@@ -628,11 +581,6 @@ int main(int argc, char** argv) {
             workspace.reserve_runtime_scratch(routes,2560,640,2560);
             auto grouped = [&] { exl3_moe_rows_grouped(gg.data(),gu.data(),gd.data(),first.data(),count.data(),
                 (int) first.size(),routes,dx.p,dr.p,dy.p,stream,workspace,true); };
-            // The native grouped arm (STRATA_EXL3_NATIVE_GROUPED=1 + STRATA_EXL3_RDNA_NATIVE=1,
-            // admitted for the K2..K4 mul1 descriptors this bench builds) is a DIFFERENT kernel
-            // with its own fdot2 accumulation order: byte identity with the indexed arm is NOT
-            // expected under it.  Armed+admitted: each arm is held to its OWN repeat stability
-            // instead; unarmed: the grouped/indexed bytes must match exactly as before.
             const char* ng_env = std::getenv("STRATA_EXL3_NATIVE_GROUPED");
             const char* nat_env = std::getenv("STRATA_EXL3_RDNA_NATIVE");
             const bool grp_native = ng_env && ng_env[0] != '\0' && ng_env[0] != '0' &&
@@ -640,8 +588,6 @@ int main(int argc, char** argv) {
             std::vector<uint16_t> oracle((size_t) routes*2560), actual(oracle.size());
             run(); check(cudaStreamSynchronize(stream));
             check(cudaMemcpy(oracle.data(),dy.p,oracle.size()*2,cudaMemcpyDeviceToHost));
-            // the native grouped arm's OWN reference (unused when it is not armed): its
-            // fdot2 order differs from the indexed arm's by design
             std::vector<uint16_t> grouped_ref;
             if (grp_native) {
                 grouped(); check(cudaStreamSynchronize(stream));
@@ -688,8 +634,6 @@ int main(int argc, char** argv) {
                 fn(); check(cudaStreamEndCapture(stream,&graph));
                 check(cudaGraphInstantiate(&exec,graph,nullptr,nullptr,0));
                 size_t nodes=0; check(cudaGraphGetNodes(graph,nullptr,&nodes));
-                // Three projection kernels plus the unchanged output copy; descriptor/plan
-                // uploads are nodes too. Replay removes host enqueue gaps from this timing.
                 for (int i=0;i<10;++i) check(cudaGraphLaunch(exec,stream));
                 check(cudaStreamSynchronize(stream));
                 cudaEvent_t begin,end; check(cudaEventCreate(&begin)); check(cudaEventCreate(&end));
@@ -698,8 +642,6 @@ int main(int argc, char** argv) {
                 check(cudaEventRecord(end,stream)); check(cudaEventSynchronize(end));
                 float ms=0; check(cudaEventElapsedTime(&ms,begin,end));
                 check(cudaMemcpy(actual.data(),dy.p,actual.size()*2,cudaMemcpyDeviceToHost));
-                // the graph replays the dispatch it was CAPTURED with: the native grouped
-                // arm must reproduce its own captured bytes, the indexed arm its own
                 const std::vector<uint16_t>& want = grp_native ? grouped_ref : oracle;
                 if (grp_native && std::strcmp(name, "indexed-fuse3") == 0) {
                     if (actual != oracle) throw std::runtime_error("indexed graph replay bytes moved");

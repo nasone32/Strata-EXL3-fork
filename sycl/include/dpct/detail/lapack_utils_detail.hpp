@@ -620,6 +620,6 @@ template <typename T> struct trtri_impl {
 #endif
   }
 };
-} // namespace dpct::lapack::detail
+}
 
-#endif // __DPCT_LAPACK_UTILS_DETAIL_HPP__
+#endif

@@ -1,5 +1,3 @@
-// Linux/x86 CUDA reproducer for #1975. Run "lazy" and "warm" as separate processes.
-// See bench/results/2026-10-11-rtx-5090-callback-affinity/README.md for the build command.
 #include <cuda_runtime_api.h>
 #include <sched.h>
 #include <unistd.h>

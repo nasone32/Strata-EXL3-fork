@@ -91,8 +91,7 @@ MIMO_INDEX_KEY = re.compile(r"^model\.layers\.(\d+)\.mlp\.experts\.(\d+)\.")
 
 GIB = 1073741824.0
 
-# ---- band8 store format constants (mirror of src/artifact/exl3_band8_store.cpp) ------------
-BAND8_FORMAT_VERSION = 1          # include/strata/core/exl3_layout.hpp
+BAND8_FORMAT_VERSION = 1
 MANIFEST_MAGIC = b"STRB8\x00\x00"
 MANIFEST_VERSION = 1
 MANIFEST_HEADER_BYTES = 80
@@ -105,7 +104,6 @@ class Refused(Exception):
     """A clear, user-facing refusal (exit code 2).  Nothing was published."""
 
 
-# ---- FNV-1a 64 (the store's ordered change detector) ----------------------------------------
 _FNV_OFFSET = 14695981039346656037
 _FNV_PRIME = 1099511628211
 
@@ -147,8 +145,6 @@ def compute_fingerprint(model_dir: str, prefixes: list[str],
     index_path = os.path.join(model_dir, "model.safetensors.index.json")
     idx = Path(index_path).read_bytes()
     st = os.stat(index_path)
-    # 26 bytes: the C++ seeds with the literal PLUS its NUL terminator (length 26
-    # over a 25-char string) - mirrored byte for byte, NUL included.
     h = _fnv1a(_FNV_OFFSET, b"strata/exl3-band8-store/1\x00")
     h = _fnv_u64(h, BAND8_FORMAT_VERSION)
     d = canonical_path(model_dir).encode()
@@ -160,7 +156,7 @@ def compute_fingerprint(model_dir: str, prefixes: list[str],
     h = _fnv_u64(h, st.st_mtime_ns)
     shards = sorted({weight_map[p + s] for p in prefixes for s in (".trellis", ".suh", ".svh")})
     h = _fnv_u64(h, len(shards))
-    for s in shards:  # sorted order, same as the C++ std::set iteration
+    for s in shards:
         sst = os.stat(os.path.join(model_dir, s))
         full = canonical_path(os.path.join(model_dir, s)).encode()
         sb = s.encode()
@@ -178,7 +174,6 @@ def compute_fingerprint(model_dir: str, prefixes: list[str],
     return f"{h:016x}"
 
 
-# ---- family detection and the exact request list the engine builds --------------------------
 def mimo_config_geometry(model_dir: str) -> dict:
     """The subset of MiMo's config.json the builder's request list needs.
 
@@ -189,8 +184,7 @@ def mimo_config_geometry(model_dir: str) -> dict:
     try:
         text = Path(path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        raise NotMimo(path)  # no readable config.json: not a MiMo dir (the C++
-        # mimo_detect_config also answers false for a missing/unreadable config)
+        raise NotMimo(path)
     if len(text.encode()) > 8 * 1024 * 1024:
         raise Refused(f"{path}: implausibly large for a MiMo config")
     if '"mimo_v2"' not in text:
@@ -245,8 +239,8 @@ def detect_family(model_dir: str, weight_map: dict[str, str]) -> tuple[str, dict
     except NotMimo as e:
         mimo_error = f"config.json at {e.path} does not declare model_type mimo_v2"
     except Refused as e:
-        mimo_error = str(e)  # declares mimo_v2 but the layer bookkeeping is off
-        is_mimo = True        # still a (broken) mimo dir: do not also treat it as qwen
+        mimo_error = str(e)
+        is_mimo = True
     qwen_grid = qwen_grid_from_index(weight_map)
     if is_mimo and qwen_grid:
         raise Refused(
@@ -296,7 +290,6 @@ def expert_prefixes(family: str, geometry: dict) -> tuple[list[str], dict]:
     return prefixes, summary
 
 
-# ---- safetensors metadata (headers only; shards are never copied) ---------------------------
 def read_weight_map(model_dir: str) -> dict[str, str]:
     path = os.path.join(model_dir, "model.safetensors.index.json")
     if not os.path.isfile(path):
@@ -353,7 +346,7 @@ def payload_estimate(model_dir: str, weight_map: dict[str, str],
                 raise Refused(str(e))
         return shard_meta[shard].get(name)
 
-    total = RECORD_ALIGN  # the store reserves the first 256 payload bytes
+    total = RECORD_ALIGN
     for p in prefixes:
         for suffix in (".trellis", ".suh", ".svh"):
             if (p + suffix) not in weight_map:
@@ -389,7 +382,6 @@ def payload_estimate(model_dir: str, weight_map: dict[str, str],
     return total, len(prefixes) * 3
 
 
-# ---- manifest.bin parsing (the store's own binary format, read-only) ------------------------
 def parse_manifest(manifest_path: str) -> dict:
     """Structural parse of a generation's manifest.bin: header + records + names."""
     data = Path(manifest_path).read_bytes()
@@ -463,7 +455,6 @@ def check_generation(cache_root: str, generation: str, expect_fingerprint: str,
     return m
 
 
-# ---- descriptor ------------------------------------------------------------------------------
 def load_descriptor(path: str) -> dict:
     p = Path(path)
     if not p.is_file():
@@ -488,8 +479,6 @@ def load_descriptor(path: str) -> dict:
                       f"{SCHEMA}/{SCHEMA_VERSION}")
     if d["family"] not in FAMILIES:
         raise Refused(f"{p}: unknown family {d['family']!r}")
-    # Complete type validation: every field is checked BEFORE any consumer touches it,
-    # so a hand-edited descriptor can never surface as a TypeError traceback.
     string_keys = ("created_utc", "tool", "model_dir", "model_dir_canonical", "cache_root")
     for key in string_keys:
         if not isinstance(d[key], str) or not d[key] or "\x00" in d[key] or "\n" in d[key]:
@@ -570,7 +559,7 @@ def publish_descriptor(output: Path, descriptor: dict, force: bool) -> None:
             os.replace(tmp, output)
         else:
             try:
-                os.link(tmp, output)   # atomic no-clobber: EEXIST if any race won
+                os.link(tmp, output)
             except FileExistsError:
                 raise Refused(f"{output} already exists (created concurrently) - not "
                               f"replaced; pass --force to replace it explicitly")
@@ -640,7 +629,6 @@ def gig(n: int) -> str:
     return f"{n / GIB:.2f} GiB ({n:,} B)"
 
 
-# ---- resident-arena arithmetic (the runtime in-memory repack's RAM budget) -------------------
 def expert_plane_sizes(model_dir: str, weight_map: dict[str, str],
                        prefixes: list[str]) -> list[tuple[int, int, int]]:
     """(trellis, suh, svh) byte sizes per projection, metadata-only.
@@ -679,13 +667,12 @@ def arena_estimate(model_dir: str, weight_map: dict[str, str],
     """
     sizes = expert_plane_sizes(model_dir, weight_map, prefixes)
     total = 0
-    for i in range(0, len(sizes), 3):   # three projections per expert, create() order
+    for i in range(0, len(sizes), 3):
         at = sum(n for triple in sizes[i:i + 3] for n in triple)
         total += (at + 4095) // 4096 * 4096
     return total
 
 
-# ---- subcommands -----------------------------------------------------------------------------
 def cmd_repack(args, root: Path) -> int:
     if sys.platform.startswith("win"):
         raise Refused("the packed-expert store needs POSIX mmap - Windows is not supported "
@@ -902,14 +889,8 @@ def cmd_env(args, root: Path) -> int:
         print(f"{key}={value}")
 
 
-# ---- launch: the tracked, portable selection interface ---------------------------------------
 PERFORMANCE_PROFILES = ("auto", "baseline")
 
-# Capability probes.  auto only arms a profile it can actually attribute to this machine;
-# any uncertainty keeps the config unchanged with a logged reason.  Both probes accept an
-# explicit override env (also the test seam, so tests never depend on the host hardware):
-#   STRATA_EXPERTS_GFX11=1|0     force the gfx11 (RDNA3) verdict
-#   STRATA_EXPERTS_AVX512BW=1|0  force the AVX-512BW verdict
 RDNA3_PRODUCT_MARKS = ("7900 xtx", "7900 xt", "7900 gre", "7800 xt", "7700 xt",
                        "rx 7600", "7600 xt", "7600m xt", "7600s", "7700s",
                        "w7900", "w7800", "w7700", "w7600", "8060s", "8050s",
@@ -994,7 +975,30 @@ def probe_gfx11() -> bool | None:
     return None
 
 
+def _cpu_isa_cap() -> int:
+    """Upper ISA tier allowed by STRATA_EXL3_CPU_MAX_ISA / STRATA_FORCE_ISA.
+
+    Returns 0 when capped below AVX2 (scalar/sse/avx), 2 when capped at AVX2,
+    or 3 when uncapped (AVX-512BW+ allowed).  Mirrors C++ detect_isa() and
+    cpu_isa_cap(): never upgrades past actual hardware; unknown values are ignored.
+    """
+    cap = 3
+    max_isa = os.environ.get("STRATA_EXL3_CPU_MAX_ISA", "").strip().lower()
+    if max_isa == "scalar":
+        cap = min(cap, 0)
+    elif max_isa == "avx2":
+        cap = min(cap, 2)
+    force_isa = os.environ.get("STRATA_FORCE_ISA", "").strip().lower()
+    if force_isa in ("sse", "sse4.2", "none", "avx"):
+        cap = min(cap, 0)
+    elif force_isa == "avx2":
+        cap = min(cap, 2)
+    return cap
+
+
 def probe_avx512bw() -> bool | None:
+    if _cpu_isa_cap() < 3:
+        return False
     forced = os.environ.get("STRATA_EXPERTS_AVX512BW", "")
     if forced == "1":
         return True
@@ -1020,7 +1024,10 @@ def probe_avx2() -> bool | None:
 
     The AVX2 tier the engine's Exl3CpuMoe detects (`avx2` + `fma`); paired with a DENIED
     probe_avx512bw() it is the host Qwen's launcher arms the in-arena Avx2Swz2 repack for.
-    STRATA_EXPERTS_AVX2=1/0 overrides (tests, or a VM hiding flags)."""
+    STRATA_EXPERTS_AVX2=1/0 overrides (tests, or a VM hiding flags).  Honors lower caps from
+    STRATA_EXL3_CPU_MAX_ISA and STRATA_FORCE_ISA without ever upgrading past hardware."""
+    if _cpu_isa_cap() < 2:
+        return False
     forced = os.environ.get("STRATA_EXPERTS_AVX2", "")
     if forced == "1":
         return True
@@ -1145,61 +1152,44 @@ def explicit_env_value(cfg_env: dict, key: str) -> tuple[str, str] | None:
     return None
 
 
-# The auto profiles: the COHERENT measured sets from the local launchers, translated
-# key-for-key, minus everything this layer must never decide on its own (the packed
-# backing and its keys, resident RAM arenas, the LFU/adapt cache preset, drafter/MTP
-# settings).  Every key honors an explicit shell/config value; an explicit 0 skips the
-# feature AND its dependents, with a logged explanation - never an override.
 MIMO_AUTO_FLAGS = (
-    # the frac-K fast stack (run-mimo-mopd.sh, measured on the gfx1100 pair)
     ("STRATA_EXL3_WMMA", "1"), ("STRATA_EXL3_EXPERT_BATCH", "1"),
     ("STRATA_EXL3_RDNA", "1"), ("STRATA_EXL3_FUSE", "3"),
     ("STRATA_EXL3_WMMA_STG_PAD", "1"),
-    # decode/window machinery + native grouping (same launcher block)
     ("STRATA_MIMO_SWA_RING", "1"), ("STRATA_EXL3_PEER_ARENA", "1"),
     ("STRATA_MIMO_DECODE_DEVICE", "1"), ("STRATA_EXL3_RDNA_NATIVE", "1"),
     ("STRATA_EXL3_STAGE_WAKE_LIMIT", "1"), ("STRATA_MIMO_DECODE_HANDOFF", "1"),
     ("STRATA_EXL3_NATIVE_GROUPED", "1"), ("STRATA_EXL3_PEER_NATIVE_WIDTH4", "1"),
     ("STRATA_MIMO_WINDOW_HANDOFF", "1"),
-    # audited attention fixes + the measured shared-input prefill width
     ("STRATA_MIMO_ATTN_SPLIT", "1"), ("STRATA_MIMO_QKV_SHARE", "1"),
     ("STRATA_MIMO_Q8_PREFILL_COLS", "8"),
 )
-MIMO_AUTO_CPU_FLAGS = (  # needs AVX-512BW; also arms the --cpu-tier engine arg
+MIMO_AUTO_CPU_FLAGS = (
     ("STRATA_MIMO_CPU_TIER", "1"), ("STRATA_MIMO_HANDOFF_CPU", "1"),
     ("STRATA_MIMO_CPU_MIN_MISSES", "2"), ("STRATA_EXL3_CPU_MAX_PER_CALL", "2"),
     ("STRATA_EXL3_CPU_CACHE_MIB", "0"),
-    # STRATA_MIMO_CPU_WORKERS is filled from the machine topology (see cpu_worker_cap)
 )
-MIMO_AUTO_WINDOW_FLAGS = (  # needs the CPU block armed + the mapped handoff
+MIMO_AUTO_WINDOW_FLAGS = (
     ("STRATA_MIMO_WINDOW_CPU", "1"),
     ("STRATA_MIMO_WINDOW_CPU_MAX_GROUPS", "2"), ("STRATA_MIMO_WINDOW_CPU_MIN_GROUPS", "1"),
 )
-QWEN_AUTO_FLAGS = (  # primary stream, RDNA3/RDNA4 fast defaults
+QWEN_AUTO_FLAGS = (
     ("STRATA_EXL3_RDNA_NATIVE", "1"), ("STRATA_EXL3_NATIVE_GROUPED", "1"),
     ("STRATA_EXL3_WMMA_STG_PAD", "1"), ("STRATA_EXL3_EXPERT_BATCH", "1"),
     ("STRATA_EXL3_PRIMARY_PACK_PLAN", "1"), ("STRATA_EXL3_PRIMARY_MULTIROW", "4"),
     ("STRATA_EXL3_SINGLETON_GROUPED", "1"), ("STRATA_EXL3_SKIP_EMPTY_STAGE", "1"),
     ("STRATA_EXL3_STAGE_INLINE", "2"),
 )
-QWEN_AUTO_PEER_FLAGS = (  # only when the config arms a peer tier
+QWEN_AUTO_PEER_FLAGS = (
     ("STRATA_EXL3_PEER_PREFILL", "1"), ("STRATA_EXL3_PEER_BATCH", "1"),
     ("STRATA_EXL3_PEER_PACK_PLAN", "1"), ("STRATA_EXL3_PEER_MULTIROW", "4"),
 )
-QWEN_AUTO_CPU_FLAGS = (  # needs AVX-512BW; the measured bounded CPU policy.
-    # Qwen's CPU participation is the HYBRID singleton-miss quota (generate.cpp's
-    # cpu_hybrid_*), NOT the MiMo pool's STRATA_EXL3_CPU_MAX_PER_CALL: quota 3 groups,
-    # participating from the first miss (default 4), repack cache off, swizzle off.
-    # On an AVX2 host WITHOUT AVX-512BW run_exl3 additionally arms
-    # STRATA_QWEN_AVX2_SWZ2=memory: the same 0 MiB cache, fed by the resident RAM arena
-    # itself (integer-rate experts held in the Avx2Swz2 order) instead of the Band8 repack.
+QWEN_AUTO_CPU_FLAGS = (
     ("STRATA_EXL3_CPU_TIER", "1"),
     ("STRATA_EXL3_CPU_HYBRID", "3"),
     ("STRATA_EXL3_CPU_HYBRID_MIN_MISSES", "1"),
     ("STRATA_EXL3_CPU_CACHE_MIB", "0"),
     ("STRATA_EXL3_CPU_SWIZZLE", "0"),
-    # STRATA_EXL3_CPU_HYBRID_PEER=1 joins only when a peer tier is armed (see below)
-    # STRATA_EXL3_CPU_THREADS is filled from the machine topology (see cpu_worker_cap)
 )
 
 
@@ -1240,15 +1230,12 @@ def apply_auto_profile(cfg, cfg_env, notes, family, model_dir, probe_env):
             if got is None:
                 cfg_env[key] = value
             else:
-                cfg_env[key] = got[1]  # materialize the explicit value into the record
+                cfg_env[key] = got[1]
                 if got[1] != value:
                     notes.append(f"{key} kept at {got[1]} ({got[0]} wins over auto)")
 
     if family == "mimo_v2":
         arm(MIMO_AUTO_FLAGS)
-        # Explicit 0 on the CPU tier or its handoff service is a user opt-out: auto
-        # declines the WHOLE CPU block - env keys, the --cpu-tier engine arg and the
-        # window arm - instead of arming half a stack (or overwriting the 0).
         tier0 = resolved("STRATA_MIMO_CPU_TIER") == "0"
         handoff_cpu0 = resolved("STRATA_MIMO_HANDOFF_CPU") == "0"
         cpu_ok = probe_env["avx512bw"] is True and not tier0 and not handoff_cpu0
@@ -1273,11 +1260,6 @@ def apply_auto_profile(cfg, cfg_env, notes, family, model_dir, probe_env):
                 cfg["args"] = list(cfg["args"]) + ["--cpu-tier"]
                 notes.append("added --cpu-tier to the engine args (the CPU tier env "
                              "alone does not arm the MiMo tier)")
-        # WINDOW_CPU only when every dependency can actually be satisfied: the CPU block
-        # above armed the tier, the mapped handoff + the decode handoff are not
-        # explicitly off, and no incompatible diagnostic switch is on.  An explicit 0
-        # anywhere in the chain means the user declined - skip with an explanation,
-        # never override.
         window_blockers = []
         if resolved("STRATA_MIMO_WINDOW_CPU") == "0":
             window_blockers.append("STRATA_MIMO_WINDOW_CPU=0 is explicit")
@@ -1306,12 +1288,6 @@ def apply_auto_profile(cfg, cfg_env, notes, family, model_dir, probe_env):
         arm(QWEN_AUTO_FLAGS)
         if peer_armed_in_args(cfg["args"]):
             arm(QWEN_AUTO_PEER_FLAGS)
-        # STRATA_EXL3_RESIDENT on the NATIVE path (the packed/artifact composition below
-        # enforces =all on its own): an explicit shell/config value is the user choosing
-        # file-backed (0), the full pinned arena (all) or the peer-complement arena (peer,
-        # 2026-11-20).  Materialize it into the derived env - a launch layer that dropped
-        # the choice would silently downgrade the memory mode.  The engine's own gate
-        # (generate.cpp) stays the single validator of the value and its requirements.
         resident_sel = explicit_env_value(cfg_env, "STRATA_EXL3_RESIDENT")
         if resident_sel is not None:
             cfg_env["STRATA_EXL3_RESIDENT"] = resident_sel[1]
@@ -1323,12 +1299,6 @@ def apply_auto_profile(cfg, cfg_env, notes, family, model_dir, probe_env):
         elif probe_env["avx512bw"] is True:
             arm(QWEN_AUTO_CPU_FLAGS)
             if peer_armed_in_args(cfg["args"]):
-                # STRATA_EXL3_RESIDENT=peer (RAM complement, 2026-11-20): the hybrid's
-                # PEER arm computes peer-RESIDENT rows on the CPU, and under the
-                # complement those experts have no host bytes (the engine refuses the
-                # arm at startup).  Never arm it beside the complement, and treat an
-                # explicit pairing as conflicting intent - the same rule as the packed
-                # guards above.  The plain CPU tier stays available either way.
                 resident_mode = explicit_env_value(cfg_env, "STRATA_EXL3_RESIDENT")
                 hybrid_peer = explicit_env_value(cfg_env, "STRATA_EXL3_CPU_HYBRID_PEER")
                 if resident_mode is not None and resident_mode[1] == "peer":
@@ -1371,14 +1341,11 @@ def cmd_launch(args, root: Path) -> int:
     gpus = normalize_gpu_list(cfg, args.config)
     notes: list[str] = []
 
-    # ---- the two packed-expert selectors are mutually exclusive; say it before either
-    #      does any work (a descriptor validation error would otherwise mask the conflict)
     if args.repack_in_memory and args.experts:
         raise Refused("--repack-in-memory and --experts are alternative packed-expert "
                       "modes - pick one (the artifact reads a packed cache from disk; "
                       "--repack-in-memory builds the same bytes in RAM at startup)")
 
-    # ---- --single-gpu: strip the peer tier and the later card(s) from the config
     if args.single_gpu:
         cfg["args"], removed = strip_peer_from_args(cfg["args"])
         if removed:
@@ -1394,7 +1361,6 @@ def cmd_launch(args, root: Path) -> int:
                 cfg_env[key] = v.split(",")[0]
                 notes.append(f"config env {key}={v} -> {cfg_env[key]} (--single-gpu)")
 
-    # ---- --experts: validate the artifact against the model THIS config serves
     descriptor = None
     if args.experts:
         if model_dir is None:
@@ -1419,12 +1385,6 @@ def cmd_launch(args, root: Path) -> int:
                      f"GiB payload; the model dir above stays required for dense, ngram, "
                      f"MTP and drafter tensors)")
 
-    # ---- --repack-in-memory: the runtime RAM repack (no packed disk artifact) -----------
-    # The alternative to a repacked artifact: at engine startup the routed experts are
-    # permuted into the canonical band-8 order DIRECTLY in the pinned resident RAM arena.
-    # No descriptor, no payload file, no cache root - the model dir stays the single
-    # source.  Mutually exclusive with --experts and with every explicit band8/cache env
-    # (a hidden disk build is refused, never silently armed).
     memory_repack_family = None
     if args.repack_in_memory:
         if model_dir is None:
@@ -1443,21 +1403,21 @@ def cmd_launch(args, root: Path) -> int:
         weight_map = read_weight_map(model_dir)
         family, geometry = detect_family(model_dir, weight_map)
         prefixes, summary = expert_prefixes(family, geometry)
-        payload_estimate(model_dir, weight_map, prefixes)   # the same per-projection validation
+        payload_estimate(model_dir, weight_map, prefixes)
         arena = arena_estimate(model_dir, weight_map, prefixes)
         cfg_env[FAMILY_ENV_SWITCH[family]] = "memory"
         memory_repack_family = family
-        notes.append(f"runtime in-memory repack ({family}): the routed experts are permuted "
-                     f"into the canonical band-8 order straight into the pinned resident RAM "
-                     f"arena at startup - no descriptor, no cache root, no packed disk file; "
-                     f"the model dir stays the single source")
-        notes.append(f"RAM expectation: about {gig(arena)} of routed-expert bytes pinned "
-                     f"page-rounded per expert ({summary['moe_layers']} MoE layer(s) x "
-                     f"{summary['experts_per_layer']} experts x 3 projections = "
-                     f"{len(prefixes):,} triples), plus the engine's own guard budgets "
-                     f"(1.5 GiB lock headroom, a 256 MiB exchange reserve); the engine "
-                     f"refuses a machine that cannot pin it - no packed expert files are "
-                     f"written to disk")
+        notes.append(f"runtime in-memory repack ({family}): routed experts that spill to the "
+                     f"pinned resident RAM arena are permuted into canonical band-8 order at "
+                     f"startup (if all experts fit in VRAM, no RAM arena is pinned and startup "
+                     f"is fast) - no descriptor, no cache root, no packed disk file; the model "
+                     f"dir stays the single source")
+        notes.append(f"RAM expectation: up to {gig(arena)} of routed-expert bytes pinned "
+                     f"page-rounded per expert if a RAM arena is needed ({summary['moe_layers']} "
+                     f"MoE layer(s) x {summary['experts_per_layer']} experts x 3 projections = "
+                     f"{len(prefixes):,} triples; 0 GiB when 100% of experts fit in VRAM), plus "
+                     f"the engine's own guard budgets (1.5 GiB lock headroom, a 256 MiB exchange "
+                     f"reserve) - no packed expert files are written to disk")
         resident = explicit_env_value(cfg_env, "STRATA_EXL3_RESIDENT")
         if resident is not None and resident[1] != "all":
             raise Refused(f"the runtime repack needs STRATA_EXL3_RESIDENT=all but the "
@@ -1468,7 +1428,6 @@ def cmd_launch(args, root: Path) -> int:
             notes.append("STRATA_EXL3_RESIDENT=all (required by the runtime repack: the "
                          "pinned arena is the single host copy and the only packed source)")
 
-    # ---- dual-GPU packed Qwen guard (same rule the peer presets apply)
     family = descriptor["family"] if descriptor else memory_repack_family
     if family == "qwen4exp" and peer_armed_in_args(cfg["args"]):
         resident = explicit_env_value(cfg_env, "STRATA_EXL3_RESIDENT")
@@ -1487,11 +1446,6 @@ def cmd_launch(args, root: Path) -> int:
                 "STRATA_EXL3_RESIDENT=all (the engine requires the resident arena for this "
                 "mode). Nothing was started and no cache byte was written.")
 
-    # ---- consequences of selecting a Qwen artifact (the engine's own composition,
-    #      armed here so the user does not have to know them).  Per key: the engine
-    #      REQUIRES exactly RESIDENT=all (a different explicit value is a conflict),
-    #      while the CPU tier is the validated default that an explicit 0 legitimately
-    #      overrides (GPU-only packed run; the engine then needs no AVX-512BW).
     if family == "qwen4exp":
         resident = explicit_env_value(cfg_env, "STRATA_EXL3_RESIDENT")
         if resident is not None and resident[1] != "all":
@@ -1519,9 +1473,6 @@ def cmd_launch(args, root: Path) -> int:
             notes.append("STRATA_EXL3_CPU_TIER kept at 0 "
                          f"({tier[0]}) - GPU-only packed run")
 
-    # ---- --performance: 'auto' (the default) arms the coherent measured profile for
-    #      the detected family where this machine supports it; 'baseline' is a genuine
-    #      opt-out that leaves the config byte-for-byte as the user wrote it.
     if args.performance == "baseline":
         notes.append("baseline: the config is used exactly as written (no profile keys "
                      "added or changed)")
@@ -1539,11 +1490,6 @@ def cmd_launch(args, root: Path) -> int:
         print(json.dumps({"command": command, "config": cfg}, indent=2))
         print("[strata-experts] dry run: nothing started, nothing written", file=sys.stderr)
         return 0
-    # The derived config is a UNIQUE temporary file (never a predictable shared name):
-    # written once, passed to the server, removed when the server exits - no clobber
-    # window between concurrent launches and no stale file left behind.  The server is
-    # a CHILD process: SIGTERM/SIGINT to this wrapper are forwarded and the child is
-    # reaped before cleanup, so a stopped wrapper never orphans a running server.
     run_dir = tempfile.mkdtemp(prefix="strata-experts-launch.")
     try:
         derived = Path(run_dir) / "config.json"
@@ -1554,19 +1500,54 @@ def cmd_launch(args, root: Path) -> int:
         import signal as _signal
         proc = subprocess.Popen(command)
         forwarded = {}
+        last_fwd: dict[int, float] = {}
+
+        def _same_fg_tty_pgrp() -> bool:
+            """True on POSIX when wrapper and child share the foreground terminal process group,
+            so interactive Ctrl+C already delivered SIGINT to the child."""
+            if os.name != "posix":
+                return False
+            try:
+                pgrp = os.getpgrp()
+                if os.getpgid(proc.pid) != pgrp:
+                    return False
+                for fd in (0, 1, 2):
+                    try:
+                        if os.isatty(fd) and os.tcgetpgrp(fd) == pgrp:
+                            return True
+                    except OSError:
+                        continue
+            except OSError:
+                return False
+            return False
 
         def _forward(signum, _frame):
-            proc.send_signal(signum)
+            if proc.poll() is not None:
+                return
+            if signum == _signal.SIGINT and _same_fg_tty_pgrp():
+                return
+            now = time.monotonic()
+            if signum in last_fwd and (now - last_fwd[signum]) < 0.5:
+                return
+            last_fwd[signum] = now
+            try:
+                proc.send_signal(signum)
+            except ProcessLookupError:
+                pass
 
         for sig in (_signal.SIGTERM, _signal.SIGINT):
             try:
                 forwarded[sig] = _signal.signal(sig, _forward)
             except (ValueError, OSError):
-                pass  # not the main thread: the default disposition already covers it
+                pass
         try:
             return proc.wait()
         except KeyboardInterrupt:
-            proc.send_signal(_signal.SIGINT)
+            if proc.poll() is None and not _same_fg_tty_pgrp():
+                try:
+                    proc.send_signal(_signal.SIGINT)
+                except ProcessLookupError:
+                    pass
             return proc.wait()
         finally:
             for sig, old in forwarded.items():
@@ -1578,7 +1559,6 @@ def cmd_launch(args, root: Path) -> int:
         shutil.rmtree(run_dir, ignore_errors=True)
 
 
-# ---- config: create a small portable server config -------------------------------------------
 def cmd_config(args, root: Path) -> int:
     """Write a minimal, complete server config the launch command (and serve/server.py)
     accepts - so nobody has to invent the required fields by hand."""

@@ -1,11 +1,3 @@
-// include/strata/core/route_digest.hpp - routing-window diagnostics for
-// STRATA_MIMO_ROUTE_DIGEST (CPU-only helper, no GPU dependency).
-//
-// One routing window's diagnostics: an ORDER-SENSITIVE FNV-1a over EVERY routed id
-// (all `count` entries - invalid ids included, so the hash changes on any value or
-// order change), plus the EXACT count of distinct valid expert ids over the whole
-// window (a 512-slot bitset, no sampling, no truncation: a window of 512 tokens x
-// top-8 = 4096 entries is counted in full; duplicated ids must not mask later ones).
 #pragma once
 
 #include <cstddef>
@@ -14,17 +6,15 @@
 namespace strata::core {
 
 struct RouteDigest {
-    uint64_t fnv;     // FNV-1a over all entries in order (includes invalid ids)
-    int distinct;     // distinct ids in [0, id_limit) across ALL entries
+    uint64_t fnv;
+    int distinct;
 };
 
-/// `id_limit` bounds the counted range and is capped at the helper's 512-bit set;
-/// ids outside [0, id_limit) are hashed but not counted (visible in `fnv`).
 inline RouteDigest route_digest(const int32_t* ids, size_t count, int id_limit = 512)
 {
     if (id_limit < 0) id_limit = 0;
     if (id_limit > 512) id_limit = 512;
-    uint64_t seen[8] = {0, 0, 0, 0, 0, 0, 0, 0};   // 512 one-bit slots
+    uint64_t seen[8] = {0, 0, 0, 0, 0, 0, 0, 0};
     uint64_t h = 1469598103934665603ull;
     for (size_t i = 0; i < count; ++i) {
         const int32_t e = ids[i];
@@ -38,4 +28,4 @@ inline RouteDigest route_digest(const int32_t* ids, size_t count, int id_limit =
     return {h, distinct};
 }
 
-}  // namespace strata::core
+}

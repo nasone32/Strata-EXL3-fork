@@ -1,7 +1,3 @@
-// src/kernels/ple_exl3_parity.cpp - PleTable::open_exl3 against the numpy n-gram codec (tools/exl3).
-//
-// Reads the synthetic `ngram_embedding.safetensors` from emit_ngram_table.py and checks every row against
-// the expected decoded rows.  CPU only, no model.
 #include "strata/kernels/ngram.hpp"
 
 #include <cmath>
@@ -18,7 +14,7 @@ int main(int argc, char** argv) {
     strata::kernels::PleIoOptions io;
     io.mode = (argc > 2 && std::string(argv[2]) == "direct") ? strata::kernels::PleIo::Direct
                                                             : strata::kernels::PleIo::Mmap;
-    io.io_thread = false;                        // a tiny fixture; no worker thread needed
+    io.io_thread = false;
     std::string err;
     if (!table.open_exl3(dir + "/ngram_embedding.safetensors", err, io)) {
         std::fprintf(stderr, "open_exl3 failed: %s\n", err.c_str());

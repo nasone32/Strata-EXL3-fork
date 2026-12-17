@@ -1,19 +1,13 @@
 #define DPCT_COMPAT_RT_VERSION 12080
-// src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the
-// header first.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/expert_cache.hpp"
 
-// #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
-// the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
-#define STRATA_EC_NO_VMM 1   // SYCL port: no driver virtual memory management on Level Zero (--vram-elastic is CUDA-only, #533)
+#define STRATA_EC_NO_VMM 1
 
 #if !defined(STRATA_EC_NO_VMM)
-   // #533: the virtual memory management types (the functions come through the
-   // runtime's entry points)
 #endif
 
 #include <algorithm>
@@ -27,15 +21,11 @@
 
 namespace strata::core {
 
-// Local (card) memory this process holds, from the DRM clients' fdinfo (i915: drm-total-local0, xe: drm-total-vram0).
-// Level Zero's free-memory query reads the constant total on an Arc A750 (i915): the engine then sized its caches
-// from the whole card and over-allocated (UR_RESULT_ERROR_OUT_OF_HOST_MEMORY at the first launch). Other processes'
-// memory is not in this number, so it only ever LOWERS the figure the driver gave.  0 = not available.
 static unsigned long long own_drm_local_bytes() {
 #if defined(__linux__)
     unsigned long long total = 0;
     std::error_code ec;
-    std::set<unsigned long long> seen;   // one DRM client may appear under several fds
+    std::set<unsigned long long> seen;
     for (const auto& e : std::filesystem::directory_iterator("/proc/self/fdinfo", ec)) {
         std::FILE* f = std::fopen(e.path().string().c_str(), "r");
         if (f == nullptr) continue;
@@ -63,21 +53,9 @@ static unsigned long long own_drm_local_bytes() {
 #endif
 }
 
-// See the header.  NVIDIA's DGX Spark Porting Guide (section 5.5, "Memory reporting on UMA systems") recommends the same:
-// not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here (unlike
-// NVIDIA's reference snippet): an expert cache that pushes the system into swap would be far slower than a smaller one.
 size_t device_free_bytes() try {
     size_t free_b = 0, total_b = 0;
-    /*
-    DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions for
-    device information which may not be supported by all compilers or runtimes.
-    You may need to adjust the code.
-    */
     dpct::get_current_device().get_memory_info(free_b, total_b);
-    // An Arc on the xe driver whose Level Zero has no ext_intel_free_memory reports 0 free (Arc A770 16 GB, xe, #1545):
-    // --expert-cache auto then sized its caches from 0 bytes.  0 with a known total means "the driver does not know", so on
-    // Linux (xe is Linux-only) the card's total less what this process holds (the DRM fdinfo, as for the A750/i915 below)
-    // is used instead.  Like that figure it does not see other processes' memory.  Elsewhere the 0 stands.
 #if defined(__linux__)
     if (free_b == 0 && total_b > 0)
         if (const unsigned long long own = own_drm_local_bytes(); own < total_b) {
@@ -87,9 +65,6 @@ size_t device_free_bytes() try {
             free_b = (size_t) (total_b - own);
         }
 #endif
-    // #1440: own_drm_local_bytes() sums every DRM fd of the process, i.e. both cards on a layer split, and would charge the
-    // first card's cache to the second. With more than one GPU it runs only where the driver reports the whole card as
-    // free (Arc A750/i915); a one-GPU run keeps the figure it always had.
     if (const unsigned long long own = (free_b + (16ull << 20) >= total_b || dpct::device_count() <= 1)
                                            ? own_drm_local_bytes() : 0ull;
         own > 0 && total_b > own && total_b - own < free_b) {
@@ -98,9 +73,8 @@ size_t device_free_bytes() try {
             std::fprintf(stderr, "strata: the driver reports the whole card as free although this process holds %.2f GiB of it (Arc A750/i915 does this); sizing from the DRM fdinfo instead\n", (double) own / 1073741824.0);
         free_b = (size_t) (total_b - own);
     }
-#if defined(__linux__) && !defined(STRATA_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
-    // per device: a box can mix an integrated GPU (an APU) with a discrete one, and the answer is the CURRENT device's
-    static std::atomic<int> uma_cache[64];   // 0 unknown, 1 integrated (unified memory), 2 discrete
+#if defined(__linux__) && !defined(STRATA_HIP_GFX906)
+    static std::atomic<int> uma_cache[64];
     bool unified_memory = false;
     {
         int dev = 0, v = 0;
@@ -125,7 +99,6 @@ size_t device_free_bytes() try {
             while (std::fgets(line, sizeof line, m))
                 if (std::sscanf(line, "MemAvailable: %llu kB", &kb) == 1) break;
             std::fclose(m);
-            // STRATA_UMA_HEADROOM_GIB: a whole number of GiB, 0..1024; anything else keeps the default 6 (said once)
             static const long gib = [] {
                 const char* h = std::getenv("STRATA_UMA_HEADROOM_GIB");
                 if (h == nullptr) return 6L;
@@ -203,7 +176,7 @@ bool read_expert_profile(const std::string& path, int64_t n_layers, int64_t n_ex
         ranked[(size_t) i] = {l, e};
     }
     slots = (int64_t) want;
-    (void) version;   // a future format bumps it; the layout check above is what protects this reader today
+    (void) version;
     return true;
 }
 
@@ -263,13 +236,12 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
         err = "write_expert_profile: cannot create " + tmp;
         return false;
     }
-    // the format is little-endian (make_profile.py's "<"): so is every machine this engine runs on
     bool ok = std::fwrite("STRP", 1, 4, f) == 4 && std::fwrite(hdr, 4, 5, f) == 5 &&
               (pairs.empty() || std::fwrite(pairs.data(), 2, pairs.size(), f) == pairs.size()) &&
               std::fwrite(table.data(), 4, table.size(), f) == table.size();
     ok = (std::fclose(f) == 0) && ok;
     std::error_code ec;
-    if (ok) std::filesystem::rename(tmp, path, ec);   // replaces an existing file (MoveFileEx / rename(2))
+    if (ok) std::filesystem::rename(tmp, path, ec);
     if (!ok || ec) {
         std::filesystem::remove(tmp, ec);
         err = "write_expert_profile: cannot write " + path;
@@ -280,9 +252,6 @@ bool write_expert_profile(const std::string& path, int64_t n_layers, int64_t n_e
 
 ExpertCache::~ExpertCache() { close(); }
 
-// ---- #533: the segmented arena (--vram-elastic).  The driver API's virtual memory functions, looked up through the
-// runtime (no link against the driver library): one address range for the whole arena, backed by physical segments,
-// and the tail's segments unmapped / mapped again later.  Nothing here runs unless a segment size was set.
 #if !defined(STRATA_EC_NO_VMM)
 namespace {
 struct Vmm {
@@ -312,21 +281,12 @@ template <class F> bool entry(const char *name, F &f) try {
     void* p = nullptr;
     cudaDriverEntryPointQueryResult q{};
 #if DPCT_COMPAT_RT_VERSION >= 12050
-    /*
-    DPCT1007: Migration of cudaGetDriverEntryPointByVersion is not
-    supported.
-    */
     const dpct::err0 e = cudaGetDriverEntryPointByVersion(
         name, &p, 12000, cudaEnableDefault, &q);
 #else
     const cudaError_t e = cudaGetDriverEntryPoint(name, &p, cudaEnableDefault, &q);
 #endif
     if (e != 0 || q != cudaDriverEntryPointSuccess || p == nullptr) {
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use the
-        error codes. The cudaGetLastError function call was replaced with 0. You
-        need to rewrite this code.
-        */
         (void)0;
         return false;
     }
@@ -360,7 +320,6 @@ dpct::experimental::mem_prop device_prop(int dev) {
     return prop;
 }
 
-// one segment: a physical allocation mapped at `va`, readable and writable by this device
 bool map_segment(const Vmm &v, int dev, dpct::device_ptr va, size_t bytes,
                  unsigned long long &handle) {
     const dpct::experimental::mem_prop prop = device_prop(dev);
@@ -383,7 +342,7 @@ bool map_segment(const Vmm &v, int dev, dpct::device_ptr va, size_t bytes,
     handle = (unsigned long long) h;
     return true;
 }
-}  // namespace
+}
 #endif
 
 bool ExpertCache::open_segmented(uint64_t want, std::string &err) try {
@@ -437,14 +396,12 @@ bool ExpertCache::open_segmented(uint64_t want, std::string &err) try {
             std::snprintf(buf, sizeof buf, "ExpertCache: cudaMalloc failed: segment %zu of %zu (%.2f GiB) of the "
                           "segmented cache could not be allocated", i + 1, segs_.size(),
                           (double) seg_size_[i] / 1073741824.0);
-            err = buf;   // "cudaMalloc failed": the auto cache's smaller-retry path reads it as an allocation failure
+            err = buf;
             release_segmented();
             return false;
         }
         mapped_segs_ = (int64_t) i + 1;
     }
-    // the reserved VA, so device_offset_end can place a borrowed prompt buffer or a resident expert inside it (the GEMM
-    // stages an operand that lies more than 4 GiB in; oneMKL misreads such an operand's last partial tile)
     strata::device_alloc_register(base_, (size_t) reserved_);
     return true;
 #endif
@@ -487,7 +444,6 @@ int64_t ExpertCache::slots_within(int64_t bytes) const {
     if (bytes >= full_bytes()) return slots_;
     if (bytes <= 0) return 0;
     if (off_.empty()) return blob_ > 0 ? bytes / blob_ : 0;
-    // off_[i + 1] is slot i's end: count the slots whose end is at most `bytes`
     return (int64_t) (std::upper_bound(off_.begin() + 1, off_.end(), (uint64_t) bytes) - (off_.begin() + 1));
 }
 
@@ -501,21 +457,11 @@ bool ExpertCache::shrink(int64_t keep_bytes, std::string &err) try {
     return false;
 #else
     const Vmm& v = vmm();
-    int64_t keep = 0, at = 0;   // the segments [0, keep) hold the first keep_bytes
+    int64_t keep = 0, at = 0;
     while (keep < (int64_t) segs_.size() && at < keep_bytes) at += seg_size_[(size_t) keep++];
     if (keep >= mapped_segs_) return true;
     if (DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()) !=
         0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use the
-        error codes. The cudaGetLastError function call was replaced with 0. You
-        need to rewrite this code.
-        */
         err = std::string("the device failed before the cache shrank: ") +
               dpct::get_error_string_dummy(0);
         return false;
@@ -563,11 +509,6 @@ bool ExpertCache::grow(int64_t want_bytes, std::string& err) {
         if (!map_segment(v, dev,
                          va + (dpct::device_ptr)((uint64_t)i * (uint64_t)seg_),
                          (size_t)seg_size_[i], segs_[i])) {
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not use
-            the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             (void)0;
             err = "the driver has no VRAM for another expert-cache segment";
             live_slots_ = slots_within(mapped_bytes());
@@ -598,8 +539,8 @@ bool ExpertCache::ensure_blocking_staging(std::size_t bytes, std::string& err) {
 #endif
 
 namespace {
-bool g_cache_vmm = false;   // set_vmm
-}  // namespace
+bool g_cache_vmm = false;
+}
 
 void ExpertCache::set_vmm(bool enabled) { g_cache_vmm = enabled; }
 
@@ -617,21 +558,10 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
 
     const uint64_t want = (uint64_t) n_slots * (uint64_t) blob_bytes;
 
-    // ---- **THE ALLOCATION IS CHECKED AGAINST THE CARD, NOT AGAINST THE REQUEST.**
-    //
-    // `cudaMalloc` failing is the easy case. The one that matters is a machine where the weights already own
-    // most of VRAM: the cache then takes what is left and `slots()` would report the number ASKED FOR while
-    // `device_slot()` walks off the end. So the free-VRAM figure is read and compared BEFORE the allocation,
-    // and the two numbers are named in the refusal.
     size_t free_b = 0, total_b = 0;
-    /*
-    DPCT1106: 'cudaMemGetInfo' was migrated with the Intel extensions for
-    device information which may not be supported by all compilers or runtimes.
-    You may need to adjust the code.
-    */
     if (DPCT_CHECK_ERROR(
             dpct::get_current_device().get_memory_info(free_b, total_b)) == 0) {
-        free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
+        free_b = device_free_bytes();
         if ((uint64_t) free_b < want) {
             char buf[320];
             std::snprintf(buf, sizeof buf,
@@ -645,10 +575,9 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         }
     }
 
-    if (seg_req_ > 0) {   // #533: --vram-elastic: physical segments behind one address range (zeroed below)
+    if (seg_req_ > 0) {
         if (!open_segmented(want, err)) return false;
     } else if (g_cache_vmm && vmm_available()) {
-        // the elastic K/V: every chunk mapped now; the K/V may later take some of them (and give them back)
         auto r = std::make_unique<VmmRange>();
         if (!r->reserve(want) || !r->map_range(0, r->chunks(), [] { return (VmmChunk) 0; })) {
             char buf[256];
@@ -662,28 +591,15 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     } else if (DPCT_CHECK_ERROR(
                    base_ = (uint8_t *)strata::malloc_device_guarded(
                        (size_t)want, dpct::get_in_order_queue(), "expert cache arena")) != 0 ||
-               base_ == nullptr) {   // Level Zero answers a too-large allocation with null, not an exception
-        // (an Arc A750 caps one allocation at 4 GiB unless UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1)
+               base_ == nullptr) {
         base_ = nullptr;
         char buf[256];
         std::snprintf(
             buf, sizeof buf, "ExpertCache: cudaMalloc(%.2f GiB) failed: %s",
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not
-            use the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             (double)want / 1073741824.0, dpct::get_error_string_dummy(0));
         err = buf;
         return false;
     }
-    // Zeroed so a slot read before it is filled is a DETERMINISTIC wrong answer rather than whatever the
-    // allocator handed back.  A stale block of a previous process's memory would still sum to finite floats.
     if (DPCT_CHECK_ERROR(
             (strata::big_fill_zero(dpct::get_in_order_queue(), base_, (size_t)want), 0)) !=
         0) {
@@ -707,8 +623,6 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     next_free_ = 0;
     fills_ = 0;
     admitted_ = 0;
-    // R4.2g: each layer starts at the bottom of its own range.  Built here rather than lazily so `admit`
-    // stays allocation-free on the token path.
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
     for (int64_t l = 0; l < n_layers; ++l) {
         int64_t lo = 0, hi = 0;
@@ -724,11 +638,9 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
     int64_t mx = 0;
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
-        // 256-byte aligned slots, so every blob starts where the kernels' vector loads expect it
         off[i + 1] = off[i] + ((uint64_t) slot_bytes[i] + 255) / 256 * 256;
         mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
     }
-    // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
     if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
@@ -740,8 +652,6 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
         return false;
     }
 #endif
-    // #369: each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized
-    // "slots", so its seeds are not slot indices
     layer_next_.assign((size_t) (n_layers > 0 ? n_layers : 0), 0);
     for (int64_t l = 0; l < n_layers; ++l) {
         int64_t lo = 0, hi = 0;
@@ -761,7 +671,7 @@ void ExpertCache::close() {
     if (!segs_.empty()) {
         release_segmented();
     } else if (vmm_) {
-        vmm_.reset();   // unmaps and frees every chunk it still holds
+        vmm_.reset();
         strata::device_alloc_unregister(base_);
         base_ = nullptr;
     } else if (base_ != nullptr) {
@@ -781,8 +691,6 @@ void ExpertCache::close() {
     layer_next_.clear();
 }
 
-/// R4.2g.  Layer `l` owns `[l*q, (l+1)*q)` with `q = slots_ / n_layers_`; the LAST layer takes whatever is
-/// left over, so the ranges always cover `0..slots_` exactly and no slot is orphaned by the division.
 void ExpertCache::layer_slot_range(int64_t layer, int64_t& lo, int64_t& hi) const {
     lo = 0;
     hi = 0;
@@ -801,18 +709,16 @@ int32_t ExpertCache::admit(int64_t layer, int64_t expert) {
     if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return kNotResident;
     const size_t at = (size_t) (layer * n_expert_ + expert);
     if (residency_[at] != kNotResident) return residency_[at];
-    // R4.2g: THE PER-LAYER PATH.  Same "no eviction" rule, but the ceiling is this layer's own range rather
-    // than one counter shared by all 48 - which is what confined the measured hit rate to 2.97%.
     if (per_layer_) {
         if (layer_next_.empty()) return kNotResident;
         int64_t lo = 0, hi = 0;
         layer_slot_range(layer, lo, hi);
-        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;   // this layer's quota is full
+        if ((int64_t) layer_next_[(size_t) layer] >= hi) return kNotResident;
         residency_[at] = layer_next_[(size_t) layer]++;
         ++admitted_;
         return residency_[at];
     }
-    if (next_free_ >= slots_) return kNotResident;   // full: no eviction, deliberately - see the header
+    if (next_free_ >= slots_) return kNotResident;
     residency_[at] = (int32_t) next_free_;
     return (int32_t) next_free_++;
 }
@@ -842,27 +748,9 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t *host_blob,
         err = "ExpertCache::fill_slot: the host blob is null";
         return false;
     }
-    /*
-    DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While
-    the origin API might be synchronous, it depends on the type of operand
-    memory, so you may need to call wait() on event return by memcpy API to
-    ensure synchronization behavior.
-    */
     const dpct::err0 e =
         DPCT_CHECK_ERROR(strata::q_of(stream)->memcpy(dst, host_blob, n));
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (e != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         err = std::string("ExpertCache::fill_slot: ") +
               dpct::get_error_string_dummy(e);
         return false;
@@ -889,8 +777,6 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t *host_blob,
         return false;
     }
 #if defined(STRATA_USE_HIP)
-    // Bound HIP's pageable-source staging to one expert instead of repeatedly
-    // registering regions of the mmap. The blocking copy completes before reuse.
     if (!blocking_staging_ || n > blocking_staging_bytes_) {
         err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
         return false;
@@ -898,28 +784,10 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t *host_blob,
     std::memcpy(blocking_staging_, host_blob, n);
     const cudaError_t e = cudaMemcpy(dst, blocking_staging_, n, cudaMemcpyHostToDevice);
 #else
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     const dpct::err0 e =
         DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(dst, host_blob, n).wait());
 #endif
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (e != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         err = std::string("ExpertCache::fill_slot_blocking: ") +
               dpct::get_error_string_dummy(e);
         return false;
@@ -942,27 +810,9 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t *host_blob,
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
-    /*
-    DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While
-    the origin API might be synchronous, it depends on the type of operand
-    memory, so you may need to call wait() on event return by memcpy API to
-    ensure synchronization behavior.
-    */
     const dpct::err0 e =
         DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(dst, host_blob, n).wait());
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (e != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         err = std::string("ExpertCache::fill_slot_queued: ") +
               dpct::get_error_string_dummy(e);
         return false;
@@ -978,19 +828,7 @@ catch (sycl::exception const &exc) {
 
 bool ExpertCache::sync_queued(std::string &err) try {
     const dpct::err0 e = DPCT_CHECK_ERROR(dpct::get_in_order_queue().wait());
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (e != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         err = std::string("ExpertCache::sync_queued: ") +
               dpct::get_error_string_dummy(e);
         return false;
@@ -1011,25 +849,10 @@ bool ExpertCache::verify_slot(int32_t slot, const uint8_t *host_blob,
         err = "ExpertCache::verify_slot: slot outside the arena";
         return false;
     }
-    // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
-    // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
-    // comparison meaningful.
     std::vector<uint8_t> got((size_t) nb);
     const dpct::err0 e = DPCT_CHECK_ERROR(
         dpct::get_in_order_queue().memcpy(got.data(), src, (size_t)nb).wait());
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (e != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         err = std::string("ExpertCache::verify_slot: ") +
               dpct::get_error_string_dummy(e);
         return false;
@@ -1056,4 +879,4 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-}  // namespace strata::core
+}

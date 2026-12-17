@@ -29,7 +29,6 @@ int main(int argc, char** argv) {
     cudaGraphExec_t exec;
     gpu(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
     wait_for_cpu<<<1, 1, 0, stream>>>(flag);
-    // Enough nodes to exercise launch backpressure under Compute Sanitizer.
     for (int i = 0; i < 4096; ++i) tick<<<1, 1, 0, stream>>>(value);
     gpu(cudaStreamEndCapture(stream, &graph));
     gpu(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
@@ -56,7 +55,6 @@ int main(int argc, char** argv) {
     gpu(cudaMemcpy(&count, value, sizeof(unsigned), cudaMemcpyDeviceToHost));
     check(count == 4096, "all graph nodes executed");
     if (threaded) {
-        // An early service failure must release the graph before joining.
         *host = 0;
         std::atomic<bool> released{false};
         {

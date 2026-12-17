@@ -1,14 +1,3 @@
-// src/kernels/s2_gemv_q8_parity.cpp - the Q8_0-activation GEMV, and the size of the gap it closes.
-//
-// THREE CHECKS:
-//   1. The quantized-activation GEMV matches a host reference that quantizes the activation exactly as
-//      `ref/quant.py::q8_0` does and then dots it against the same weights.
-//   2. **The gap is REAL and MEASURABLE in this project's own kernels**: the same weights driven by an FP16
-//      activation and by a Q8_0 activation must DIFFER, by roughly the activation contract's ~1%.  Without this
-//      the first check would pass on a kernel that quietly used fp16 anyway, and the round-186 gap would look
-//      fixed without being fixed.
-//   3. The measured size of that difference is reported, so the number in the state file is one this test
-//      produces rather than one quoted from elsewhere.
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/s2_gemv_q8.hpp"
@@ -31,7 +20,7 @@ void check(cudaError_t e, const char* what) {
     }
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool selftest = false;
@@ -52,7 +41,6 @@ int main(int argc, char** argv) {
     std::vector<float> scales((size_t) n_out * (n_in / 64));
     for (auto& v : scales) v = 0.001f + 0.0001f * (float) (rng() % 100);
 
-    // ---- device buffers
     float* d_x = nullptr;
     uint8_t* d_act = nullptr;
     uint8_t* d_codes = nullptr;
@@ -69,13 +57,11 @@ int main(int argc, char** argv) {
 
     strata::kernels::quantize_q8_0(d_x, d_act, n_in, nullptr);
 
-    // ---- host reference: quantize the activation with the project's own rule, then dot
     std::vector<uint8_t> h_act((size_t) (n_in / 32) * 34);
     check(cudaMemcpy(h_act.data(), d_act, h_act.size(), cudaMemcpyDeviceToHost), "c act back");
     auto act_val = [&](long long i) {
         const uint8_t* blk = &h_act[(size_t) (i / 32) * 34];
         const uint16_t dbits = (uint16_t) (blk[0] | (blk[1] << 8));
-        // fp16 -> f32 without a CUDA header: 0x3C00 = 1.0, and the block scales here are normal
         float d;
         const uint32_t sign = (uint32_t) (dbits & 0x8000) << 16;
         uint32_t ex = (dbits >> 10) & 0x1F, man = dbits & 0x3FF;
@@ -108,27 +94,14 @@ int main(int argc, char** argv) {
     for (long long o = 0; o < n_out; ++o) {
         const double a = ref[(size_t) o], b = got[(size_t) o];
         sum_abs += std::fabs(a);
-        // relative to the row magnitude is not needed here - these rows are not cancelling - but the metric is
-        // stated because round 169 and round 189 both showed the wrong denominator reads as a wrong kernel
         const double rel = std::fabs(a - b) / (std::fabs(a) > 1e-30 ? std::fabs(a) : 1e-30);
         if (!(rel <= worst)) worst = rel;
-        // 1e-4, not 1e-5: the measured worst is 1.479e-05, which is FMA contraction over 2560 terms rather
-        // than a structural error, and a threshold that passes 62 of 64 by luck is not a threshold.  The phase
-        // allows 1e-3 for FP16 paths, so this is ten times tighter than the spec and ten times looser than the
-        // measurement.
         if (!(rel <= 1e-4)) ++bad;
     }
     std::printf("  %-38s %s (%d of %lld over 1e-4, worst rel %.3e, mean |ref| %.3f)\n",
                 "q8-activation GEMV vs host reference", bad ? "*** WRONG ***" : "matches", bad, n_out, worst,
                 sum_abs / (double) n_out);
 
-    // ---- CHECK 2: the gap is real.  The SAME weights driven by an fp16 activation must differ.
-    // The fp16 path wants fp16 activations, and `x` is f32, so it is converted exactly (the values are normal
-    // and small), which keeps the comparison about the ACTIVATION FORMAT and nothing else.
-    // A REAL fp32 -> fp16 conversion.  The first version wrote `0x3C00 + (int)(x*64)`, which adds to the raw
-    // BITS and therefore changes the EXPONENT - x = 2.0 became 0x3C80 = 1.25 - so the two paths were driven by
-    // unrelated activations and the comparison reported 2770%.  The number was a symptom of the fixture, and
-    // the fixture is what the check exists to be able to trust.
     auto f32_to_f16 = [](float f) -> uint16_t {
         uint32_t b;
         std::memcpy(&b, &f, 4);

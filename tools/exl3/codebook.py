@@ -22,7 +22,6 @@ CB_3INST = 0
 CB_MCG = 1
 CB_MUL1 = 2
 
-# mask/multiplier constants, from codebook.cuh
 _MCG_MULT = 0xCBAC1FED
 _MUL1_MULT = 0x83DCD12D
 _3INST_MULT = 89226354
@@ -31,10 +30,9 @@ _LOP3_MASK1 = 0x8FFF8FFF
 _LOP3_MASK2 = 0x3B603B60
 _LOP3_IMM = 0x6A
 
-# mul1 affine, half(0x1eee) = 1/147.7 and half(0xc931) = -10.39 (see the comment in codebook.cuh)
 _MUL1_INV_BITS = 0x1EEE
 _MUL1_BIAS_BITS = 0xC931
-_MUL1_ACC = 0x6400                          # 0x6400 -> 1024.0 .. 0x67FF -> 2047.0
+_MUL1_ACC = 0x6400
 
 
 @dataclass(frozen=True)
@@ -113,7 +111,6 @@ def _decode_mul1(x) -> np.ndarray:
     h = _half_from_bits((byte_sum & 0xFFFF).astype(np.uint16)).astype(np.float64)
     inv = np.float64(_half_from_bits(np.uint16(_MUL1_INV_BITS)))
     bias = np.float64(_half_from_bits(np.uint16(_MUL1_BIAS_BITS)))
-    # __hfma in fp16 = one rounding of the exact product+addend; float64 then one rounding matches it
     return (h * inv + bias).astype(np.float16)
 
 
@@ -178,7 +175,7 @@ def windows_tile_fast(packed, bits: int) -> np.ndarray:
     b2 = b0 + 16
     i0r = b0 // 32
     i1r = (b2 - 1) // 32
-    s1 = (i1r + 1) * 32 - b2          # uses the UNWRAPPED i1 (the funnel shift aligns b2)
+    s1 = (i1r + 1) * 32 - b2
     a = p32[i0r % nw].astype(np.uint64)
     b = p32[i1r % nw].astype(np.uint64)
     w = ((a << np.uint64(32)) | b) >> s1.astype(np.uint64)
@@ -221,7 +218,7 @@ def windows_tiles_fast(packed2d, bits: int) -> np.ndarray:
     b2 = b0 + 16
     i0r = b0 // 32
     i1r = (b2 - 1) // 32
-    s1 = ((i1r + 1) * 32 - b2).astype(np.uint64)   # uses the UNWRAPPED i1
+    s1 = ((i1r + 1) * 32 - b2).astype(np.uint64)
     a = p32[:, i0r % nw].astype(np.uint64)
     b = p32[:, i1r % nw].astype(np.uint64)
     w = ((a << np.uint64(32)) | b) >> s1[None, :]

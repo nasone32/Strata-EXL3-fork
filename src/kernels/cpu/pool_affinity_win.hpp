@@ -12,8 +12,6 @@
 
 namespace strata::kernels::cpu::detail {
 
-// Hard affinity is only for pool-owned threads, which terminate with the pool. A caller's implicit
-// all-group affinity cannot be restored from PreviousGroupAffinity, so the host uses CPU Sets below.
 inline bool set_thread_group_affinity(int core, int worker) {
     if (core < 0) return false;
     GROUP_AFFINITY target{};
@@ -36,7 +34,6 @@ inline bool get_thread_cpu_sets(std::vector<ULONG>& ids) {
     return true;
 }
 
-// CPU Set IDs are opaque: find the entry by both group and group-relative processor number.
 inline bool cpu_set_for_core(int core, ULONG& id) {
     ULONG bytes = 0;
     if (!GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0) &&
@@ -60,5 +57,5 @@ inline bool cpu_set_for_core(int core, ULONG& id) {
     return false;
 }
 
-}  // namespace strata::kernels::cpu::detail
+}
 #endif

@@ -1,12 +1,3 @@
-// src/kernels/cpu/nvfp4_avx512.cpp - see include/strata/kernels/cpu/nvfp4_avx512.hpp.
-//
-// Per 64-value block, once: the 64 E2M1 codes in element order, their magnitudes from |kvalues_fp4| (0..12, the
-// doubled E2M1 values), a sign mask (code bit 3), and the four sub-block scales. Per token: the sign moves onto the
-// activation (a masked subtract - Q8_0 is quantized to [-127, 127], so negation never overflows), one vpdpbusd gives
-// 16 int32 lanes = four per 16-value sub-block, and one FMA applies ue4m3(d[s]) * d_q8. The UE4M3 decode is ggml's
-// CPU one (ggml-impl.h ggml_ue4m3_to_fp32): halved for the doubled table, 0x7F read as 0.
-//
-// Needs AVX512F/BW/VL and VNNI - what cpu_avx512_ok() checks before anything here is called.
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -22,16 +13,13 @@
 namespace strata::kernels::cpu {
 namespace {
 
-// A compile-time table, not a constructor: this file is compiled for a wide ISA, and a namespace-scope object with a
-// constructor runs at program start on EVERY CPU - the compiler vectorises the loop with AVX/FMA, and a CPU without them
-// (Westmere, Sandy Bridge, ...) died with an illegal instruction before main (#2324).  Powers of two: exact.
 constexpr float pow2i(int e) {
     float r = 1.0f;
     for (; e > 0; --e) r *= 2.0f;
     for (; e < 0; ++e) r *= 0.5f;
     return r;
 }
-struct Ue4m3Table {   // ggml_ue4m3_to_fp32 (ggml-impl.h): halved for the doubled kvalues_fp4, 0x7F read as 0
+struct Ue4m3Table {
     float v[256];
     constexpr Ue4m3Table() : v() {
         for (int x = 0; x < 256; ++x) {
@@ -44,9 +32,6 @@ struct Ue4m3Table {   // ggml_ue4m3_to_fp32 (ggml-impl.h): halved for the double
 };
 constexpr Ue4m3Table kUe4m3;
 
-// software prefetch distance in bytes (STRATA_NVFP4_PREFETCH, 0 = off): the rows stream from DRAM through 4 KB
-// pages, where the hardware prefetchers stop at every page boundary; the IQ kernel's E-2 knob, same default
-// (read on first use, behind the CPU check: a static initialiser here would run on every CPU, see above)
 inline int prefetch_distance() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_NVFP4_PREFETCH");
@@ -57,34 +42,29 @@ inline int prefetch_distance() {
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 
-// The block's 64 codes in element order. Sub-block s keeps its codes in qs[8 s .. 8 s + 7]: byte j holds value j
-// in its low nibble and value j + 8 in its high one, so a sub-block is [low nibbles, high nibbles] of its 8 bytes.
 inline __m512i codes64(const uint8_t* qs) {
     const __m256i q = _mm256_loadu_si256((const __m256i*) qs);
     const __m256i m4 = _mm256_set1_epi8(0x0F);
     const __m256i lo = _mm256_and_si256(q, m4);
     const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4);
-    const __m256i ul = _mm256_unpacklo_epi64(lo, hi);                 // [lo 0-7, hi 0-7 | lo 16-23, hi 16-23]
-    const __m256i uh = _mm256_unpackhi_epi64(lo, hi);                 // [lo 8-15, hi 8-15 | lo 24-31, hi 24-31]
-    const __m256i s01 = _mm256_permute2x128_si256(ul, uh, 0x20);      // sub-blocks 0, 1
-    const __m256i s23 = _mm256_permute2x128_si256(ul, uh, 0x31);      // sub-blocks 2, 3
+    const __m256i ul = _mm256_unpacklo_epi64(lo, hi);
+    const __m256i uh = _mm256_unpackhi_epi64(lo, hi);
+    const __m256i s01 = _mm256_permute2x128_si256(ul, uh, 0x20);
+    const __m256i s23 = _mm256_permute2x128_si256(ul, uh, 0x31);
     return _mm512_inserti64x4(_mm512_castsi256_si512(s01), s23, 1);
 }
 
-// lanes 4 s .. 4 s + 3 = ue4m3(d[s])
 inline __m512 sub_scales(const uint8_t* d) {
     const __m128 s4 = _mm_setr_ps(kUe4m3.v[d[0]], kUe4m3.v[d[1]], kUe4m3.v[d[2]], kUe4m3.v[d[3]]);
     const __m512i idx = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
     return _mm512_permutexvar_ps(idx, _mm512_castps128_ps512(s4));
 }
 
-// Per token and block, the activation's scales as lanes: 0-7 -> the first Q8_0 block's d (sub-blocks 0, 1),
-// 8-15 -> the second's (sub-blocks 2, 3). Built once per call, reused by every row.
-constexpr int kMaxBlocks = 64;                                        // rows of up to 4096 values (n_embd 2560)
+constexpr int kMaxBlocks = 64;
 struct Acts {
     int nt = 0, nb = 0;
     const block_q8_0* y[7] = {};
-    __m512 dy[7 * kMaxBlocks];                                         // [t * nb + ib]; on the stack, no allocation
+    __m512 dy[7 * kMaxBlocks];
     Acts(const void* const* act, int nt_, int nb_) : nt(nt_), nb(nb_) {
         for (int t = 0; t < nt; ++t) {
             y[t] = (const block_q8_0*) act[t];
@@ -147,12 +127,10 @@ void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* o
     }
 }
 
-}  // namespace
+}
 
 bool nvfp4_512_fits(int n) { return n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlocks; }
 
-// Windows wider than 7 run in balanced slices of at most 7: at 8 the accumulators no longer fit beside the loads and
-// MSVC spills (measured 0.32 ms for 8 tokens against 2 x 0.13 for 4 + 4).
 template <typename F>
 inline void slices(int nt, F&& run) {
     const int k = (nt + 6) / 7;
@@ -197,4 +175,4 @@ void nvfp4_512_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
     });
 }
 
-}  // namespace strata::kernels::cpu
+}

@@ -37,7 +37,7 @@ class FamilyName(unittest.TestCase):
         self.assertEqual(family_eos_ids({"arch": "qwen4exp"}), {248044, 248046})
         self.assertIs(family_eos_ids({"arch": "qwen35moe"}), DEFAULT_EOS_IDS)
         self.assertIs(family_eos_ids({}), DEFAULT_EOS_IDS)
-        self.assertEqual(EOS_IDS, DEFAULT_EOS_IDS)     # as imported, before apply_model_family runs
+        self.assertEqual(EOS_IDS, DEFAULT_EOS_IDS)
         self.assertEqual(FAMILY_EOS_IDS["mimo_v2"], {151645})
 
     def test_draft_hint_per_family(self):
@@ -62,7 +62,7 @@ class FamilyName(unittest.TestCase):
             self.assertEqual(server.EOS_IDS, DEFAULT_EOS_IDS)
             self.assertIs(server.DRAFT_HEAD_HINT, was_hint)
         finally:
-            apply_model_family({})                 # the module default, for the tests that follow
+            apply_model_family({})
 
 
 if __name__ == "__main__":

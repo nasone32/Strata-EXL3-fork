@@ -1,4 +1,3 @@
-# merge_sel.py BASE_OUT NEW_OUT OLD_REV NEW_REV: 3-way merge into sycl/ of the files upstream changed OLD_REV..NEW_REV
 import re, subprocess, sys, os, shutil
 B, N, old, new = sys.argv[1:5]
 pat = re.compile(r"\b([A-Za-z0-9_]+)_([0-9a-f]{6})\b")

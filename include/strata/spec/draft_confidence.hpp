@@ -1,17 +1,5 @@
 #pragma once
 
-// Online mapping from a speculative drafter's per-position confidence score (e.g.
-// top-1 softmax probability) to an observed conditional acceptance probability,
-// adapted from ExLlamaV3's DraftConfidenceCalibrator (MIT).
-//
-// Scores are collected into fixed-width bins of exponentially decayed (tested,
-// accepted) counts. Labels come only from positions the verifier actually tested:
-// accepted positions, the first mismatch, and the bonus token after a fully
-// accepted (possibly truncated) window.
-//
-// Until `burn_in` labels have been observed, `estimate()` returns 1.0 so full
-// windows keep flowing and generating labels.
-
 #include <algorithm>
 #include <cmath>
 #include <vector>
@@ -20,7 +8,7 @@ namespace strata::spec {
 
 class DraftConfidenceCalibrator {
 public:
-    static constexpr int kDefaultBins = 20;   // 0.05 probability width across [0, 1]
+    static constexpr int kDefaultBins = 20;
 
     explicit DraftConfidenceCalibrator(float confidence = 0.0f,
                                        float bin_width = 0.05f,
@@ -66,9 +54,6 @@ public:
         total_ *= decay_;
     }
 
-    // Estimated conditional acceptance probability from the nearest populated bin
-    // at or below `score` (falling back to the nearest populated bin above).
-    // Returns 1.0 during burn-in or when no bin has reached `min_count_`.
     float estimate(float score) const noexcept {
         if (!enabled() || total_ < burn_in_) return 1.0f;
         const int n = static_cast<int>(tested_.size());
@@ -80,7 +65,6 @@ public:
         return 1.0f;
     }
 
-    // Number of leading drafted positions worth verifying (at least `floor`).
     int reach_cut(const float* scores, int count, int floor = 0) const noexcept {
         if (!enabled() || count <= floor) return count;
         float reach = 1.0f;
@@ -91,11 +75,6 @@ public:
         return count;
     }
 
-    // Convenience: observe one verification round where `draft_n` drafts with
-    // scores `scores[0..draft_n-1]` were proposed, `accepted` of them matched
-    // (0 <= accepted <= draft_n), and `bonus_matched` (optional) records whether
-    // the verifier's bonus token matched the first truncated draft position
-    // `scores[draft_n]` (pass `has_bonus_label = true` when truncated).
     void observe_round(const float* scores, int draft_n, int accepted,
                        bool has_bonus_label = false, float bonus_score = 0.0f,
                        bool bonus_matched = false) noexcept {
@@ -127,4 +106,4 @@ private:
     std::vector<float> accepted_;
 };
 
-} // namespace strata::spec
+}

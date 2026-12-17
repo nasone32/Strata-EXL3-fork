@@ -1,5 +1,3 @@
-// src/program/hy4_prefill_stager.cuh - Persistent multi-threaded non-temporal background expert stager
-// and micro-pipelined H2D DMA pump for Stage 5 Hy4 Flash EXL3 batched prefill.
 #pragma once
 
 #include <hip/hip_runtime.h>
@@ -32,10 +30,10 @@
 namespace strata::hy4p::detail {
 
 constexpr int kColdWaveSlots = 32;
-constexpr int kNumColdBufs = 3;      // 3 x 32 = 96 persistent cold slots in GPU 0 VRAM (~244.7 MiB)
-constexpr int kMicroDmaSlots = 4;    // 4 experts (~10.2 MiB) per async H2D micro-transfer
-constexpr int kStagerRing = 80;      // 80 pinned host slots (~203.9 MiB): 96 VRAM + 48 extra pinned = 144 experts
-constexpr int kMaxStagerBatch = 144; // <= kStagerRing + 64 so wrapped slots always belong to auto-DMA jobs
+constexpr int kNumColdBufs = 3;
+constexpr int kMicroDmaSlots = 4;
+constexpr int kStagerRing = 80;
+constexpr int kMaxStagerBatch = 144;
 
 inline void stager_cpu_relax() noexcept {
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__HIP_DEVICE_COMPILE__)
@@ -79,8 +77,6 @@ inline void pin_stager_worker(int worker_idx, int total_workers) noexcept {
     const unsigned hw = std::min<unsigned>(std::thread::hardware_concurrency(), CPU_SETSIZE);
     if (hw < 4) return;
 
-    // Escape OpenMP's single-core master mask (`OMP_PROC_BIND=close` pins the parent thread to core 0)
-    // while respecting cgroup cpusets by probing which logical CPUs the OS permits.
     std::vector<int> allowed;
     allowed.reserve(hw);
     for (unsigned c = 0; c < hw; ++c) {
@@ -101,8 +97,6 @@ inline void pin_stager_worker(int worker_idx, int total_workers) noexcept {
         return;
     }
 
-    // Spread even/odd stager threads across the two halves of physical cores (e.g. CCD0 vs CCD1 on dual-CCD CPUs)
-    // so non-temporal writes utilize both memory-controller / Infinity-Fabric write ports without pinning to 1 core.
     const size_t n = allowed.size();
     const size_t phys_est = n >= 8 ? (n / 2) : n;
     const size_t half = std::max<size_t>(1, phys_est / 2);
@@ -250,8 +244,6 @@ public:
         cv_.notify_all();
     }
 
-    // Pumps ready 4-expert micro-batches from `ring_` onto `copy_st` into `dst_cold_[0..2]` up to `limit_job`.
-    // Safe to call inside spin-wait loops on the main host thread; never called by worker threads.
     bool pump_auto_dma(hipStream_t copy_st,
                        const std::array<bool, kNumColdBufs>& wave_in_use,
                        const std::array<hipEvent_t, kNumColdBufs>& wave_consumed_ev,
@@ -443,4 +435,4 @@ private:
     std::vector<std::thread> workers_;
 };
 
-} // namespace strata::hy4p::detail
+}

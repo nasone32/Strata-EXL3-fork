@@ -1,22 +1,3 @@
-// src/prefill/mmq_nvfp4_parity.cpp - the prompt path's NVFP4 expert products (MMQ) against an exact reference.
-//
-//     STRATA_PREFILL_NVFP4=w4a8|w4a4 mmq_nvfp4_parity pack/experts.bin [rows ...]
-//     STRATA_PREFILL_NVFP4=w4a8|w4a4 mmq_nvfp4_parity pack/experts.bin --group
-//     STRATA_PREFILL_NVFP4=w4a8|w4a4 mmq_nvfp4_parity pack/experts.bin --layers [expert]
-//     STRATA_PREFILL_NVFP4=w4a8|w4a4 mmq_nvfp4_parity pack/experts.bin --real moe_input.bin layer
-//
-// --group: the prompt path's launch shape - 20 experts of layer 0 with 0..60 rows each, one activation array in
-// expert order, gate/up in two launches (experts 0-15, then 16-19 through the same absolute bounds, 16 in), and the
-// second group's down from its own rows through relative bounds.
-// --layers: one expert (default 7) of every one of the 48 layers, 64 rows - scales differ by layer.
-// --real: a layer's MoE input from a prompt (STRATA_DUMP_MOE_INPUT) through its 12 most-routed experts, gate/up on
-// the real rows and down on the hidden they produce; also an FP16-activation product (the fp16 path) and the rows'
-// outlier ratio (max |x| / rms x).
-//
-// One real expert (layer 0, expert 0): gate/up [1280, 2560] and down [2560, 640], as the prompt path gathers them.
-// Activations are random rows; the reference dequantizes the weights with ggml's own NVFP4 decode and sums in double.
-// Reported per product: relative Frobenius error and the worst element relative to the row's largest output.
-// 8-bit activations land near 0.5%; FP4 activations near 10% - the difference between the two modes.
 #include "strata/prefill/moe_mmq.hpp"
 
 #include "ggml.h"
@@ -42,7 +23,6 @@ void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
 }
 
-// one product: x [T, cols] times w [rows, cols]^T
 float half_round(float v) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(v), 0))); }
 
 int product(const uint8_t* w_host, int64_t rows, int64_t cols, int T, const char* what, std::mt19937& rng,
@@ -58,7 +38,7 @@ int product(const uint8_t* w_host, int64_t rows, int64_t cols, int T, const char
         std::normal_distribution<float> nd(0.f, 1.f);
         std::uniform_real_distribution<float> mag(0.1f, 10.f);
         for (int t = 0; t < T; ++t) {
-            const float m = mag(rng);                                 // rows of different magnitude, like a residual
+            const float m = mag(rng);
             for (int64_t k = 0; k < cols; ++k) x[(size_t) t * cols + k] = nd(rng) * m;
         }
     }
@@ -113,7 +93,7 @@ int product(const uint8_t* w_host, int64_t rows, int64_t cols, int T, const char
     const double rel = std::sqrt(num / den);
     if (rel_out) *rel_out = rel;
     if (ref_out) *ref_out = ref;
-    if (rel16_out) {                                                  // the fp16 path: activations rounded to FP16
+    if (rel16_out) {
         double n16 = 0;
         for (int t = 0; t < T; ++t) {
             std::vector<float> xh(cols);
@@ -148,7 +128,7 @@ struct Err {
 int group(const char* path) {
     constexpr int64_t N = 2560, FF = 640;
     constexpr int E = 20;
-    constexpr size_t STRIDE = 2764816;                                 // one layer-0 blob in experts.bin
+    constexpr size_t STRIDE = 2764816;
     const size_t gub = mmq::matrix_bytes(GGML_TYPE_NVFP4, 2 * FF, N), db = mmq::matrix_bytes(GGML_TYPE_NVFP4, N, FF);
     std::vector<uint8_t> all((size_t) E * STRIDE);
     std::ifstream f(path, std::ios::binary);
@@ -172,7 +152,6 @@ int group(const char* path) {
     std::uniform_real_distribution<float> mag(0.1f, 10.f);
     std::vector<float> x((size_t) T * N);
     for (int t = 0; t < T; ++t) { const float m = mag(rng); for (int64_t k = 0; k < N; ++k) x[(size_t) t * N + k] = nd(rng) * m; }
-    // group B's down input: its own rows of FF values
     const int rB = bounds[16], nB = T - rB;
     std::vector<float> h((size_t) std::max(nB, 1) * FF);
     for (auto& v : h) v = nd(rng);
@@ -270,7 +249,6 @@ int real(const char* experts_bin, const char* dump, int layer) {
     std::vector<int32_t> ids((size_t) (T * K));
     d.read((char*) x.data(), (std::streamsize) (x.size() * 4));
     d.read((char*) ids.data(), (std::streamsize) (ids.size() * 4));
-    // the rows' outlier ratio
     std::vector<double> ratio;
     for (int64_t t = 0; t < T; ++t) {
         double mx = 0, ss = 0;
@@ -307,7 +285,7 @@ int real(const char* experts_bin, const char* dump, int layer) {
         double gu = 0, gu16 = 0, dn = 0, dn16 = 0;
         std::vector<double> ref;
         product(blob.data(), 2 * FF, N, Te, "gu", rng, &xe, &gu, &gu16, &ref);
-        std::vector<float> h((size_t) Te * FF);                      // the hidden the exact gate/up gives
+        std::vector<float> h((size_t) Te * FF);
         for (int t = 0; t < Te; ++t)
             for (int64_t r = 0; r < FF; ++r) {
                 const double g = ref[(size_t) t * 2 * FF + r] * tail[0], u = ref[(size_t) t * 2 * FF + FF + r] * tail[1];
@@ -322,7 +300,7 @@ int real(const char* experts_bin, const char* dump, int layer) {
     return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: mmq_nvfp4_parity pack/experts.bin [rows ...]\n"); return 2; }

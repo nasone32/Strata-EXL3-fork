@@ -41,19 +41,11 @@ static_assert(D == strata::core::kCompiledGeometry.idx_key_dim && R == strata::c
 inline float warp_sum(float x) {
 #pragma unroll
     for (int offset = 16; offset; offset >>= 1)
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         x += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), x,
             offset);
     return x;
 }
-// TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
-// no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
-// with it merely skipped at run time, the compiled default path changed its results).
 template <bool TAB>
 __dpct_inline__ void
 append(const float *__restrict__ raw, const int32_t *__restrict__ pos_dev,
@@ -77,7 +69,6 @@ auto &values = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(
             const int slot = pos % R;
             float incoming = 0.0f;
             if (d < D) {
-                // SET_ROWS stores F16; GET_ROWS expands those exact values to F32.
                 incoming =
                     sycl::vec<sycl::half, 1>(
                         sycl::vec<float, 1>(raw_step[d])
@@ -88,60 +79,24 @@ auto &values = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(
             if (pos == 0 || slot == R - 1) {
                 float mean = 0.0f;
                 if (d < D) {
-                    // The spare's four gather indices all name cell zero. Completed blocks
-                    // use chronological slices; each graph ADD materializes an F32 sum.
                     float sum = pos == 0 ? incoming : tail[d];
 #pragma unroll
                     for (int j = 1; j < R; ++j)
-                        /*
-                        DPCT1013: The rounding mode could not be specified
-                        and the generated code may have different accuracy than
-                        the original code. Verify the correctness. SYCL math
-                        built-in function rounding mode is aligned with OpenCL
-                        C 1.2 standard.
-                        */
                         sum = sum + (pos == 0 || j == R - 1 ? incoming
                                                              : tail[j * D + d]);
-                    /*
-                    DPCT1013: The rounding mode could not be specified and
-                    the generated code may have different accuracy than the
-                    original code. Verify the correctness. SYCL math built-in
-                    function rounding mode is aligned with OpenCL C 1.2
-                    standard.
-                    */
                     mean = sycl::fma(0.25f, sum,
-                                     0.0f); // SCALE includes a zero bias.
+                                     0.0f);
                 }
                 float square_sum = 0.0f;
                 if (d < D) square_sum += mean * mean;
                 square_sum = warp_sum(square_sum);
                 const int lane = d % 32;
                 if (lane == 0) partials[d / 32] = square_sum;
-                /*
-                DPCT1118: SYCL group functions and algorithms must be
-                encountered in converged control flow. You may need to adjust
-                the code.
-                */
-                /*
-                DPCT1065: Consider replacing sycl::nd_item::barrier() with
-                sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                for better performance if there is no access to global memory.
-                */
                 item_ct1.barrier();
                 square_sum = lane < THREADS / 32 ? partials[lane] : 0.0f;
                 square_sum = warp_sum(square_sum);
                 const float scale = sycl::rsqrt(square_sum / D + epsilon);
                 if (d < D) values[d] = scale * mean * gamma[d];
-                /*
-                DPCT1118: SYCL group functions and algorithms must be
-                encountered in converged control flow. You may need to adjust
-                the code.
-                */
-                /*
-                DPCT1065: Consider replacing sycl::nd_item::barrier() with
-                sycl::nd_item::barrier(sycl::access::fence_space::local_space)
-                for better performance if there is no access to global memory.
-                */
                 item_ct1.barrier();
                 if (d < D) {
                     const int b = pos / R;
@@ -149,8 +104,6 @@ auto &values = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(
                     float y = values[d];
                     if (d < ROT) {
                         const int pair = d % (ROT / 2);
-                        // The spare (pos == 0) keeps its zero angle; under YaRN the mscale magnitude still rides in
-                        // through cos(0) - which is exactly what the queries are scaled by, so the top-k is unmoved.
                         float c, s;
                         if (!(TAB && rope_tab_cs(rt, pos == 0 ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
                             const float theta_extrap =
@@ -169,23 +122,9 @@ auto &values = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(
                 }
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         if (n_steps > 1) item_ct1.barrier();
     }
 }
-// ---- C-2: the batched append.  The pooled key of a completed block b (its last cell pos = 4b+3), computed with
-// the single append's arithmetic: keys rounded through F16, summed tail[0]+tail[1]+tail[2]+incoming in that order,
-// the RMS norm, gamma, the rotation at pos_base + 4b.  `k(j)` is the key of the block's cell j: a row of this batch
-// (cell >= p0) or the tail the previous batch left (cell < p0).  Only the batch's last completed block writes the
-// spare after it (every earlier one's is overwritten by the next block in order).
 template <bool TAB>
 __dpct_inline__ float
 pooled_value(const float *values, int d, int rope_pos, float theta_scale,
@@ -195,9 +134,6 @@ pooled_value(const float *values, int d, int rope_pos, float theta_scale,
     float y = values[d];
     if (d < ROT) {
         const int pair = d % (ROT / 2);
-        // The same rotation the single append applies, rope_scaling.hpp's helper shared: under none this is
-        // today's cosf/sinf; under linear/YaRN the pooled keys move with the cache's K, and the spare's zero
-        // angle carries the mscale magnitude through cos(0) exactly as the single append's does.
         float c, s;
         if (!(TAB && rope_tab_cs(rt, zero_pos ? 0 : mrope_pos(mtab, rope_pos, pair), pair, c, s))) {
             const float theta_extrap =
@@ -215,17 +151,11 @@ __dpct_inline__ float norm_scale(float mean, float *partials, int d) {
     square_sum = warp_sum(square_sum);
     const int lane = d % 32;
     if (lane == 0) partials[d / 32] = square_sum;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     sycl::ext::oneapi::this_work_item::get_nd_item<3>().barrier();
     square_sum = lane < THREADS / 32 ? partials[lane] : 0.0f;
     square_sum = warp_sum(square_sum);
     return square_sum;
 }
-// cell 0 of a sequence: the spare (every gather index names cell 0), written to pooled[0] and dead
 template <bool TAB>
 __dpct_inline__ void
 append_first(const float *__restrict__ raw, const float *__restrict__ gamma,
@@ -250,29 +180,12 @@ append_first(const float *__restrict__ raw, const float *__restrict__ gamma,
                 .convert<float, sycl::rounding_mode::automatic>()[0];
         float sum = incoming;
 #pragma unroll
-        /*
-        DPCT1013: The rounding mode could not be specified and the generated
-        code may have different accuracy than the original code. Verify the
-        correctness. SYCL math built-in function rounding mode is aligned with
-        OpenCL C 1.2 standard.
-        */
         for (int j = 1; j < R; ++j) sum = sum + incoming;
-        /*
-        DPCT1013: The rounding mode could not be specified and the generated
-        code may have different accuracy than the original code. Verify the
-        correctness. SYCL math built-in function rounding mode is aligned with
-        OpenCL C 1.2 standard.
-        */
         mean = sycl::fma(0.25f, sum, 0.0f);
     }
     const float square_sum = norm_scale(mean, partials, d);
     const float scale = sycl::rsqrt(square_sum / D + epsilon);
     if (d < D) values[d] = scale * mean * gamma[d];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (d >= D) return;
     const float y = pooled_value<TAB>(values, d, 0, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale,
@@ -314,29 +227,12 @@ append_blocks(const float *__restrict__ raw, int64_t n, int64_t p0,
         };
         float sum = key(0);
 #pragma unroll
-        /*
-        DPCT1013: The rounding mode could not be specified and the generated
-        code may have different accuracy than the original code. Verify the
-        correctness. SYCL math built-in function rounding mode is aligned with
-        OpenCL C 1.2 standard.
-        */
         for (int j = 1; j < R; ++j) sum = sum + key(j);
-        /*
-        DPCT1013: The rounding mode could not be specified and the generated
-        code may have different accuracy than the original code. Verify the
-        correctness. SYCL math built-in function rounding mode is aligned with
-        OpenCL C 1.2 standard.
-        */
         mean = sycl::fma(0.25f, sum, 0.0f);
     }
     const float square_sum = norm_scale(mean, partials, d);
     const float scale = sycl::rsqrt(square_sum / D + epsilon);
     if (d < D) values[d] = scale * mean * gamma[d];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (d >= D) return;
     const int rope_pos = pos_base + R * (int) b;
@@ -347,14 +243,13 @@ append_blocks(const float *__restrict__ raw, int64_t n, int64_t p0,
         if (d == 0) *block_pos = rope_pos;
     }
 }
-// the tail after the batch: slot s holds the key of the batch's last cell with cell % 4 == s (s < 3), if any
 __dpct_inline__ void append_tail(const float *__restrict__ raw, int64_t n,
                                  int64_t p0, float *__restrict__ tail) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int s = item_ct1.get_group(2), d = item_ct1.get_local_id(2);
     if (d >= D) return;
     const int64_t last = p0 + n - 1;
-    int64_t cell = last - ((last % R) - s + R) % R;       // the last cell <= last with cell % 4 == s
+    int64_t cell = last - ((last % R) - s + R) % R;
     if (cell < p0) return;
     tail[s * D + d] =
         sycl::vec<sycl::half, 1>(
@@ -372,7 +267,7 @@ bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<std::uintptr_t>(a.p), y = reinterpret_cast<std::uintptr_t>(b.p);
     return x < y + b.n && y < x + a.n;
 }
-} // namespace
+}
 
 void native_qsa_indexer_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_qsa_indexer_enabled() { return enabled.load(std::memory_order_relaxed); }
@@ -393,7 +288,7 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
     for (int i = 0; i < 7; ++i) for (int j = i + 1; j < 7; ++j)
         if (overlaps(spans[i], spans[j])) throw std::invalid_argument("native QSA indexer buffers overlap");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
-    const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
     const RopeTab rt = rope_table_for(scaling);
     if (rt.cos != nullptr)
     {
@@ -445,24 +340,7 @@ void native_qsa_indexer_append_steps(const float* raw, const int32_t* relative_p
                         });
             });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const auto error = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (error !=
         0) throw std::runtime_error(dpct::get_error_string_dummy(error));
 }
@@ -481,7 +359,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
         !std::isfinite(epsilon) || epsilon <= 0.0f || rope_scaling_invalid(scaling) != nullptr)
         throw std::invalid_argument("native QSA indexer (batch): bad geometry, positions, parameters or scaling");
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / ROT);
-    const RopeKernelArgs k = scaling.kernel_args(ROT);   // none: the identity constants
+    const RopeKernelArgs k = scaling.kernel_args(ROT);
     const float fsf = k.freq_scale, cl = k.corr_low, ch = k.corr_high, ef = k.ext_factor, ms = k.attn_factor;
     const dpct::queue_ptr st = strata::q_of(stream);
     const int32_t* mtab = mrope_table();
@@ -520,9 +398,8 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                     });
         }
     }
-    // completed blocks: those whose last cell (4b+3) lies in [p0, p0 + n)
-    const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;       // the smallest b with 4b+3 >= p0
-    const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;   // the largest b with 4b+3 <= p0+n-1
+    const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;
+    const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;
     if (hi >= first && rt.cos != nullptr)
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -569,25 +446,8 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                 append_tail(raw, n, p0, b.tail);
             });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const auto error = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (error !=
         0) throw std::runtime_error(dpct::get_error_string_dummy(error));
 }
-} // namespace strata::kernels
+}

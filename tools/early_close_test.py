@@ -21,7 +21,7 @@ def early_close(content, keep_lines=5):
     r = urllib.request.urlopen(req(content, True), timeout=600)
     for _ in range(keep_lines):
         r.readline()
-    r.close()                                   # the client goes away mid-answer
+    r.close()
 
 
 def answer(content):
@@ -31,7 +31,6 @@ def answer(content):
 
 
 ok = True
-# alone (solo path), then the same with a second request running (batch slots)
 for label, background in (("solo", False), ("batch", True)):
     bg = None
     if background:

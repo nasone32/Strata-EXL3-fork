@@ -33,148 +33,53 @@
 
 namespace dpct {
 namespace dnnl {
-/// Get concatenated library version as an integer.
 static inline size_t get_version() {
   const ::dnnl::version_t *ver = ::dnnl::version();
   return ver->major * 1000 + ver->minor * 100 + ver->patch;
 }
 class engine_ext;
 typedef oneapi::mkl::rng::philox4x32x10 rng_engine_t;
-/// An enum class representing memory layout. Used by
-/// memory_desc_ext to create a memory with pre-defined layout.
 enum class memory_format_tag { nchw, nhwc, nchw_blocked };
 
-/// An enum class representing RNN data memory layout. Used by
-/// memory_desc_ext to create a memory with pre-defined layout.
 enum class rnn_memory_format_tag { tnc, ntc };
 
-/// A class holding the description of an N-dimensions memory.
 class memory_desc_ext {
   ::dnnl::memory::desc _desc;
 public:
-  /// Convert dpct::library_data_t to dnnl::memory::data_type.
   static ::dnnl::memory::data_type to_dnnl_data_type(dpct::library_data_t dt);
-  /// Convert dnnl::memory::data_type to dpct::library_data_t.
   static dpct::library_data_t
   to_dpct_library_data_t(::dnnl::memory::data_type dt, unsigned block_size);
-  /// Convert dpct::dnnl::memory_format_tag to dnnl::memory::format_tag.
   static ::dnnl::memory::format_tag to_dnnl_format_tag(dpct::library_data_t dt,
                                                        memory_format_tag tag);
   memory_desc_ext() = default;
   memory_desc_ext(::dnnl::memory::desc &desc) : _desc(desc) {}
   memory_desc_ext(::dnnl::memory::desc &&desc) : _desc(std::move(desc)) {}
-  /// Setting a 4D memory with given parameters.
-  /// \param [in] tag Format tag.
-  /// \param [in] dt Data type.
-  /// \param [in] n Number of images.
-  /// \param [in] c Number of channels.
-  /// \param [in] h Height of images.
-  /// \param [in] w Width of images.
   void set(memory_format_tag tag, dpct::library_data_t dt, int n, int c, int h,
            int w);
-  /// Setting a 3D RNN data memory with given parameters.
-  /// \param [in] tag RNN data format tag.
-  /// \param [in] dt Data type.
-  /// \param [in] t Number of sequence length.
-  /// \param [in] n Number of batch.
-  /// \param [in] c Height of input channel.
   void set(rnn_memory_format_tag tag, dpct::library_data_t dt, int t, int n, int c);
-  /// Setting a 4D memory with given parameters.
-  /// \param [in] dt Data type.
-  /// \param [in] n Number of images.
-  /// \param [in] c Number of channels.
-  /// \param [in] h Height of images.
-  /// \param [in] w Width of images.
-  /// \param [in] n_stride Stride between two continuous images.
-  /// \param [in] c_stride Stride between two continuous channels.
-  /// \param [in] h_stride Stride between two continuous rows.
-  /// \param [in] w_stride Stride between two continuous columns.
   void set(dpct::library_data_t dt, int n, int c, int h, int w, int n_stride,
            int c_stride, int h_stride, int w_stride);
-  /// Setting a ND memory with given parameters.
-  /// \param [in] dt Data type.
-  /// \param [in] ndims Dimension of the memory.
-  /// \param [in] dims Array of dimension ndims that contain the size of each
-  /// memory dimension. \param [in] strides Array of dimension ndims that
-  /// contain the stride of each memory dimension.
   void set(dpct::library_data_t dt, int ndims, const int dims[],
            const int strides[]);
-  /// Setting a ND memory with given parameters.
-  /// \param [in] tag Format tag.
-  /// \param [in] dt Data type.
-  /// \param [in] ndims Dimension of the memory.
-  /// \param [in] dims Array of dimension ndims that contain the size of each
-  /// memory dimension.
   void set(memory_format_tag tag, dpct::library_data_t dt, int ndims,
            const int dims[]);
-  /// Getting a ::dnnl::memory::desc from a memory_desc_ext.
-  /// \returns The ::dnnl::memory::desc.
   const ::dnnl::memory::desc &get_desc() const { return _desc; }
-  /// Setting holding desc with given dnnl memory descriptor.
   void set_desc(::dnnl::memory::desc desc) { _desc = desc; }
-  /// Getting a size of a memory_desc_ext in bytes.
-  /// \returns The size.
   size_t get_size() const { return _desc.get_size(); }
-  /// Getting parameters from a 4D memory.
-  /// \param [out] dt Data type.
-  /// \param [out] n Number of images.
-  /// \param [out] c Number of channels.
-  /// \param [out] h Height of images.
-  /// \param [out] w Width of images.
-  /// \param [out] n_stride Stride between two continuous images.
-  /// \param [out] c_stride Stride between two continuous channels.
-  /// \param [out] h_stride Stride between two continuous rows.
-  /// \param [out] w_stride Stride between two continuous columns.
   void get(dpct::library_data_t *dt, int *n, int *c, int *h, int *w,
            int *n_stride, int *c_stride, int *h_stride, int *w_stride) const;
-  /// Getting parameters from a 4D memory.
-  /// \param [out] dt Data type.
-  /// \param [out] tag Format tag.
-  /// \param [out] n Number of images.
-  /// \param [out] c Number of channels.
-  /// \param [out] h Height of images.
-  /// \param [out] w Width of images.
   void get(dpct::library_data_t *dt, memory_format_tag *tag, int *n, int *c,
            int *h, int *w) const;
-  /// Getting parameters from a 3D RNN data memory.
-  /// \param [out] dt Data type.
-  /// \param [out] tag RNN data format tag.
-  /// \param [out] t Number of sequence length.
-  /// \param [out] n Number of batch.
-  /// \param [out] c Height of input channel.
   void get(dpct::library_data_t *dt, rnn_memory_format_tag *tag, int *t, int *n,
            int *c) const;
-  /// Getting parameters from a ND memory.
-  /// \param [in] requested_ndims Requested number of dimensions to get from a
-  /// given memory descriptor.
-  /// \param [out] dt Data type.
-  /// \param [out] ndims Dimension of the memory.
-  /// \param [out] dims Array of dimension requested_ndims that contain the 
-  /// size of each memory dimension.
-  /// \param [out] strides Array of dimension requested_ndims that contain the
-  /// stride of each memory dimension.
   void get(int requested_ndims, dpct::library_data_t *dt, int *ndims,
            int dims[], int strides[]) const;
-  /// Getting parameters from a ND memory.
-  /// \param [in] requested_ndims Requested number of dimensions to get from a
-  /// given memory descriptor.
-  /// \param [out] dt Data type.
-  /// \param [out] tag Format tag.
-  /// \param [out] ndims Dimension of the memory.
-  /// \param [out] dims Array of dimension requested_ndims that contain the 
-  /// size of each memory dimension.
   void get(int requested_ndims, dpct::library_data_t *dt,
            memory_format_tag *tag, int *ndims, int dims[]) const;
-  /// Getting dims from a ND memory.
-  /// \return The dims.
   std::vector<int64_t> get_dims() const { return _desc.get_dims(); }
-  /// Getting strides from a ND memory.
-  /// \return The strides.
   std::vector<int64_t> get_strides() const {
     return _desc.get_strides();
   }
-  /// Getting element num from a ND memory.
-  /// \return The element number.
   size_t get_element_num() const {
     auto dims = _desc.get_dims();
     if (dims.empty()) {
@@ -197,16 +102,12 @@ public:
   }
 };
 
-/// A class holding description for an activation operation.
 class activation_desc {
   ::dnnl::algorithm _alg;
   float _alpha;
   float _beta;
 
 public:
-  /// Setting an activation descriptor with given parameters.
-  /// \param [in] alg Activation algorithm.
-  /// \param [in] alpha Value of alpha parameter.
   void set(::dnnl::algorithm alg, float alpha) {
     _alg = alg;
     if(alg == ::dnnl::algorithm::eltwise_clip) {
@@ -216,9 +117,6 @@ public:
       _alpha = alpha;
     }
   }
-  /// Getting parameters form an activation descriptor.
-  /// \param [out] alg Activation algorithm.
-  /// \param [out] alpha Value of alpha parameter.
   void get(::dnnl::algorithm *alg, float *alpha) const {
     *alg = _alg;
     if(_alg == ::dnnl::algorithm::eltwise_clip) {
@@ -227,27 +125,14 @@ public:
       *alpha = _alpha;
     }
   }
-  /// Setting the alpha parameter of an activation descriptor.
-  /// \param [in] alpha Value of alpha parameter.
   void set_alpha(float alpha) { _alpha = alpha; }
-  /// Setting the beta parameter of an activation descriptor.
-  /// \param [in] beta Value of beta parameter.
   void set_beta(float beta) { _beta = beta; }
-  /// Setting the algorithm parameter of an activation descriptor.
-  /// \param [in] alg Activation algorithm.
   void set_algorithm(::dnnl::algorithm alg) { _alg = alg; }
-  /// Getting the alpha parameter from an activation descriptor.
-  /// \param [out] alpha Value of alpha parameter.
   float get_alpha() const { return _alpha; }
-  /// Getting the beta parameter from an activation descriptor.
-  /// \param [out] beta Value of beta parameter.
   float get_beta() const { return _beta; }
-  /// Getting the algorithm parameter from an activation descriptor.
-  /// \param [out] alg Activation algorithm.
   ::dnnl::algorithm get_algorithm() const { return _alg; }
 };
 
-/// A class holding description for a local response normalization operation.
 class lrn_desc {
   unsigned int _local_size;
   float _alpha;
@@ -255,22 +140,12 @@ class lrn_desc {
   float _k;
 
 public:
-  /// Setting a local response normalization descriptor with given parameters.
-  /// \param [in] local_size Value of local_size parameter.
-  /// \param [in] alpha Value of alpha parameter.
-  /// \param [in] beta Value of beta parameter.
-  /// \param [in] k Value of k parameter.
   void set(unsigned int local_size, float alpha, float beta, float k) {
     _local_size = local_size;
     _alpha = alpha;
     _beta = beta;
     _k = k;
   }
-  /// Getting parameters form a local response normalization descriptor.
-  /// \param [out] local_size Value of local_size parameter.
-  /// \param [out] alpha Value of alpha parameter.
-  /// \param [out] beta Value of beta parameter.
-  /// \param [out] k Value of k parameter.
   void get(unsigned int *local_size, float *alpha, float *beta,
            float *k) const {
     *local_size = _local_size;
@@ -278,41 +153,19 @@ public:
     *beta = _beta;
     *k = _k;
   }
-  /// Setting the local size parameter of a local response normalization
-  /// descriptor.
-  /// \param [in] local_size Value of local_size parameter.
   void set_local_size(unsigned int local_size) { _local_size = local_size; }
-  /// Setting the alpha parameter of a local response normalization descriptor.
-  /// \param [in] alpha Value of alpha parameter.
   void set_alpha(float alpha) { _alpha = alpha; }
-  /// Setting the beta parameter of a local response normalization descriptor.
-  /// \param [in] beta Value of beta parameter.
   void set_beta(float beta) { _beta = beta; }
-  /// Setting the k parameter of a local response normalization descriptor.
-  /// \param [in] k Value of k parameter.
   void set_k(float k) { _k = k; }
-  /// Getting the local size parameter from a local response normalization
-  /// descriptor.
-  /// \param [out] local_size Value of local_size parameter.
   unsigned int get_local_size() const { return _local_size; }
-  /// Getting the alpha parameter from a local response normalization
-  /// descriptor.
-  /// \param [out] alpha Value of alpha parameter.
   float get_alpha() const { return _alpha; }
-  /// Getting the beta parameter from a local response normalization descriptor.
-  /// \param [out] beta Value of beta parameter.
   float get_beta() const { return _beta; }
-  /// Getting the k parameter from a local response normalization descriptor.
-  /// \param [out] k Value of k parameter.
   float get_k() const { return _k; }
 };
 
-/// An enum class representing softmax algorithm.
 enum class softmax_algorithm { normal, log };
-/// An enum class representing softmax mode.
 enum class softmax_mode { instance, channel };
 
-/// A class holding description for a pooling operation.
 class pooling_desc {
   ::dnnl::algorithm _alg;
   std::vector<int64_t> _stride;
@@ -320,14 +173,6 @@ class pooling_desc {
   std::vector<int64_t> _padding;
 
 public:
-  /// Setting a 2D pooling descriptor with given parameters.
-  /// \param [in] alg Pooling algorithm.
-  /// \param [in] kernel_h Value of height of kernel.
-  /// \param [in] kernel_w Value of width of kernel.
-  /// \param [in] padding_h Value of height of padding.
-  /// \param [in] padding_w Value of width of padding.
-  /// \param [in] stride_h Value of height of stride.
-  /// \param [in] stride_w Value of width of stride.
   void set(::dnnl::algorithm alg, int kernel_h, int kernel_w, int padding_h,
            int padding_w, int stride_h, int stride_w) {
     _alg = alg;
@@ -335,15 +180,6 @@ public:
     _kernel = {kernel_h, kernel_w};
     _padding = {padding_h, padding_w};
   }
-  /// Setting a ND pooling descriptor with given parameters.
-  /// \param [in] alg Pooling algorithm.
-  /// \param [in] ndims Dimension of the pooling operation.
-  /// \param [in] kernel Array of dimension ndims containing the kernel size of
-  /// each dimension.
-  /// \param [in] padding Array of dimension ndims containing the padding size of
-  /// each dimension.
-  /// \param [in] stride Array of dimension ndims containing the stride size of
-  /// each dimension.
   void set(::dnnl::algorithm alg, int ndims, int kernel[], int padding[],
            int stride[]) {
     _alg = alg;
@@ -351,14 +187,6 @@ public:
     _kernel = std::vector<int64_t>(kernel, kernel + ndims);
     _padding = std::vector<int64_t>(padding, padding + ndims);
   }
-  /// Getting parameters from a 2D pooling descriptor.
-  /// \param [out] alg Pooling algorithm.
-  /// \param [out] kernel_h Value of height of kernel.
-  /// \param [out] kernel_w Value of width of kernel.
-  /// \param [out] padding_h Value of height of padding.
-  /// \param [out] padding_w Value of width of padding.
-  /// \param [out] stride_h Value of height of stride.
-  /// \param [out] stride_w Value of width of stride.
   void get(::dnnl::algorithm *alg, int *kernel_h, int *kernel_w, int *padding_h,
            int *padding_w, int *stride_h, int *stride_w) const {
     *alg = _alg;
@@ -369,17 +197,6 @@ public:
     *stride_h = _stride[0];
     *stride_w = _stride[1];
   }
-  /// Getting parameters from a ND pooling descriptor.
-  /// \param [in] requested_ndims Requested number of dimensions to get from a
-  /// given pooling descriptor.
-  /// \param [out] alg Pooling algorithm.
-  /// \param [out] ndims Dimension of the pooling operation.
-  /// \param [out] kernel Array of dimension ndims containing the kernel size of
-  /// each dimension.
-  /// \param [out] padding Array of dimension ndims containing the padding size
-  /// of each dimension.
-  /// \param [out] stride Array of dimension ndims containing the stride size of
-  /// each dimension.
   void get(int requested_ndims, ::dnnl::algorithm *alg, int *ndims,
            int kernel[], int padding[], int stride[]) const {
     *alg = _alg;
@@ -390,44 +207,15 @@ public:
       stride[i] = _stride[i];
     }
   }
-  /// Setting the algorithm parameter of a pooling descriptor.
-  /// \param [in] alg Pooling algorithm.
   void set_algorithm(::dnnl::algorithm alg) { _alg = alg; }
-  /// Setting the stride parameter of a pooling descriptor.
-  /// \param [in] stride Array of dimension ndims containing the stride size of
-  /// each dimension.
   void set_stride(const std::vector<int64_t> &stride) { _stride = stride; }
-  /// Setting the kernel parameter of a pooling descriptor.
-  /// \param [in] kernel Array of dimension ndims containing the kernel size of
-  /// each dimension.
   void set_kernel(const std::vector<int64_t> &kernel) { _kernel = kernel; }
-  /// Setting the padding parameter of a pooling descriptor.
-  /// \param [in] padding Array of dimension ndims containing the padding size
-  /// of each dimension.
   void set_padding(const std::vector<int64_t> &padding) { _padding = padding; }
 
-  /// Getting the algorithm parameter from a pooling descriptor.
-  /// \param [out] alg Pooling algorithm.
   ::dnnl::algorithm get_algorithm() const { return _alg; }
-  /// Getting the stride parameter from a pooling descriptor.
-  /// \returns Array of dimension ndims containing the stride size of each
-  /// dimension.
   const std::vector<int64_t> &get_stride() const { return _stride; }
-  /// Getting the kernel parameter from a pooling descriptor.
-  /// \returns Array of dimension ndims containing the kernel size of each
-  /// dimension.
   const std::vector<int64_t> &get_kernel() const { return _kernel; }
-  /// Getting the padding parameter from a pooling descriptor.
-  /// \returns Array of dimension ndims containing the padding size of each
-  /// dimension.
   const std::vector<int64_t> &get_padding() const { return _padding; }
-  /// Getting the output dimensions of a memory after 2D pooling has been
-  /// applied.
-  /// \param [in] desc Input memory descriptor.
-  /// \param [out] out_n Number of images.
-  /// \param [out] out_c Number of channels.
-  /// \param [out] out_h Height of images.
-  /// \param [out] out_w Width of images.
   void get_forward_output_dim(const memory_desc_ext &desc, int *out_n,
                               int *out_c, int *out_h, int *out_w) const {
     auto dims = desc.get_dims();
@@ -436,12 +224,6 @@ public:
     *out_h = 1 + (dims[2] + 2 * _padding[0] - _kernel[0]) / _stride[0];
     *out_w = 1 + (dims[3] + 2 * _padding[1] - _kernel[1]) / _stride[1];
   }
-  /// Getting the output dimensions of a memory after ND pooling has been
-  /// applied.
-  /// \param [in] desc Input memory descriptor.
-  /// \param [out] ndims Dimension of the memory.
-  /// \param [out] out_dims Array of dimension requested_ndims that contain
-  /// the size of each memory dimension.
   void get_forward_output_dim(const memory_desc_ext &desc, int ndims,
                               int out_dims[]) const {
     assert(ndims >= 4 && "ndims is at least 4.");
@@ -455,7 +237,6 @@ public:
   }
 };
 
-/// An enum class representing reduction operations.
 enum class reduction_op {
   max,
   min,
@@ -468,22 +249,17 @@ enum class reduction_op {
   norm2
 };
 
-/// An enum class representing batch normalization mode.
 enum class batch_normalization_mode { per_activation, spatial };
 
-/// An enum class representing batch normalization operations.
 enum class batch_normalization_ops { none, activation, add_activation };
 
-/// An enum class representing binary operations.
 enum class binary_op { add, sub, mul, div, min, max, sqrt, neg };
 
-/// An struct representing convolution algorithm infomation.
 struct convolution_algorithm_info {
   ::dnnl::algorithm algo = ::dnnl::algorithm::convolution_auto;
   int status = 0;
 };
 
-/// A class holding description for a convolution operation.
 class convolution_desc {
   std::vector<int64_t> _strides;
   std::vector<int64_t> _dilates;
@@ -491,39 +267,16 @@ class convolution_desc {
   int _group_count = 1;
   ::dnnl::fpmath_mode _math_mode = ::dnnl::fpmath_mode::strict;
 public:
-  /// Setting a group count to be used in the convolution.
-  /// \param [in] group_count Value of group count.
   void set_group_count(int group_count) { _group_count = group_count; }
-  /// Getting a group count specified in the given convolution descriptor.
-  /// \returns Value of group count.
   int get_group_count() { return _group_count; }
-  /// Setting floating point math mode to be used in the convolution.
-  /// \param [in] math_mode Value of math_mode.
   void set_math_mode(::dnnl::fpmath_mode math_mode) { _math_mode = math_mode; }
-  /// Getting floating point math mode specified in the given convolution descriptor.
-  /// \returns Value of math mode.
   ::dnnl::fpmath_mode get_math_mode() { return _math_mode; }
-  /// Setting a 2D convolution descriptor with given parameters.
-  /// \param [in] padding_h Value of height of padding.
-  /// \param [in] padding_w Value of width of padding.
-  /// \param [in] stride_h Value of height of stride.
-  /// \param [in] stride_w Value of width of stride.
-  /// \param [in] dilate_h Value of height of dilate.
-  /// \param [in] dilate_w Value of width of dilate.
   void set(int padding_h, int padding_w, int stride_h, int stride_w,
            int dilate_h, int dilate_w) {
     _strides = {stride_h, stride_w};
     _dilates = {dilate_h - 1, dilate_w - 1};
     _paddings = {padding_h, padding_w};
   }
-  /// Setting a ND convolution descriptor with given parameters.
-  /// \param [in] ndims Dimension of the convolution operation.
-  /// \param [in] paddings Array of dimension ndims containing the padding size of
-  /// each dimension.
-  /// \param [in] strides Array of dimension ndims containing the stride size of
-  /// each dimension.
-  /// \param [in] dilates Array of dimension ndims containing the kernel size of
-  /// each dimension.
   void set(int ndims, int paddings[], int strides[], int dilates[]) {
     _strides = std::vector<int64_t>(strides, strides + ndims);
     _paddings = std::vector<int64_t>(paddings, paddings + ndims);
@@ -532,13 +285,6 @@ public:
       dilate--;
     }
   }
-  /// Getting parameters from a 2D convolution descriptor.
-  /// \param [out] padding_h Value of height of padding.
-  /// \param [out] padding_w Value of width of padding.
-  /// \param [out] stride_h Value of height of stride.
-  /// \param [out] stride_w Value of width of stride.
-  /// \param [out] dilate_h Value of height of dilate.
-  /// \param [out] dilate_w Value of width of dilate.
   void get(int *padding_h, int *padding_w, int *stride_h, int *stride_w,
            int *dilate_h, int *dilate_w) const {
     *dilate_h = _dilates[0];
@@ -548,16 +294,6 @@ public:
     *stride_h = _strides[0];
     *stride_w = _strides[1];
   }
-  /// Getting parameters from a ND convolution descriptor.
-  /// \param [in] requested_ndims Requested number of dimensions to get from a
-  /// given convolution descriptor.
-  /// \param [out] ndims Dimension of the pooling operation.
-  /// \param [out] paddings Array of dimension ndims containing the padding size
-  /// of each dimension.
-  /// \param [out] strides Array of dimension ndims containing the stride size of
-  /// each dimension.
-  /// \param [out] dilates Array of dimension ndims containing the dilate size of
-  /// each dimension.
   void get(int requested_ndims, int *ndims, int paddings[], int strides[],
            int dilates[]) const {
     *ndims = _strides.size();
@@ -567,26 +303,9 @@ public:
       strides[i] = _strides[i];
     }
   }
-  /// Getting the stride parameter from a convolution descriptor.
-  /// \returns Array of dimension ndims containing the stride size of each
-  /// dimension.
   const std::vector<int64_t> &get_stride() const { return _strides; }
-  /// Getting the kernel parameter from a convolution descriptor.
-  /// \returns Array of dimension ndims containing the dilate size of each
-  /// dimension.
   const std::vector<int64_t> &get_dilate() const { return _dilates; }
-  /// Getting the padding parameter from a convolution descriptor.
-  /// \returns Array of dimension ndims containing the padding size of each
-  /// dimension.
   const std::vector<int64_t> &get_padding() const { return _paddings; }
-  /// Getting the output dimensions of a memory after 2D convolution has been
-  /// applied.
-  /// \param [in] desc Input memory descriptor.
-  /// \param [in] weight_desc Input weight memory descriptor.
-  /// \param [out] out_n Number of images.
-  /// \param [out] out_c Number of channels.
-  /// \param [out] out_h Height of images.
-  /// \param [out] out_w Width of images.
   void get_forward_output_dim(const memory_desc_ext &desc,
                               const memory_desc_ext &weight_desc, int *out_n,
                               int *out_c, int *out_h, int *out_w) const {
@@ -601,13 +320,6 @@ public:
                   (1 + ((_dilates[1] + 1) * (weight_dims[3] - 1)))) /
                      _strides[1];
   }
-  /// Getting the output dimensions of a memory after ND convolution has been
-  /// applied.
-  /// \param [in] desc Input memory descriptor.
-  /// \param [in] weight_desc Input weight memory descriptor.
-  /// \param [out] ndims Dimension of the memory.
-  /// \param [out] out_dims Array of dimension requested_ndims that contain
-  /// the size of each memory dimension.
   void get_forward_output_dim(const memory_desc_ext &desc,
                               const memory_desc_ext &weight_desc, int ndims,
                               int out_dims[]) const {
@@ -634,16 +346,12 @@ public:
   }
 };
 
-/// An enum class representing rnn mode.
 enum class rnn_mode { vanilla_relu, vanilla_tanh, lstm, gru };
 
-/// An enum class representing rnn bias mode.
 enum class rnn_bias_mode { none, single };
 
-/// An enum class representing rnn direction.
 enum class rnn_direction {unidirectional, bidirectional};
 
-/// A class holding description for a RNN operation.
 class rnn_desc {
   rnn_mode _mode;
   rnn_bias_mode _bias_mode;
@@ -681,7 +389,6 @@ public:
   }
 };
 
-/// A class holding description for a Dropout operation.
 class dropout_desc {
   struct dropout_desc_imp {
     float _p = 0.5f;
@@ -721,43 +428,22 @@ public:
     _imp.reset();
     return *this;
   }
-  /// Initializing a dropout descriptor.
   void init(){
     _imp = std::make_shared<dropout_desc_imp>();
   }
-  /// Setting a dropout descriptor with given parameters.
-  /// \param [in] engine Engine of the dropout operation.
-  /// \param [in] p Probability of value set to zero.
-  /// \param [in] state Memory that store random generator state.
-  /// \param [in] state_size Required size to store random generator state.
-  /// \param [in] seed Seed to initialize conditions of the generator state.
   void set(engine_ext &engine, float p, void *state, size_t state_size,
            unsigned long long seed);
-  /// Getting parameters from a dropout descriptor.
-  /// \param [in] engine Engine of the dropout operation.
-  /// \param [in] p Probability of value set to zero.
-  /// \param [in] state Memory that store random generator state.
-  /// \param [in] seed Seed to initialize conditions of the generator state.
   void get(float *p, void **states, unsigned long long *seed) const noexcept {
     *seed = _imp->_seed;
     *states = _imp->_state;
     *p = _imp->_p;
   }
-  /// Getting the probability of value set to zero.
-  /// \returns Probability.
   float get_probability() const noexcept { return _imp->_p; }
-  /// Restoreing a dropout descriptor from stored state.
-  /// \param [in] engine Engine of the dropout operation.
-  /// \param [in] p Probability of value set to zero.
-  /// \param [in] state Memory that store random generator state.
-  /// \param [in] state_size Required size to store random generator state.
-  /// \param [in] seed Seed to initialize conditions of the generator state.
   void restore(engine_ext &engine, float p, void *state, size_t state_size,
                unsigned long long seed);
   friend class engine_ext;
 };
 
-/// A class holding the oneDNN engine.
 class engine_ext {
   struct output_argument_info {
     float _alpha;
@@ -988,7 +674,6 @@ public:
     _q = nullptr;
     return *this;
   }
-  /// Creating oneDNN engine.
   void create_engine() {
 #if USE_DPCT_HELPER
     _q = &::dpct::cs::get_current_device().default_queue();
@@ -1002,8 +687,6 @@ public:
         ::dnnl::sycl_interop::make_stream(*_eng, *_q));
     _engine_id = _engine_count++;
   }
-  /// Setting the user's SYCL queue for an oneDNN engine.
-  /// \param [in] q Pointer to the SYCL queue.
   void set_queue(sycl::queue *q) {
     if (!q) {
       throw std::runtime_error("set_queue: pointer must not be nullptr.");
@@ -1019,109 +702,28 @@ public:
     _s = std::make_shared<::dnnl::stream>(
         ::dnnl::sycl_interop::make_stream(*_eng, *_q));
   }
-  /// Retrieving the user's SYCL queue set in the oneDNN engine.
-  /// \returns Pointer to the SYCL queue.
   sycl::queue *get_queue() const { return _q; }
-  /// Setting all elements of a memory to a given value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] valuePtr Pointer to a single value.
   void fill(const memory_desc_ext &src_desc, void *src,
                    const void *valuePtr);
-  /// Coping the scaled data from a memory to another memory with a different
-  /// description.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
   void reorder(float alpha, const memory_desc_ext &src_desc, void *src,
                       float beta, const memory_desc_ext &dst_desc, void *dst);
-  /// Scaling all the elements of a memory by a given factor.
-  /// \param [in] alpha Value to scaling factors.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [out] src Pointer to source data.
   void scale(float alpha, const memory_desc_ext &src_desc, void *src);
-  /// Adding the scaled values of a memory to another memory.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
   void sum(float alpha, const memory_desc_ext &src_desc, void *src,
                   float beta, const memory_desc_ext &dst_desc, void *dst);
-  /// Computing a specified activation function value.
-  /// \param [in] desc Activation descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
   void activation_forward(activation_desc &desc, float alpha,
                                  const memory_desc_ext &src_desc, void *src,
                                  float beta, const memory_desc_ext &dst_desc,
                                  void *dst);
-  /// Computing the gradient of a specified activation function.
-  /// \param [in] desc Activation descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the differential destination memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
   void
   activation_backward(activation_desc &desc, float alpha,
                       const memory_desc_ext &dst_desc, void *dst,
                       const memory_desc_ext &diff_dst_desc, void *diff_dst,
                       const memory_desc_ext &src_desc, void *src, float beta,
                       const memory_desc_ext &diff_src_desc, void *diff_src);
-  /// Computing a specified pooling function value.
-  /// \param [in] desc Pooling descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [out] workspace Pointer to workspace generated from forward propagation.
   void pooling_forward(pooling_desc &desc, float alpha,
                               const memory_desc_ext &src_desc, void *src,
                               float beta, const memory_desc_ext &dst_desc,
                               void *dst, ::dnnl::memory *workspace = nullptr);
-  /// Computing the gradient of a specified pooling function.
-  /// \param [in] desc Activation descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the differential destination memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential
-  /// source data. 
-  /// \param [in] workspace Pointer to workspace used for backward
-  /// propagation.
   void pooling_backward(pooling_desc &desc, float alpha,
                                const memory_desc_ext &dst_desc, void *dst,
                                const memory_desc_ext &diff_dst_desc,
@@ -1130,221 +732,57 @@ public:
                                const memory_desc_ext &diff_src_desc,
                                void *diff_src,
                                ::dnnl::memory *workspace = nullptr);
-  /// Computing a specified softmax function value.
-  /// \param [in] alg Softmax algorithm.
-  /// \param [in] mode Softmax mode.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value. 
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data. 
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
   void softmax_forward(softmax_algorithm alg, softmax_mode mode,
                               float alpha, const memory_desc_ext &src_desc,
                               void *src, float beta,
                               const memory_desc_ext &dst_desc, void *dst);
-  /// Computing the gradient of a specified softmax function.
-  /// \param [in] alg Softmax algorithm.
-  /// \param [in] mode Softmax mode.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value. 
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the differential destination memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
   void softmax_backward(softmax_algorithm alg, softmax_mode mode,
                                float alpha, const memory_desc_ext &dst_desc,
                                void *dst, const memory_desc_ext &diff_dst_desc,
                                void *diff_dst, float beta,
                                const memory_desc_ext &diff_src_desc,
                                void *diff_src);
-  /// Computing a specified local response normalization function value.
-  /// \param [in] desc Local response normalization descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [out] workspace Pointer to workspace generated from forward
-  /// propagation.
   void lrn_forward(lrn_desc &desc, float alpha,
                           const memory_desc_ext &src_desc, void *src,
                           float beta, const memory_desc_ext &dst_desc,
                           void *dst, ::dnnl::memory *workspace = nullptr);
-  /// Computing the gradient of a specified local response normalization
-  /// function.
-  /// \param [in] desc Local response normalization descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed value.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the differential destination memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
-  /// \param [in] workspace Pointer to workspace used for backward propagation.
   void lrn_backward(lrn_desc &desc, float alpha,
                            const memory_desc_ext &dst_desc, void *dst,
                            const memory_desc_ext &diff_dst_desc, void *diff_dst,
                            const memory_desc_ext &src_desc, void *src,
                            float beta, const memory_desc_ext &diff_src_desc,
                            void *diff_src, ::dnnl::memory *workspace = nullptr);
-  /// Setting all elements of a memory to a given value asynchronously.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] valuePtr Pointer to a single value.
-  /// \returns An event representing the fill operations.
   sycl::event async_fill(const memory_desc_ext &src_desc, void *src,
                    const void *valuePtr);
-  /// Coping the scaled data from a memory to another memory with a different
-  /// description asynchronously.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \returns An event representing the reorder operations.
   sycl::event async_reorder(float alpha, const memory_desc_ext &src_desc, void *src,
                       float beta, const memory_desc_ext &dst_desc, void *dst);
-  /// Scaling all the elements of a memory by a given factor asynchronously.
-  /// \param [in] alpha Value to scaling factors.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [out] src Pointer to source data.
-  /// \returns An event representing the scale operations.
   sycl::event async_scale(float alpha, const memory_desc_ext &src_desc, void *src);
-  /// Adding the scaled values of a memory to another memory asynchronously.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \returns An event representing the sum operations.
   sycl::event async_sum(float alpha, const memory_desc_ext &src_desc, void *src,
                   float beta, const memory_desc_ext &dst_desc, void *dst);
 
-  /// Perform specified binary operation asynchronously.
-  /// \param [in] op Specified binary operation.
-  /// \param [in] alpha_0 Value to scaling factors used to scale the src_0
-  /// value.
-  /// \param [in] src_desc_0 Source 0 memory descriptor.
-  /// \param [in] src_0 Pointer to source 0 data.
-  /// \param [in] alpha_1 Value to scaling factors used to scale the src_1
-  /// value.
-  /// \param [in] src_desc_1 Source 1 memory descriptor.
-  /// \param [in] src_1 Pointer to source 1 data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \returns An event representing the binary operations.
   sycl::event async_binary(binary_op op, float alpha_0,
                      const memory_desc_ext &src_desc_0, void *src_0,
                      float alpha_1, const memory_desc_ext &src_desc_1,
                      void *src_1, float beta, const memory_desc_ext &dst_desc,
                      void *dst);
 
-  /// Perform specified binary operation asynchronously.
-  /// \param [in] op Specified reduction operation.
-  /// \param [in] alpha Value to scaling factors used to scale the data
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \returns An event representing the reduction operations.
   sycl::event async_reduction(reduction_op op, float alpha,
                         const memory_desc_ext &src_desc, void *src, float beta,
                         const memory_desc_ext &dst_desc, void *dst);
-  /// Computing a specified activation function value asynchronously.
-  /// \param [in] desc Activation descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \returns An event representing the activation forward operations.
   sycl::event async_activation_forward(activation_desc &desc, float alpha,
                                  const memory_desc_ext &src_desc, void *src,
                                  float beta, const memory_desc_ext &dst_desc,
                                  void *dst);
-  /// Computing the gradient of a specified activation function asynchronously.
-  /// \param [in] desc Activation descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the differential destination memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
-  /// \returns An event representing the activation backward operations.
   sycl::event
   async_activation_backward(activation_desc &desc, float alpha,
                       const memory_desc_ext &dst_desc, void *dst,
                       const memory_desc_ext &diff_dst_desc, void *diff_dst,
                       const memory_desc_ext &src_desc, void *src, float beta,
                       const memory_desc_ext &diff_src_desc, void *diff_src);
-  /// Computing a specified pooling function value asynchronously.
-  /// \param [in] desc Pooling descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [out] workspace Pointer to workspace generated from forward propagation.
-  /// \returns An event representing the pooling forward operations.
   sycl::event async_pooling_forward(pooling_desc &desc, float alpha,
                               const memory_desc_ext &src_desc, void *src,
                               float beta, const memory_desc_ext &dst_desc,
                               void *dst, ::dnnl::memory *workspace = nullptr);
-  /// Computing the gradient of a specified pooling function asynchronously.
-  /// \param [in] desc Activation descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the differential destination memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential
-  /// source data. 
-  /// \param [in] workspace Pointer to workspace used for backward
-  /// propagation.
-  /// \returns An event representing the pooling backward operations.
   sycl::event async_pooling_backward(pooling_desc &desc, float alpha,
                                const memory_desc_ext &dst_desc, void *dst,
                                const memory_desc_ext &diff_dst_desc,
@@ -1353,76 +791,20 @@ public:
                                const memory_desc_ext &diff_src_desc,
                                void *diff_src,
                                ::dnnl::memory *workspace = nullptr);
-  /// Computing a specified softmax function value asynchronously.
-  /// \param [in] alg Softmax algorithm.
-  /// \param [in] mode Softmax mode.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value. 
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data. 
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \returns An event representing the softmax forward operations.
   sycl::event async_softmax_forward(softmax_algorithm alg, softmax_mode mode,
                               float alpha, const memory_desc_ext &src_desc,
                               void *src, float beta,
                               const memory_desc_ext &dst_desc, void *dst);
-  /// Computing the gradient of a specified softmax function asynchronously.
-  /// \param [in] alg Softmax algorithm.
-  /// \param [in] mode Softmax mode.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value. 
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the differential destination memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
-  /// \returns An event representing the softmax backward operations.
   sycl::event async_softmax_backward(softmax_algorithm alg, softmax_mode mode,
                                float alpha, const memory_desc_ext &dst_desc,
                                void *dst, const memory_desc_ext &diff_dst_desc,
                                void *diff_dst, float beta,
                                const memory_desc_ext &diff_src_desc,
                                void *diff_src);
-  /// Computing a specified local response normalization function value
-  /// asynchronously.
-  /// \param [in] desc Local response normalization descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [out] workspace Pointer to workspace generated from forward
-  /// propagation.
-  /// \returns An event representing the lrn forward operations.
   sycl::event async_lrn_forward(lrn_desc &desc, float alpha,
                           const memory_desc_ext &src_desc, void *src,
                           float beta, const memory_desc_ext &dst_desc,
                           void *dst, ::dnnl::memory *workspace = nullptr);
-  /// Computing the gradient of a specified local response normalization
-  /// function asynchronously.
-  /// \param [in] desc Local response normalization descriptor.
-  /// \param [in] alpha Value to scaling factors used to scale the computed value.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the differential destination memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
-  /// \param [in] workspace Pointer to workspace used for backward propagation.
-  /// \returns An event representing the lrn backward operations.
   sycl::event async_lrn_backward(lrn_desc &desc, float alpha,
                            const memory_desc_ext &dst_desc, void *dst,
                            const memory_desc_ext &diff_dst_desc, void *diff_dst,
@@ -1430,56 +812,18 @@ public:
                            float beta, const memory_desc_ext &diff_src_desc,
                            void *diff_src, ::dnnl::memory *workspace = nullptr);
 
-  /// Derives a memory descriptor for the batch normalization scale, bias, mean,
-  /// variance from the source memory descriptor and batch normalization mode.
-  /// \param [out] desc Derived memory descriptor.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] mode Batch normalization mode.
   static void derive_batch_normalization_memory_desc(memory_desc_ext &desc,
                                               const memory_desc_ext &src_desc,
                                               batch_normalization_mode mode);
 
-  /// Derives a memory descriptor for the batch normalization scale, bias, mean,
-  /// variance from the source memory descriptor and batch normalization mode.
-  /// \param [out] scale_bias_desc Derived scale and bias memory descriptor.
-  /// \param [out] mean_var_desc Derived mean and var memory descriptor.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] mode Batch normalization mode.
   static void derive_batch_normalization_memory_desc(memory_desc_ext &scale_bias_desc,
                                              memory_desc_ext &mean_var_desc,
                                              const memory_desc_ext &src_desc,
                                              batch_normalization_mode mode);
 
-  /// Get the size of workspace that needed by batch normalization. The data stored
-  /// in workspace must be preserved between forward and backward.
-  /// \param [in] ops Batch normalization operation mode. This mode can set to
-  /// perform only batch normalization, or batch normalization followed by
-  /// activation, or batch normalization followed by element-wise addition and
-  /// activation.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \returns Size of workspace.
   size_t get_batch_normalization_workspace_size(
     batch_normalization_ops ops, const memory_desc_ext &src_desc);
 
-  /// Computing a specified batch normalization inference stage function value
-  /// asynchronously.
-  /// \param [in] mode Batch normalization mode.
-  /// \param [in] epsilon Epsilon value used in computation.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [in] scale_bias_mean_var_desc Scale, bias, mean, variance memory
-  /// descriptor.
-  /// \param [in] scale Pointer to scale data.
-  /// \param [in] bias Pointer to bias data.
-  /// \param [in] mean Pointer to mean data.
-  /// \param [in] var Pointer to variance data.
-  /// \returns An event representing the batch normalization forward operations.
   sycl::event async_batch_normalization_forward_inference(
       batch_normalization_mode mode, float epsilon, float alpha,
       const memory_desc_ext &src_desc, void *src, float beta,
@@ -1487,32 +831,6 @@ public:
       const memory_desc_ext &scale_bias_mean_var_desc, void *scale, void *bias,
       void *mean, void *var);
 
-  /// Computing a specified batch normalization inference stage function value
-  /// asynchronously.
-  /// \param [in] mode Batch normalization mode.
-  /// \param [in] ops Batch normalization operation mode. This mode can set to
-  /// perform only batch normalization, or batch normalization followed by
-  /// activation, or batch normalization followed by element-wise addition and
-  /// activation.
-  /// \param [in] adesc Activation operation descriptor.
-  /// \param [in] epsilon Epsilon value used in computation.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [in] summand_desc Summand memory descriptor.
-  /// \param [in] summand Pointer to summand data.
-  /// \param [in] scale_bias_desc Scale, bias memory descriptor.
-  /// \param [in] scale Pointer to scale data.
-  /// \param [in] bias Pointer to bias data.
-  /// \param [in] mean_var_desc Mean, variance memory descriptor.
-  /// \param [in] mean Pointer to mean data.
-  /// \param [in] var Pointer to variance data.
-  /// \returns An event representing the batch normalization forward operations.
   sycl::event async_batch_normalization_forward_inference(
       batch_normalization_mode mode, batch_normalization_ops ops,
       activation_desc &adesc, float epsilon, float alpha,
@@ -1522,29 +840,6 @@ public:
       const memory_desc_ext &scale_bias_desc, void *scale, void *bias,
       const memory_desc_ext &mean_var_desc, void *mean, void *var);
 
-  /// Computing a specified batch normalization training stage function value
-  /// asynchronously.
-  /// \param [in] mode Batch normalization mode.
-  /// \param [in] epsilon Epsilon value used in computation.
-  /// \param [in] factor Factor value used in running mean and variance
-  /// computation.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [in] scale_bias_mean_var_desc Scale, bias, mean, variance memory
-  /// descriptor.
-  /// \param [in] scale Pointer to scale data.
-  /// \param [in] bias Pointer to bias data.
-  /// \param [out] running_mean Pointer to running mean data.
-  /// \param [out] running_var Pointer to running variance data.
-  /// \param [out] saved_mean Pointer to optional cache to save mean data.
-  /// \param [out] saved_var Pointer to optional cache to save variance data.
-  /// \returns An event representing the batch normalization forward operations.
   sycl::event async_batch_normalization_forward_training(
       batch_normalization_mode mode, float epsilon, float factor, float alpha,
       const memory_desc_ext &src_desc, void *src, float beta,
@@ -1552,39 +847,6 @@ public:
       const memory_desc_ext &scale_bias_mean_var_desc, void *scale, void *bias,
       void *running_mean, void *running_var, void *saved_mean, void *saved_var);
 
-  /// Computing a specified batch normalization training stage function value
-  /// asynchronously.
-  /// \param [in] mode Batch normalization mode.
-  /// \param [in] ops Batch normalization operation mode. This mode can set to
-  /// perform only batch normalization, or batch normalization followed by
-  /// activation, or batch normalization followed by element-wise addition and
-  /// activation.
-  /// \param [in] adesc Activation operation descriptor.
-  /// \param [in] epsilon Epsilon value used in computation.
-  /// \param [in] factor Factor value used in running mean and variance
-  /// computation.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [in] summand_desc Summand memory descriptor.
-  /// \param [in] summand Pointer to summand data.
-  /// \param [in] scale_bias_mean_var_desc Scale, bias, mean, variance memory
-  /// descriptor.
-  /// \param [in] scale Pointer to scale data.
-  /// \param [in] bias Pointer to bias data.
-  /// \param [out] running_mean Pointer to running mean data.
-  /// \param [out] running_var Pointer to running variance data.
-  /// \param [out] saved_mean Pointer to optional cache to save mean data.
-  /// \param [out] saved_var Pointer to optional cache to save variance data.
-  /// \param [in] workspace_size Size of workspace.
-  /// \param [out] workspace Pointer to workspace generated from forward
-  /// propagation.
-  /// \returns An event representing the batch normalization forward operations.
   sycl::event async_batch_normalization_forward_training(
       batch_normalization_mode mode, batch_normalization_ops ops,
       activation_desc &adesc, float epsilon, float factor, float alpha,
@@ -1595,39 +857,6 @@ public:
       void *running_mean, void *running_var, void *saved_mean, void *saved_var,
       size_t workspace_size, void *workspace);
 
-  /// Computing a specified batch normalization training stage function value
-  /// asynchronously.
-  /// \param [in] mode Batch normalization mode.
-  /// \param [in] ops Batch normalization operation mode. This mode can set to
-  /// perform only batch normalization, or batch normalization followed by
-  /// activation, or batch normalization followed by element-wise addition and
-  /// activation.
-  /// \param [in] adesc Activation operation descriptor.
-  /// \param [in] epsilon Epsilon value used in computation.
-  /// \param [in] factor Factor value used in running mean and variance
-  /// computation.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [in] summand_desc Summand memory descriptor.
-  /// \param [in] summand Pointer to summand data.
-  /// \param [in] scale_bias_desc Scale, bias memory descriptor.
-  /// \param [in] scale Pointer to scale data.
-  /// \param [in] bias Pointer to bias data.
-  /// \param [in] mean_var_desc Mean, variance memory descriptor.
-  /// \param [out] running_mean Pointer to running mean data.
-  /// \param [out] running_var Pointer to running variance data.
-  /// \param [out] saved_mean Pointer to optional cache to save mean data.
-  /// \param [out] saved_var Pointer to optional cache to save variance data.
-  /// \param [in] workspace_size Size of workspace.
-  /// \param [out] workspace Pointer to workspace generated from forward
-  /// propagation.
-  /// \returns An event representing the batch normalization forward operations.
   sycl::event async_batch_normalization_forward_training(
       batch_normalization_mode mode, batch_normalization_ops ops,
       activation_desc &adesc, float epsilon, float factor, float alpha,
@@ -1638,31 +867,6 @@ public:
       const memory_desc_ext &mean_var_desc, void *running_mean, void *running_var,
       void *saved_mean, void *saved_var, size_t workspace_size, void *workspace);
 
-  /// Computing the gradient of a specified batch normalization function asynchronously.
-  /// \param [in] mode Batch normalization mode.
-  /// \param [in] epsilon Epsilon value used in computation.
-  /// \param [in] alpha_data Value to scaling factors used to scale the computed
-  /// data value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] beta_data Value to scaling factors used to scale the prior value
-  /// in the data memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
-  /// \param [in] alpha_param Value to scaling factors used to scale the computed
-  /// parameter value.
-  /// \param [in] diff_scale_bias_mean_var_desc Differential scale, bias, mean,
-  /// variance memory descriptor.
-  /// \param [in] scale Pointer to scale data.
-  /// \param [in] beta_param Value to scaling factors used to scale the prior value
-  /// in the parameter memory.
-  /// \param [in] diff_scale Pointer to differential scale data.
-  /// \param [in] diff_bias Pointer to differential bias data.
-  /// \param [in] saved_mean Pointer to optional cache saved mean data in forward.
-  /// \param [in] saved_var Pointer to optional cache saved variance data in forward.
-  /// \returns An event representing the batch normalization backward operations.
   sycl::event async_batch_normalization_backward(
       batch_normalization_mode mode, float epsilon, float alpha_data,
       const memory_desc_ext &src_desc, void *src,
@@ -1672,44 +876,6 @@ public:
       float beta_param, void *diff_scale, void *diff_bias, void *saved_mean,
       void *saved_var);
 
-  /// Computing the gradient of a specified batch normalization function
-  /// asynchronously.
-  /// \param [in] mode Batch normalization mode.
-  /// \param [in] ops Batch normalization operation mode. This mode can set to
-  /// perform only batch normalization, or batch normalization followed by
-  /// activation, or batch normalization followed by element-wise addition and
-  /// activation.
-  /// \param [in] adesc Activation operation descriptor.
-  /// \param [in] epsilon Epsilon value used in computation.
-  /// \param [in] alpha_data Value to scaling factors used to scale the computed
-  /// data value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] beta_data Value to scaling factors used to scale the prior value
-  /// in the data memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
-  /// \param [in] diff_summand_desc Differential summand memory descriptor.
-  /// \param [out] diff_summand Pointer to differential summand data.
-  /// \param [in] alpha_param Value to scaling factors used to scale the computed
-  /// parameter value.
-  /// \param [in] diff_scale_bias_mean_var_desc Differential scale, bias, mean,
-  /// variance memory descriptor.
-  /// \param [in] scale Pointer to scale data.
-  /// \param [in] bias Pointer to bias data.
-  /// \param [in] beta_param Value to scaling factors used to scale the prior value
-  /// in the parameter memory.
-  /// \param [out] diff_scale Pointer to differential scale data.
-  /// \param [out] diff_bias Pointer to differential bias data.
-  /// \param [in] saved_mean Pointer to optional cache saved mean data in forward.
-  /// \param [in] saved_var Pointer to optional cache saved variance data in forward.
-  /// \param [in] workspace_size Size of workspace.
-  /// \param [in] workspace Pointer to workspace used for backward propagation.
-  /// \returns An event representing the batch normalization backward operations.
   sycl::event async_batch_normalization_backward(
       batch_normalization_mode mode, batch_normalization_ops ops,
       activation_desc &adesc, float epsilon, float alpha_data,
@@ -1723,44 +889,6 @@ public:
       void *diff_bias, void *saved_mean, void *saved_var,
       size_t workspace_size, void *workspace);
 
-  /// Computing the gradient of a specified batch normalization function
-  /// asynchronously.
-  /// \param [in] mode Batch normalization mode.
-  /// \param [in] ops Batch normalization operation mode. This mode can set to
-  /// perform only batch normalization, or batch normalization followed by
-  /// activation, or batch normalization followed by element-wise addition and
-  /// activation.
-  /// \param [in] adesc Activation operation descriptor.
-  /// \param [in] epsilon Epsilon value used in computation.
-  /// \param [in] alpha_data Value to scaling factors used to scale the computed
-  /// data value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] beta_data Value to scaling factors used to scale the prior value
-  /// in the data memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
-  /// \param [in] diff_summand_desc Differential summand memory descriptor.
-  /// \param [out] diff_summand Pointer to differential summand data.
-  /// \param [in] alpha_param Value to scaling factors used to scale the computed
-  /// parameter value.
-  /// \param [in] diff_scale_bias_desc Differential scale, bias memory descriptor.
-  /// \param [in] scale Pointer to scale data.
-  /// \param [in] bias Pointer to bias data.
-  /// \param [in] beta_param Value to scaling factors used to scale the prior value
-  /// in the parameter memory.
-  /// \param [out] diff_scale Pointer to differential scale data.
-  /// \param [out] diff_bias Pointer to differential bias data.
-  /// \param [in] mean_var_desc Differential mean, variance memory descriptor.
-  /// \param [in] saved_mean Pointer to optional cache saved mean data in forward.
-  /// \param [in] saved_var Pointer to optional cache saved variance data in forward.
-  /// \param [in] workspace_size Size of workspace.
-  /// \param [in] workspace Pointer to workspace used for backward propagation.
-  /// \returns An event representing the batch normalization backward operations.
   sycl::event async_batch_normalization_backward(
       batch_normalization_mode mode, batch_normalization_ops ops,
       activation_desc &adesc, float epsilon, float alpha_data,
@@ -1773,45 +901,12 @@ public:
       const memory_desc_ext &mean_var_desc, void *saved_mean, void *saved_var,
       size_t workspace_size, void *workspace);
 
-  /// Computing a specified convolution function value asynchronously.
-  /// \param [in] desc Convolution descriptor.
-  /// \param [in] alg Convolution algorithm.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] weight_desc Weight memory descriptor.
-  /// \param [in] weight Pointer to weight data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \returns An event representing the convolution forward operations.
   sycl::event async_convolution_forward(convolution_desc &desc, ::dnnl::algorithm alg,
                                   float alpha, const memory_desc_ext &src_desc,
                                   void *src, const memory_desc_ext &weight_desc,
                                   void *weight, float beta,
                                   const memory_desc_ext &dst_desc, void *dst);
 
-  /// Computing a specified convolution function value asynchronously.
-  /// \param [in] desc Convolution descriptor.
-  /// \param [in] alg Convolution algorithm.
-  /// \param [in] adesc Activation operation descriptor.
-  /// \param [in] alpha_0 Value to scaling factors used to scale the data
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] weight_desc Weight memory descriptor.
-  /// \param [in] weight Pointer to weight data.
-  /// \param [in] alpha_1 Value to scaling factors used to scale the summand
-  /// value.
-  /// \param [in] summand_desc Summand memory descriptor.
-  /// \param [in] summand Pointer to summand data.
-  /// \param [in] bias_desc Bias memory descriptor.
-  /// \param [in] bias Pointer to bias data.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \returns An event representing the convolution forward operations.
   sycl::event async_convolution_forward(
       convolution_desc &desc, ::dnnl::algorithm alg, activation_desc &adesc,
       float alpha_0, const memory_desc_ext &src_desc, void *src,
@@ -1820,100 +915,31 @@ public:
       const memory_desc_ext &bias_desc, void *bias,
       const memory_desc_ext &dst_desc, void *dst);
 
-  /// Computing the data gradient of a specified convolution function asynchronously.
-  /// \param [in] desc Convolution descriptor.
-  /// \param [in] alg Convolution algorithm.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] weight_desc Weight memory descriptor.
-  /// \param [in] weight Pointer to weight data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
-  /// \returns An event representing the convolution backward data operations.
   sycl::event async_convolution_backward_data(
       convolution_desc &desc, ::dnnl::algorithm alg, float alpha,
       const memory_desc_ext &weight_desc, void *weight,
       const memory_desc_ext &diff_dst_desc, void *diff_dst, float beta,
       const memory_desc_ext &diff_src_desc, void *diff_src);
 
-  /// Computing the weight gradient of a specified convolution function
-  /// asynchronously.
-  /// \param [in] desc Convolution descriptor.
-  /// \param [in] alg Convolution algorithm.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] diff_weight_desc Differential weight memory descriptor.
-  /// \param [out] diff_weight Pointer to differential weight data.
-  /// \returns An event representing the convolution backward weight operations.
   sycl::event async_convolution_backward_weight(
       convolution_desc &desc, ::dnnl::algorithm alg, float alpha,
       const memory_desc_ext &src_desc, void *src,
       const memory_desc_ext &diff_dst_desc, void *diff_dst, float beta,
       const memory_desc_ext &diff_weight_desc, void *diff_weight);
 
-  /// Computing the bias gradient of a specified convolution function
-  /// asynchronously.
-  /// \param [in] alpha Value to scaling factors used to scale the computed
-  /// value.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] beta Value to scaling factors used to scale the prior value
-  /// in the destination memory.
-  /// \param [in] diff_bias_desc Differential bias memory descriptor.
-  /// \param [out] diff_bias Pointer to differential bias data.
-  /// \returns An event representing the convolution backward bias operations.
   sycl::event async_convolution_backward_bias(float alpha,
                                         const memory_desc_ext &diff_dst_desc,
                                         void *diff_dst, float beta,
                                         const memory_desc_ext &diff_bias_desc,
                                         void *diff_bias);
 
-  /// Getting the required weight space size for specified rnn operation.  
-  /// \param [in] desc RNN descriptor.
-  /// \param [out] weight_space_size Size of required weight space.
   void rnn_get_weight_space_size(const rnn_desc &desc,
                                  size_t *weight_space_size);
 
-  /// Getting the required scratchpad size and workspace size for specified rnn operation.  
-  /// \param [in] desc RNN descriptor.
-  /// \param [in] kind Propagation kind.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [out] scratchpad_size Size of required scratchpad.
-  /// \param [out] workspace_size Size of required workspace.
   void rnn_get_scratchpad_workspace_size(const rnn_desc &desc, ::dnnl::prop_kind kind,
                               const memory_desc_ext &src_desc,
                               size_t *scratchpad_size, size_t *workspace_size);
 
-  /// Computing a specified rnn function value asynchronously.
-  /// \param [in] desc RNN descriptor.
-  /// \param [in] kind Propagation kind.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [in] iter_desc Recurrent hidden state data memory descriptor.
-  /// \param [in] src_iter Pointer to input recurrent hidden state data.
-  /// \param [in] dst_iter Pointer to output recurrent hidden state data.
-  /// \param [in] iter_c_desc Recurrent cell state data memory descriptor.
-  /// \param [in] src_c_iter Pointer to input recurrent cell state data.
-  /// \param [in] dst_c_iter Pointer to output recurrent cell state data.
-  /// \param [in] weight_size Size of weight memory.
-  /// \param [in] weight Pointer to weight data.
-  /// \param [in] scratchpad_size Size of scratchpad memory.
-  /// \param [in] scratchpad Pointer to scratchpad data.
-  /// \param [in] workspace_size Size of workspace memory.
-  /// \param [in] workspace Pointer to workspace data.
-  /// \returns An event representing the status of rnn forward operations.
   sycl::event async_rnn_forward(const rnn_desc &desc, ::dnnl::prop_kind kind,
                                const memory_desc_ext &src_desc, void *src,
                                const memory_desc_ext &dst_desc, void *dst,
@@ -1925,31 +951,6 @@ public:
                                size_t scratchpad_size, void *scratchpad,
                                size_t workspace_size, void *workspace);
 
-  /// Computing the data and weight gradient of a specified rnn function
-  /// asynchronously.
-  /// \param [in] desc RNN descriptor.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [in] dst Pointer to destination data.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [out] diff_src Pointer to differential source data.
-  /// \param [in] iter_desc Recurrent hidden state data memory descriptor.
-  /// \param [in] src_iter Pointer to input recurrent hidden state data.
-  /// \param [in] diff_dst_iter Pointer to differential output recurrent hidden state data.
-  /// \param [out] diff_src_iter Pointer to differential input recurrent hidden state data.
-  /// \param [in] iter_c_desc Recurrent cell state data memory descriptor.
-  /// \param [in] src_c_iter Pointer to input recurrent cell state data.
-  /// \param [in] diff_dst_c_iter Pointer to differential output recurrent cell state data.
-  /// \param [out] diff_src_c_iter Pointer to differential input recurrent cell state data.
-  /// \param [in] weight_size Size of weight memory.
-  /// \param [in] weight Pointer to weight data.
-  /// \param [out] diff_weight Pointer to differential weight data.
-  /// \param [in] scratchpad_size Size of scratchpad memory.
-  /// \param [in] scratchpad Pointer to scratchpad data.
-  /// \param [in] workspace_size Size of workspace memory.
-  /// \param [in] workspace Pointer to workspace data.
-  /// \returns An event representing the status of rnn backward operations.
   sycl::event async_rnn_backward(
       const rnn_desc &desc, const memory_desc_ext &dst_desc, void *dst,
       void *diff_dst, const memory_desc_ext &src_desc, void *src,
@@ -1960,39 +961,15 @@ public:
       void *weight, void *diff_weight, size_t scratchpad_size, void *scratchpad,
       size_t workspace_size, void *workspace);
 
-  /// Getting the required state size for specified dropout operation.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \returns Required size of state.
   size_t get_dropout_state_size();
 
-  /// Getting the required workspace size for dropout operation.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \returns Required size of workspace.
   static size_t get_dropout_workspace_size(const memory_desc_ext &src_desc);
 
-  /// Computing a specified dropout function value asynchronously.
-  /// \param [in] desc Dropout descriptor.
-  /// \param [in] src_desc Source memory descriptor.
-  /// \param [in] src Pointer to source data.
-  /// \param [in] dst_desc Destination memory descriptor.
-  /// \param [out] dst Pointer to destination data.
-  /// \param [in] workspace Pointer to workspace data.
-  /// \param [in] workspace_size Size of workspace memory.
-  /// \returns An event representing the dropout forward operations.
   sycl::event async_dropout_forward(dropout_desc &desc,
                                     const memory_desc_ext &src_desc, void *src,
                                     const memory_desc_ext &dst_desc, void *dst,
                                     void *workspace, size_t workspace_size);
 
-  /// Computing the gradient of a specified dropout function asynchronously.
-  /// \param [in] desc Dropout descriptor.
-  /// \param [in] diff_dst_desc Differential destination memory descriptor.
-  /// \param [in] diff_dst Pointer to differential destination data.
-  /// \param [in] diff_src_desc Differential source memory descriptor.
-  /// \param [out] diff_src Pointer to differential source data.
-  /// \param [in] workspace Pointer to workspace data.
-  /// \param [in] workspace_size Size of workspace memory.
-  /// \returns An event representing the dropout backward operations.
   sycl::event async_dropout_backward(dropout_desc &desc,
                                      const memory_desc_ext &diff_dst_desc,
                                      void *diff_dst,
@@ -2480,9 +1457,6 @@ inline
                               ::dnnl::memory::format_tag::ncdhw);
 }
 
-/// If the alpha = 0 and beta = 1, then the destination (dst = alpha * out +
-/// beta * prior_dst) have no change. In this case this function returns true
-/// means the operation can exit directly.
 inline
 bool engine_ext::scale_parameter_preprocess(
     const std::vector<output_argument_info> &args) {
@@ -2913,9 +1887,6 @@ sycl::event engine_ext::rnn_forward_internal(
                         &gate_num);
 
   if (direction == rnn_direction::bidirectional) {
-    // Here to combine the oneDNN bidirectional_sum and 
-    // bidirectional_concat config, so call execute_rnn_forward_primitive
-    // twice.
     if (layer_size > 1) {
       if (!is_get_execution_args) {
         input_layer_cache = allocate(src_desc);
@@ -3675,7 +2646,6 @@ sycl::event engine_ext::async_binary(binary_op op, float alpha_0,
     async_scale(alpha_0, src_desc_0, src_cache);
     async_scale(beta, dst_desc, dst_cache);
 
-    // Let the output = 1 - input to simulate the behavior of neg.
     auto primitive_args = create_primitive_args_or_get<::dnnl::eltwise_forward>(
         ::dnnl::prop_kind::forward_inference, onednn_algorithm,
         src_desc_0.get_desc(), dst_desc.get_desc(), -1.f, 1.f);
@@ -4848,7 +3818,7 @@ sycl::event engine_ext::async_dropout_backward(
 
   return exit_primitive(execute_primitive<::dnnl::binary>(primitive_args));
 }
-} // namespace dnnl
-} // namespace dpct
+}
+}
 
-#endif // __DPCT_DNNL_UTILS_HPP__
+#endif

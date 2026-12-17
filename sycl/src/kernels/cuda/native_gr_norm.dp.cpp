@@ -40,11 +40,6 @@ namespace {
 __dpct_inline__ float norm_warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         value += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             value, offset);
@@ -72,8 +67,6 @@ __dpct_inline__ void weighted_rms_norm(const float *__restrict__ input,
         partial += value * value;
     }
 
-    // Pinned block_reduce<SUM,BlockSize>: every warp repeats the final XOR
-    // reduction. There is no warp-0-only broadcast or downward-shuffle tree.
     auto &sums =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -98,7 +91,7 @@ void check_pointer(const void* p) {
         throw std::invalid_argument("native GR RMSNorm requires non-null four-byte aligned pointers");
 }
 
-} // namespace
+}
 
 void native_gr_rms_norm_weighted(const float* input, const float* gamma, float* output,
                                  int n_cols, int n_rows, float epsilon, void* stream) {
@@ -128,11 +121,6 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
                 weighted_rms_norm<256>(input, gamma, output, n_cols, epsilon);
             });
     } else
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed
-    the limit. To get the device limit, query
-    info::device::max_work_group_size. Adjust the work-group size if needed.
-    */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -146,27 +134,10 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
                 weighted_rms_norm<1024>(input, gamma, output, n_cols, epsilon);
             });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const auto error = 0;
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (error != 0)
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         throw std::runtime_error(std::string("native GR RMSNorm launch: ") +
                                  dpct::get_error_string_dummy(error));
 }
 
-} // namespace strata::kernels
+}

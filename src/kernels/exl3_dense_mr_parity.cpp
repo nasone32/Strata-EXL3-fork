@@ -1,16 +1,3 @@
-// src/kernels/exl3_dense_mr_parity.cpp - the dense multirow trellis GEMV (A9) against references.
-//
-// Three checks per fixture:
-//   1. every row of an m-row call against the CPU reconstruct reference (rel error),
-//   2. row r of an m-row call BIT-IDENTICAL to a separate m == 1 call (the design invariant the
-//      window's consistency rests on: same values whatever the row count of the step),
-//   3. the m == 1 call against the old exl3_gemv_f32 pipeline (rel error; not bit-identical - the old
-//      path rounds the output through fp16 and splits k differently).
-//
-// Then the multi-row matrix over both arms (run_matrix_both_arms: every mul1 bitrate K2..K5 with the
-// half-integer K2.5/K3.5/K4.5, rows 1..8 and 13, padded x/y strides, the fused grid.z = 2 pair with
-// and without swiglu, STRATA_EXL3_DENSE_MR_RDNA=0 against =1) and the all-resident plan kernel's
-// expert table stride for E = 256/512/768 (run_ar_table).
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -52,9 +39,8 @@ int run(int ki, int nj, int bits, int cb, int rows, uint32_t seed) {
     std::uniform_real_distribution<float> sc(-1.0f, 1.0f);
     for (auto& v : suh) v = to_h(sc(rng) * 0.5f);
     for (auto& v : svh) v = to_h(sc(rng) * 0.5f);
-    for (auto& v : x) v = h2f(to_h(sc(rng) * 0.3f));   // fp16-valued, like the engine's activations
+    for (auto& v : x) v = h2f(to_h(sc(rng) * 0.3f));
 
-    // reference: x @ reconstruct_weight, per row
     std::vector<uint16_t> w((size_t)k * n);
     strata::kernels::cpu::exl3_reconstruct_weight(trellis.data(), ki, nj, bits,
                                                  (strata::kernels::cpu::Exl3Codebook)cb,
@@ -75,7 +61,6 @@ int run(int ki, int nj, int bits, int cb, int rows, uint32_t seed) {
     chk(cudaMemcpy(d_svh, svh.data(), (size_t)n * 2, cudaMemcpyHostToDevice), "csvh");
     chk(cudaMemcpy(d_tr, trellis.data(), trellis.size() * 2, cudaMemcpyHostToDevice), "ctr");
 
-    // one m-row call, plus the old m == 1 pipeline on row 0
     strata::kernels::exl3_dense_gemv_multi(0, d_x, k, d_tr, d_suh, d_svh, ki, nj, bits, cb, rows, d_ym, n, nullptr);
     chk(cudaGetLastError(), "launch");
     strata::kernels::exl3_gemv_f32(d_x, d_suh, d_svh, d_tr, ki, nj, bits, cb, d_yold, nullptr);
@@ -88,7 +73,6 @@ int run(int ki, int nj, int bits, int cb, int rows, uint32_t seed) {
     (void)cudaFree(d_ym); (void)cudaFree(d_yold);
     if (!ok) return 1;
 
-    // 1. every row vs the CPU reference
     double worst = 0;
     for (int r = 0; r < rows; ++r) {
         double num = 0, den = 0;
@@ -100,7 +84,6 @@ int run(int ki, int nj, int bits, int cb, int rows, uint32_t seed) {
         }
         worst = std::max(worst, std::sqrt(num) / (std::sqrt(den) + 1e-30));
     }
-    // 3. m == 1 vs the old pipeline
     double num = 0, den = 0;
     for (int j = 0; j < n; ++j) {
         double acc = 0;
@@ -114,7 +97,6 @@ int run(int ki, int nj, int bits, int cb, int rows, uint32_t seed) {
     return (worst < 1e-2 && rel_old < 1e-2) ? 0 : 1;
 }
 
-// Row r of an m-row call vs a separate m == 1 call: BIT-identical fp32 outputs.
 int run_bits(int ki, int nj, int bits, int cb, int rows, uint32_t seed) {
     const int k = ki * 16, n = nj * 16, words = 256 * bits / 16;
     std::mt19937 rng(seed);
@@ -162,14 +144,7 @@ int run_bits(int ki, int nj, int bits, int cb, int rows, uint32_t seed) {
     return bad == 0 ? 0 : 1;
 }
 
-// ---- the multi-row matrix over both arms ----------------------------------------------------------
-// STRATA_EXL3_DENSE_MR_RDNA is read per call (it names an arm; "=0" is the generic
-// gemv_dense_mr_kernel path, "=1" the procedural sad_u8 + fdot2 multi-row kernel and its fused
-// grid.z = 2 pair form), so one process runs every fixture on "=0", then on "=1".  Both arms are
-// checked against the CPU reconstruct reference and against each other, and on both every row of
-// a multi-row call is checked BIT-identical to the same row computed alone.
-// A half-integer bitrate (K2.5, K3.5, K4.5) must simply work on both arms - never abort.
-struct Matrix {   // one dense EXL3 mul1 linear and its CPU reconstruct reference ([in][out] fp16)
+struct Matrix {
     int ki = 0, nj = 0, bits = 0, frac = 0;
     std::vector<uint16_t> trellis, suh, svh, w;
 };
@@ -177,7 +152,7 @@ struct Matrix {   // one dense EXL3 mul1 linear and its CPU reconstruct referenc
 Matrix make_matrix(int ki, int nj, int bits, int frac, uint32_t seed) {
     Matrix m;
     m.ki = ki; m.nj = nj; m.bits = bits; m.frac = frac;
-    const int k = ki * 16, n = nj * 16, words = 16 * bits + 8 * frac;   // a frac tile: 16*K + 8 words
+    const int k = ki * 16, n = nj * 16, words = 16 * bits + 8 * frac;
     std::mt19937 rng(seed);
     m.trellis.assign((size_t)ki * nj * words, 0);
     for (auto& v : m.trellis) v = (uint16_t)(rng() & 0xFFFF);
@@ -192,7 +167,6 @@ Matrix make_matrix(int ki, int nj, int bits, int frac, uint32_t seed) {
     return m;
 }
 
-// the same random linear without the CPU reference (the benchmark's big weights)
 Matrix make_matrix_noref(int ki, int nj, int bits, int frac, uint32_t seed) {
     Matrix m;
     m.ki = ki; m.nj = nj; m.bits = bits; m.frac = frac;
@@ -223,7 +197,6 @@ double rel_vec(const float* a, const float* b, long n) {
     for (long j = 0; j < n; ++j) { const double d = (double)a[j] - (double)b[j]; num += d * d; den += (double)b[j] * (double)b[j]; }
     return std::sqrt(num) / (std::sqrt(den) + 1e-30);
 }
-// the fused swiglu against silu(ya) * yb formed on the host from the SAME arm's unfused outputs
 double rel_silu_product(const float* ya, const float* yb, const float* yf, int n) {
     double num = 0, den = 0;
     for (int j = 0; j < n; ++j) {
@@ -233,12 +206,12 @@ double rel_silu_product(const float* ya, const float* yb, const float* yf, int n
     return std::sqrt(num) / (std::sqrt(den) + 1e-30);
 }
 
-const float kPadNaN = std::nanf("");   // a pad output lane
+const float kPadNaN = std::nanf("");
 
 struct Fixture {
     const char* name;
-    int bits, frac, rows, xpad, ypad, n_out = 0, slot = 0;   // n_out > 0: single only, the written width
-    bool dual = false, alone = false;   // alone: also compute every row with rows = 1
+    int bits, frac, rows, xpad, ypad, n_out = 0, slot = 0;
+    bool dual = false, alone = false;
 };
 
 struct Outputs {
@@ -246,7 +219,7 @@ struct Outputs {
     std::vector<float> y, ya, yb, yf, y1;
 };
 
-struct DevBufs {   // everything one run allocates, freed on scope exit
+struct DevBufs {
     void* p[12] = {};
     ~DevBufs() { for (void* q : p) (void) cudaFree(q); }
     template <typename T> T* at(int i) { return static_cast<T*>(p[i]); }
@@ -258,7 +231,7 @@ Outputs run_fixture(const Matrix& A, const Matrix* B, const std::vector<float>& 
     Outputs out;
     out.xs = xs; out.ys = ys;
     DevBufs d;
-    const float pad = h2f(0x7e00u);   // NaN: a pad lane holds it before and must still hold it after
+    const float pad = h2f(0x7e00u);
     auto chk = [&](cudaError_t e, const char* what) { if (e != cudaSuccess) { std::printf("CUDA %s: %s\n", what, cudaGetErrorString(e)); std::exit(2); } };
     auto upload = [&](int base, const Matrix& m) {
         chk(cudaMalloc(&d.p[base], m.trellis.size() * 2), "tr");
@@ -327,7 +300,7 @@ int check_fixture(const Fixture& f, const Matrix& A, const Matrix* B, const std:
         if (!f.dual) {
             const float* y = &o.y[(size_t)r * ys];
             worst = std::max(worst, rel_ref(y, A, xr, lim));
-            for (int j = written; j < ys; ++j) if (std::memcmp(&y[j], &kPadNaN, 4) != 0) ++bad;   // tail + pads untouched
+            for (int j = written; j < ys; ++j) if (std::memcmp(&y[j], &kPadNaN, 4) != 0) ++bad;
             if (other) worst_ab = std::max(worst_ab, rel_vec(y, &other->y[(size_t)r * ys], written));
             if (f.alone && std::memcmp(y, &o.y1[(size_t)r * ys], (size_t)lim * 4) != 0) ++alone_bad;
         } else {
@@ -336,7 +309,7 @@ int check_fixture(const Fixture& f, const Matrix& A, const Matrix* B, const std:
             {
                 const double rf = rel_silu_product(ya, yb, yf, n);
                 if (rf > worst_fused && rf > 2e-3) {
-                    int jw = 0; double bw = 0;   // the worst element, for the failure line
+                    int jw = 0; double bw = 0;
                     for (int j = 0; j < n; ++j) {
                         const double sv = (double)ya[j] / (1.0 + std::exp(-(double)ya[j])) * (double)yb[j];
                         const double dd = std::fabs((double)yf[j] - sv) / (std::fabs(sv) + 1e-30);
@@ -367,11 +340,6 @@ int check_fixture(const Fixture& f, const Matrix& A, const Matrix* B, const std:
     return pass ? 0 : 1;
 }
 
-// The all-resident plan kernel's table stride.  One expert (a mul1 K2 MLP: gate, up, down) sits in
-// slot 5 of an E = 256 table, slot 5 of an E = 512 table and ONLY in slot 700 of an E = 768 table
-// (a hard-coded stride of 512 would have read slot 700 & 511 = 188: null).  The three runs must be
-// bit-identical, the gathered descriptors must be the expert's for its routes and null for the
-// others, and an id >= E (or an empty slot) must leave its output row untouched.
 int run_ar_table() {
     if (!strata::kernels::exl3_ar_device_supported()) { std::printf("ar_table: unsupported device SKIP\n"); return 0; }
     const int n_embd = 256, n_ff = 256, k = 4, n_tok = 2, routes = n_tok * k;
@@ -417,12 +385,12 @@ int run_ar_table() {
     std::vector<strata::kernels::Exl3Mat> got_g(routes), got_d(routes);
     std::vector<float> ref;
     for (int E : {256, 512, 768}) {
-        std::vector<strata::kernels::Exl3Mat> table((size_t)3 * E);   // every slot null ...
+        std::vector<strata::kernels::Exl3Mat> table((size_t)3 * E);
         const int slot = E == 768 ? 700 : 5;
-        table[slot] = proj[0]; table[E + slot] = proj[1]; table[2 * (size_t)E + slot] = proj[2];   // ... but the expert's
+        table[slot] = proj[0]; table[E + slot] = proj[1]; table[2 * (size_t)E + slot] = proj[2];
         const int oob = E + 13, empty = E - 1;
         const std::vector<int32_t> ids = {slot, slot, empty, oob, slot, oob, oob, oob};
-        std::vector<float> parts((size_t)routes * n_embd, 7.5f);   // the sentinel an absent expert must keep
+        std::vector<float> parts((size_t)routes * n_embd, 7.5f);
         strata::kernels::Exl3Mat* d_table = nullptr;
         (void)!cudaMalloc(&d_table, table.size() * sizeof(table[0]));
         (void)!cudaMemcpy(d_table, table.data(), table.size() * sizeof(table[0]), cudaMemcpyHostToDevice);
@@ -437,8 +405,6 @@ int run_ar_table() {
         (void)!cudaMemcpy(parts.data(), d_parts, parts.size() * 4, cudaMemcpyDeviceToHost);
         (void)cudaFree(d_table); (void)cudaFree(d_parts); d_parts = nullptr;
         int expert_bad = 0, null_bad = 0, sentinel_bad = 0;
-        // the gathered descriptor arrays are indexed by GROUP (width 2 at n_tok = 2): [expert x2,
-        // expert x1, empty, out-of-range x2, out-of-range x2]
         const int expert_groups[2] = {0, 1}, absent_groups[3] = {2, 3, 4};
         for (int g : expert_groups)
             if (got_g[g].trellis != proj[0].trellis || got_d[g].trellis != proj[2].trellis) {
@@ -447,7 +413,7 @@ int run_ar_table() {
                             (void*) proj[0].trellis, (void*) got_d[g].trellis, (void*) proj[2].trellis);
             }
         for (int g : absent_groups)
-            if (got_g[g].trellis != nullptr || got_d[g].trellis != nullptr) ++null_bad;   // no alias, no garbage
+            if (got_g[g].trellis != nullptr || got_d[g].trellis != nullptr) ++null_bad;
         for (int r = 0; r < routes; ++r) {
             const bool absent = ids[r] == oob || ids[r] == empty;
             for (int j = 0; j < n_embd; ++j)
@@ -471,9 +437,7 @@ int run_ar_table() {
 }
 
 
-// Every fixture on both arms (arm 0 first: the flag is read once per process), then the checks.
 int run_matrix_both_arms() {
-    // (bits, frac): K2, K2.5, K3, K3.5, K4, K4.5, K5
     const int rates[7][2] = {{2, 0}, {2, 1}, {3, 0}, {3, 1}, {4, 0}, {4, 1}, {5, 0}};
     struct Case { Fixture f; const Matrix* a; const Matrix* b; std::vector<float> x; };
     std::deque<Matrix> mats;
@@ -484,12 +448,11 @@ int run_matrix_both_arms() {
         mats.push_back(make_matrix(8, 8, bits, frac, (uint32_t)(500 + ri)));
         const Matrix* a = &mats[mats.size() - 2];
         const Matrix* b = &mats[mats.size() - 1];
-        for (int rows = 1; rows <= 13; ++rows)    // every row count 1..8 and one two-tile batch (8 + 5)
+        for (int rows = 1; rows <= 13; ++rows)
             cases.push_back({{"K/128x128 single", bits, frac, rows, rows == 13 ? 37 : 0, rows == 13 ? 5 : 0, 0, 0, false, true}, a, nullptr, {}});
-        cases.push_back({{"K/128x128 dual", bits, frac, 8, 37, 5, 0, 3, true, false}, a, b, {}});     // one fused tile
-        cases.push_back({{"K/128x128 dual", bits, frac, 13, 3, 2, 0, 0, true, false}, a, b, {}});     // two tiles (8 + 5)
+        cases.push_back({{"K/128x128 dual", bits, frac, 8, 37, 5, 0, 3, true, false}, a, b, {}});
+        cases.push_back({{"K/128x128 dual", bits, frac, 13, 3, 2, 0, 0, true, false}, a, b, {}});
     }
-    // the DFlash2 block-step shapes at K4 (rows = 8) and the padded output width
     auto add = [&](Matrix m) { mats.push_back(std::move(m)); return &mats.back(); };
     const Matrix* big = add(make_matrix(160, 160, 4, 0, 900));
     const Matrix* big_b = add(make_matrix(160, 160, 4, 0, 901));
@@ -506,7 +469,7 @@ int run_matrix_both_arms() {
         std::mt19937 rng(0xbeef + (unsigned)cases.size() + (unsigned)c.f.rows * 131u + (unsigned)c.f.bits * 17u);
         std::uniform_real_distribution<float> sc(-0.3f, 0.3f);
         c.x.resize((size_t)c.f.rows * c.a->ki * 16);
-        for (auto& v : c.x) v = h2f(to_h(sc(rng)));   // fp16-valued, like the engine's activations
+        for (auto& v : c.x) v = h2f(to_h(sc(rng)));
     }
     std::vector<Outputs> outs[2];
     for (int arm = 0; arm < 2; ++arm) {
@@ -516,17 +479,13 @@ int run_matrix_both_arms() {
     int fails = 0, legacy_bad = 0;
     for (size_t i = 0; i < cases.size(); ++i) {
         const Case& c = cases[i];
-        legacy_bad += check_fixture(c.f, *c.a, c.b, c.x, outs[0][i], nullptr, "MR_RDNA=0", /*quiet=*/true);
+        legacy_bad += check_fixture(c.f, *c.a, c.b, c.x, outs[0][i], nullptr, "MR_RDNA=0", true);
         std::printf("  ");
         fails += check_fixture(c.f, *c.a, c.b, c.x, outs[1][i], &outs[0][i], "MR_RDNA=1");
     }
     std::printf("matrix: %zu fixtures, legacy arm failures=%d, MR_RDNA=1 arm failures=%d\n", cases.size(), legacy_bad, fails);
     return fails + legacy_bad;
 }
-// --bench: GPU latency of exl3_dense_gemv_multi / exl3_dense_gemv_pair_multi on the DFlash2 drafter's
-// block-step shapes (rows = 8, K4 mul1, random weights of the real dimensions), one stream, 30 calls
-// back to back inside one event pair (so launch gaps do not hide inside the number), median of 15
-// batches after 5 warm-ups.  Run once per arm: STRATA_EXL3_DENSE_MR_RDNA=0 and =1.
 int run_bench() {
     struct Shape { const char* name; int ki, nj; bool dual, swiglu; };
     const Shape shapes[] = {
@@ -583,11 +542,11 @@ int run_bench() {
             float el = 0.f;
             chk(cudaEventSynchronize(e1), "sync");
             chk(cudaEventElapsedTime(&el, e0, e1), "elapsed");
-            ms.push_back((double)el * 1000.0 / reps);   // us per call
+            ms.push_back((double)el * 1000.0 / reps);
         }
         std::sort(ms.begin(), ms.end());
         const double median = ms[ms.size() / 2], lo = ms.front(), hi = ms.back();
-        const double bytes = (double)a.trellis.size() * 2 + (sh.dual ? (double)b.trellis.size() * 2 : 0.0);   // both projections of a dual
+        const double bytes = (double)a.trellis.size() * 2 + (sh.dual ? (double)b.trellis.size() * 2 : 0.0);
         std::printf("bench %-40s : %9.1f us/call (min %8.1f, max %8.1f)  weights %.1f MiB -> %.0f GiB/s\n",
                     sh.name, median, lo, hi, bytes / 1048576.0, bytes / (median * 1e-6) / (1 << 30));
         (void)cudaEventDestroy(e0); (void)cudaEventDestroy(e1);
@@ -595,7 +554,7 @@ int run_bench() {
     return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (!strata::kernels::exl3_dense_mr_available()) {
@@ -608,18 +567,16 @@ int main(int argc, char** argv) {
     fails += run_matrix_both_arms();
     fails += run_ar_table();
     ::setenv("STRATA_EXL3_DENSE_MR_RDNA", "1", 1);
-    // the real dense shapes of the 3bpw model (mul1, K=5) plus codebook/bitrate coverage
-    fails += run(160, 640, 5, 2, 1, 21);    // attn in_proj_qkv 2560x10240, m=1
-    fails += run(160, 640, 5, 2, 5, 22);    // same, a 5-row window step
-    fails += run(160, 640, 5, 2, 8, 23);    // a full row tile
-    fails += run(160, 160, 5, 2, 3, 24);    // attn o_proj 2560x2560, odd tail rows
-    fails += run(40, 40, 5, 2, 6, 25);      // shared expert down 640x640, parts > 1 shape
-    fails += run(160, 8, 5, 2, 4, 26);      // narrow out (k_proj-like), k-split path
-    fails += run(8, 8, 3, 2, 7, 27);        // small mul1
-    fails += run(16, 24, 4, 1, 5, 28);      // mcg fallback
-    fails += run(16, 16, 2, 0, 5, 29);      // 3inst fallback
-    fails += run(8, 40, 6, 2, 5, 30);       // wide (K>5) two-funnel path
-    // bit-identity: rows of a multi call vs singles, every tile size and tail
+    fails += run(160, 640, 5, 2, 1, 21);
+    fails += run(160, 640, 5, 2, 5, 22);
+    fails += run(160, 640, 5, 2, 8, 23);
+    fails += run(160, 160, 5, 2, 3, 24);
+    fails += run(40, 40, 5, 2, 6, 25);
+    fails += run(160, 8, 5, 2, 4, 26);
+    fails += run(8, 8, 3, 2, 7, 27);
+    fails += run(16, 24, 4, 1, 5, 28);
+    fails += run(16, 16, 2, 0, 5, 29);
+    fails += run(8, 40, 6, 2, 5, 30);
     fails += run_bits(160, 640, 5, 2, 2, 31);
     fails += run_bits(160, 640, 5, 2, 3, 32);
     fails += run_bits(160, 640, 5, 2, 4, 33);

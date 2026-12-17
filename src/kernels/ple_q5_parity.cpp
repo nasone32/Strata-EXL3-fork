@@ -1,5 +1,3 @@
-// Real-artifact Q5_0 / Q5_1 / Q8_0 PLE rows against ggml's reference dequantizer, through both readers (the mapped
-// one and the direct SSD reader).
 #define NOMINMAX
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -13,8 +11,6 @@
 
 namespace {
 
-// Largest absolute difference between the table's rows and ggml's dequantization of the same bytes, single rows
-// and one 16-row batch; -1 when the table cannot be opened or read.
 double check(const char* path, strata::kernels::PleIo mode, const uint8_t* bytes, size_t row_bytes,
              const ggml_type_traits* traits, std::string& format, size_t& n_rows) {
     strata::kernels::PleIoOptions options;
@@ -52,7 +48,7 @@ double check(const char* path, strata::kernels::PleIo mode, const uint8_t* bytes
     return max_abs;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc != 2) {
@@ -61,8 +57,6 @@ int main(int argc, char** argv) {
     }
     strata::GgufFile gguf(argv[1]);
     const auto* tensor = gguf.find("per_layer_token_embd.weight");
-    // Q5_0 (#296: OrcaRouter's Q4_K_S), Q5_1 (a Q5_K_M GGUF), Q8_0 (UD-Q6_K_XL, Swift-1.5 Q4_K_L): 5 blocks of
-    // 32 per row
     if (!tensor || (tensor->type != GGML_TYPE_Q5_0 && tensor->type != GGML_TYPE_Q5_1 && tensor->type != GGML_TYPE_Q8_0) ||
         tensor->shape.size() != 2 || tensor->shape[0] != 160) {
         std::fprintf(stderr, "expected a Q5_0, Q5_1 or Q8_0 PLE [160, N]\n");

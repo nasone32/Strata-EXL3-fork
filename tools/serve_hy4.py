@@ -18,10 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
-from gguf_reader import GGUFFile  # noqa: E402
-import run_hy4  # noqa: E402
-from serve import server as srv  # noqa: E402
-from serve.frontend import TemplateRequestError  # noqa: E402
+from gguf_reader import GGUFFile
+import run_hy4
+from serve import server as srv
+from serve.frontend import TemplateRequestError
 
 
 def _cache_slots(value: str) -> str:
@@ -137,8 +137,6 @@ class Hy4ChatTemplate:
             if mc.get("content") is None:
                 mc["content"] = ""
             if mc.get("tool_calls"):
-                # Some stored histories omit call IDs. The template uses an empty ID
-                # to fall back to the given order when it cannot match a result.
                 mc["tool_calls"] = [{"tool_call_id": "", **call} for call in mc["tool_calls"]]
             clean_msgs.append(mc)
         return self.template.render(
@@ -284,8 +282,6 @@ def main() -> int:
     if a.host not in ("127.0.0.1", "localhost", "::1") and not a.api_key.strip():
         ap.error("refusing to expose server beyond 127.0.0.1 without --api-key (or STRATA_API_KEY)")
 
-    # Resolve Band-8 RAM arena (enabled by default; user opts out explicitly via --no-expert-arena),
-    # bundled route profile, online --expert-adapt, and bundled EXL3 DFly2 drafter
     use_arena = a.expert_arena
     if use_arena is None:
         use_arena = bool(a.model.is_dir())
@@ -309,7 +305,6 @@ def main() -> int:
     if not a.dry_run:
         if not a.engine_bin.is_file():
             ap.error(f"engine binary not found: {a.engine_bin} (build target strata-hy4 first)")
-        # Verify port availability up front before staging 52 GiB!
         try:
             srv.Server((a.host, a.port), srv.BaseHTTPRequestHandler).server_close()
         except OSError as e:
@@ -325,7 +320,6 @@ def main() -> int:
         ap.error(f"{a.model} has no chat_template")
     tpl = Hy4ChatTemplate(chat_tpl_src, default_effort=a.reasoning_effort)
 
-    # Configure global EOS IDs in `serve.server` for this process
     srv.EOS_IDS = {eos_id}
 
     eng_args = [

@@ -1,7 +1,3 @@
-// src/kernels/exl3_moe_layer_check.cpp - a full layer's EXL3 MoE (10 routed experts) on the GPU vs the CPU
-// reference, on REAL weights.  Needs the downloaded model; not a ctest.
-//
-// Usage: exl3_moe_layer_check <model_dir> <layer> <n_experts> [k]
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/kernels/exl3_experts.hpp"
 #include "strata/kernels/cpu/exl3.hpp"
@@ -58,7 +54,6 @@ int main(int argc, char** argv) {
         for (int i = 0; i < k; ++i) { ids[i] = i; w[i] = std::fabs(sc(rng)) + 0.05f; wsum += w[i]; }
         for (auto& v : w) v /= wsum;
 
-        // GPU (x and out are device buffers)
         uint16_t* d_x = nullptr; uint16_t* d_out = nullptr;
         if (cudaMalloc(&d_x, (size_t) 2560 * 2) != cudaSuccess || cudaMalloc(&d_out, (size_t) 2560 * 2) != cudaSuccess) {
             std::fprintf(stderr, "cudaMalloc failed\n"); return 1;
@@ -71,7 +66,6 @@ int main(int argc, char** argv) {
         (void) cudaMemcpy(out_gpu.data(), d_out, (size_t) 2560 * 2, cudaMemcpyDeviceToHost);
         std::printf("GPU run returned\n"); std::fflush(stdout);
 
-        // ---- timing: expert FFN compute throughput (one layer, k experts) ----
         {
             (void) cudaDeviceSynchronize();
             const int iters = 200;
@@ -89,7 +83,6 @@ int main(int argc, char** argv) {
                         ms, k, 1000.0 / (ms * 48.0));
         }
         (void) cudaFree(d_x); (void) cudaFree(d_out);
-        // CPU reference
         std::printf("running CPU...\n"); std::fflush(stdout);
         auto cpu_loop = [&](std::vector<float>& acc_out) {
             const std::string prefix = "model.language_model.layers." + std::to_string(layer) + ".mlp.experts.";

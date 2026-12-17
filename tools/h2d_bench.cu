@@ -1,6 +1,3 @@
-// 0.1.43 5.2: do two streams move host->device data faster than one (both copy engines)?  And what does one layer's
-// worth of expert-sized copies cost end to end (issue, copy, host function, sync)?
-//   nvcc -O2 -o h2d_bench tools/h2d_bench.cu && ./h2d_bench [device]
 #include <cuda_runtime.h>
 #include <algorithm>
 #include <chrono>
@@ -18,11 +15,10 @@ int main(int argc, char** argv) {
     cudaDeviceProp p;
     CK(cudaGetDeviceProperties(&p, dev));
     std::printf("%s asyncEngineCount=%d\n", p.name, p.asyncEngineCount);
-    const size_t blob = 1382400;                    // a Q2_0 expert
-    const size_t nb = 256;                          // blobs in the arena
+    const size_t blob = 1382400;
+    const size_t nb = 256;
     const size_t arena_bytes = nb * blob;
     uint8_t* host = nullptr;
-    // like the engine's arena: plain pages registered with cudaHostRegister (PORTABLE)
     host = (uint8_t*) aligned_alloc(2 << 20, (arena_bytes + (2 << 20) - 1) / (2 << 20) * (2 << 20));
     for (size_t i = 0; i < arena_bytes; i += 4096) host[i] = (uint8_t) i;
     CK(cudaHostRegister(host, arena_bytes, cudaHostRegisterPortable));
@@ -31,7 +27,6 @@ int main(int argc, char** argv) {
     cudaStream_t s[2];
     for (int i = 0; i < 2; ++i) CK(cudaStreamCreateWithFlags(&s[i], cudaStreamNonBlocking));
 
-    // 1. throughput: N blobs, one stream vs two streams (alternate blobs)
     for (int nstreams = 1; nstreams <= 2; ++nstreams) {
         double best = 1e9;
         for (int rep = 0; rep < 7; ++rep) {
@@ -42,7 +37,6 @@ int main(int argc, char** argv) {
         }
         std::printf("throughput %d stream(s): %.3f ms for %zu blobs = %.2f GB/s\n", nstreams, best, nb, arena_bytes / best / 1e6);
     }
-    // 1b. the same with each stream copying one big contiguous range
     for (int nstreams = 1; nstreams <= 2; ++nstreams) {
         double best = 1e9;
         for (int rep = 0; rep < 7; ++rep) {
@@ -54,7 +48,6 @@ int main(int argc, char** argv) {
         }
         std::printf("big range %d stream(s): %.3f ms for %zu bytes = %.2f GB/s\n", nstreams, best, 64 * blob, 64 * blob / best / 1e6);
     }
-    // 2. per-layer latency: k blobs, then a host function, then wait for it (the engine's flag B)
     for (int k : {1, 2, 4, 8, 16}) {
         for (int nstreams = 1; nstreams <= 2; ++nstreams) {
             std::vector<double> v;

@@ -1,12 +1,3 @@
-// tests/core/gguf_geometry_test.cpp - the model's geometry from its GGUF metadata (strata::read_geometry) and the
-// check against the shape the kernels are compiled for (strata::geometry_unsupported, check_architecture), on
-// synthetic GGUFs: no model, no GPU.
-//
-// The full key set is the one Unsloth's Qwen3.8-Flash-Next UD-IQ4_XS carries (read from its first shard).  Then
-// the cases: a file with only the six keys the guard has always required, a pruned expert count, keys that
-// describe one thing twice and disagree, and a shape the kernels are not compiled for.
-//
-// `gguf_geometry_test --real SHARD1`: the geometry a real model's metadata shard declares, and the verdict.
 #include "gguf_fixture.hpp"
 
 #include <chrono>
@@ -46,8 +37,6 @@ std::vector<uint64_t> ratios(int64_t layers, int64_t interval, uint64_t block) {
     return r;
 }
 
-/// Qwen3.8-Flash-Next's metadata as its GGUF carries it (the PLE and rope-section keys the reader does not use
-/// are left out), with a vocabulary of `vocab` tokens.
 std::vector<fixture::Kv> full_keys(size_t vocab = 1000) {
     using namespace fixture;
     const std::string p = "qwen4exp.";
@@ -84,7 +73,6 @@ std::vector<fixture::Kv> full_keys(size_t vocab = 1000) {
             strs("tokenizer.ggml.tokens", tokens)};
 }
 
-/// `kv` with `key` replaced by `v` (or removed, when `v` is null).
 std::vector<fixture::Kv> with(std::vector<fixture::Kv> kv, const std::string& key, const fixture::Kv* v) {
     for (auto it = kv.begin(); it != kv.end(); ++it)
         if (it->key == key) {
@@ -152,7 +140,7 @@ int real_model(const std::string& shard) {
         return 1;
     }
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
@@ -169,7 +157,6 @@ int main(int argc, char** argv) {
         check(r.unsupported.empty() && r.guard.empty(), "  which the kernels run, and the guard passes");
     }
     {
-        // the six keys tests/core/native_dense_ple_key_test.cpp writes: everything else is the compiled value
         const std::vector<fixture::Kv> six = {
             fixture::str("general.architecture", "qwen4exp"), fixture::u32(p + "block_count", 48),
             fixture::u32(p + "embedding_length", 2560),       fixture::u32(p + "expert_count", 512),
@@ -186,7 +173,6 @@ int main(int argc, char** argv) {
         }
     }
     {
-        // GSQ-RCO Coder: fewer experts, read from the file and run by the same kernels
         const fixture::Kv e = fixture::u32(p + "expert_count", 384), k = fixture::u32(p + "expert_used_count", 8);
         const Result r = run(d.path, with(with(full_keys(), e.key, &e), k.key, &k));
         check(r.read_err.empty() && r.g.n_expert == 384 && r.g.n_expert_used == 8 && r.guard.empty(),
@@ -199,7 +185,6 @@ int main(int argc, char** argv) {
               "0 experts per token is refused");
     }
     {
-        // keys that describe one thing twice must agree
         const fixture::Kv vl = fixture::u32(p + "attention.value_length", 128);
         check(has(run(d.path, with(full_keys(), vl.key, &vl)).read_err, "attention.value_length = 128"),
               "a value head width other than the key head width is refused");
@@ -228,7 +213,6 @@ int main(int argc, char** argv) {
               "a float where a count belongs is refused");
     }
     {
-        // a consistent file of another shape reads, and the kernels refuse it naming the key
         const fixture::Kv bc = fixture::u32(p + "block_count", 40);
         const fixture::Kv cr = fixture::u32s(p + "attention.compress_ratios", ratios(40, 4, 4));
         const Result r = run(d.path, with(with(full_keys(), bc.key, &bc), cr.key, &cr));
@@ -254,8 +238,6 @@ int main(int argc, char** argv) {
               "another architecture is refused by name, by the reader and the guard");
     }
     {
-        // Qwen3.8-27B's own keys (qwen35, dense): the reader names the architecture, not the first qwen4exp key it
-        // misses (which is what generate printed before the reader checked the name)
         const std::vector<fixture::Kv> dense = {
             fixture::str("general.architecture", "qwen35"), fixture::u32("qwen35.block_count", 65),
             fixture::u32("qwen35.embedding_length", 5120), fixture::u32("qwen35.feed_forward_length", 17408),

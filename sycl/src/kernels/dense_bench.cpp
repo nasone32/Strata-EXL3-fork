@@ -1,9 +1,3 @@
-// sycl/src/kernels/dense_bench.cpp - the decode window's dense GEMVs (native_mmvq) at the model's shapes and formats:
-// NMAT different matrices per shape captured in one graph, so the weights stream from DRAM as in the engine (a window
-// reads every layer's matrix once); us per call, GB/s of weights, and an FNV hash of the outputs so two builds or two
-// STRATA_MMVQ_* settings can be compared bit for bit.
-//
-//     dense_bench [type ...]      (default: 14 13 12 23 = Q6_K Q5_K Q4_K IQ4_XS)
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -24,16 +18,15 @@ const char* name_of(int t) {
     switch (t) { case 14: return "Q6_K"; case 13: return "Q5_K"; case 12: return "Q4_K"; case 23: return "IQ4_XS";
                  case 8: return "Q8_0"; default: return "?"; }
 }
-// random blocks with a finite, small fp16 scale (at the format's offset) so the outputs are finite
 void fill(int t, std::vector<uint8_t>& w, std::mt19937& rng) {
     std::uniform_int_distribution<int> b(0, 255);
     for (auto& v : w) v = (uint8_t) b(rng);
     const size_t bs = t == 14 ? 210 : t == 13 ? 176 : t == 12 ? 144 : t == 23 ? 136 : 34;
     const size_t off = t == 14 ? 208 : 0;
     for (size_t o = 0; o + bs <= w.size(); o += bs) {
-        const uint16_t h = (uint16_t) (0x1400 | (b(rng) & 0x3ff));          // ~2^-10
+        const uint16_t h = (uint16_t) (0x1400 | (b(rng) & 0x3ff));
         std::memcpy(&w[o + off], &h, 2);
-        if (t == 12 || t == 13) std::memcpy(&w[o + 2], &h, 2);             // dmin
+        if (t == 12 || t == 13) std::memcpy(&w[o + 2], &h, 2);
     }
 }
 uint64_t fnv(const float* p, size_t n) {
@@ -42,7 +35,7 @@ uint64_t fnv(const float* p, size_t n) {
     for (size_t i = 0; i < n; ++i) { h ^= u[i]; h *= 1099511628211ull; }
     return h;
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::vector<int> types;

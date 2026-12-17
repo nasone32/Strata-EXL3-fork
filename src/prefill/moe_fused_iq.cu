@@ -1,24 +1,3 @@
-// src/prefill/moe_fused_iq.cu - see include/strata/prefill/moe_fused_iq.hpp (#136: the native packs' prompt experts on
-// the fused int8 kernels of moe_fused.cu).
-//
-// The arithmetic.  An activation block of 32 values is x = d_x * a, a = round(x / d_x) in -127..127, stored in natural
-// order (per 64 values: 64 codes, then {d_0, d_1} and 8 unused bytes - 80 bytes, the Q2_0 path's size).  A weight
-// block of 32 (or 16) values is w = d_w * q with q an int8: the i-quants' codebook entries with their signs applied
-// (IQ2_XXS / IQ2_XS / IQ2_S: 0..43, IQ3_XXS: 0..62, IQ3_S: 0..15, IQ4_XS / IQ4_NL: -127..113), Q2_0's code - 1.  So
-//     sum w x = d_w * d_x * sum q a,     |sum q a| <= 32 * 127 * 127 < 2^22,
-// and the int32 dot becomes a float exactly with one float add: the mma starts from C = 0x4B400000 (the bits of
-// 1.5 * 2^23), so as_float(D) - 1.5 * 2^23 is the dot.  Per output and 32 values: that add, d_w * d_x, one fma (the
-// formats with a scale per 16 values: two dots, each times its d_w, then d_x).  d_w is llama.cpp's own: IQ2_XXS
-// d (2s + 1) / 8, IQ2_XS / IQ2_S d (2s + 1) / 8 per 16, IQ3_XXS d (2s + 1) / 4, IQ3_S d (2s + 1), IQ4_XS d (s - 32),
-// IQ4_NL and Q2_0 d (dequantize_row_* in ggml-quants.c, mmq-load-tiles.cuh).
-//
-// The load stage.  Per 64 values of K (a stage), a thread decodes one 32-value sub-block of one of the work item's
-// weight rows: its block bytes are read from the blob with 16-bit loads (the GGUF blocks are 2-byte aligned: 66 / 74 /
-// 82 / 98 / 110 / 136 / 18 bytes) one stage ahead into registers (and two 256-value blocks ahead into L2), then turned
-// into 32 int8 and the sub-block's scales in shared memory, double-buffered.  The codebooks live in shared memory (up
-// to 8 KB, IQ2_S).  The activations arrive by cp.async, four stages deep, as in moe_fused.cu; the fragments come by
-// ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
-// (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 
@@ -47,28 +26,19 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, {d0, d1}, 8 unused
-constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
+constexpr int AB = 80;
+constexpr int MAGIC = 0x4B400000;
 constexpr float MAGICF = 12582912.0f;
-// 16 warps, each 64 weight rows x 16 routed rows; WW of them along the weight rows and 16 / WW along the routed rows: a
-// work item is (WR = 64 WW weight rows) x (TR = 256 / WW routed rows of one expert) - 256 x 64 or 128 x 128, chosen
-// per launch by the rows per expert (pick_ww)
 constexpr int THREADS = 512;
-constexpr int WLD = 80;                 // bytes per decoded weight row of a stage: 64 int8 + 16 (no bank conflicts)
+constexpr int WLD = 80;
 __host__ __device__ constexpr int tile_rows(int ww) { return 256 / ww; }
 __host__ __device__ constexpr int weight_rows(int ww) { return 64 * ww; }
-constexpr int ASTAGES = 4;              // cp.async depth of the activations (64 values of K a stage)
-constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;   // K of gate/up (n_embd) and of down (n_ff)
+constexpr int ASTAGES = 4;
+constexpr int GU_ROWS_K = 2560, D_ROWS_K = 640;
 
-// the formats (ggml type ids)
 constexpr int T_IQ2_XXS = GGML_TYPE_IQ2_XXS, T_IQ2_XS = GGML_TYPE_IQ2_XS, T_IQ2_S = GGML_TYPE_IQ2_S,
               T_IQ3_XXS = GGML_TYPE_IQ3_XXS, T_IQ3_S = GGML_TYPE_IQ3_S, T_IQ4_XS = GGML_TYPE_IQ4_XS,
               T_IQ4_NL = GGML_TYPE_IQ4_NL, T_Q2_0 = GGML_TYPE_Q2_0,
-              // Aurora (opt-in, HIP gfx11 only): Unsloth UD-Q4_K_XL's experts - gate/up Q4_K (one layer Q5_K), down Q5_1
-              // (five layers Q8_0).  Their weights are w = d_w q + m_w (a minimum), so a sub-block's dot is
-              //   sum w x = d_x (d_w sum q a + m_w sum a):
-              // the activation blocks carry sum a per 32 values in their eight spare bytes (quant_act_nat_kernel and
-              // the H epilogue write it for every path; no other format reads it)
               T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K, T_Q5_1 = GGML_TYPE_Q5_1, T_Q8_0 = GGML_TYPE_Q8_0;
 static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeof(block_iq2_s) == 82 &&
               sizeof(block_iq3_xxs) == 98 && sizeof(block_iq3_s) == 110 && sizeof(block_iq4_xs) == 136 &&
@@ -76,12 +46,10 @@ static_assert(sizeof(block_iq2_xxs) == 66 && sizeof(block_iq2_xs) == 74 && sizeo
               sizeof(block_q5_K) == 176 && sizeof(block_q5_1) == 24 && sizeof(block_q8_0) == 34,
               "the block layouts this file decodes");
 
-// block bytes, scale per 16 values, codebook bytes in shared memory
 __host__ __device__ constexpr int block_bytes(int t) {
     return t == T_IQ2_XXS ? 66 : t == T_IQ2_XS ? 74 : t == T_IQ2_S ? 82 : t == T_IQ3_XXS ? 98 : t == T_IQ3_S ? 110
          : t == T_IQ4_XS ? 136 : t == T_Q4_K ? 144 : t == T_Q5_K ? 176 : t == T_Q5_1 ? 24 : t == T_Q8_0 ? 34 : 18;
 }
-// the formats with a minimum (w = d q + m), and the raw words a sub-block's load stage holds
 __host__ __device__ constexpr bool has_min(int t) { return t == T_Q4_K || t == T_Q5_K || t == T_Q5_1; }
 __host__ __device__ constexpr int raw_words(int t) {
     return t == T_Q4_K ? 10 : t == T_Q5_K ? 18 : t == T_Q5_1 ? 6 : t == T_Q8_0 ? 9 : 5;
@@ -96,7 +64,6 @@ __host__ __device__ constexpr size_t smem_bytes(int t, int ww) {
            (size_t) tile_rows(ww) * 4 + grid_bytes(t);
 }
 
-// moe_fused.cu's grouping tables (the same layout: fused::group writes them)
 struct Tables {
     int32_t *cnt, *off, *fill, *ts;
     int2* tiles;
@@ -108,7 +75,6 @@ Tables tables(void* scratch, int n_expert) {
             (int2*) ((uint8_t*) scratch + tiles_at(n_expert))};
 }
 
-// ---- activations in natural order: one warp per 64 values
 __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, uint8_t* __restrict__ xa) {
     const int64_t w = (int64_t) blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
     const int lane = threadIdx.x & 31;
@@ -124,7 +90,7 @@ __global__ void quant_act_nat_kernel(const float* __restrict__ x, int64_t nblk, 
     const int c0 = a0 > 0.0f ? __float2int_rn(v0 * (127.0f / a0)) : 0, c1 = a1 > 0.0f ? __float2int_rn(v1 * (127.0f / a1)) : 0;
     out[lane] = (uint8_t) (int8_t) c0;
     out[32 + lane] = (uint8_t) (int8_t) c1;
-    int s0 = c0, s1 = c1;   // the codes' sums per 32 values (the formats with a minimum read them)
+    int s0 = c0, s1 = c1;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
         s0 += __shfl_xor_sync(0xffffffffu, s0, o);
@@ -141,22 +107,17 @@ __device__ __forceinline__ void cp16(void* dst, const void* src) {
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void pf_l2(const void* p) { asm volatile("prefetch.global.L2 [%0];\n" ::"l"(p)); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N)); }
-// d = MAGIC + A (16 x 32 s8, row) * B (32 x 8 s8, col): the int32 dot with the magic bias already added (the C
-// operand), so as_float(d) - 1.5 * 2^23 is the dot as a float
 __device__ __forceinline__ void mma32(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(MAGIC));
 }
-// the same at m16n8k16 (A 16 x 16, B 16 x 8)
 __device__ __forceinline__ void mma16(int (&d)[4], uint32_t a0, uint32_t a1, uint32_t b0) {
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
         : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
         : "r"(a0), "r"(a1), "r"(b0), "r"(MAGIC));
 }
 __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
-// four 8 x 16-byte matrices, row addresses from lanes 0-7, 8-15, 16-23, 24-31: lane (g, t) gets bytes 4t..4t+3 of row g
-// of each - an mma fragment
 __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
@@ -169,28 +130,20 @@ __device__ __forceinline__ void ldsm4(uint32_t (&r)[4], const void* p) {
 #if defined(__HIPCC__)
 __device__ __forceinline__ float dotf(int d) { return __int_as_float(d) - MAGICF; }
 #endif
-// ---- the load stage: a 32-value sub-block's bytes into registers, then int8 and scales
 __device__ __forceinline__ uint32_t ld16(const uint8_t* p) { return *(const uint16_t*) p; }
 __device__ __forceinline__ uint32_t ld32(const uint8_t* p) { return ld16(p) | (ld16(p + 2) << 16); }
 __device__ __forceinline__ float half_at(uint32_t w) { return __half2float(__ushort_as_half((unsigned short) w)); }
-// llama.cpp's sign unpacking: 7 bits of signs, the 8th their parity (bit 7 of v may be anything)
 __device__ __forceinline__ uint32_t unpack_ksigns(uint32_t v) {
     v &= 0xFF;
     const uint32_t p = __popc(v) & 1;
     return (v ^ p << 7) * 0x01010101u;
 }
-// 8 bytes of a codebook entry with the sign byte `s` (broadcast) applied: bits 0-3 to .x, 4-7 to .y
 __device__ __forceinline__ void signed8(uint32_t gx, uint32_t gy, uint32_t s, uint32_t& qx, uint32_t& qy) {
     const uint32_t m0 = __vcmpne4(s & 0x08040201u, 0), m1 = __vcmpne4(s & 0x80402010u, 0);
     qx = __vsub4(gx ^ m0, m0);
     qy = __vsub4(gy ^ m1, m1);
 }
 #if defined(__HIPCC__)
-// gfx11 (Aurora): the signs from a shared-memory table instead of the compare / subtract emulation.  An entry (one per
-// sign byte b; for the 7-bit sign formats per 7 bits, the parity bit folded in) is {m0, c0, m1, c1}: m = 0xFF in the
-// bytes whose sign bit is set (bits 0-3 for .x, 4-7 for .y), c = m & 0x01010101.  q = (g ^ m) + c is -g where the sign
-// is set - the two's complement, byte-wise - and g elsewhere; no byte carries into the next, because no codebook entry
-// has a zero byte (256 - g with g in 1..127; the grids' bytes are 1..62), so it is the bytes signed8 gives.
 __device__ __forceinline__ void signed8t(uint32_t gx, uint32_t gy, const uint4 sg, uint32_t& qx, uint32_t& qy) {
     qx = (gx ^ sg.x) + sg.y;
     qy = (gy ^ sg.z) + sg.w;
@@ -204,9 +157,6 @@ __device__ __forceinline__ uint4 sign_entry(int i, bool parity) {
     return make_uint4(m0, m0 & 0x01010101u, m1, m1 & 0x01010101u);
 }
 #endif
-// 8 nibbles of q4 through a 16-entry int8 table (4 words): the low nibbles' values in .x, the high ones' in .y
-// W (X5): direct-selector form on gfx: p = low 3 bits of each nibble picks within the table half, bit 3 picks the half;
-// exhaustively bit-exact over all 2^32 inputs (X5). Disable with -DSTRATA_W_NO_T16.
 #if defined(__HIPCC__) && !defined(STRATA_W_NO_T16)
 __device__ __forceinline__ uint32_t table16_one(uint32_t x, const uint32_t (&t)[4]) {
     const uint32_t p = x & 0x07070707u;
@@ -232,9 +182,6 @@ __device__ __forceinline__ void table16(uint32_t q4, const uint32_t (&t)[4], uin
 }
 #endif
 
-// Raw bytes of sub-block `ib` of the block at `bp` (IQ: the 256-value super-block, ib 0..7; Q2_0: the 64-value block,
-// ib 0..1; IQ4_NL: the 32-value block).
-// 32 bits at a 2-byte aligned address (one load when it is 4-byte aligned)
 __device__ __forceinline__ uint32_t ld32a(const uint8_t* p) {
     return ((uintptr_t) p & 3) == 0 ? *(const uint32_t*) p : ld32(p);
 }
@@ -262,8 +209,6 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
         for (int k = 0; k < 4; ++k) w[k] = ld32(bp + 2 + 4 * k);
         w[4] = ld16(bp);
     } else if constexpr (T == T_Q4_K || T == T_Q5_K) {
-        // qs: 32 bytes of the sub-block pair (ib / 2), the nibble chosen in convert; w[8] = d | dmin << 16; w[9]: the
-        // scale/min bytes (get_scale_min_k4's: ib < 4: sc[ib], sc[ib + 4]; else sc[ib + 4], sc[ib - 4], sc[ib]), ib << 24
         constexpr int QS = T == T_Q4_K ? 16 : 48;
         const uint8_t* q = bp + QS + 32 * (ib >> 1);
 #pragma unroll
@@ -275,23 +220,22 @@ template <int T, int NW> __device__ __forceinline__ void load_unit(const uint8_t
         w[9] |= (uint32_t) ib << 24;
         if constexpr (T == T_Q5_K) {
 #pragma unroll
-            for (int k = 0; k < 8; ++k) w[10 + k] = ld32a(bp + 16 + 4 * k);   // qh
+            for (int k = 0; k < 8; ++k) w[10 + k] = ld32a(bp + 16 + 4 * k);
         }
-    } else if constexpr (T == T_Q5_1) {   // d, m, qh, qs[16]
+    } else if constexpr (T == T_Q5_1) {
 #pragma unroll
         for (int k = 0; k < 4; ++k) w[k] = ld32a(bp + 8 + 4 * k);
         w[4] = ld32a(bp + 4);
         w[5] = ld32a(bp);
-    } else if constexpr (T == T_Q8_0) {   // d, qs[32]
+    } else if constexpr (T == T_Q8_0) {
 #pragma unroll
         for (int k = 0; k < 8; ++k) w[k] = ld32(bp + 2 + 4 * k);
         w[8] = ld16(bp);
-    } else {   // Q2_0
+    } else {
         w[0] = ld32(bp + 2 + 8 * ib); w[1] = ld32(bp + 6 + 8 * ib); w[2] = ld16(bp);
     }
 }
 
-// The sub-block as 32 int8 (q[0..7], natural order) and its scales (s0: values 0-15, s1: 16-31).
 template <int T, int NW>
 __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* grid, const uint32_t (&kv)[4],
                                         uint32_t (&q)[8], float& s0, float& s1, const uint4* sgn = nullptr) {
@@ -300,8 +244,8 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
         uint32_t sc, mn;
         if (ib < 4) { sc = w[9] & 63; mn = (w[9] >> 8) & 63; }
         else {
-            sc = ((w[9] & 0xF) | (((w[9] >> 8) & 0xC0) >> 2));   // sc[ib + 4] & 15 | (sc[ib - 4] >> 6) << 4
-            mn = (((w[9]) >> 4) & 0xF) | (((w[9] >> 16) & 0xC0) >> 2);   // sc[ib + 4] >> 4 | (sc[ib] >> 6) << 4
+            sc = ((w[9] & 0xF) | (((w[9] >> 8) & 0xC0) >> 2));
+            mn = (((w[9]) >> 4) & 0xF) | (((w[9] >> 16) & 0xC0) >> 2);
         }
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
@@ -398,7 +342,7 @@ __device__ __forceinline__ void convert(const uint32_t (&w)[NW], const uint8_t* 
 #pragma unroll
         for (int k = 0; k < 4; ++k) table16(w[k], kv, q[k], q[4 + k]);
         s0 = s1 = T == T_IQ4_XS ? half_at(w[4]) * (float) ((int) (w[4] >> 16) - 32) : half_at(w[4]);
-    } else {   // Q2_0: code - 1 via a byte table {-1, 0, 1, 2}
+    } else {
 #pragma unroll
         for (int h = 0; h < 4; ++h) {
             const uint32_t c = (w[h >> 1] >> (16 * (h & 1))) & 0xFFFF;
@@ -421,11 +365,6 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
 }
 #endif
 
-// One work item = (TR routed rows of expert e - one or two of group()'s 64-row tiles -, a block of WR weight rows);
-// a persistent grid walks the batch's items.  GU: gate/up rows of WR / 2 features (format WT) against the rows'
-// tokens' activations, SwiGLU, H to int8 per 32 features into `out`.  !GU: down rows (format WT) against H, FP32 into
-// `dm`.  Warp (wf, wt): weight rows 64 wf.. as four m16 tiles (GU: a tile = 8 features, gate rows as mma rows 0-7 and
-// up rows as 8-15, so a lane holds gate and up of one feature), routed rows 16 wt.. as two n8.
 template <int WT, bool GU, int WW>
 __global__ void __launch_bounds__(THREADS, 1)
 native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
@@ -433,17 +372,17 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int TR = tile_rows(WW), WR = weight_rows(WW);
     constexpr int WT_BYTES = WR * WLD, WS_FLOATS = WR * 4, ACT_STAGE = TR * AB;
-    constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;   // 64-value stages along K
-    constexpr int NFB = (GU ? 1280 : 2560) / WR;          // weight-row blocks per tile
-    constexpr int ACT_LD = NS * AB;                       // bytes per activation row: 3200 (a token), 800 (a row's H)
+    constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;
+    constexpr int NFB = (GU ? 1280 : 2560) / WR;
+    constexpr int ACT_LD = NS * AB;
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
     extern __shared__ __align__(16) uint8_t smem[];
-    uint8_t* wt = smem;                                               // [2][WR][WLD] decoded int8 weights
-    float* ws = (float*) (smem + 2 * WT_BYTES);                       // [2][WR][4] their scales per 16 values
-    uint8_t* stages = (uint8_t*) (ws + 2 * WS_FLOATS);                // [ASTAGES][TR][AB] activations
-    int* srow = (int*) (stages + ASTAGES * ACT_STAGE);                // [TR] the activation row of each tile row
-    uint8_t* sgrid = (uint8_t*) (srow + TR);                          // the codebook
+    uint8_t* wt = smem;
+    float* ws = (float*) (smem + 2 * WT_BYTES);
+    uint8_t* stages = (uint8_t*) (ws + 2 * WS_FLOATS);
+    int* srow = (int*) (stages + ASTAGES * ACT_STAGE);
+    uint8_t* sgrid = (uint8_t*) (srow + TR);
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, tig = lane & 3;
     const int wf = warp % WW, nb0 = 16 * (warp / WW);
@@ -456,36 +395,27 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
     }
-    // Local weight rows: m tile i of warp wf is rows 64 wf + 16 i.. (mma rows g and g + 8: rows +g and +8+g).  For
-    // gate/up a tile is 8 features, its gate rows then its up rows, so a lane holds gate and up of one feature.  The
-    // fragments come by ldmatrix: lane l gives the address of row (l & 7) of matrix l >> 3 - A: {rows 0-7, rows 8-15}
-    // x {bytes 0-15, 16-31} of a 32-value chunk; B: {tokens nb0 + 0-7, + 8-15} x {bytes 0-15, 16-31}.
     const int lm = lane >> 3, l8 = lane & 7;
     const int a_off = (64 * wf + 8 * (lm & 1) + l8) * WLD + 16 * (lm >> 1);
     const int b_off = (nb0 + 8 * (lm >> 1) + l8) * AB + 16 * (lm & 1);
-    // this thread's decode unit (the first 2 WR threads): local weight row ur, sub-block uj of each stage
     const bool dec = tid < 2 * WR;
     const int ur = dec ? tid >> 1 : 0, uj = tid & 1;
     const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int2 tl = tb.tiles[t0 + w / NFB];
         const int fb = w % NFB, e = tl.x, row0 = tl.y;
-        if ((row0 - tb.off[e]) % TR != 0) continue;              // a 64-row tile inside an earlier item's TR rows
+        if ((row0 - tb.off[e]) % TR != 0) continue;
         const int nrows = min(TR, tb.off[e + 1] - row0);
         const uint8_t* blob = b.blob[e - b.e0];
         const int rbase = fb * WR;
-        // local row ur: gate/up - feature (WR / 2) fb + 8 (ur >> 4) + (ur & 7), its up row when bit 3 is set
         const uint8_t* wrow = GU ? blob + ((ur & 8) ? geo.up_off : 0) +
                                        (size_t) (fb * (WR / 2) + 8 * (ur >> 4) + (ur & 7)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
-        auto unit = [&](int s) -> const uint8_t* {                  // the block of stage s's sub-block
+        auto unit = [&](int s) -> const uint8_t* {
             if (GU) return wrow + (s >> 2) * BS;
             return WT == T_IQ4_NL ? wrow + (2 * s + uj) * BS : wrow + s * BS;
         };
         auto sub = [&](int s) { return GU ? 2 * (s & 3) + uj : uj; };
-        // the weight bytes into L2 ahead of the register loads (one stage ahead only - less than a DRAM round trip):
-        // gate/up PF super-blocks ahead (the row's two threads take a block's first and last line), down the whole row
-        // slice at once (180 or 360 bytes a row)
         constexpr int PF = 2;
         auto prefetch_sb = [&](int sb) {
             if (dec && sb < GU_ROWS_K / 256) pf_l2(wrow + sb * BS + (uj ? BS - 1 : 0));
@@ -496,11 +426,9 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
         } else if (dec) {
             for (size_t o = 128 * (size_t) uj; o < geo.d_row + 127; o += 256) pf_l2(wrow + min(o, geo.d_row - 1));
         }
-        __syncthreads();                                          // the previous item is done with the buffers
+        __syncthreads();
         if (tid < TR) srow[tid] = tid < nrows ? (GU ? src[row0 + tid] : row0 + tid) : -1;
-        __syncthreads();                                          // srow
-        // the rows past the item's end are not loaded: a warp entirely past it skips the products, and the columns
-        // of a partial one are never written (no reduction mixes columns)
+        __syncthreads();
         auto load_act = [&](int s) {
             uint8_t* st = stages + (s % ASTAGES) * ACT_STAGE;
             for (int c = tid; c < TR * 5; c += THREADS) {
@@ -527,7 +455,6 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
         if (dec) load_unit<WT>(unit(0), sub(0), raw);
         put(raw, 0);
         if (dec) load_unit<WT>(unit(1), sub(1), raw);
-        // a warp whose rows are all past the tile's end only takes part in the loads
         const bool on0 = nb0 < nrows, on1 = nb0 + 8 < nrows;
         float acc[4][2][4];
 #pragma unroll
@@ -546,19 +473,18 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                 const uint8_t* W = wt + (s & 1) * WT_BYTES;
                 const float* S = ws + (s & 1) * WS_FLOATS;
                 const uint8_t* sa = stages + (s % ASTAGES) * ACT_STAGE;
-                // the stage's scales: per weight row 4 (per 16 values), per routed row 2 (per 32)
-                float2 dx[2][2];                                  // [n8 tile][column 2 tig + cc]
+                float2 dx[2][2];
 #pragma unroll
                 for (int n = 0; n < 2; ++n)
 #pragma unroll
                     for (int cc = 0; cc < 2; ++cc) dx[n][cc] = *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
 #pragma unroll
-                for (int h = 0; h < 2; ++h) {                     // the stage's two 32-value halves
-                    uint32_t bq[4];                               // {n0 bytes 0-15, n0 16-31, n1 0-15, n1 16-31}
+                for (int h = 0; h < 2; ++h) {
+                    uint32_t bq[4];
                     ldsm4(bq, sa + b_off + 32 * h);
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
-                        uint32_t a[4];                            // {rows g, g + 8} x {bytes 0-15, 16-31}
+                        uint32_t a[4];
                         ldsm4(a, W + a_off + 16 * i * WLD + 32 * h);
                         const float2 swa = *(const float2*) (S + (64 * wf + 16 * i + g) * 4 + 2 * h);
                         const float2 swb = *(const float2*) (S + (64 * wf + 16 * i + 8 + g) * 4 + 2 * h);
@@ -567,7 +493,6 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                         for (int n = 0; n < 2; ++n) {
                             if (n == 1 && !on1) break;
                             if constexpr (K16) {
-                                // a scale per 16 weights: the two halves' dots, each times its scale, then d_x
                                 int d0[4], d1[4];
                                 mma16(d0, a[0], a[1], bq[2 * n]);
                                 mma16(d1, a[2], a[3], bq[2 * n + 1]);
@@ -589,9 +514,6 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
                     }
                 }
             }
-            // the next stage's weights (into the other buffer, read after the next barrier).  (Decoding them before
-            // this stage's products instead was slower on the RTX 5070: a layer of 2048 / 3584 / 8192 tokens, IQ2_S
-            // 5.2 / 9.5 / 17.5 ms -> 6.0 / 10.2 / 18.3.)
             if (s + 1 < NS) {
                 put(raw, (s + 1) & 1);
                 if (dec && s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
@@ -599,9 +521,6 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
         }
         if (!on0) continue;
         if (GU) {
-            // SwiGLU of feature (WR / 2) fb + 32 wf + 8 i + g (lane g of m tile i: rows 64 wf + 16 i + g and + 8), tile
-            // rows nb0 + 8 n + 2 tig + c; H to int8 per row over the warp's 32 features (one 32-value half-block of the
-            // down product's K)
             const int blk = WW * fb + wf;
 #pragma unroll
             for (int n = 0; n < 2; ++n) {
@@ -646,22 +565,6 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 }
 
 #if defined(__HIPCC__)
-// ---- Aurora (S23): the native packs' fused experts on gfx11 (RDNA3 / RDNA3.5) matrix cores, v_wmma_i32_16x16x16_iu8
-// (wave32).  The CUDA kernel's arithmetic: a 32-value sub-block decoded to int8 (load_unit / convert above) and its
-// scales; per 32 values the int32 dot starts from MAGIC (the C operand), so as_float(d) - 1.5 * 2^23 is the dot; the
-// formats with a scale per 16 values take each 16-value k-step's dot alone.  Fragments (gfx11): A lane l holds the 16
-// k of row l % 16 (lanes 16..31 repeat lanes 0..15), B lane l the 16 k of column l % 16, C/D lane l holds
-// D[2i + l / 16][l % 16].  Both operands are in natural order: the decoded weights (LDS, double-buffered) and the
-// activations (quant_act_nat_kernel; read by each lane from global/L2, a stage ahead).
-// A work item = NW_ROWS weight rows x a 64-row tile; 8 waves: 4 along the weight rows (32 each) x 2 along the tile
-// (32 each), each 2 x 2 WMMA tiles.  Gate/up: local row r is feature r / 2, its gate (r even) or up (r odd) row, so a
-// lane pair l, l + 16 holds gate and up of one feature.
-// gfx12 (RDNA4: gfx1200 / gfx1201, wave32) has the same instruction with another layout (checked on gfx1201, R9700):
-// A lane l holds A[l % 16][8 (l / 16) + j], B lane l B[8 (l / 16) + j][l % 16] (j = 0..7: 8 int8, two VGPRs, no
-// replication), C/D lane l holds D[8 (l / 16) + i][l % 16].  A WMMA still contracts 16 k; lane half hi supplies k
-// 8 hi .. 8 hi + 7 of them, so a 16-value k-step is still one WMMA (the K16 scales stay per WMMA).  NW_DROW is the
-// D row of a lane's element i; on gfx12 a lane's 8 rows are consecutive, so a feature's gate (even local row) and up
-// (odd) sit in one lane (elements 2j, 2j + 1) and the SwiGLU needs no cross-lane exchange.
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
 #define STRATA_NAT_W11 1
 #else
@@ -678,8 +581,6 @@ native_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_
 #else
 #define NW_DROW(i, hi) (2 * (i) + (hi))
 #endif
-// The VGPR cap of the occupancy variant (amdgpu_waves_per_eu).  8 was measured against ROCm 7's clang; clang 22 (ROCm 7.10)
-// computes wrong results with it (#1180: gfx1100, every run), so there the cap is off.  -DSTRATA_W_LB=N sets it.
 #if defined(STRATA_W_LB)
 constexpr int NW_LB = STRATA_W_LB;
 #elif defined(__clang_major__) && __clang_major__ >= 22
@@ -693,7 +594,6 @@ typedef int nw_i8 __attribute__((ext_vector_type(8)));
 constexpr int NW_ROWS = 128;
 constexpr int NW_THREADS = 256;
 
-// one A / B fragment: gfx11 16 int8 per lane (uint4), gfx12 8 (uint2)
 #if STRATA_NAT_W12
 typedef uint2 nw_frag;
 typedef nw_i2 nw_ab;
@@ -714,26 +614,24 @@ __device__ __forceinline__ nw_i8 nw_wmma(nw_ab a, nw_ab b, nw_i8 c) {
 #endif
 }
 
-// W (X1): ALIAS = the H tile lives on the weight buffers (one extra barrier); LB > 0 = amdgpu_waves_per_eu(LB) (VGPR cap).
-// Disable both with -DSTRATA_W_NO_OCC (the launch sites then use <WT, GU, false, 0> and grid factor wgp_blocks).
 template <int WT, bool GU, bool ALIAS = false, int LB = 0>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(LB > 0 ? LB : 1)))
 native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
                   const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if STRATA_NAT_WMMA
-    constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;  // 64-value stages along K
-    constexpr int NFB = (GU ? 1280 : 2560) / NW_ROWS;     // work items per tile
+    constexpr int NS = (GU ? GU_ROWS_K : D_ROWS_K) / 64;
+    constexpr int NFB = (GU ? 1280 : 2560) / NW_ROWS;
     constexpr int ACT_LD = NS * AB;
     constexpr int BS = block_bytes(WT);
     constexpr bool K16 = per16(WT);
     constexpr int GB = grid_bytes(WT) > 0 ? grid_bytes(WT) : 16;
     __shared__ __align__(16) uint8_t wtbuf[2 * NW_ROWS * WLD];
     uint8_t(*wt)[NW_ROWS][WLD] = reinterpret_cast<uint8_t(*)[NW_ROWS][WLD]>(wtbuf);
-    __shared__ __align__(16) float ws[2][NW_ROWS][4];           // their scales per 16 values
+    __shared__ __align__(16) float ws[2][NW_ROWS][4];
     __shared__ __align__(16) uint8_t sgrid[GB];
     constexpr int SGN = (WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S || WT == T_IQ3_XXS || WT == T_IQ3_S)
                             ? sign_entries(WT) : 1;
-    __shared__ __align__(16) uint4 ssign[SGN];                   // the signs of a sign byte, as byte masks
+    __shared__ __align__(16) uint4 ssign[SGN];
     __shared__ int srow[kTileRows];
     __shared__ float hs_sep[(GU && !ALIAS) ? kTileRows : 1][65];
     static_assert(!ALIAS || (size_t) kTileRows * 65 * 4 <= (size_t) 2 * NW_ROWS * WLD, "H tile must fit the weight buffers");
@@ -752,7 +650,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 #pragma unroll
         for (int k = 0; k < 16; ++k) kv[k >> 2] |= (uint32_t) (uint8_t) kvalues_iq4nl[k] << (8 * (k & 3));
     }
-    const int ur = tid >> 1, uj = tid & 1;                       // this thread's decode unit: row ur, sub-block uj
+    const int ur = tid >> 1, uj = tid & 1;
     const int t0 = tb.ts[b.e0], nwork = (tb.ts[b.e1] - t0) * NFB;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int2 tl = tb.tiles[t0 + w / NFB];
@@ -775,16 +673,16 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
             d[1] = make_uint4(q[4], q[5], q[6], q[7]);
             *(float2*) &ws[buf][ur][2 * uj] = make_float2(s0, s1);
         };
-        __syncthreads();                                          // the previous item is done with the buffers
+        __syncthreads();
         if (tid < kTileRows) {
-            const int r = row0 + min(tid, nrows - 1);             // rows past the tile's end repeat its last one
+            const int r = row0 + min(tid, nrows - 1);
             srow[tid] = GU ? src[r] : r;
         }
         uint32_t raw[raw_words(WT)] = {};
         load_unit<WT>(unit(0), sub(0), raw);
         put(raw, 0);
         if (NS > 1) load_unit<WT>(unit(1), sub(1), raw);
-        __syncthreads();                                          // srow
+        __syncthreads();
         const bool on = 32 * wn < nrows;
         const uint8_t* brow[2];
 #pragma unroll
@@ -796,13 +694,13 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
             for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) acc[mt][nt][i] = 0.0f;
-        nw_frag bq[2][4];        // B per 16-value k-step: bq[nt][2 h + kk] = k 32 h + 16 kk .. (gfx12: this lane's 8 of them)
-        float2 bx[2], bsum[2];   // the activation scales, and (the formats with a minimum) the codes' sums per 32 values
+        nw_frag bq[2][4];
+        float2 bx[2], bsum[2];
         auto fetch_b = [&](int s, nw_frag (&q)[2][4], float2 (&x)[2], float2 (&sm)[2]) {
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
 #if STRATA_NAT_W12
-                const uint2* p = reinterpret_cast<const uint2*>(brow[nt] + s * AB + 8 * hi);   // k 16 j + 8 hi .. + 7
+                const uint2* p = reinterpret_cast<const uint2*>(brow[nt] + s * AB + 8 * hi);
                 q[nt][0] = p[0]; q[nt][1] = p[2]; q[nt][2] = p[4]; q[nt][3] = p[6];
 #else
                 const uint4* p = reinterpret_cast<const uint4*>(brow[nt] + s * AB);
@@ -815,7 +713,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         };
         if (on) fetch_b(0, bq, bx, bsum);
         for (int s = 0; s < NS; ++s) {
-            __syncthreads();                                      // stage s's weights are in buffer s & 1
+            __syncthreads();
             nw_frag nbq[2][4];
             float2 nbx[2], nbsum[2];
             if (on && s + 1 < NS) fetch_b(s + 1, nbq, nbx, nbsum);
@@ -827,7 +725,6 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                     for (int mt = 0; mt < 2; ++mt) {
                         const int rb = 32 * wm + 16 * mt;
 #if STRATA_NAT_W12
-                        // k 32 h + 8 hi .. + 7 (A0) and 32 h + 16 + 8 hi .. + 7 (A1) of row rb + l16
                         const uint2* ap = reinterpret_cast<const uint2*>(&wt[bf][rb + l16][32 * h + 8 * hi]);
                         const nw_ab A0 = nw_v(ap[0]), A1 = nw_v(ap[2]);
 #else
@@ -865,8 +762,8 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                 }
             }
             if (s + 1 < NS) {
-                put(raw, (s + 1) & 1);                            // the other buffer: its readers passed this barrier
-                __syncthreads();                                      // the writes of every thread are in LDS before the next stage reads them (#1180)
+                put(raw, (s + 1) & 1);
+                __syncthreads();
                 if (s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
                 if (on) {
 #pragma unroll
@@ -880,14 +777,13 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
             }
         }
         if constexpr (GU) {
-            if constexpr (ALIAS) __syncthreads();                 // every wave is done reading the weight buffers
+            if constexpr (ALIAS) __syncthreads();
             if (on) {
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
                     for (int nt = 0; nt < 2; ++nt) {
 #if STRATA_NAT_W12
-                        // lane l: local rows rb + 8 hi + i = features 16 wm + 8 mt + 4 hi + j, gate (i = 2j) and up (2j + 1)
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const float gt = acc[mt][nt][2 * j], up = acc[mt][nt][2 * j + 1];
@@ -904,7 +800,6 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                     }
             }
             __syncthreads();
-            // H block fb (features 64 fb ..) to int8 per 32, natural order: a thread per (tile row, half)
             if (tid < 2 * kTileRows) {
                 const int r = tid >> 1, hh = tid & 1;
                 if (r < nrows) {
@@ -925,7 +820,7 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                     o4[0] = make_uint4(wd[0], wd[1], wd[2], wd[3]);
                     o4[1] = make_uint4(wd[4], wd[5], wd[6], wd[7]);
                     *reinterpret_cast<float*>(o + 64 + 4 * hh) = am / 127.0f;
-                    *reinterpret_cast<float*>(o + 72 + 4 * hh) = (float) csum;   // (the formats with a minimum)
+                    *reinterpret_cast<float*>(o + 72 + 4 * hh) = (float) csum;
                 }
             }
         } else {
@@ -937,7 +832,6 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                         const int r = 32 * wn + 16 * nt + l16;
                         if (r < nrows) {
 #if STRATA_NAT_W12
-                            // columns rbase + 32 wm + 16 mt + 8 hi .. + 7: contiguous, 32-byte aligned (dm: 16, checked in experts_native)
                             float4* d = reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * 2560 + rbase + 32 * wm + 16 * mt + 8 * hi);
                             d[0] = make_float4(acc[mt][nt][0], acc[mt][nt][1], acc[mt][nt][2], acc[mt][nt][3]);
                             d[1] = make_float4(acc[mt][nt][4], acc[mt][nt][5], acc[mt][nt][6], acc[mt][nt][7]);
@@ -955,14 +849,13 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
     __builtin_trap();
 #endif
 }
-#endif  // __HIPCC__
+#endif
 
 unsigned blocks(int64_t n, int per) { return (unsigned) ((n + per - 1) / per); }
 
-// per device: whether every kernel here runs (sm_80+, device code in this build, fits), and their occupancy
 struct DevInfo {
     bool done = false, ok = false;
-    bool w12 = false;   // gfx12 (RDNA4): the native kernels only - the Q2_0 pack's (moe_fused.cu) are not ported there
+    bool w12 = false;
     int sms = 0, occ = 1;
 };
 std::mutex g_mu;
@@ -986,11 +879,6 @@ template <int T, bool GU> bool setup_one(int& occ) { return setup_ww<T, GU, 4>(o
 #endif
 
 #if defined(__HIPCC__)
-// Resident blocks per multiprocessor for the gfx11 WMMA prompt-expert kernels' persistent grids.  HIP counts a gfx11
-// WGP (two CUs, which these kernels use as one in the default WGP mode) as one multiprocessor, and the occupancy query
-// answers 1 block for these kernels where 2 run side by side - so the grid was half the GPU's room.  gfx1151 (20
-// WGPs), 8192 tokens x top 10, IQ3_S / IQ4_NL, one layer: 1 block per WGP 60.7 ms, 2 44.7, 3 49.9, 4 45.2 (the same
-// work items and arithmetic: the results do not change).  STRATA_PF_OCC=N sets the blocks per WGP (an experiment knob).
 static int wgp_blocks(int occ) {
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_OCC");
@@ -998,12 +886,6 @@ static int wgp_blocks(int occ) {
     }();
     return env > 0 ? env : 2 * std::max(occ, 1);
 }
-// The occupancy variants' (W, X1) blocks per WGP: as many as are resident at once, so the persistent grid has no second
-// wave.  gfx12 (a WGP: 128 KB of LDS, 1536 VGPRs per SIMD; the compiler's occupancy, -Rpass-analysis=kernel-resource-usage,
-// clang 23): gate/up IQ2_S (37,120 B of LDS) and IQ2_XS (203 VGPRs) 3, every other one 4.  R9700, IQ2_S / IQ4_NL, one
-// layer, 4 runs each: 4K 8.80-8.93 ms at 4, 8.18-8.33 at 3; 16K -3%; IQ3_S / IQ4_NL 2-3% slower at 3.  gfx11 keeps 4
-// (measured on gfx1151).  Not from the occupancy API: it counts 64 KB of LDS per multiprocessor (37,120 B -> 1 block).
-// STRATA_PF_OCC_W=N sets it for every occupancy variant (an experiment knob).
 static int occ_blocks(bool w12, int type, bool gu) {
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_OCC_W");
@@ -1021,20 +903,14 @@ const DevInfo& dev_info() {
     if (d.done) return d;
     d.done = true;
 #if defined(STRATA_HIP_GFX906)
-    // gfx906 reports compute capability 9.0 through HIP, but the mma.sync bodies above are CUDA sm_80+ only and
-    // empty in a hipcc build: never available here (the prompt path keeps its own expert GEMMs)
     return d;
 #elif defined(__HIPCC__)
-    {   // gfx11 / gfx12 with this build's code: the WMMA kernels (one occupancy for all: the same shape and LDS budget)
+    {
         cudaDeviceGetAttribute(&d.sms, cudaDevAttrMultiProcessorCount, dev);
         cudaDeviceProp prop;
         hipFuncAttributes fa{};
         const bool props = cudaGetDeviceProperties(&prop, dev) == cudaSuccess;
         d.w12 = props && strata::kernels::gfx_arch_is_gfx12_wmma(prop.gcnArchName);
-        // the arch lists of STRATA_NAT_W11 / STRATA_NAT_W12 (gfx_arch.hpp: never a prefix - another gfx11 / gfx12 part
-        // has the trapping body, which hipFuncGetAttributes and the occupancy query still accept).  And the body this
-        // build loaded for the device is the real one: the __builtin_trap() stub (a gfx11-generic / gfx12-generic or
-        // SPIR-V build on a listed card) declares no LDS, the real kernel at least its weight buffers.
         if (!props || !(strata::kernels::gfx_arch_is_gfx11_wmma(prop.gcnArchName) || d.w12) ||
             hipFuncGetAttributes(&fa, reinterpret_cast<const void*>(native_w11_kernel<T_IQ3_XXS, true>)) != hipSuccess ||
             fa.sharedSizeBytes < (size_t) 2 * NW_ROWS * WLD) {
@@ -1064,8 +940,6 @@ const DevInfo& dev_info() {
     return d;
 }
 
-// opt-in on top of STRATA_PF_FUSED=1: STRATA_PF_FUSED_KQ=1 takes UD-Q4_K_XL's formats (the output differs from the FP16
-// expert path's at rounding level; KL-gated, see aurora_s23.md)
 bool kq_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_KQ");
@@ -1076,7 +950,7 @@ bool kq_on() {
 bool gu_covered(int t) {
     return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS
 #if defined(__HIPCC__)
-           || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
+           || ((t == T_Q4_K || t == T_Q5_K) && kq_on())
 #endif
         ;
 }
@@ -1097,11 +971,6 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
     else native_kernel<T, GU, 2><<<grid, THREADS, smem_bytes(T, 2), s>>>(b, g, tb, a, src, o, dm);
 }
 
-// The work item's shape for a layer of `n` routed rows over `n_expert` experts: 128 routed rows when an expert has
-// about one such tile (56 to 112 rows on average), else 64.  Measured on the RTX 5070 (tests/cuda/prefill_fused_iq_test,
-// a layer of 2048 / 3584 / 8192 tokens, ms, 64 -> 128): IQ2_S 5.2 -> 6.7, 9.5 -> 9.3, 17.5 -> 19.5; IQ2_XXS 4.2 ->
-// 5.8, 7.4 -> 7.6, 13.6 -> 16.5; IQ3_S 5.6 -> 6.6, 10.2 -> 8.8, 18.4 -> 19.0; IQ3_XXS 5.1 -> 6.3, 9.1 -> 8.3, 16.5 ->
-// 17.5 (256 rows was slower still).  STRATA_PF_FUSED_TILE=64|128 forces one.
 int pick_ww(int64_t n, int n_expert) {
     static const int forced = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_TILE");
@@ -1113,26 +982,22 @@ int pick_ww(int64_t n, int n_expert) {
     return avg > 56.0 && avg <= 112.0 ? 2 : 4;
 }
 
-}  // namespace
+}
 
 bool native_supported(int gu_type, int d_type) {
-    static const bool off = [] {   // STRATA_PF_FUSED_NATIVE=0: the native packs keep MMQ under STRATA_PF_FUSED=1 (A/B)
+    static const bool off = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_NATIVE");
         return v != nullptr && v[0] == '0';
     }();
-    // gfx12: fused::available() (the Q2_0 pack's expert_w11_kernel, not ported) stays false, so requested() does too; the
-    // same opt-in (STRATA_PF_FUSED=1) is read here.  Every other device: requested() as before.
-    // unset: on by default on gfx12 for IQ3_S and IQ3_XXS gate/up only (R9700: prompt +13..+20%, first-token KL against the FP16 prompt
-    // path equal to MMQ's within noise, 96 prompts each); STRATA_PF_FUSED=0 turns it off, =1 keeps the opt-in for every covered format
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_FUSED");
         return v == nullptr || v[0] == '\0' ? -1 : (v[0] == '1' ? 1 : 0);
     }();
     if (off || env == 0 || !gu_covered(gu_type) || !d_covered(d_type)) return false;
 #if !defined(__HIPCC__)
-    if (env < 0) return false;   // the default is gfx12 (HIP) only
+    if (env < 0) return false;
 #endif
-    if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS) return false;   // default: only these two
+    if (env < 0 && gu_type != T_IQ3_S && gu_type != T_IQ3_XXS) return false;
     const DevInfo& d = dev_info();
     if (env < 0) return d.ok && d.w12;
     return d.ok && (requested() || d.w12);
@@ -1158,9 +1023,6 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #if defined(__HIPCC__)
     {
         const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-        // W (X1): LDS alias of the H tile + waves_per_eu(8) (192 VGPRs) + 4 blocks per WGP, only for the types whose
-        // kernels do not spill under the cap (measured: gate/up IQ2_*, IQ3_*, IQ4_XS 0-5 regs; down IQ4_NL 11, Q8_0 / Q2_0 0;
-        // Q4_K / Q5_K gate/up and Q5_1 down spill 100+ and keep the old launch).
 #ifdef STRATA_W_NO_OCC
         const bool occ_gu = false, occ_d = false;
 #else
@@ -1168,7 +1030,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                             g.gu_type == T_IQ3_XXS || g.gu_type == T_IQ3_S || g.gu_type == T_IQ4_XS;
         const bool occ_d = g.d_type == T_Q2_0 || g.d_type == T_Q8_0 || g.d_type == T_IQ4_NL;
 #endif
-        if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {   // gfx12's down store: two float4 per lane
+        if (d.w12 && (reinterpret_cast<uintptr_t>(dm) & 15) != 0) {
             std::fprintf(stderr, "prefill fused experts (native): the down rows (%p) must be 16-byte aligned\n", (void*) dm);
             std::exit(1);
         }
@@ -1201,8 +1063,6 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     }
 #endif
     const int ww = pick_ww(n, n_expert);
-    // the most 64-row tiles the batch can have (every row in it, plus a partial tile per expert) - the items of the
-    // ones inside a larger item end at once
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
     const unsigned g_gu = (unsigned) std::min<int64_t>(tiles * (1280 / weight_rows(ww)), (int64_t) d.sms * d.occ);
     const unsigned g_d = (unsigned) std::min<int64_t>(tiles * (2560 / weight_rows(ww)), (int64_t) d.sms * d.occ);
@@ -1219,4 +1079,4 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     ck(cudaGetLastError(), "experts_native");
 }
 
-}  // namespace strata::prefill::fused
+}

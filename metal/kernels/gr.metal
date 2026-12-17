@@ -1,15 +1,3 @@
-// metal/kernels/gr.metal - the hyper-connection (gated residual) read for a window of tokens, with the previous
-// sublayer's write folded in.  The math is fused_gr.hpp's (native contract: FP32 activations, BF16 weights):
-//
-//   gr_norm  R'[c] = R[c] + bo * 2 sigmoid(inj_prev[c] / hc)       (when apply; written back in place)
-//            xn[c] = R'[c] * w_norm[c] * rsqrt(mean(R'[c]^2) + eps)
-//   gr_down  lo[k] = silu((w_down[k] . xn) / hc)   k < hc_lr;   inject[c] = w_inject[c] . xn
-//   gr_up    mixed[d] = mean_c xn[c][d] * sigmoid(w_up[c n + d] . lo), written as prepared activations (xprep's
-//            planes and per-16 sums) for the GEMVs that read it
-//
-// Shapes: n_embd 2560, hc 4, hc_lr 320.  Per token t: R[t] (hc * n), bo[t] (n), inj_prev[t] (hc), xn[t] (hc * n),
-// lo[t] (hc_lr), inject[t] (hc), XP planes of n_tok rows.
-
 constant int GR_NTOK [[function_constant(1)]];
 
 struct GrArgs {
@@ -21,7 +9,6 @@ struct GrArgs {
     float eps;
 };
 
-// one threadgroup per (stream c, token t), 256 threads
 kernel void gr_norm(device float* R [[buffer(0)]], device const float* bo [[buffer(1)]],
                     device const float* inj [[buffer(2)]], device const float* w_norm [[buffer(3)]],
                     device float* xn [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
@@ -51,9 +38,6 @@ kernel void gr_norm(device float* R [[buffer(0)]], device const float* bo [[buff
     for (uint d = tid; d < n; d += 256) o[d] = r[d] * w[d] * rs;
 }
 
-// rows: 0 .. hc_lr - 1 = w_down, hc_lr .. hc_lr + hc - 1 = w_inject (both bf16 rows of hc * n_embd).
-// SG simdgroups split the row's units KS ways; LPR = 32 (a simdgroup per row); RS = SG / KS rows per threadgroup.
-// one row's K-split partial over xn (units of format F)
 template <int F>
 static inline void grd_acc(device const uchar* w, int nin, int ks, int KS, ushort lane, device const float* xn,
                            thread float* acc, threadgroup const uint* notab) {
@@ -71,7 +55,6 @@ static inline void grd_acc(device const uchar* w, int nin, int ks, int KS, ushor
     }
 }
 
-// FI: the inject rows' format (the Unsloth files: Q8_0 down, F32 inject); FI = F is the original kernel
 template <int SG, int KS, int F, int FI>
 kernel void gr_down_f(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
                     device const float* xn [[buffer(2)]], device float* lo [[buffer(3)]],
@@ -109,9 +92,6 @@ kernel void gr_down_f(device const uchar* w_down [[buffer(0)]], device const uch
     }
 }
 
-// A threadgroup owns 16 consecutive d for all hc = 4 streams: 8 simdgroups, simdgroup s -> stream s / 2 and
-// d0 + 8 (s % 2) .. + 8; LPR = 4 lanes per row (320 = 20 units of 16, 5 per lane).
-// XP: [4 kinds][n_tok][n] then S16 [n_tok][n / 16] (units.metal's xprep layout).
 template <int F>
 kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* lo [[buffer(1)]],
                   device const float* xn [[buffer(2)]], device float* xp [[buffer(3)]],
@@ -143,7 +123,6 @@ kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* 
         if (li == 0) gate[t][c][dl] = 1.0f / (1.0f + exp(-v));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // 16 threads per token: thread j -> d0 + j
     const int t = tid / 16, j = tid & 15;
     if (t < GR_NTOK) {
         const int dd = int(tg.x) * 16 + j;
@@ -164,7 +143,6 @@ kernel void gr_up_f(device const uchar* w_up [[buffer(0)]], device const float* 
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t < GR_NTOK && j == 0) {
-        // the per-16 sum in xprep's order (even and odd partial sums, then added)
         float s0 = 0.0f, s1 = 0.0f;
         for (int k = 0; k < 16; k += 2) { s0 += msum[t][k]; s1 += msum[t][k + 1]; }
         xp[4 * a.n_tok * uint(n) + t * (n / 16) + tg.x] = s0 + s1;

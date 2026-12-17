@@ -1,12 +1,4 @@
 #!/usr/bin/env bash
-# normalize.sh <dpct-out-dir> <upstream-commit>: a fresh migrate.sh output in the port's shape, for a 3-way merge.
-#   - dpct's `X.cpp.dp.cpp` becomes `X.cpp` (the .cu -> .dp.cpp names stay), its .yaml/report files go
-#   - files dpct left byte-identical to the upstream original go too (sycl/CMakeLists.txt falls back to them)
-#   - the DPCTnnnn:<serial> message numbers are dropped (they renumber on every run and would be pure noise)
-#   - fixups.py runs on the result
-# Updating the port after an upstream merge (docs/INTEL.md "Keeping up with upstream"):
-#   migrate the OLD upstream tree to sycl-base and the merged tree to sycl-new, normalize both with their
-#   commits, then for every file in both:  git merge-file sycl/F sycl-base/F sycl-new/F
 set -euo pipefail
 d=$(cd "$1" && pwd); rev=$2; repo=$(cd "$(dirname "$0")/../.." && pwd)
 cd "$d"

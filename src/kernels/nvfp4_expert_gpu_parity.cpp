@@ -1,10 +1,3 @@
-// src/kernels/nvfp4_expert_gpu_parity.cpp - the decode path's GPU experts (native_expert_grouped) on real NVFP4
-// blobs with their global scales, against a double-precision expert.
-//
-//     nvfp4_expert_gpu_parity pack/experts.bin [layer expert ...]
-//
-// Eight tokens of N(0,1) activations through one expert: q8_1 input, gate/up with s_gate / s_up, SwiGLU, q8_1 of the
-// hidden, down with s_down on its output. Only the two activation roundings separate it from the reference (~1%).
 #include "strata/kernels/iq_kernels.hpp"
 
 #include "ggml.h"
@@ -25,14 +18,14 @@ namespace {
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: nvfp4_expert_gpu_parity pack/experts.bin [layer expert ...]\n"); return 2; }
     constexpr int64_t N = 2560, FF = 640;
     constexpr int T = 8;
     const k::NativeExpertLayout L = k::native_expert_layout(40, 40, N, FF);
-    const size_t layer_bytes = 512 * L.bytes;          // L.bytes counts the 16-byte tail
+    const size_t layer_bytes = 512 * L.bytes;
     std::vector<int> picks;
     for (int i = 2; i + 1 < argc; i += 2) { picks.push_back(std::atoi(argv[i])); picks.push_back(std::atoi(argv[i + 1])); }
     if (picks.empty()) picks = {0, 0, 0, 7, 12, 100, 24, 300, 40, 5, 47, 511};

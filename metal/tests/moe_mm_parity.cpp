@@ -1,9 +1,3 @@
-// metal/tests/moe_mm_parity.cpp - the prompt-chunk routed experts (moe_mm.metal): plan, gate/up GEMM, down GEMM,
-// combine, against a CPU reference that rounds the activations and weights to fp16 as the kernels do (the matrix
-// units' operands) - and against the exact float reference for the size of that rounding; then the speed.
-//
-//   moe_mm_parity [--gu Q2_0] [--dn Q2_0] [--T 256] [--tile 32,64,64,4]          parity (64 experts)
-//   moe_mm_parity --bench [--gu ..] [--dn ..] [--T 2048] [--tile ..]            per-layer time, 512 experts
 #include "coop_probe.h"
 #include "mtl_rt.h"
 #include "ref_quant.h"
@@ -28,7 +22,7 @@ int type_of(const std::string& s) {
     std::exit(2);
 }
 float h16(float v) { return ref::f16_to_f32(ref::f32_to_f16(v)); }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     int gu = ref::Q2_0, dn = ref::Q2_0, T = 256, TM = 16, TN = 64, TK = 16, SG = 2, DTN = -1, DTK = -1, DSG = -1;
@@ -40,15 +34,15 @@ int main(int argc, char** argv) {
         else if (a == "--dn") dn = type_of(argv[++i]);
         else if (a == "--T") T = std::atoi(argv[++i]);
         else if (a == "--tile") std::sscanf(argv[++i], "%d,%d,%d,%d", &TM, &TN, &TK, &SG);
-        else if (a == "--dtile") std::sscanf(argv[++i], "%d,%d,%d", &DTN, &DTK, &DSG);   // the down kernel's TN,TK,SG
+        else if (a == "--dtile") std::sscanf(argv[++i], "%d,%d,%d", &DTN, &DTK, &DSG);
         else if (a == "--bench") bench = true;
         else if (a == "--v2") v2 = true;
-        else if (a == "--v3") v2 = v3 = true;   // v2's gather + the register-operand GEMMs (TN per simdgroup)
-        else if (a == "--v4") { v2 = v3 = v4 = true; MS = std::atoi(argv[++i]); }   // mm_gu4 with MS 16-row subtiles
-        else if (a == "--v5") { v2 = v3 = true; v5 = true; }   // mm_gu5 (weight blocks staged in threadgroup memory)
+        else if (a == "--v3") v2 = v3 = true;
+        else if (a == "--v4") { v2 = v3 = v4 = true; MS = std::atoi(argv[++i]); }
+        else if (a == "--v5") { v2 = v3 = true; v5 = true; }
     }
     if (bench && T == 256) T = 2048;
-    if (v4) TM = 16 * MS;   // the plan's tile height; mm_gu4's name carries MS instead
+    if (v4) TM = 16 * MS;
     mtl::Context cx;
     const int lib = cx.compile({"quant.metal", "units.metal", "mma.metal", "moe_mm.metal"});
     const int NE = bench ? 512 : 64, LAYERS = bench ? 4 : 1;
@@ -138,12 +132,11 @@ int main(int argc, char** argv) {
     {
         std::vector<mtl::Dispatch> ds;
         encode(0, ds, true, false);
-        cx.run(ds);   // the plan first: the GEMMs' grid is the tile count
+        cx.run(ds);
     }
     const uint32_t ntiles = meta.as<uint32_t>()[0];
     std::printf("plan: %u tiles of %d, %u padded rows for %d entries\n", ntiles, TM, meta.as<uint32_t>()[1], nent);
     if (!bench) {
-        // the plan: every entry placed once, rows of an expert contiguous and in entry order
         bool ok_plan = true;
         std::vector<int> seen(maxrows, 0);
         for (int i = 0; i < nent; ++i) {
@@ -155,7 +148,6 @@ int main(int argc, char** argv) {
         std::vector<mtl::Dispatch> ds;
         encode(0, ds, false, true);
         cx.run(ds);
-        // reference: fp16 operands (x, weights, h), fp32+ accumulation; and the exact one
         double se16 = 0, se = 0, sr = 0;
         std::vector<float> wg((size_t)N_FF * N_EMBD), wu(wg.size()), wd((size_t)N_EMBD * N_FF);
         std::vector<double> yr16((size_t)T * N_EMBD, 0.0), yr((size_t)T * N_EMBD, 0.0);
@@ -208,7 +200,6 @@ int main(int argc, char** argv) {
                     ok_plan ? "ok" : "WRONG", rel16, rel, ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }
-    // bench: the plan, the two GEMMs and the combine, LAYERS distinct weight sets rotated
     double flops = 0;
     {
         const double rows = meta.as<uint32_t>()[1];

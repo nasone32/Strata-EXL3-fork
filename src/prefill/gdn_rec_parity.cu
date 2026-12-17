@@ -1,22 +1,3 @@
-// src/prefill/gdn_rec_parity.cu - the prompt path's DeltaNet recurrence, bit for bit and timed.
-//
-// src/prefill/kernels.cu runs gdn_rec_kh_kernel (the three value heads that share a key head in one thread, the
-// inputs staged in blocks of 8 tokens) on CUDA sm_80+ cards that hold all 64 of its blocks at once, and
-// gdn_rec_cols_pipe_kernel elsewhere and with STRATA_GDN_KEYHEAD=0.  Both are copied below verbatim, with the output
-// norm (gdn_out_norm_kernel) and the norm as it was before, which also stored the normalized value in FP32 although
-// nothing reads it.  The two recurrences do the same arithmetic in the same order per value head and column, so the
-// output, the state after it and the FP16 output must be the same bits.  STRATA_GDN_CHUNKED=1's recurrence in chunks
-// (copied below too) sums in another order: it must stay within 1e-4 of gdn_rec_kh_kernel (largest |difference| over
-// largest |value|, the output and the state), also at T = 8192 and 32768; up to 8192 both are also measured against
-// the recurrence in FP64.
-//
-// Synthetic inputs of the model's shape (q/k L2-normalized per key head as gdn_l2_kernel leaves them), no model.
-//   gdn_rec_parity            the bit checks (T from 1 to 4099, a non-zero state as after an earlier chunk)
-//   gdn_rec_parity --bench    and the timings at T = 2048, 8192 and 32768 (one layer, all 48 value heads); the two
-//                             variants' launches alternate, since a card under load steps its clock down after a
-//                             fraction of a second (see native_grouped_parity); then both at 1 to 6 blocks per
-//                             SM, as on cards with more or fewer SMs (scale), and both with the engine's grids on
-//                             32 to all of this card's SMs, the others held by a sleeping kernel (fewer_sms)
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -31,7 +12,7 @@
 
 namespace {
 
-constexpr int S = 128, HK = 16, HV = 48, C = 10240;   // as kernels.cu: head size, key heads, value heads, q|k|v width
+constexpr int S = 128, HK = 16, HV = 48, C = 10240;
 constexpr int RG = 4, RPG = S / RG;
 constexpr int CB = 32, NCB = S / CB;
 
@@ -50,15 +31,11 @@ __device__ __forceinline__ float warp_sum(float v) {
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ uint16_t hf(float f) { return __half_as_ushort(__float2half_rn(f)); }
 
-// ------------------------------------------------------------------ the engine's kernels (src/prefill/kernels.cu)
-// gdn_rec_cols_kernel with the next token's inputs (q/k rows, v, gate, beta) loaded into registers while this token
-// computes (software pipelining).  The same arithmetic in the same order: the same bits, and the same CB-column split.
-// STRATA_GDN_PIPELINE=0: gdn_rec_cols_kernel.
 __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                       const float* __restrict__ gate,
                                                                       const float* __restrict__ beta,
                                                                       float* __restrict__ oc_out, int64_t T) {
-    constexpr int NT = CB * RG, LPT = S / NT;   // threads, q/k rows loaded per thread
+    constexpr int NT = CB * RG, LPT = S / NT;
     __shared__ float sk[S], sq[S], red[RG][CB];
     const int head = blockIdx.x / NCB, cb = blockIdx.x % NCB;
     const int c = threadIdx.x, rg = threadIdx.y, tid = rg * CB + c, col = cb * CB + c;
@@ -110,19 +87,8 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_cols_pipe_kernel(float* __res
 #pragma unroll
     for (int r = 0; r < RPG; ++r) base[r * rs] = s[r];
 }
-// The recurrence with one thread for the three value heads that share a key head (head % HK): column c of heads
-// qh, qh + 16 and qh + 32, row group rg.  gdn_rec_cols_pipe_kernel spends its time in shared memory, not in
-// arithmetic: every thread of a warp needs the same 32 q and k values per token (the k twice), and a warp receives one
-// such broadcast value per clock however wide the load.  Here every q/k value a thread loads feeds three heads, and a
-// token's k row goes into registers once for both of its uses.  The inputs come in blocks of GDN_TB tokens, copied to
-// shared memory by cp.async while the block before computes (one token ahead is shorter than a load from L2 takes),
-// and the two cross-row-group sums have their own arrays, so a token needs 2 __syncthreads instead of 5: the second
-// one of a token orders every read of rkv before the next token's writes, the next token's first one every read of ro
-// before the writes after it.  64 blocks instead of 192.  Per value head and column the same arithmetic in the same
-// order: the same bits (src/prefill/gdn_rec_parity.cu checks them and times the variants: 1.41x on a 4080 Super).
-// sm_80+ (gdn_keyhead_ok); STRATA_GDN_KEYHEAD=0: gdn_rec_cols_pipe_kernel.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-#define STRATA_GDN_CP_ASYNC 0   // Turing builds: plain copies (never launched there, see gdn_keyhead_ok)
+#define STRATA_GDN_CP_ASYNC 0
 #else
 #define STRATA_GDN_CP_ASYNC 1
 #endif
@@ -145,17 +111,17 @@ __device__ __forceinline__ void gdn_cp_commit() {
     asm volatile("cp.async.commit_group;\n" ::);
 #endif
 }
-__device__ __forceinline__ void gdn_cp_wait_prev() {   // every group but the newest has landed
+__device__ __forceinline__ void gdn_cp_wait_prev() {
 #if STRATA_GDN_CP_ASYNC
     asm volatile("cp.async.wait_group 1;\n" ::);
 #endif
 }
-constexpr int GDN_TB = 8, VPK = HV / HK;   // tokens per staged block, value heads per key head
+constexpr int GDN_TB = 8, VPK = HV / HK;
 __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                const float* __restrict__ gate,
                                                                const float* __restrict__ beta,
                                                                float* __restrict__ oc_out, int64_t T) {
-    constexpr int TB = GDN_TB, NT = CB * RG, QKP = S / 4, VP = CB / 4;   // threads, 16-byte pieces of a q/k row, of v
+    constexpr int TB = GDN_TB, NT = CB * RG, QKP = S / 4, VP = CB / 4;
     __shared__ __align__(16) float sq[2][TB][S];
     __shared__ __align__(16) float sk[2][TB][S];
     __shared__ __align__(16) float sv[2][TB][VPK][CB];
@@ -171,7 +137,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
         for (int r = 0; r < RPG; ++r) s[j][r] = base[r * rs];
     }
     const int64_t nblk = (T + TB - 1) / TB;
-    auto stage = [&](int64_t k) {   // tokens [k * TB, k * TB + TB) into buffer k & 1
+    auto stage = [&](int64_t k) {
         const int bb = (int) (k & 1);
         const int64_t t0 = k * TB;
         for (int p = tid; p < TB * 2 * QKP; p += NT) {
@@ -193,7 +159,6 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
     if (nblk > 0) stage(0);
     gdn_cp_commit();
     for (int64_t k = 0; k < nblk; ++k) {
-        // buffer (k + 1) & 1 was read by block k - 1, whose last token's second __syncthreads every thread has passed
         if (k + 1 < nblk) stage(k + 1);
         gdn_cp_commit();
         gdn_cp_wait_prev();
@@ -232,7 +197,7 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
 #pragma unroll
             for (int j = 0; j < VPK; ++j) ro[j][rg][c] = o[j];
             __syncthreads();
-            if (rg < VPK)   // row group j writes head j's output
+            if (rg < VPK)
                 oc_out[t * HV * S + (qh + rg * HK) * S + col] =
                     (ro[rg][0][c] + ro[rg][1][c] + ro[rg][2][c] + ro[rg][3][c]) * rsqrtf((float) S);
         }
@@ -245,26 +210,13 @@ __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__
     }
 }
 
-// src/prefill/kernels.cu's chunked recurrence (STRATA_GDN_CHUNKED=1), copied as it is there
-// STRATA_GDN_CHUNKED=1 (opt-in): the recurrence in chunks of GCH tokens (the WY form of the gated delta rule, as
-// flash-linear-attention computes it), all in FP32.  Per value head, with g_t = exp(gate_t), gamma_t the gate's sum
-// from the chunk's start to t (inclusive) and S0 the state before the chunk:
-//   A[t][i] = beta_t exp(gamma_t - gamma_i) k_t.k_i (i < t),   T = (I + A)^-1 (unit lower triangular),
-//   Y_t = beta_t (v_t - exp(gamma_t) S0^T k_t),   D = T Y (the delta rule's corrections, one per token),
-//   o_t = exp(gamma_t) S0^T q_t + sum_{i <= t} exp(gamma_t - gamma_i) (q_t.k_i) D_i,
-//   S = exp(gamma_last) S0 + sum_t exp(gamma_last - gamma_t) k_t D_t^T,
-// the same state and outputs as the token-by-token kernels up to FP32 rounding (another order of the sums).
-// gdn_chunk_prep_kernel builds T, P = exp(gamma_t - gamma_i) q_t.k_i (i <= t) and gamma for every chunk of a
-// super-block at once (a block per chunk and key head: its three value heads share k and q); gdn_chunk_scan_kernel then
-// walks the super-block's chunks per (value head, 16 columns): the state slice in registers, the products as small
-// register-tiled matmuls from shared memory.  Every exponent is <= 0 (gates are negative), so nothing overflows.
-constexpr int GCH = 32;            // tokens per chunk (the prep's solve is a lane per token)
-constexpr int GSB = 2048;          // tokens per super-block: the prep's scratch is GSB / GCH chunks of T, P and gamma
-constexpr int GDV = 16;            // value columns per scan block
-constexpr int GKP = S + 4;         // the scan's padded q / k rows (8 rows of a warp land on 8 banks)
-constexpr int GTP = GCH + 1;       // padded T / P rows
+constexpr int GCH = 32;
+constexpr int GSB = 2048;
+constexpr int GDV = 16;
+constexpr int GKP = S + 4;
+constexpr int GTP = GCH + 1;
 static_assert(GCH == 32, "gdn_chunk_prep_kernel: a lane per token of the chunk");
-constexpr size_t kChunkPrepSmem = sizeof(float) * (2 * GCH * (S + 1) + 2 * GCH * GTP);   // A over k / q
+constexpr size_t kChunkPrepSmem = sizeof(float) * (2 * GCH * (S + 1) + 2 * GCH * GTP);
 static_assert(VPK * GCH * GTP <= 2 * GCH * (S + 1), "gdn_chunk_prep_kernel: A fits where k and q were");
 constexpr size_t kChunkScanSmem = sizeof(float) * (3 * GCH * GKP + VPK * (S * GDV + 3 * GCH * GDV));
 
@@ -273,17 +225,16 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep_kernel(const float* __rest
                                                              float* __restrict__ pm, float* __restrict__ gm, int64_t t0,
                                                              int64_t T) {
     extern __shared__ __align__(16) float gsm[];
-    float* sk = gsm;                       // [GCH][S + 1]
-    float* sq = sk + GCH * (S + 1);        // [GCH][S + 1]
-    float* skk = sq + GCH * (S + 1);       // [GCH][GTP]  k_t.k_i
-    float* sqk = skk + GCH * GTP;          // [GCH][GTP]  q_t.k_i
-    float* sa = gsm;                       // [VPK][GCH][GTP]  A, then T below the diagonal (over k and q:
-                                           // read by then, so two blocks share an SM)
+    float* sk = gsm;
+    float* sq = sk + GCH * (S + 1);
+    float* skk = sq + GCH * (S + 1);
+    float* sqk = skk + GCH * GTP;
+    float* sa = gsm;
     const int qh = blockIdx.y, ch = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int64_t tb = t0 + (int64_t) ch * GCH;
     const int n = (int) min((int64_t) GCH, T - tb);
-    {   // k and q as float4, every load issued before the first store
-        constexpr int NP = GCH * S / 4 / 256;   // float4 a thread, each of k and q
+    {
+        constexpr int NP = GCH * S / 4 / 256;
         float4 kv[NP], qv[NP];
 #pragma unroll
         for (int m = 0; m < NP; ++m) {
@@ -301,7 +252,7 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep_kernel(const float* __rest
         }
     }
     __syncthreads();
-    {   // lane i, rows warp + 8m: k_t.k_i and q_t.k_i on eight independent sums (rows 129 apart: 32 banks)
+    {
         constexpr int RW = GCH / 8;
         float kk[RW] = {}, qk[RW] = {};
         for (int r = 0; r < S; ++r) {
@@ -321,10 +272,10 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep_kernel(const float* __rest
     }
     __syncthreads();
     if (warp >= VPK) return;
-    const int vh = qh + warp * HK, i = lane;   // warp j: value head j of the key head; lane i: token i (column i)
+    const int vh = qh + warp * HK, i = lane;
     float* a = sa + warp * GCH * GTP;
     const float b = i < n ? beta[(tb + i) * HV + vh] : 0.0f;
-    float gam = i < n ? gate[(tb + i) * HV + vh] : 0.0f;   // past the end: gate 0, beta 0 (no effect on S)
+    float gam = i < n ? gate[(tb + i) * HV + vh] : 0.0f;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const float u = __shfl_up_sync(0xffffffffu, gam, o);
@@ -335,9 +286,6 @@ __global__ void __launch_bounds__(256) gdn_chunk_prep_kernel(const float* __rest
         a[t * GTP + i] = i < t ? bt * expf(gt - gam) * skk[t * GTP + i] : (i == t ? 1.0f : 0.0f);
     }
     __syncwarp();
-    // T = (I + A)^-1 by forward substitution, row by row in place: T[t][i] = -sum_{k < t} A[t][k] T[k][i] over the
-    // finished rows (diagonal 1, zeros above it: the terms k < i add an exact 0, so the same bits as summing from k = i)
-    // - a trip the whole warp shares, so the loads go ahead of the sums
     for (int t = 1; t < GCH; ++t) {
         float v = 0.0f;
 #pragma unroll 8
@@ -362,36 +310,30 @@ __device__ __forceinline__ void gdn_cp_wait_all() {
     asm volatile("cp.async.wait_all;\n" ::);
 #endif
 }
-// A block per (key head, 16 value columns): 128 threads for each of the key head's three value heads, which share the
-// staged k and q rows.  128 blocks, one an SM, in one wave (each walks every chunk: a second wave would double the
-// time).  A thread owns one token's row of the products (4 columns) and holds that token's T and P rows in registers,
-// loaded at the chunk's start so they land during the first product; the next chunk's k (a second buffer), q (after
-// this chunk's last read of q), v, gamma and beta load while this chunk computes.  Three barriers a chunk.
 __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                    const float* __restrict__ beta, const float* __restrict__ tm,
                                                                    const float* __restrict__ pm, const float* __restrict__ gm,
                                                                    float* __restrict__ oc_out, int64_t t0, int nch, int64_t T) {
     extern __shared__ __align__(16) float gsm[];
-    constexpr int NT = 128 * VPK, HEAD = S * GDV + 3 * GCH * GDV;   // threads; a head's shared floats
-    float* kbuf = gsm;                     // [2][GCH][GKP]  k, double-buffered
-    float* sq = kbuf + 2 * GCH * GKP;      // [GCH][GKP]
+    constexpr int NT = 128 * VPK, HEAD = S * GDV + 3 * GCH * GDV;
+    float* kbuf = gsm;
+    float* sq = kbuf + 2 * GCH * GKP;
     const int qh = blockIdx.x, c0 = blockIdx.y * GDV, j = threadIdx.x / 128, tid = threadIdx.x % 128;
     const int vh = qh + j * HK;
-    float* ss = sq + GCH * GKP + j * HEAD; // [S][GDV]  the state slice at the chunk's start
-    float* sy = ss + S * GDV;              // [GCH][GDV]  Y
-    float* sd = sy + GCH * GDV;            // [GCH][GDV]  D
-    float* sdd = sd + GCH * GDV;           // [GCH][GDV]  exp(gamma_last - gamma_t) D
-    const int rq = tid >> 2, vq = tid & 3;   // the update's tile: rows 4rq..4rq+3; both tiles: columns 4vq..4vq+3
-    const int tt = tid >> 2, vv = 4 * vq;    // the products' tile: token tt
+    float* ss = sq + GCH * GKP + j * HEAD;
+    float* sy = ss + S * GDV;
+    float* sd = sy + GCH * GDV;
+    float* sdd = sd + GCH * GDV;
+    const int rq = tid >> 2, vq = tid & 3;
+    const int tt = tid >> 2, vv = 4 * vq;
     const size_t rs = (size_t) HV * S;
-    auto stage_kq = [&](int64_t c_t0, int n, float* dst, bool isq) {   // k or q rows of a chunk, cp.async
+    auto stage_kq = [&](int64_t c_t0, int n, float* dst, bool isq) {
         for (int p = threadIdx.x; p < GCH * (S / 4); p += NT) {
             const int t = p / (S / 4), r = (p % (S / 4)) * 4;
             if (t < n) gdn_cp16(dst + t * GKP + r, h + (c_t0 + t) * C + (isq ? 0 : HK * S) + qh * S + r);
             else *reinterpret_cast<float4*>(dst + t * GKP + r) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     };
-    // this tile's v, gamma, beta and the chunk's last gamma (registers)
     auto load_vgb = [&](int ch, int64_t c_t0, int n, float4& v4, float& gam, float& bet, float& glast) {
         v4 = tt < n ? __ldg(reinterpret_cast<const float4*>(h + (c_t0 + tt) * C + 2 * HK * S + vh * S + c0 + vv))
                     : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -426,7 +368,6 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
         const int64_t n_t0 = c_t0 + GCH;
         const int nn = more ? (int) min((int64_t) GCH, T - n_t0) : 0;
         const float* sk = kbuf + (ch & 1) * GCH * GKP;
-        // this token's T and P rows into registers now: they land while the first product runs
         float tr[GCH], pr[GCH];
         {
             const float4* T4 = reinterpret_cast<const float4*>(tm + (((int64_t) ch * HV + vh) * GCH + tt) * GCH);
@@ -440,7 +381,7 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
         }
         float4 nv4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         float ngam = 0.0f, nbet = 0.0f, nglast = 0.0f;
-        if (more) {   // the next chunk's v, gamma and beta; the one after into L2 (its k and q: after barrier A)
+        if (more) {
             load_vgb(ch + 1, n_t0, nn, nv4, ngam, nbet, nglast);
             const int64_t f_t0 = n_t0 + GCH;
             const int t = threadIdx.x >> 3, l = threadIdx.x & 7;
@@ -450,7 +391,6 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
                 gdn_pf_l2(pm + (((int64_t) (ch + 1) * HV + vh) * GCH + tid) * GCH);
             }
         }
-        // X = K S0 and Q S0 for token tt, then Y = beta (V - exp(gamma) X)
         float x[4] = {0.f, 0.f, 0.f, 0.f}, qs[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 4
         for (int r = 0; r < S; r += 4) {
@@ -469,13 +409,12 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
         const float e = expf(gam);
         *reinterpret_cast<float4*>(&sy[tt * GDV + vv]) = make_float4(bet * (v4.x - e * x[0]), bet * (v4.y - e * x[1]),
                                                                      bet * (v4.z - e * x[2]), bet * (v4.w - e * x[3]));
-        __syncthreads();   // (A) Y complete; every read of q done
-        if (more) {        // the next chunk's k into the other buffer, its q into the single q buffer
+        __syncthreads();
+        if (more) {
             stage_kq(n_t0, nn, kbuf + ((ch + 1) & 1) * GCH * GKP, false);
             stage_kq(n_t0, nn, sq, true);
             gdn_cp_commit();
         }
-        // D = T Y (T is zero above its diagonal), and D decayed to the chunk's end for the update
         float d[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int i = 0; i < GCH; ++i) {
@@ -486,8 +425,7 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
         const float f = expf(glast - gam);
         *reinterpret_cast<float4*>(&sd[tt * GDV + vv]) = make_float4(d[0], d[1], d[2], d[3]);
         *reinterpret_cast<float4*>(&sdd[tt * GDV + vv]) = make_float4(f * d[0], f * d[1], f * d[2], f * d[3]);
-        __syncthreads();   // (B) D complete
-        // o = exp(gamma) Q S0 + P D (P is zero above its diagonal), the output
+        __syncthreads();
         float o[4] = {e * qs[0], e * qs[1], e * qs[2], e * qs[3]};
 #pragma unroll
         for (int i = 0; i < GCH; ++i) {
@@ -498,7 +436,6 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
         if (tt < n)
             *reinterpret_cast<float4*>(oc_out + (c_t0 + tt) * HV * S + vh * S + c0 + vv) =
                 make_float4(o[0] * out_scale, o[1] * out_scale, o[2] * out_scale, o[3] * out_scale);
-        // S = exp(gamma_last) S0 + K^T (decayed D)
         const float gL = expf(glast);
 #pragma unroll
         for (int xx = 0; xx < 4; ++xx)
@@ -519,7 +456,7 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
             *reinterpret_cast<float4*>(&ss[(4 * rq + xx) * GDV + vv]) = make_float4(s[xx][0], s[xx][1], s[xx][2], s[xx][3]);
         v4 = nv4; gam = ngam; bet = nbet; glast = nglast;
         gdn_cp_wait_all();
-        __syncthreads();   // (C) the new ss, the next k and q landed; every read of sd, sdd and this k buffer done
+        __syncthreads();
     }
 #pragma unroll
     for (int xx = 0; xx < 4; ++xx)
@@ -527,10 +464,6 @@ __global__ void __launch_bounds__(128 * VPK) gdn_chunk_scan_kernel(float* __rest
         for (int y = 0; y < 4; ++y) state[(size_t) (4 * rq + xx) * rs + (size_t) vh * S + c0 + vv + y] = s[xx][y];
 }
 
-// The scratch, one a device: allocated on first use at its largest (GSB / GCH chunks of T, P and gamma: 25.6 MB) and
-// kept (a device runs its prompt on one stream).  A stream-ordered allocation and free per call, even from a pool that
-// keeps its memory, cost host time the GPU waited for (a 2K prompt's recurrence took 78 ms against 34 ms for
-// gdn_rec_kh_kernel).
 float* gdn_chunk_scratch() {
     static float* bufs[64] = {};
     int dev = 0;
@@ -545,16 +478,10 @@ float* gdn_chunk_scratch() {
     return bufs[dev];
 }
 
-// The whole recurrence of T tokens in super-blocks of GSB: a prep and a scan launch each, the scratch (T, P and gamma
-// of a super-block's chunks: up to GSB / GCH x 48 heads x (2 x 32 x 32 + 32) floats, 25.6 MB) from gdn_chunk_scratch.
-// y: the [T][HV][S] output.  An error return means nothing was launched (the caller takes another kernel): the scratch
-// could not be had, or the card has fewer than 128 SMs (a second wave of the scan would double it) or too little
-// shared memory for it (Turing).
 cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                             cudaStream_t s) {
     if (T <= 0) return cudaSuccess;
-    {   // sm_80+ (cp.async), the scan's 128 blocks one an SM in one wave, and its 93.7 KB of shared memory (else:
-        // another kernel)
+    {
         int dev = 0, major = 0, sms = 0, smem = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
@@ -563,7 +490,6 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
             cudaGetLastError();
             return cudaErrorNotSupported;
         }
-        // as in kernels.cu: STRATA_GDN_CHUNKED=2 skips the SM-count test (to measure a card under 128 SMs)
         static const bool any_sms = [] { const char* v = std::getenv("STRATA_GDN_CHUNKED"); return v != nullptr && std::atoi(v) >= 2; }();
         if (major < 8 || (!any_sms && sms < HK * (S / GDV)) || (size_t) smem < kChunkScanSmem)
             return cudaErrorNotSupported;
@@ -573,7 +499,7 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
     const int nb = (int) ((std::min<int64_t>(GSB, T) + GCH - 1) / GCH);
     const size_t tsz = (size_t) nb * HV * GCH * GCH;
     float *tm = scratch, *pm = tm + tsz, *gm = pm + tsz;
-    {   // once a device
+    {
         static bool attrs[64] = {};
         int dev = 0;
         cudaGetDevice(&dev);
@@ -588,10 +514,8 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
         gdn_chunk_prep_kernel<<<dim3((unsigned) nch, HK), 256, kChunkPrepSmem, s>>>(h, gate, beta, tm, pm, gm, t0, T);
         gdn_chunk_scan_kernel<<<dim3(HK, S / GDV), 128 * VPK, kChunkScanSmem, s>>>(state, h, beta, tm, pm, gm, y, t0, nch, T);
     }
-    return cudaSuccess;   // launch errors surface at the caller's check; an error above means nothing ran
+    return cudaSuccess;
 }
-// the output norm over a head's 128 columns, into the FP16 copy the out projection reads (the FP32 output before the
-// norm stays in its scratch buffer)
 __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                          float eps, const float* __restrict__ y,
                                                          uint16_t* __restrict__ y16) {
@@ -608,7 +532,6 @@ __global__ void __launch_bounds__(S) gdn_out_norm_kernel(const float* __restrict
     y16[at] = hf(v);
 }
 
-// ------------------------------------------------------------------ the output norm before (0.1.31)
 __global__ void __launch_bounds__(S) gdn_out_norm_old_kernel(const float* __restrict__ z, const float* __restrict__ gamma,
                                                              float eps, float* __restrict__ y,
                                                              uint16_t* __restrict__ y16) {
@@ -626,7 +549,6 @@ __global__ void __launch_bounds__(S) gdn_out_norm_old_kernel(const float* __rest
     y16[at] = hf(v);
 }
 
-// ------------------------------------------------------------------ synthetic inputs
 __device__ __forceinline__ uint32_t mix(uint64_t x) {
     x ^= x >> 33; x *= 0xff51afd7ed558ccdULL; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL; x ^= x >> 33;
     return (uint32_t) x;
@@ -640,7 +562,6 @@ __global__ void fill_gauss(float* x, int64_t n, float scale, uint64_t seed, floa
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         x[i] = offset + scale * gauss(seed * 0x9E3779B97F4A7C15ULL + (uint64_t) i);
 }
-// the q and k rows L2-normalized per key head, as gdn_l2_kernel leaves them for the recurrence
 __global__ void l2_rows(float* h, float eps) {
     float* x = h + (int64_t) blockIdx.y * C + (int64_t) blockIdx.x * S;
     const float v = x[threadIdx.x];
@@ -650,7 +571,6 @@ __global__ void l2_rows(float* h, float eps) {
     __syncthreads();
     x[threadIdx.x] = v * rsqrtf(part[0] + part[1] + part[2] + part[3] + eps);
 }
-// gate = log of the decay (mostly near 1, some strong), beta in (0, 1)
 __global__ void fill_gates(float* gate, float* beta, int64_t n, uint64_t seed) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const float u = uni(seed * 0x9E3779B97F4A7C15ULL + 7 * (uint64_t) i);
@@ -665,7 +585,6 @@ __global__ void count_diff(const uint32_t* a, const uint32_t* b, int64_t n, unsi
     if (d) atomicAdd(out, d);
 }
 
-// ------------------------------------------------------------------ holding SMs (fewer_sms)
 __device__ __forceinline__ uint64_t gtime() {
     uint64_t t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
@@ -683,11 +602,7 @@ __device__ __forceinline__ void nap(unsigned ns) {
     (void) ns;
 #endif
 }
-// limits that a run that works never reaches (a launch here takes milliseconds); they keep a run that does not work
-// from waiting forever, and the host drops its time
 constexpr uint64_t kHoldLimitNs = 1000000000ull, kWaitLimitNs = 500000000ull;
-// One block per SM: it asks for all the shared memory a block may have (launched with that much dynamic shared
-// memory), so no block of another kernel fits beside it.  It notes its SM and sleeps until release says gen.
 __global__ void hold_sm(unsigned long long* sitting, const volatile unsigned* release, unsigned gen, int* where,
                         unsigned* late) {
     where[blockIdx.x] = sm_id();
@@ -699,7 +614,6 @@ __global__ void hold_sm(unsigned long long* sitting, const volatile unsigned* re
         nap(20000);
     }
 }
-// on the timed launch's stream, before it: returns once all holding blocks so far sit on their SMs
 __global__ void wait_sitting(const volatile unsigned long long* sitting, unsigned long long all, unsigned* late) {
     const uint64_t t0 = gtime();
     while (*sitting < all) {
@@ -708,17 +622,14 @@ __global__ void wait_sitting(const volatile unsigned long long* sitting, unsigne
     }
 }
 __global__ void release_sms(volatile unsigned* release, unsigned gen) { *release = gen; }
-// Where the blocks of a grid land: launched like the recurrence it stands for (the same grid and block size, and as
-// much dynamic shared memory as lets as many blocks share an SM), every block notes its SM and stays until all of them
-// have landed, so they all sit at once as the recurrence's blocks do for the whole chunk.
 __global__ void land(int* where, unsigned* landed, unsigned* apart) {
-    extern __shared__ unsigned char land_smem[];   // only its size matters
+    extern __shared__ unsigned char land_smem[];
     if (threadIdx.x != 0 || threadIdx.y != 0) return;
     where[blockIdx.x] = sm_id();
     atomicAdd(landed, 1u);
     const uint64_t t0 = gtime();
     while (*(volatile unsigned*) landed < gridDim.x) {
-        if (gtime() - t0 > kWaitLimitNs) { atomicAdd(apart, 1u); return; }   // they did not all fit at once
+        if (gtime() - t0 > kWaitLimitNs) { atomicAdd(apart, 1u); return; }
         nap(1000);
     }
     (void) land_smem;
@@ -789,7 +700,6 @@ int check_bits(int64_t T, uint64_t seed) {
                     d_oc, oc_n, d_st, st);
         ++fails;
     }
-    // the output norm: before (in place, with the FP32 store) against now (the FP16 store only), on the same output
     uint16_t* y16a = dalloc<uint16_t>(oc_n);
     uint16_t* y16b = dalloc<uint16_t>(oc_n);
     float* yb = dalloc<float>(oc_n);
@@ -808,8 +718,6 @@ int check_bits(int64_t T, uint64_t seed) {
     return fails;
 }
 
-// The chunked recurrence against gdn_rec_kh_kernel (other bits: the largest |difference| over the largest |value|, the
-// output and the state after the chunk); a failure above 1e-4 (FP32 sums in another order stay near 1e-6).
 double max_rel(const float* a, const float* b, size_t n) {
     std::vector<float> x(n), y(n);
     ck(cudaMemcpy(x.data(), a, n * 4, cudaMemcpyDeviceToHost), "copy");
@@ -821,8 +729,6 @@ double max_rel(const float* a, const float* b, size_t n) {
     }
     return mv > 0.0 ? md / mv : md;
 }
-// The recurrence in FP64 (a thread per value head and column, the state in local memory): the reference both FP32
-// recurrences are measured against
 __global__ void gdn_rec_f64_kernel(double* __restrict__ state, const float* __restrict__ h, const float* __restrict__ gate,
                                    const float* __restrict__ beta, double* __restrict__ out, int64_t T) {
     const int head = blockIdx.x, col = threadIdx.x, qh = head % HK;
@@ -846,7 +752,7 @@ __global__ void gdn_rec_f64_kernel(double* __restrict__ state, const float* __re
 __global__ void to_f64(const float* x, double* y, int64_t n) {
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) y[i] = x[i];
 }
-double max_rel_f64(const float* a, const double* ref, size_t n) {   // max |a - ref| / max |ref|
+double max_rel_f64(const float* a, const double* ref, size_t n) {
     std::vector<float> x(n);
     std::vector<double> y(n);
     ck(cudaMemcpy(x.data(), a, n * 4, cudaMemcpyDeviceToHost), "copy");
@@ -880,7 +786,7 @@ int check_chunked(int64_t T, uint64_t seed) {
     const bool bad = !(eo < 1e-4) || !(es < 1e-4);
     std::printf("%s T=%-6lld chunked (STRATA_GDN_CHUNKED): output %.2e, state %.2e (max |diff| / max |value|)\n",
                 bad ? "FAIL" : "    ", (long long) T, eo, es);
-    if (T <= 8192) {   // both against FP64 (its output: 8 bytes a value, so not at 32K)
+    if (T <= 8192) {
         double* sd = dalloc<double>(st);
         double* od = dalloc<double>(oc_n);
         to_f64<<<1024, 256>>>(in.state0, sd, (int64_t) st);
@@ -922,7 +828,7 @@ void bench(int64_t T) {
     std::vector<float> t_rec[kRecCount], t_norm[2];
     for (int i = 0; i < warm + rounds; ++i) {
         for (int j = 0; j < kRecCount; ++j) {
-            const Rec v = (Rec) ((i + j) % kRecCount);   // a different variant first in each round
+            const Rec v = (Rec) ((i + j) % kRecCount);
             const float ms = timed([&] { run_rec(v, state, in, oc); });
             if (i >= warm) t_rec[v].push_back(ms);
         }
@@ -937,7 +843,7 @@ void bench(int64_t T) {
             if (i >= warm) t_norm[v].push_back(ms);
         }
     }
-    std::vector<float> t_kc[2];   // gdn_rec_kh_kernel and the chunked recurrence, alternating
+    std::vector<float> t_kc[2];
     const bool can_chunk = gdn_rec_chunked(state, in.h, in.gate, in.beta, oc, in.T, 0) == cudaSuccess &&
                            cudaDeviceSynchronize() == cudaSuccess;
     for (int i = 0; can_chunk && i < warm + rounds; ++i)
@@ -969,8 +875,6 @@ void bench(int64_t T) {
     cudaFree(state); cudaFree(oc); cudaFree(y16);
 }
 
-// gdn_rec_kh_kernel against the chunked recurrence on short chunks (the chunked one's launches, host side included:
-// the GPU is idle at each start), where kernels.cu's kGdnChunkedMin comes from
 void chunked_sweep() {
     std::printf("  short chunks, gdn_rec_kh_kernel -> chunked (medians of 21 alternating runs):\n");
     for (const int64_t T : {32, 64, 96, 128, 192, 256, 512, 1024}) {
@@ -1009,12 +913,6 @@ void chunked_sweep() {
     }
 }
 
-// The two kernels at a given number of blocks per SM, as on cards with more or fewer SMs than this one: the kernel
-// before puts ceil(192 / SMs) of its blocks on an SM, gdn_rec_kh_kernel ceil(64 / SMs), and the busiest SM sets the
-// pace (every block walks the whole chunk).  b blocks per SM here: b rounds of one block per SM, each round one launch
-// of SMs blocks (the first heads; split in launches of at most the engine's grid), every launch on its own stream with
-// its own state and output, all started together, so the block scheduler puts one block of each round on every SM.
-// The kernels are the ones above, unchanged.
 void scale(int64_t T) {
     int dev = 0, sms = 0, per_sm[kRecCount] = {};
     ck(cudaGetDevice(&dev), "device");
@@ -1022,8 +920,8 @@ void scale(int64_t T) {
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kBefore], gdn_rec_cols_pipe_kernel, CB * RG, 0), "occupancy");
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kKeyHead], gdn_rec_kh_kernel, CB * RG, 0), "occupancy");
     constexpr int kMaxB = 6, kMaxLaunches = 6;
-    const int full[kRecCount] = {HV * NCB, HK * NCB};   // the grids as the engine launches them
-    auto parts = [&](int v) { return (sms + full[v] - 1) / full[v]; };   // launches per round
+    const int full[kRecCount] = {HV * NCB, HK * NCB};
+    auto parts = [&](int v) { return (sms + full[v] - 1) / full[v]; };
     Inputs in(T, 0xC7);
     const size_t st = (size_t) S * HV * S, oc_n = (size_t) T * HV * S;
     float* state[kMaxLaunches];
@@ -1049,7 +947,7 @@ void scale(int64_t T) {
         const int np = parts(cs.v), n = cs.b * np;
         cudaEventRecord(e0, stream[0]);
         for (int c = 0; c < n; ++c) {
-            const int k = c % np, grid = sms / np + (k < sms % np ? 1 : 0);   // round c / np, part k
+            const int k = c % np, grid = sms / np + (k < sms % np ? 1 : 0);
             if (c > 0) cudaStreamWaitEvent(stream[c], e0, 0);
             if (cs.v == kBefore)
                 gdn_rec_cols_pipe_kernel<<<grid, dim3(CB, RG), 0, stream[c]>>>(state[c], in.h, in.gate, in.beta, oc[c], T);
@@ -1068,11 +966,11 @@ void scale(int64_t T) {
     std::vector<std::vector<float>> t(cases.size());
     for (int i = 0; i < warm + rounds; ++i)
         for (size_t j = 0; j < cases.size(); ++j) {
-            const size_t k = (i + j) % cases.size();   // a different case first in each round
+            const size_t k = (i + j) % cases.size();
             const float ms = run(cases[k]);
             if (i >= warm) t[k].push_back(ms);
         }
-    auto us = [&](int v, int b) {   // per token, or < 0 if not measured
+    auto us = [&](int v, int b) {
         for (size_t k = 0; k < cases.size(); ++k)
             if (cases[k].v == v && cases[k].b == b) return 1000.0f * median(t[k]) / (float) T;
         return -1.0f;
@@ -1113,13 +1011,6 @@ void scale(int64_t T) {
     cudaEventDestroy(e1);
 }
 
-// The engine's grids on N of this card's SMs.  scale() puts as many blocks on every SM as the busiest SM of a card with
-// N SMs gets; on that card only some SMs get that many (192 blocks on 80 SMs: 3 on 32 SMs, 2 on the other 48), the
-// rest of the card has less to do, and the estimate came out 4-9 % above the real launch on two cards.  Here the
-// recurrences run as the engine launches them, while hold_sm keeps all but N SMs: its blocks go out first, a small
-// kernel on the timed launch's stream waits until they all sit, and one after the timed launch lets them go.  land()
-// shows for every N where the two grids land: none on a held SM, and how many blocks share the busiest SM.  The
-// recurrences are the ones above, unchanged; L2, memory and clock stay this card's.
 void fewer_sms(int64_t T) {
     int dev = 0, sms = 0, optin = 0, smem_sm = 0, reserved = 0, hold_per_sm = 0, per_sm[kRecCount] = {};
     ck(cudaGetDevice(&dev), "device");
@@ -1132,8 +1023,6 @@ void fewer_sms(int64_t T) {
         ck(cudaFuncSetAttribute(f, cudaFuncAttributePreferredSharedMemoryCarveout, (int) cudaSharedmemCarveoutMaxShared),
            "carveout");
     }
-    // Loaded now rather than at a first launch: with lazy loading (CUDA 12's default) a kernel's first launch may wait
-    // until the device is idle, and so for hold_sm, which waits for release_sms.
     cudaFuncAttributes fa[kRecCount], fx;
     ck(cudaFuncGetAttributes(&fa[kBefore], gdn_rec_cols_pipe_kernel), "attributes");
     ck(cudaFuncGetAttributes(&fa[kKeyHead], gdn_rec_kh_kernel), "attributes");
@@ -1142,17 +1031,16 @@ void fewer_sms(int64_t T) {
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&hold_per_sm, hold_sm, 1, optin), "occupancy");
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kBefore], gdn_rec_cols_pipe_kernel, CB * RG, 0), "occupancy");
     ck(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm[kKeyHead], gdn_rec_kh_kernel, CB * RG, 0), "occupancy");
-    const int grid[kRecCount] = {HV * NCB, HK * NCB};   // as the engine launches them
+    const int grid[kRecCount] = {HV * NCB, HK * NCB};
     std::printf("  the engine's grids on N of this card's %d SMs (%lld tokens; the other SMs held by a sleeping kernel, see "
                 "fewer_sms):\n", sms, (long long) T);
-    const int left = smem_sm - optin - reserved;   // shared memory a holding block leaves on its SM
+    const int left = smem_sm - optin - reserved;
     if (hold_per_sm != 1 || (int) fa[kBefore].sharedSizeBytes + reserved <= left ||
         (int) fa[kKeyHead].sharedSizeBytes + reserved <= left) {
         std::printf("    not on this card: a block of a recurrence would fit beside a holding block (%d bytes left)\n",
                     left);
         return;
     }
-    // land(): as much dynamic shared memory as still lets as many of its blocks share an SM as of the recurrence
     int land_smem[kRecCount];
     for (int v = 0; v < kRecCount; ++v) {
         int lo = 0, hi = optin;
@@ -1165,7 +1053,6 @@ void fewer_sms(int64_t T) {
         }
         land_smem[v] = lo;
     }
-    // N: all SMs, and below that the SM counts of cards and the band edges, as long as both grids fit at once
     std::vector<int> ns = {sms};
     for (const int n : {170, 144, 132, 128, 112, 108, 96, 95, 84, 82, 80, 76, 72, 70, 66, 64, 63, 60, 56, 52, 48, 47, 46, 44,
                         40, 39, 38, 36, 34, 32})
@@ -1179,7 +1066,7 @@ void fewer_sms(int64_t T) {
     unsigned long long* sitting = dalloc<unsigned long long>(1);
     unsigned* flags = dalloc<unsigned>(4);
     unsigned *release = flags, *late = flags + 1, *landed = flags + 2, *apart = flags + 3;
-    int* where = dalloc<int>((size_t) sms + grid[kBefore]);   // the holding blocks' SMs, then land()'s
+    int* where = dalloc<int>((size_t) sms + grid[kBefore]);
     ck(cudaMemset(sitting, 0, sizeof(*sitting)), "memset");
     ck(cudaMemset(flags, 0, 4 * sizeof(unsigned)), "memset");
     cudaStream_t s_hold, s_run;
@@ -1188,17 +1075,17 @@ void fewer_sms(int64_t T) {
     cudaEvent_t e0, e1;
     ck(cudaEventCreate(&e0), "event");
     ck(cudaEventCreate(&e1), "event");
-    unsigned long long all = 0;   // holding blocks launched so far: sitting counts every one that sat down
+    unsigned long long all = 0;
     unsigned gen = 0;
-    auto hold = [&](int n) {   // all but n SMs, before the next launch on s_run
+    auto hold = [&](int n) {
         if (n >= sms) return;
         ++gen;
         all += (unsigned long long) (sms - n);
         hold_sm<<<sms - n, 1, optin, s_hold>>>(sitting, release, gen, where, late);
         ck(cudaGetLastError(), "hold_sm");
-        const cudaError_t q = cudaStreamQuery(s_hold);   // hands the launch to the GPU now (Windows collects launches)
+        const cudaError_t q = cudaStreamQuery(s_hold);
         if (q != cudaErrorNotReady) ck(q, "hold_sm");
-        (void) cudaGetLastError();   // not ready is no error
+        (void) cudaGetLastError();
         wait_sitting<<<1, 1, 0, s_run>>>(sitting, all, late);
     };
     auto let_go = [&](int n) {
@@ -1208,7 +1095,7 @@ void fewer_sms(int64_t T) {
         ck(cudaStreamSynchronize(s_run), what);
         ck(cudaStreamSynchronize(s_hold), what);
     };
-    auto count = [&](const unsigned* c) {   // after settle()
+    auto count = [&](const unsigned* c) {
         unsigned h = 0;
         ck(cudaMemcpy(&h, c, sizeof(h), cudaMemcpyDeviceToHost), "count");
         return h;
@@ -1221,7 +1108,6 @@ void fewer_sms(int64_t T) {
         cudaFree(state); cudaFree(oc); cudaFree(sitting); cudaFree(flags); cudaFree(where);
     };
 
-    // where the grids land, once per N
     struct Landing { bool held = true; int busiest[kRecCount] = {}, on[kRecCount] = {}; };
     std::vector<Landing> lands(ns.size());
     for (size_t i = 0; i < ns.size(); ++i) {
@@ -1240,7 +1126,7 @@ void fewer_sms(int64_t T) {
                 settle("land");
                 sat = count(late) == late0;
             }
-            if (!sat) {   // twice: the holding kernel and the launches beside it do not run at the same time here
+            if (!sat) {
                 std::printf("    not on this card: the other SMs could not be held (the kernel holding them and the "
                             "launches beside it did not run at the same time)\n");
                 done();
@@ -1264,13 +1150,12 @@ void fewer_sms(int64_t T) {
         }
     }
 
-    // the timings: every N and recurrence once per round, a different one first in each round
     struct Case { size_t i; Rec v; };
     std::vector<Case> cases;
     for (size_t i = 0; i < ns.size(); ++i)
         if (lands[i].held)
             for (int v = 0; v < kRecCount; ++v) cases.push_back({i, (Rec) v});
-    auto run = [&](const Case& cs) {   // ms, or < 0 if the SMs were not held for the whole launch
+    auto run = [&](const Case& cs) {
         const int n = ns[cs.i];
         const unsigned late0 = count(late);
         ck(cudaMemcpyAsync(state, in.state0, st * 4, cudaMemcpyDeviceToDevice, s_run), "state");
@@ -1295,12 +1180,12 @@ void fewer_sms(int64_t T) {
             if (ms < 0.0f) ++dropped;
             else if (r >= warm) t[k].push_back(ms);
         }
-    if (dropped > max_dropped) {   // each such run waits for a limit of a second or so
+    if (dropped > max_dropped) {
         std::printf("    stopped: in %d runs the other SMs were not held for the whole launch\n", dropped);
         done();
         return;
     }
-    auto us = [&](size_t i, int v) {   // per token, or < 0 if not measured
+    auto us = [&](size_t i, int v) {
         for (size_t k = 0; k < cases.size(); ++k)
             if (cases[k].i == i && cases[k].v == v && !t[k].empty()) return 1000.0f * median(t[k]) / (float) T;
         return -1.0f;
@@ -1354,7 +1239,7 @@ void fewer_sms(int64_t T) {
     done();
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool do_bench = false;

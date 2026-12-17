@@ -1,4 +1,3 @@
-// src/spec/draft_policy.cpp - see include/strata/spec/draft_policy.hpp.
 #include "strata/spec/draft_policy.hpp"
 
 #include <algorithm>
@@ -6,23 +5,16 @@
 namespace strata::spec {
 namespace {
 
-// The shape of a round's cost by window size, relative to one token, used only for sizes not measured yet (the
-// measured round times replace it). Between the RTX 5070's measured curves: +10 ms per token with every missed expert
-// on the CPU (bench/results/2026-09-27-spec/window-cost), flatter with the default CPU/DMA split.
 constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6};
-constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
-constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
-constexpr double kDecay = 0.97;       // lookup counts: older windows fade
-// Before a bucket has data: the longer the match, the likelier its continuation (llama.cpp's lookup decoding gates
-// on the same thing); worth 4 observations, so a few real windows override it
+constexpr double kCostAlpha = 0.1;
+constexpr double kTokAlpha = 0.05;
+constexpr double kDecay = 0.97;
 constexpr double kPriorQ[DraftPolicy::kBuckets] = {0.75, 0.88, 0.93, 0.96};
 constexpr double kPriorN = 4.0;
-constexpr int kProbes = 3;       // a lookup window size is tried this often before its guessed cost can veto it
-// A size not measured for this many rounds is tried again when a confident lookup could use it: its cost was set in
-// one stretch (a prompt's cache refill, say) and, priced high, it would never be measured again (#1252)
+constexpr int kProbes = 3;
 constexpr double kStaleRounds = 300.0;
 
-}  // namespace
+}
 
 DraftPolicy::DraftPolicy(int max_t, double margin)
     : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin) {}
@@ -39,7 +31,6 @@ double DraftPolicy::lookup_rate(int match) const {
 double DraftPolicy::cost_ms(int t) const {
     t = std::clamp(t, 1, kMaxT);
     if (cost_n_[t] > 0) return cost_[t];
-    // scale from the measured sizes, weighting each by how often it was seen
     double num = 0.0, den = 0.0;
     for (int u = 1; u <= kMaxT; ++u)
         if (cost_n_[u] > 0) {
@@ -54,7 +45,7 @@ bool DraftPolicy::stale(int t) const { return cost_n_[t] > 0 && rounds_ - last_[
 
 double DraftPolicy::mtp_tokens(int t) const {
     if (mtp_n_[t] > 0) return mtp_tok_[t];
-    return 1.0 + 0.7 * (t - 1);       // before any MTP window of this size: a typical acceptance
+    return 1.0 + 0.7 * (t - 1);
 }
 
 DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const {
@@ -75,12 +66,9 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
-        // a wider size whose cost has gone stale is re-measured, so one slow stretch cannot price it out for good
         if (best_t < t_full && q >= 0.85 && stale(t_full)) p.t = t_full;
         return p;
     }
-    // a guessed cost can keep the policy from ever measuring a size: the first few times a confident lookup would
-    // need a size not measured yet, it is tried (verification keeps the output; only the one round's speed is at stake)
     if (t_full > p.t && (cost_n_[t_full] < kProbes || stale(t_full)) && q >= 0.85) {
         p.lookup = true;
         p.t = t_full;
@@ -108,7 +96,6 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
 }
 
 double DraftPolicy::chain_rate(int match) const {
-    // prior: a chained draft is a lookup continuing the MTP's drafts - weaker evidence than a plain match of that length
     constexpr double kChainPrior[kBuckets] = {0.45, 0.65, 0.8, 0.9};
     const int b = bucket(match);
     return (cok_[b] + kPriorN * kChainPrior[b]) / (cok_[b] + cbad_[b] + kPriorN);
@@ -130,11 +117,9 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
     }
     const int t_full = t_mtp + kmax;
     if (best_k > 0 && best > base * (1.0 + margin_)) {
-        // As choose(): a profitable shorter chain must not keep a stale full size from being measured again.
         if (best_k < kmax && p_mtp * c >= 0.6 && stale(t_full)) return kmax;
         return best_k;
     }
-    // as choose(): a size whose cost is only guessed is tried a few times when the continuation looks likely
     if ((cost_n_[t_full] < kProbes || stale(t_full)) && p_mtp * c >= 0.6) return kmax;
     return 0;
 }
@@ -147,15 +132,14 @@ void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, doubl
         last_[t] = rounds_;
     }
     rounds_ += 1.0;
-    // the MTP part is an ordinary MTP window as far as its own drafts go
     const int mtp_acc = std::min(accepted, t_mtp - 1);
     const double got = mtp_acc + 1.0;
     mtp_tok_[t_mtp] = mtp_n_[t_mtp] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t_mtp] + kTokAlpha * got : got;
     mtp_n_[t_mtp] += 1.0;
-    if (accepted < t_mtp - 1) return;   // the chain was never reached: it says nothing about the lookup
+    if (accepted < t_mtp - 1) return;
     const int b = bucket(match), ok = accepted - (t_mtp - 1);
     cok_[b] = kDecay * cok_[b] + ok;
     cbad_[b] = kDecay * cbad_[b] + (ok < k ? 1.0 : 0.0);
 }
 
-}  // namespace strata::spec
+}

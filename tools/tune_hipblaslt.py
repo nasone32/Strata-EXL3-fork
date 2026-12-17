@@ -40,7 +40,7 @@ CMAKE_BUILD_DIRS = (
     "build-hip",
 )
 
-RowKey = tuple[int, int, int, int, int]  # (0=bf16 / 1=f16, n, k, ldy, t)
+RowKey = tuple[int, int, int, int, int]
 
 
 def cache_dir() -> Path:
@@ -435,7 +435,6 @@ def main(argv: list[str] | None = None, *, root: Path = ROOT) -> int:
             print(f"[tune-hipblaslt] tuner exited with code {rc}", file=sys.stderr)
             return rc
 
-        # Also trust raw_out for exact arch/version/rows if stdout meta was somehow missing.
         if raw_out.is_file():
             parsed_raw = parse_tuning_table(raw_out.read_text(encoding="utf-8"))
             if parsed_raw is not None:

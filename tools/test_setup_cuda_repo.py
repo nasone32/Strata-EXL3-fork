@@ -15,7 +15,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 
 class AptRepo(unittest.TestCase):
@@ -31,7 +31,6 @@ class AptRepo(unittest.TestCase):
                 self.assertEqual(setup.cuda_apt_repo(osr), want)
 
     def test_debian_13_falls_back_to_the_oldest_13_x_it_has(self):
-        # the repo has no 13-0: apt fails on it, setup must try 13-1 and stop there (not install 13-2+)
         installed = []
 
         def fake_run(cmd, **kw):
@@ -85,7 +84,7 @@ class AptRepo(unittest.TestCase):
         def fake_run(cmd, check=True, **kw):
             failed = cmd[-1] == "cuda-toolkit-13-0"
             if failed and check:
-                raise SystemExit(1)                  # setup.run's own fail() on a checked command
+                raise SystemExit(1)
             return types.SimpleNamespace(returncode=100 if failed else 0)
 
         with mock.patch.object(setup, "WIN", False), \

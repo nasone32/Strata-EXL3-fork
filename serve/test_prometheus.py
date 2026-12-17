@@ -14,9 +14,9 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.prometheus import BUCKETS, Latencies, render, wants_prometheus  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.frontend import ChatTemplate
+from serve.prometheus import BUCKETS, Latencies, render, wants_prometheus
+from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -50,8 +50,8 @@ class Units(unittest.TestCase):
 
     def test_histograms_are_cumulative(self):
         lat = Latencies()
-        lat.observe(0.3, 11, 1.0, 1.5)       # 10 gaps of 0.1 s
-        lat.observe(None, 1, 0.0, 0.2)       # no first token, one token: no gap
+        lat.observe(0.3, 11, 1.0, 1.5)
+        lat.observe(None, 1, 0.0, 0.2)
         s = lat.snapshot()
         counts, total, n = s["itl"]
         self.assertEqual(n, 10)
@@ -93,7 +93,7 @@ class Units(unittest.TestCase):
         self.assertEqual(got[("strata:last_hit_rate", lab)], 0.97)
         self.assertEqual(got[("strata:gpu_util", lab + ',gpu="1"')], 50)
         self.assertEqual(got[("strata:gpu_mem_used_bytes", lab + ',gpu="0"')], 1 << 30)
-        self.assertNotIn(("strata:gpu_power_watts", lab + ',gpu="0"'), got)   # not measured: no sample
+        self.assertNotIn(("strata:gpu_power_watts", lab + ',gpu="0"'), got)
         self.assertEqual(got[("strata:ram_total_bytes", lab)], 64 << 30)
 
 
@@ -159,7 +159,7 @@ class Batched(unittest.TestCase):
 
             threads = [threading.Thread(target=ask) for _ in range(3)]
             [t.start() for t in threads]
-            time.sleep(0.4)                              # the three are generating
+            time.sleep(0.4)
             req = urllib.request.Request(base + "/metrics", headers={"Accept": "text/plain"})
             with urllib.request.urlopen(req, timeout=30) as r:
                 during = {k[0]: v for k, v in parse(r.read().decode()).items()}
@@ -171,10 +171,10 @@ class Batched(unittest.TestCase):
             httpd.server_close()
         self.assertEqual(during["vllm:num_requests_running"], 3)
         self.assertEqual(after["vllm:num_requests_running"], 0)
-        self.assertEqual(after["vllm:request_success_total"], 3)      # each one, not only the last to finish
+        self.assertEqual(after["vllm:request_success_total"], 3)
         self.assertEqual(after["vllm:e2e_request_latency_seconds_count"], 3)
         self.assertEqual(after["vllm:time_to_first_token_seconds_count"], 3)
-        self.assertEqual(svc.metrics()["totals"]["requests"], 3)          # the JSON agrees
+        self.assertEqual(svc.metrics()["totals"]["requests"], 3)
 
 
 if __name__ == "__main__":

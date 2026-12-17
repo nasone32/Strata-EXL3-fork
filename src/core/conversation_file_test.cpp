@@ -1,5 +1,3 @@
-// CPU-only tests for the on-disk session format (include/strata/core/conversation_file.hpp).
-// Built with -DSTRATA_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 
@@ -82,7 +80,6 @@ SavedConversation sample() {
         ConversationKv kv;
         kv.format = 2 + layer; kv.cells = 1024; kv.heads = 2; kv.head_dim = 256;
         kv.page_size = 64; kv.pooled_rows = layer == 2 ? 0 : 9; kv.idx_dim = 128;
-        // > 16 MiB so the buffer spans several segments
         kv.k = pattern(layer == 0 ? (17u << 20) + 5 : 4096, uint8_t(layer));
         kv.v = pattern(4096 + layer, uint8_t(layer + 10));
         kv.k_scale = pattern(layer == 1 ? 0 : 512, uint8_t(layer + 20));
@@ -93,7 +90,6 @@ SavedConversation sample() {
     return s;
 }
 
-// format v1 golden: the file the fixed sample() gives (size and session_hash64 of all bytes, seed 0)
 constexpr size_t kGoldenSize = 17878535;
 constexpr uint64_t kGoldenHash = 0x70f812b350360d09ull;
 
@@ -127,7 +123,6 @@ void spit(const fs::path& p, const std::vector<char>& d) {
     f.write(d.data(), (std::streamsize) d.size());
 }
 
-// no temporary file (any leftover of a write) in the directory
 bool no_temp(const fs::path& dir) {
     for (const auto& e : fs::directory_iterator(dir)) {
         const std::string n = e.path().filename().string();
@@ -148,7 +143,7 @@ bool rejects(const fs::path& p, const SessionFileIdentity& id, const char* expec
     }
     return !ok && !error.empty();
 }
-} // namespace
+}
 
 int main() {
     const fs::path dir = fs::temp_directory_path() / ("strata-session-test-" + std::to_string(
@@ -158,14 +153,11 @@ int main() {
     const SavedConversation original = sample();
     const fs::path good = dir / "good.bin";
 
-    // round trip
     size_t written = 0;
     std::string error;
     check(session_file_write(good.string(), original, id, written, error), "write succeeds");
     check(error.empty(), "write leaves no error");
 
-    // golden: format v1 is frozen. The fixed sample must give these exact bytes (little-endian header fields at
-    // fixed offsets, and a fixed hash of the whole file); a format change must bump the version and this test.
     {
         const std::vector<char> g = slurp(good);
         auto u32 = [&](size_t o) { uint32_t v = 0; for (int i = 3; i >= 0; --i) v = v << 8 | uint8_t(g[o + i]); return v; };
@@ -190,13 +182,11 @@ int main() {
         check(read == written, "read reports the file size");
         check(same(original, back), "round trip is identical");
     }
-    // writing twice produces the same bytes (deterministic format)
     {
         const fs::path again = dir / "again.bin";
         check(session_file_write(again.string(), original, id, written, error), "second write");
         check(slurp(again) == slurp(good), "format is deterministic");
     }
-    // saving over an existing file replaces it (MoveFileExW on Windows, rename elsewhere)
     {
         const fs::path over = dir / "over.bin";
         spit(over, std::vector<char>(100, 'o'));
@@ -204,7 +194,6 @@ int main() {
         check(slurp(over) == slurp(good), "existing file replaced by the session");
         check(no_temp(dir), "no temporary left behind after replace");
     }
-    // buffered I/O (the path taken where direct I/O is refused or unavailable) writes and reads the same bytes
     {
         const char* inherited = std::getenv("STRATA_SESSION_BUFFERED");
         const std::string kept = inherited ? inherited : "";
@@ -215,33 +204,28 @@ int main() {
         SavedConversation back;
         size_t read = 0;
         check(session_file_read(p.string(), id, back, read, error) && same(original, back), "buffered read");
-        set_env("STRATA_SESSION_BUFFERED", inherited ? kept.c_str() : nullptr);   // the caller's choice again
+        set_env("STRATA_SESSION_BUFFERED", inherited ? kept.c_str() : nullptr);
     }
 
     const std::vector<char> image = slurp(good);
-    // truncation at every structural boundary and in the middle
     for (size_t cut : {size_t(0), size_t(7), size_t(63), size_t(64), size_t(65), size_t(200), image.size() / 2,
                        image.size() - 17, image.size() - 16, image.size() - 8, image.size() - 1}) {
         const fs::path p = dir / "cut.bin";
         spit(p, std::vector<char>(image.begin(), image.begin() + (std::ptrdiff_t) cut));
         check(rejects(p, id), "truncated file rejected");
     }
-    // trailing garbage
     {
         auto d = image; d.push_back('x');
         const fs::path p = dir / "tail.bin"; spit(p, d);
         check(rejects(p, id, "size"), "file with trailing bytes rejected");
     }
-    // flipped payload byte (inside the big K buffer), flipped header byte, flipped trailer
     for (size_t at : {size_t(64 + 300), image.size() / 2, size_t(20), image.size() - 12, image.size() - 3}) {
         auto d = image; d[at] ^= 0x40;
         const fs::path p = dir / "flip.bin"; spit(p, d);
         check(rejects(p, id), "corrupted byte rejected");
     }
-    // other model or other configuration
     check(rejects(good, {id.model ^ 1, id.config}, "model"), "different model fingerprint rejected");
     check(rejects(good, {id.model, id.config ^ 1}, "config"), "different configuration rejected");
-    // wrong version: header field patched and header hash recomputed so only the version differs
     {
         auto d = image;
         uint32_t v = 2; std::memcpy(d.data() + 8, &v, 4);
@@ -249,10 +233,8 @@ int main() {
         const fs::path p = dir / "ver.bin"; spit(p, d);
         check(rejects(p, id, "version"), "unknown version rejected");
     }
-    // a corrupted element count with a recomputed payload hash must fail on bounds, not allocate
     {
         auto d = image;
-        // payload starts at 64: geometry 18*8, layer_lo, layer_hi, cvec = 21*8 bytes, then live.ids count
         const size_t at = 64 + 21 * 8;
         uint64_t huge = 0x0fffffffffffffffull; std::memcpy(d.data() + at, &huge, 8);
         uint64_t payload = 0; std::memcpy(&payload, d.data() + 32, 8);
@@ -261,16 +243,13 @@ int main() {
         const fs::path p = dir / "count.bin"; spit(p, d);
         check(rejects(p, id, "count"), "oversized count rejected before allocation");
     }
-    // missing file
     check(rejects(dir / "absent.bin", id), "missing file rejected");
-    // a failed read leaves the destination untouched
     {
         SavedConversation keep = sample();
         size_t b = 0;
         check(!session_file_read((dir / "absent.bin").string(), id, keep, b, error), "missing read fails");
         check(same(keep, original), "failed read does not modify the destination");
     }
-    // layer-split images are not written; no file appears
     {
         SavedConversation split = sample();
         split.live.stage_parts.push_back(checkpoint(1, 9));
@@ -278,10 +257,8 @@ int main() {
         check(!session_file_write(p.string(), split, id, written, error), "layer-split image refused");
         check(!fs::exists(p) && no_temp(dir), "refused write leaves no file");
     }
-    // a write into a missing directory fails cleanly
     check(!session_file_write((dir / "nope" / "x.bin").string(), original, id, written, error),
           "write into a missing directory fails");
-    // the hash is position-sensitive and seed-sensitive
     {
         const char a[] = "abcdefghijklmnopqrstuvwxyz0123456789", b[] = "bacdefghijklmnopqrstuvwxyz0123456789";
         check(session_hash64(a, sizeof a, 0) != session_hash64(b, sizeof b, 0), "hash sees swapped bytes");
@@ -289,7 +266,6 @@ int main() {
         SessionHasher h; h.update(a, 5); h.update(a + 5, sizeof a - 5);
         check(h.digest() == session_hash64(a, sizeof a, 0), "streaming hash equals one-shot hash");
     }
-    // model fingerprint: changes with content at the head of a file and with the file list
     {
         const fs::path m1 = dir / "m1.bin", m2 = dir / "m2.bin";
         spit(m1, std::vector<char>(3u << 20, 'a'));
@@ -302,13 +278,11 @@ int main() {
         check(session_model_fingerprint(subset, f2, error), "fingerprint subset ok");
         check(session_model_fingerprint(roles, f5, error), "fingerprint roles ok");
         check(f1 != f5, "fingerprint follows the role each file plays");
-        // a moved folder: same roles, same bytes, other paths
         const fs::path moved = dir / "moved";
         fs::create_directories(moved);
         fs::copy_file(m1, moved / "m1.bin"); fs::copy_file(m2, moved / "m2.bin");
         const std::vector<SessionModelFile> moved_list = {{"a", (moved / "m1.bin").string()}, {"b", (moved / "m2.bin").string()}};
         check(session_model_fingerprint(moved_list, f6, error) && f6 == f1, "fingerprint does not follow the folder");
-        // an optional input that is absent is recorded, not an error; a present one changes the fingerprint
         const std::vector<SessionModelFile> absent = {{"a", m1.string()}, {"b", m2.string()}, {"c", (dir / "nothere").string(), true}};
         const std::vector<SessionModelFile> present = {{"a", m1.string()}, {"b", m2.string()}, {"c", m2.string(), true}};
         check(session_model_fingerprint(absent, f7, error), "absent optional input ok");
@@ -320,7 +294,6 @@ int main() {
         check(!session_model_fingerprint({{"x", (dir / "absent").string()}}, f4, error), "fingerprint of a missing file fails");
     }
 
-    // only the deepest checkpoint is worth a disk write: the next turn resumes from it
     {
         std::vector<ConversationCheckpoint> chain;
         check(session_checkpoints_to_save(chain).empty(), "no checkpoints, none saved");
@@ -330,7 +303,6 @@ int main() {
         const auto kept = session_checkpoints_to_save(chain);
         check(kept.size() == 1 && same_checkpoint(kept[0], chain[1]), "deepest checkpoint kept, alone");
     }
-    // K/V streamed from its owner (no host copy): the same bytes as writing the captured image
     {
         SavedConversation meta = original;
         meta.kv.clear();
@@ -349,18 +321,15 @@ int main() {
         const fs::path p = dir / "streamed.bin";
         check(session_file_write(p.string(), meta, sources, id, written, error), "streamed write succeeds");
         check(slurp(p) == image, "streamed write equals the captured-image write");
-        // a failing source leaves no file
         auto broken = sources;
         broken[1].read = [](size_t, size_t, void*, size_t) { return false; };
         const fs::path q = dir / "broken.bin";
         check(!session_file_write(q.string(), meta, broken, id, written, error), "failing source fails the write");
         check(!fs::exists(q) && no_temp(dir), "failed streamed write leaves no file");
-        // K/V in the image and as sources at once is ambiguous: refused
         check(!session_file_write((dir / "both.bin").string(), original, sources, id, written, error),
               "image K/V plus sources refused");
     }
 
-    // the configuration fingerprint: every field counts, doubles by their exact bits
     {
         SessionConfig c;
         c.engine_version = "0.1.38"; c.backend = "cuda"; c.kv = "int8"; c.max_context = 65536; c.kv_resident = 0;
@@ -384,7 +353,6 @@ int main() {
         check(differs([](SessionConfig& d) { d.cvec = 7; }), "control vectors enter the config");
         check(differs([](SessionConfig& d) { d.switches[0].second = 1; }), "a switch value enters the config");
         check(differs([](SessionConfig& d) { d.switches.push_back({"X", 0}); }), "the switch list enters the config");
-        // field boundaries: ("ab","c") and ("a","bc") hash differently
         SessionIdentityBuilder x(1), y(1);
         x.str("ab", "c"); y.str("a", "bc");
         check(x.digest() != y.digest(), "identity fields are length-delimited");
@@ -392,10 +360,9 @@ int main() {
         i.i64("n", 5); u.u64("n", 5);
         check(i.digest() != u.digest(), "identity fields are typed");
     }
-    // bounds a read checks before it allocates, and the caller's admission
     {
         SessionReadLimits l;
-        l.max_tokens = 999;   // the live state holds 1000
+        l.max_tokens = 999;
         check(rejects(good, id, "limit", l), "token count over the limit refused");
         l = {}; l.max_checkpoints = 1;
         check(rejects(good, id, "limit", l), "checkpoint count over the limit refused");
@@ -418,7 +385,6 @@ int main() {
         check(session_file_read(good.string(), id, back, n, error, l) && admitted && same(back, original),
               "admitted file reads");
     }
-    // free-space reserve: an impossible reserve refuses the write and leaves the existing file untouched
     {
         const fs::path p = dir / "reserve.bin";
         spit(p, std::vector<char>(10, 'r'));
@@ -433,8 +399,6 @@ int main() {
         check(session_file_write(p.string(), original, id, written, error, opt) && slurp(p) == image,
               "write with a small reserve succeeds");
     }
-    // a failed write over an existing session keeps it, and touches no other file (a planted "<name>.tmp", the old
-    // fixed temporary pattern included)
     {
         const fs::path p = dir / "keep.bin", planted = dir / "keep.bin.tmp";
         check(session_file_write(p.string(), original, id, written, error), "keep: first write");
@@ -448,8 +412,6 @@ int main() {
         check(slurp(p) == image, "keep: the previous session survives a failed write");
         check(slurp(planted) == std::vector<char>(5, 'p') && no_temp(dir), "keep: no other file touched");
     }
-    // R1: the input list carries every expert file the loader resolved, per (layer, role) - a GGUF that only
-    // native_experts.txt names changes the fingerprint when it changes; one file in two roles is two entries
     {
         const fs::path g1 = dir / "ext-a.gguf", g2 = dir / "ext-b.gguf";
         spit(g1, std::vector<char>(4096, 'g'));
@@ -462,14 +424,13 @@ int main() {
         check(list.size() == 4, "inputs: shard plus three expert roles, none merged");
         uint64_t a = 0, b = 0, c = 0;
         check(session_model_fingerprint(list, a, error), "inputs: fingerprint");
-        auto d = slurp(g2); d[0] = 'X'; spit(g2, d);   // the expert-only file changes; the CLI shard does not
+        auto d = slurp(g2); d[0] = 'X'; spit(g2, d);
         check(session_model_fingerprint(list, b, error) && a != b, "inputs: an expert-only GGUF enters the fingerprint");
         SessionInputs swapped = in;
         std::swap(swapped.experts[0].second, swapped.experts[1].second);
         check(session_model_fingerprint(session_model_inputs(swapped), c, error) && c != b,
               "inputs: the role each expert file plays enters the fingerprint");
     }
-    // R2: runtime limits bound every array before it is allocated, and the file size follows from them
     {
         auto exact = [&] {
             SessionReadLimits l;
@@ -500,9 +461,7 @@ int main() {
         check(rejects(good, id, "geometry", l), "limits: another geometry refused before the state is read");
         l = exact(); l.layer_range = std::make_pair(int64_t(0), int64_t(24));
         check(rejects(good, id, "layer", l), "limits: another layer range refused");
-        // a huge count in a state array with a recomputed hash: refused by the bound, nothing allocated
         auto d = image;
-        // live: ids count (8) + 1000*4, imgs count (8) + 1*16, then the gdn byte count
         const size_t at = 64 + 21 * 8 + 8 + 1000 * 4 + 8 + 16;
         uint64_t was = 0; std::memcpy(&was, d.data() + at, 8);
         check(was == 4099, "limits: test offset finds the GDN count");
@@ -512,7 +471,6 @@ int main() {
         std::memcpy(d.data() + 64 + payload, &h, 8);
         const fs::path p = dir / "bigstate.bin"; spit(p, d);
         check(rejects(p, id, nullptr, exact()), "limits: an oversized state count refused before allocation");
-        // status kinds of a read
         SessionStatus st;
         check(!session_file_read(p.string(), id, back, n, error, exact(), &st) && st.error == SessionError::invalid,
               "status: a bad file is 'invalid'");
@@ -521,7 +479,6 @@ int main() {
         check(!session_file_read(good.string(), id, back, n, error, l, &st) && st.error == SessionError::memory,
               "status: the RAM preflight is 'memory'");
     }
-    // R3/R5: injected failures at each write step - kind, publication and the old file
     {
         const fs::path p = dir / "fault.bin";
         const std::vector<char> old(10, 'q');
@@ -552,7 +509,6 @@ int main() {
             check(no_temp(dir), "fault: no temporary left behind");
         }
 #ifndef _WIN32
-        // a filesystem that cannot flush a folder: saved, and said
         spit(p, old);
         SessionWriteOptions opt;
         opt.fault = [](const char* step) { return std::string(step) == "dir_flush" ? EINVAL : 0; };
@@ -560,7 +516,6 @@ int main() {
         check(session_file_write(p.string(), original, id, written, error, opt, &st) && st.dir_flush_unsupported &&
               slurp(p) == image, "fault: EINVAL on the folder flush is not a failure, and is reported");
 #endif
-        // the free-space preflight is 'storage'
         SessionWriteOptions big;
         big.min_free_bytes = UINT64_MAX / 2;
         SessionStatus st2;
@@ -571,8 +526,6 @@ int main() {
               std::string(session_error_name(SessionError::invalid)) == "invalid" &&
               std::string(session_error_name(SessionError::io)) == "io", "status: protocol names");
     }
-    // B: progress after every block, the last partial one included (a file below 16 MiB reports too), and the
-    // blocking steps announced before they start
     {
         const fs::path p = dir / "progress.bin";
         std::vector<std::pair<uint64_t, uint64_t>> seen;
@@ -580,7 +533,6 @@ int main() {
         SessionWriteOptions opt;
         opt.progress = [&](uint64_t d, uint64_t t) { seen.push_back({d, t}); };
         opt.phase = [&](const char* ph, uint64_t b) { phases.push_back(std::string(ph) + ":" + std::to_string(b)); };
-        // a file below one block (the sample without its K/V layers) reports too: at the start and its one block
         SavedConversation small = original;
         small.kv.clear();
         check(session_file_write(p.string(), small, id, written, error, opt), "progress: small write");
@@ -593,7 +545,6 @@ int main() {
         phases.clear();
         check(session_file_write(p.string(), small, id, written, error, opt) && phases.size() == 1 &&
               phases[0].rfind("publish:", 0) == 0, "progress: no flush step announced without a flush");
-        // a read reports every block, the first (the header's) included
         seen.clear();
         SessionReadLimits l;
         l.progress = [&](uint64_t d, uint64_t t) { seen.push_back({d, t}); };
@@ -601,7 +552,6 @@ int main() {
         size_t n = 0;
         check(session_file_read(p.string(), id, back, n, error, l) && seen.size() == 1 &&
               seen[0] == std::make_pair(uint64_t(n), uint64_t(n)), "progress: a small read reports its one block");
-        // the fixed sample: one full block and a partial one, both reported on write and on read
         seen.clear();
         opt.durable = true;
         check(session_file_write(p.string(), original, id, written, error, opt) && written > (16u << 20) &&
@@ -611,7 +561,6 @@ int main() {
         seen.clear();
         check(session_file_read(p.string(), id, back, n, error, l) && seen.size() == 2 &&
               seen[0].first == (16u << 20) && seen[1].first == n, "progress: the sample's read reports both blocks");
-        // a multi-block streamed write: 16 MiB blocks then the partial one, never more than a block apart
         SavedConversation meta = original;
         meta.kv.clear();
         std::vector<SessionKvSource> big(1);
@@ -624,21 +573,19 @@ int main() {
         for (size_t i = 1; i < seen.size(); ++i)
             steps = steps && seen[i].first > seen[i - 1].first && seen[i].first - seen[i - 1].first <= (16u << 20);
         check(steps, "progress: every block reported, at most 16 MiB apart, the last one at the end");
-        // the allowance of a blocking step: bounded, growing with its size
         check(session_phase_limit_s(0) == 60 && session_phase_limit_s(1198691396) == 60 + (1198691396 >> 22) &&
               session_phase_limit_s(UINT64_MAX) == 3600, "phase limit: 60 s + 1 s per 4 MiB, at most an hour");
     }
-    // A: the SAVE's RAM preflight comes BEFORE the checkpoint is copied
     {
         std::vector<ConversationCheckpoint> chain;
         chain.push_back(checkpoint(10, 2));
         chain.push_back(checkpoint(700, 3));
-        chain.back().gdn.assign(8u << 20, 0x11);   // the deepest: an 8 MiB running state
+        chain.back().gdn.assign(8u << 20, 0x11);
         const auto before = chain;
         SessionSaveLive live;
         live.state_bytes = 5000; live.tokens = 1000; live.images = 1; live.kv_layers = 13;
         check(session_deepest_checkpoint(chain) == &chain[1], "save: deepest chosen by reference");
-        {   // pin=N: the pinned checkpoint is the one kept, even when a deeper periodic one exists
+        {
             auto pinned_chain = chain;
             pinned_chain[0].pinned = true;
             check(session_deepest_checkpoint(pinned_chain) == &pinned_chain[0], "save: a pinned shared prefix beats a deeper checkpoint");
@@ -667,8 +614,6 @@ int main() {
               same_checkpoint(out[0], chain[1]), "save: admitted, the deepest checkpoint is copied");
         check(session_save_checkpoints({}, live, agree, out, why) && out.empty(), "save: no checkpoints, none copied");
 #if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(STRATA_NO_RLIMIT_TEST)
-        // under a real address-space limit that cannot hold one more copy: the refusal comes first, no bad_alloc;
-        // and the same limit with an admitting preflight does fail at the copy (the test can see the difference)
         std::vector<ConversationCheckpoint> fat(1);
         fat[0].ids = {1, 2, 3};
         fat[0].gdn.assign(256u << 20, 0x22);
@@ -689,7 +634,7 @@ int main() {
             try { refused = !session_save_checkpoints(fat, live, low, o2, w) && o2.empty(); } catch (...) { ::_exit(11); }
             if (!refused) ::_exit(12);
             try { session_save_checkpoints(fat, live, agree, o2, w); } catch (const std::bad_alloc&) { ::_exit(0); }
-            ::_exit(13);   // the copy fitted: the limit did not bite, the test proves nothing
+            ::_exit(13);
         }
         int status = 0;
         check(pid > 0 && ::waitpid(pid, &status, 0) == pid, "save: low-memory child ran");
@@ -699,7 +644,6 @@ int main() {
               slurp(old_file) == std::vector<char>(9, 'o'), "save: live state and the old file intact");
 #endif
     }
-    // Opt-in pressure reclamation does not change the selected file bytes, even with pin=N.
     for (bool pin : {false, true}) {
         auto source = sample();
         source.checkpoints[0].pinned = pin;
@@ -725,7 +669,6 @@ int main() {
         check(slurp(after_path) == old && same_checkpoint(source.live, live_before) && no_temp(dir),
               "reclaim: later failure preserves old file and live state, no temporary left");
     }
-    // R6: the folder the free-space query is asked about
     {
         check(session_free_space_dir("\\\\server\\share\\sessions\\chat.bin", true) == "\\\\server\\share\\sessions\\",
               "free space: UNC subfolder keeps its trailing backslash");
@@ -741,7 +684,6 @@ int main() {
         check(session_free_space_dir("chat.bin", false) == ".", "free space: POSIX bare name");
     }
 #ifndef _WIN32
-    // what restore will not open: a symbolic link, a hard-linked file, a FIFO, a directory
     {
         const fs::path link = dir / "link.bin";
         fs::create_symlink(good, link);
@@ -756,7 +698,6 @@ int main() {
         check(rejects(fifo, id, "regular"), "a FIFO is refused without blocking");
         check(rejects(dir / "moved", id, "regular"), "a directory is refused");
     }
-    // saving over a symbolic link replaces the link, never writes through it; the new file is the owner's only
     {
         const fs::path target = dir / "target.bin", link = dir / "out-link.bin";
         spit(target, std::vector<char>(7, 't'));

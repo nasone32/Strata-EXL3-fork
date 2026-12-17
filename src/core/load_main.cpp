@@ -1,9 +1,3 @@
-// src/core/load_main.cpp - `strata-load`: the expert arena load, measurable at any scale.
-//
-// P2.S1 gives this a target (<= 60 s cold, <= 10 s warm for 33.97 GB) and a method (8 threads, 16 MB chunks,
-// a checksum per layer).  The size is a FLAG rather than hard-coded because the honest way to measure a 34 GB
-// load is to measure a smaller one first and project - and because pinning 34 GB evicts every page of page
-// cache on the machine, which is not something a test should do while other work is running.
 #include "strata/core/pinned.hpp"
 
 #include <cstdio>
@@ -16,7 +10,7 @@ int main(int argc, char** argv) {
     uint64_t layers = 2;
     int threads = 8;
     uint64_t chunk = 16ull << 20;
-    uint64_t blob_bytes = 1382400;      // architecture §3.2, asserted by tools/pack_layer.py
+    uint64_t blob_bytes = 1382400;
     uint64_t blobs_per_layer = 512;
     bool pin = true;
     bool stream = false;
@@ -52,7 +46,6 @@ int main(int argc, char** argv) {
     strata::core::PinnedArena arena;
     uint8_t* dst = nullptr;
     if (pin) {
-        // constructed in place so the note from the constructor can be printed before the load
         new (&arena) strata::core::PinnedArena(bytes);
         std::printf("backing: %s\n", arena.note.c_str());
         if (!arena.valid()) { std::fprintf(stderr, "arena allocation failed\n"); return 1; }
@@ -81,8 +74,6 @@ int main(int argc, char** argv) {
         std::printf("  ... %zu more (all layers loaded)\n", st.layer_checksums.size() - 4);
     }
     if (stream) {
-        // The bus is the ceiling, so measure it at the granularity the engine actually uses.  Printed as a
-        // sweep rather than one number because "bandwidth" without a transfer size is not a specification.
         std::printf("\nexpert stream over the pinned arena (host -> device, one reused destination):\n");
         const uint64_t granularities[] = {blob_bytes, 16 * blob_bytes, 512 * blob_bytes, bytes};
         const char* names[] = {"1 blob (1.38 MB)", "16 blobs (22 MB)", "1 layer (707 MB)", "whole arena"};
@@ -97,8 +88,7 @@ int main(int argc, char** argv) {
                         (double) g / 1e6, ss.gib_per_second() * 1.073741824,
                         (double) ss.bytes / (1024.0 * 1024 * 1024), ss.seconds);
         }
-        // And what it means, using the design's own constants, stated with the assumption attached.
-        const double best = 60.0;    // GB/s, replaced below by the measured best if it is larger
+        const double best = 60.0;
         (void) best;
         std::printf("\nper-token expert stream at E = 663.6 MB and hit rate h (VRAM-resident fraction):\n");
         std::printf("  %-8s %-14s %-14s %s\n", "h", "miss MB/token", "ms at 1 blob", "tok/s ceiling");
@@ -113,8 +103,6 @@ int main(int argc, char** argv) {
                     "  the question the number hinges on.\n");
     }
 
-    // The projection is the number the phase's <= 60 s target is about, and it is printed as a projection
-    // rather than as the result, because at --layers 2 this program has NOT loaded 33.97 GB.
     const double full = 33973862400.0;
     std::printf("projection for the full %.2f GiB at this rate: %.1f s\n", full / (1024.0 * 1024 * 1024),
                 full / (1024.0 * 1024 * 1024) / (st.gib_per_second() > 0 ? st.gib_per_second() : 1e-9));

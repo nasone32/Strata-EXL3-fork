@@ -1,35 +1,3 @@
-// src/mimo/mimo_mtp_parity.cpp - GPU MiMo v2 MTP drafter (strata::mimo::MimoMtp) vs the CPU
-// reference, notes/MIMO-V2-PORT.md §1 "MTP" / §2 "MTP drafter".
-//
-// Synthetic F16 weights, no model, at a scaled-down geometry the kernels accept: n_embd 512, 3 heads,
-// n_q 8 / n_kv 8 (GQA group 1 of the compiled {1,2,4,8,16}), head_dim_qk 192 / head_dim_v 128,
-// n_rot 64, window 128, inter 1024, theta 1e4, eps 1e-6, capacity 2048.  The CPU reference below is
-// deliberately independent of the module: fp64 arithmetic end to end, written from the notes (the
-// eh input order [enorm(embed); hnorm(hidden)], the exact norm sites, the window INCLUDING the query,
-// the RAW sink, silu, F32 residual accumulation) while mirroring every F16 rounding point of the GPU
-// path (projection inputs and attention outputs are F16 images; residuals and states are F32), so the
-// printed errors measure the GPU's fp32 arithmetic alone.
-//
-// Cases: a 6-round chain from a 60-cell base (the accept pattern 3,3,2,0,1,3 crosses the 128-key
-// window edge mid-chain and includes a full rejection), a 200-cell base with TWO full rejections from
-// the same anchor (speculative rows rolled back and overwritten), a 1596-cell base (positions >
-// 1500, catch_up chunked past max_rows, the window long past), heads with and without a sink (head
-// 0's sinks partly dominate the softmax max, head 1's are mild, head 2 has none), and the K/V-only
-// catch_up path vs explicit full forwards (identical drafts - a committed cell's head state is never
-// read by the chain).
-//
-// TOLERANCES.  The gate is finite outputs, norm_rel < 2e-2, max_abs < 0.15 and every draft pick
-// equal to the reference's fp64 argmax (a near-tie within the fp32 sums counts).  max_rel is PRINTED
-// but not gated: with random weights the head states are deep cancellation chains (residual terms
-// of a few against channels of a tenth), and one F16-boundary flip between the GPU's fp32
-// arithmetic and the oracle's fp64 - a value that rounds one ulp differently inside any of the ten
-// F16 images the pipeline takes - amplifies through attention and the residual sums to 10-30% of an
-// ISOLATED channel while the row as a whole stays at 1e-3..1e-2 (the module's own two arithmetic
-// paths disagree by the same magnitudes on the same channels: one cell's channel measured 0.219 by
-// the 1-row gemv path against 0.182 by the multi-row GEMM path, oracle 0.225).  Composition errors
-// (a swapped norm weight, the hidden half first, the anchor state where a cell's own belongs) move
-// whole rows and sit at 10-100x the gate.  The window edge, the RAW sink and the rope are pinned to
-// 2e-3 by mimo_attn_parity AT THE KERNEL; this test pins the drafter's composition on top of them.
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -53,8 +21,6 @@ namespace {
 
 using strata::kernels::f16_from_f32;
 using strata::kernels::f32_from_f16;
-
-// --------------------------------------------------------------------------- geometry
 
 struct Geom {
     int n = 512, nq = 8, nkv = 8, hdq = 192, hdv = 128, nrot = 64, window = 128, inter = 1024;
@@ -88,19 +54,17 @@ strata::core::MimoGeometry full_geometry(const Geom& q) {
     return g;
 }
 
-// --------------------------------------------------------------------------- fp64 reference
-
 struct HostHead {
-    std::vector<uint16_t> eh, q, k, v, o, gate, up, down;   // F16 [out][in], the pack layout
-    std::vector<float> hnorm, enorm, na, nm, nf;            // F32
-    std::vector<float> sink;                                // F32 [nq] when has_sink
+    std::vector<uint16_t> eh, q, k, v, o, gate, up, down;
+    std::vector<float> hnorm, enorm, na, nm, nf;
+    std::vector<float> sink;
     bool has_sink = false;
-    std::vector<uint16_t> kc, vc;   // the head's KV: [capacity][nkv][hdq] / [capacity][nkv][hdv] F16
+    std::vector<uint16_t> kc, vc;
 };
 
 struct RefModel {
     Geom q;
-    std::vector<uint16_t> embed, lm_head;   // F16 [vocab][n]
+    std::vector<uint16_t> embed, lm_head;
     std::vector<HostHead> heads;
 
     static double f64_of(uint16_t h) { return (double) f32_from_f16(h); }
@@ -121,7 +85,6 @@ struct RefModel {
         }
         return y;
     }
-    /// NEOX partial rope over a [heads][dim] F16 row set at one absolute position (fp64 angle+trig).
     static void rope_row(uint16_t* row, int64_t pos, int heads, int dim, int n_rot, double theta) {
         const int half = n_rot / 2;
         for (int h = 0; h < heads; ++h) {
@@ -137,10 +100,6 @@ struct RefModel {
         }
     }
 
-    /// The pre-attention part of one cell: the eh input [enorm(embed(tok)); hnorm(hidden)]
-    /// (embedding FIRST), eh_proj, norm_attn, the q/k/v projections as F16 images, rope on q and k,
-    /// the k/v rows appended at the absolute position (v trimmed to its first hdv lanes per head).
-    /// x_out (the eh_proj output) and q16_out (nq*hdq, roped) are written when non-null.
     void pre_row_x(HostHead& H, int32_t tok, const float* hidden, int64_t p, uint16_t* q16_out, double* x_out) {
         const int n = q.n;
         std::vector<double> cat((size_t) 2 * n), h((size_t) n);
@@ -177,9 +136,6 @@ struct RefModel {
                 H.vc[((size_t) p * q.nkv + kvh) * q.hdv + d] = vv[(size_t) (kvh * q.hdq + d)];
     }
 
-    /// The rest of one cell given its x (eh_proj output, fp64) and roped q16: attention over the
-    /// head's cache (window INCLUDING the query - every key <= p is real - sink RAW in the
-    /// denominator), o_proj + F32 residual, the dense SwiGLU MLP + residual, final_layernorm.
     void cell_rest(HostHead& H, const double* x_in, const uint16_t* q16, int64_t p, double* state) {
         const int n = q.n, group = q.nq / q.nkv;
         std::vector<double> x(x_in, x_in + n);
@@ -232,10 +188,6 @@ struct RefModel {
         std::copy(x.begin(), x.end(), state);
     }
 
-    /// One chunk of `rows` cells at [pos0, pos0+rows) for one head: phase 1 appends k/v (and stashes
-    /// each row's x and roped q when states are wanted), phase 2 runs the rest.  Rows are
-    /// independent inside a phase, so both parallelise; row r's attention reads only keys <= pos0+r,
-    /// which phase 1 appended for the whole chunk first - the prefill kernel's causality.
     void chunk(int head, const int32_t* tokens, const float* hidden, int rows, int64_t pos0, bool want_states,
                double* states) {
         HostHead& H = heads[(size_t) head];
@@ -259,15 +211,12 @@ struct RefModel {
         });
     }
 
-    /// The draft chain (the module's protocol): step k runs heads k..2 on the previous round token
-    /// (step 0: the anchor) at P + k - head k fully, the deeper heads K/V-only; every hidden input is
-    /// the anchor's state.  Returns the three picks, their producing states and their fp64 logits.
     void draft(int32_t anchor_tok, const float* anchor_hidden, int64_t P, int32_t out_ids[3],
                std::vector<double> producing_states[3], std::vector<double> logits_out[3]) {
         int32_t tok = anchor_tok;
         for (int k = 0; k < q.heads; ++k) {
             for (int h = k; h < q.heads; ++h)
-                chunk(h, &tok, anchor_hidden, 1, P + k, /*want_states =*/h == k,
+                chunk(h, &tok, anchor_hidden, 1, P + k, h == k,
                       h == k ? producing_states[k].data() : nullptr);
             std::vector<uint16_t> st16((size_t) q.n);
             for (int i = 0; i < q.n; ++i) st16[(size_t) i] = f16_of(producing_states[k][(size_t) i]);
@@ -305,12 +254,10 @@ struct RefModel {
     }
 };
 
-// --------------------------------------------------------------------------- comparison
-
 struct Compare {
     double max_abs = 0.0, max_rel = 0.0, norm_rel = 0.0;
     size_t bad = 0, n = 0;
-    size_t worst = 0;   // index (within the last add's buffer) of the max relative deviation
+    size_t worst = 0;
     float worst_gpu = 0.0f;
     double worst_ref = 0.0;
     void add(const float* gpu, const double* ref, size_t count) {
@@ -337,8 +284,6 @@ struct Compare {
     }
     bool ok() const { return bad == 0 && norm_rel < 2e-2 && max_abs < 0.15; }
 };
-
-// --------------------------------------------------------------------------- the harness
 
 struct Harness {
     Geom q;
@@ -393,7 +338,6 @@ struct Harness {
             H.na = rand_norm(q.n);
             H.nm = rand_norm(q.n);
             H.nf = rand_norm(q.n);
-            // head 0: sinks that partly dominate the softmax max; head 1: mild sinks; head 2: none
             H.has_sink = h < 2;
             if (H.has_sink) {
                 std::uniform_real_distribution<float> u(-1.0f, 1.0f);
@@ -424,7 +368,7 @@ struct Harness {
         pack.lm_head = upload(ref.lm_head.data(), ref.lm_head.size() * 2);
 
         std::string err;
-        if (!mtp.init(full_geometry(q), &pack, /*device =*/0, q.capacity, (int) q.max_rows, nullptr, err)) {
+        if (!mtp.init(full_geometry(q), &pack, 0, q.capacity, (int) q.max_rows, nullptr, err)) {
             std::printf("mimo mtp init: %s\n", err.c_str());
             std::exit(1);
         }
@@ -444,8 +388,6 @@ struct Harness {
         }                                                                                         \
     } while (0)
 
-/// One draft round's comparison: the three picks (an argmax whose fp64 margin is below the GPU's
-/// fp32 rounding counts as a near-tie, not a failure) and the producing heads' states.
 int compare_round(Harness& H, const char* name, int round, const int32_t* gpu_ids, const int32_t* ref_ids,
                   const std::vector<double> ref_logits[3], const std::vector<double> producing[3], Compare& c,
                   int& ties, int& pick_fails) {
@@ -468,10 +410,6 @@ int compare_round(Harness& H, const char* name, int round, const int32_t* gpu_id
     return 0;
 }
 
-/// Builds `base` committed cells and runs the accept pattern: per round draft -> compare, rewind,
-/// catch_up the accepted cells (K/V-only, the committed path), next anchor.  `via_catch_up` builds
-/// the base with catch_up() (no base-state compare) instead of explicit full head_forward() calls
-/// (which compare every row's final-norm state).
 int run_chain(const char* name, int base, const std::vector<int>& accepts, uint32_t seed, bool via_catch_up) {
     Harness H;
     H.build(seed);
@@ -489,7 +427,6 @@ int run_chain(const char* name, int base, const std::vector<int>& accepts, uint3
     Compare c, c_rounds;
     int pick_fails = 0, ties = 0, fails = 0;
 
-    // the base context, cells [0, base)
     if (via_catch_up) {
         std::string err;
         if (!H.mtp.catch_up(d_tok, d_hid, base, 0, err)) {
@@ -500,8 +437,6 @@ int run_chain(const char* name, int base, const std::vector<int>& accepts, uint3
     } else {
         std::vector<double> states((size_t) H.q.max_rows * H.q.n);
         std::vector<float> gpu((size_t) H.q.max_rows * H.q.n);
-        // STRATA_MTP_PARITY_DECODE_BASE=1: the base rows one call each (the decode path: gemv
-        // projections + mimo_attn_decode), isolating the prefill path's GEMM/attention
         const bool one_by_one = std::getenv("STRATA_MTP_PARITY_DECODE_BASE") != nullptr;
         for (int h = 0; h < H.q.heads; ++h)
             for (int64_t off = 0; off < base; off += (one_by_one ? 1 : H.q.max_rows)) {
@@ -525,10 +460,9 @@ int run_chain(const char* name, int base, const std::vector<int>& accepts, uint3
                     c.add(gpu.data(), states.data(), (size_t) rows * H.q.n);
                 }
             }
-        H.mtp.rewind(base);   // head_forward never touches the cursor; the base cells are now committed
+        H.mtp.rewind(base);
     }
 
-    // the draft / verify rounds
     int64_t P = base - 1;
     for (size_t i = 0; i < accepts.size(); ++i) {
         const int a = accepts[i];
@@ -557,12 +491,6 @@ int run_chain(const char* name, int base, const std::vector<int>& accepts, uint3
             c_rounds.bad += cr.bad;
         }
 
-        // the verify outcome: commit the accepted drafts PLUS the bonus token (the next anchor's
-        // cell), each with the target state of the window row AFTER it - the "hidden = target states
-        // shifted by one" of the notes.  n = a + 1 cells at pos0 = P + 1, so committed() lands at
-        // P + a + 2 and the next anchor P + a + 1 is committed() - 1 again.  The rewind is where the
-        // engine drops aborted rounds (a request switch rewinds to its own cursor); in the normal
-        // flow the cursor never left P + 1.
         H.mtp.rewind(P + 1);
         if (!H.mtp.catch_up(d_tok + P + 1, d_hid + (size_t) (P + 1) * H.q.n, a + 1, P + 1, err)) {
             std::printf("%s r%zu: catch_up: %s\n", name, i, err.c_str());
@@ -584,8 +512,6 @@ int run_chain(const char* name, int base, const std::vector<int>& accepts, uint3
     return ok ? 0 : 1;
 }
 
-/// The K/V-only catch_up path against explicit full forwards: the same base built both ways must
-/// draft identically (a committed cell's state is never read, so the two caches agree bit for bit).
 int run_kvonly_equiv(uint32_t seed) {
     const char* name = "catch_up kv-only vs full";
     const int base = 130;
@@ -608,7 +534,6 @@ int run_kvonly_equiv(uint32_t seed) {
     H.ref.draft(tokens[(size_t) base - 1], hidden.data() + (size_t) (base - 1) * H.q.n, base - 1, ref_ids, producing,
                 logits);
 
-    // pass 1: the production path (K/V-only catch_up)
     if (!H.mtp.catch_up(d_tok, d_hid, base, 0, err)) {
         std::printf("%s: catch_up: %s\n", name, err.c_str());
         return 1;
@@ -619,7 +544,6 @@ int run_kvonly_equiv(uint32_t seed) {
         return 1;
     }
 
-    // pass 2: rewind to 0, rebuild the same cells with FULL forwards, draft again
     H.mtp.rewind(0);
     for (int h = 0; h < H.q.heads; ++h)
         for (int64_t off = 0; off < base; off += H.q.max_rows) {
@@ -644,7 +568,7 @@ int run_kvonly_equiv(uint32_t seed) {
     return ok ? 0 : 1;
 }
 
-}  // namespace
+}
 
 int main() {
     int devices = 0;
@@ -654,14 +578,9 @@ int main() {
     }
 
     int fails = 0;
-    // the 6-round chain: the window edge (the chain's positions cross 128 mid-rounds), a full
-    // rejection (accept 0), heads with dominating / mild / no sinks
     fails += run_chain("chain 6 rounds base60", 60, {3, 3, 2, 0, 1, 3}, 101, false);
-    // two full rejections from the SAME anchor: speculative rows rolled back, then overwritten
     fails += run_chain("chain 2 rollbacks base200", 200, {0, 0, 3, 1}, 202, false);
-    // positions > 1500, catch_up chunked past max_rows (1596 = 3x512 + 60), the window long past
     fails += run_chain("chain pos>1500 base1596", 1596, {3}, 303, true);
-    // the K/V-only committed path vs explicit full forwards
     fails += run_kvonly_equiv(404);
 
     std::printf("%s\n", fails ? "FAIL" : "OK");

@@ -1,13 +1,3 @@
-// src/kernels/native_multi_parity.cpp - the multi-token router and the k = 10 combine, bitwise against their
-// single-token contracts (#783 PR-c: route_multi, combine_k10_vec4).
-//
-//   * native_router_top10_multi (one warp per token, 8 tokens per CTA) against native_router_top10 token by token,
-//     for n = 1..19 (a partial last CTA, and more than one CTA), on plain logits, on logits with exact ties and on
-//     logits with NaN (the router maps NaN to -FLT_MAX): ids and weights are compared with memcmp;
-//   * native_moe_combine / native_moe_combine_multi (k = 10 with a shared row takes the float4 kernel; a misaligned
-//     output, k = 9 and a null shared row take the scalar one) against a host replay of the documented contract:
-//     the first product rounds to F32, the next ones accumulate with FMA in expert order, the shared row is added
-//     once: memcmp.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -35,12 +25,6 @@ T* up(const std::vector<T>& h) {
               p = (void *)sycl::malloc_device(h.size() * sizeof(T) + 64,
                                               dpct::get_in_order_queue())),
           "malloc");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               p, h.data(), h.size() * sizeof(T)).wait()),
           "h2d");
@@ -56,7 +40,7 @@ std::vector<T> down(const T* d, size_t n) {
     return h;
 }
 
-}  // namespace
+}
 
 int main(int argc, char**) {
     (void) argc;
@@ -68,7 +52,6 @@ int main(int argc, char**) {
     check(DPCT_CHECK_ERROR(st = dpct::get_current_device().create_queue(true)),
           "stream");
 
-    // ---- the multi-token router
     for (int mode = 0; mode < 3; ++mode) {
         const char* names[] = {"random logits", "exact ties", "NaN logits"};
         int mode_bad = 0, cases = 0;
@@ -76,7 +59,7 @@ int main(int argc, char**) {
             std::vector<float> lg((size_t) n * 512);
             for (auto& v : lg) v = gauss(rng) * 2.0f;
             if (mode == 1)
-                for (size_t i = 0; i < lg.size(); ++i) lg[i] = (float) (int) (lg[i] * 2.0f) * 0.5f;   // coarse: many exact ties
+                for (size_t i = 0; i < lg.size(); ++i) lg[i] = (float) (int) (lg[i] * 2.0f) * 0.5f;
             if (mode == 2)
                 for (int t = 0; t < n; ++t) lg[(size_t) t * 512 + (size_t) (rng() % 512)] = std::nanf("");
             float* d_l = up(lg);
@@ -121,7 +104,6 @@ int main(int argc, char**) {
         bad += mode_bad;
     }
 
-    // ---- the combine
     struct Cfg { const char* name; int k; bool shared; int out_off; };
     const Cfg cfgs[] = {{"k=10 + shared (float4 kernel)", 10, true, 0}, {"k=10 + shared, output misaligned", 10, true, 1},
                         {"k=10 without shared", 10, false, 0}, {"k=9 + shared", 9, true, 0}};
@@ -143,8 +125,6 @@ int main(int argc, char**) {
                   "o");
             float* out = d_o + c.out_off;
             if (c.out_off) {
-                // a misaligned output cannot take a multi launch of rows with the 4-float stride contract either way:
-                // the rows are still n*N floats from `out`
             }
             native_moe_combine_multi(d_p, d_w, c.shared ? d_s : nullptr, out, N, c.k, n, st);
             check(DPCT_CHECK_ERROR(
@@ -165,7 +145,6 @@ int main(int argc, char**) {
                 std::printf("    *** native_moe_combine_multi n=%d (%s) differs from the contract's host replay ***\n", n, c.name);
                 ++cfg_bad;
             }
-            // the single-token call is the same arithmetic
             if (n == 1) {
                 check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                            .memset(d_o, 0, (size_t)N * 4 + 64)

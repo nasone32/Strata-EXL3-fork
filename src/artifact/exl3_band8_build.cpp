@@ -1,45 +1,17 @@
-// src/artifact/exl3_band8_build.cpp - CPU-only band-8 expert cache builder CLI.
-//
-// Builds (or reuses) the SAME cache generation the engine's STRATA_MIMO_BAND8 path opens
-// (strata::Exl3Band8Store::build_or_open), WITHOUT a GPU: no CUDA/HIP context, no dense pack,
-// no drafter - so an 80 GiB-class pack job can run beside idle GPUs without holding their
-// memory.  The engine later opens the finished generation as-is (fingerprint match, no
-// payload scan); the native source is never modified and nothing is auto-written anywhere
-// until this binary is invoked with an explicit --cache root.
-//
-// CPU-only by construction: mimo_geometry.hpp (inline config parse) + mimo_pack.hpp's
-// mimo_expert_tensor (the exact validated expert-name tuple the engine uses) + the store.
-// Expected-bytes estimate: metadata-only, through Exl3Model::locate over the requested
-// prefixes (the source shards are mapped, never copied - no native RAM copy is made).
-//
-// Usage: exl3_band8_build --model <dir> --cache <root> [--progress N]
-//   --model    a MiMo v2 EXL3 model dir (config.json + shards + index.json)
-//   --cache    the EXPLICIT cache root (engine: STRATA_EXL3_BAND8_CACHE) - the payload is
-//              about the routed experts' size (MiMo ~79.5 GiB); pick a drive that fits it
-//   --progress stderr progress line every N projection entries (default 256)
 #include "strata/artifact/exl3_band8_store.hpp"
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/core/mimo_geometry.hpp"
 
-// mimo_expert_tensor's exact tuple, spelled here because its definition lives in
-// src/artifact/mimo_pack.cpp inside the GPU strata_engine library (this binary deliberately
-// links no GPU code).  Keep byte-identical with that source:
-//   "model.layers." + layer + ".mlp.experts." + expert + "." + proj + "_proj"
-// The engine's request list uses proj in {gate, up, down}, exactly as below.
 namespace {
 std::string expert_prefix_of(int layer, int expert, const char* proj) {
     return "model.layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(expert) + "." + proj +
            "_proj";
 }
-// The Qwen family's exact tuple - byte-identical with the STRATA_QWEN_BAND8 request list the
-// engine builds in generate.cpp (layer-major, expert-minor, gate/up/down) and with the expert
-// stream's own Exl3ExpertStream::Impl::expert_prefix.  The list ORDER is part of the cache
-// fingerprint: the two loops must not drift.
 std::string qwen_expert_prefix_of(int layer, int expert, const char* proj) {
     return "model.language_model.layers." + std::to_string(layer) + ".mlp.experts." + std::to_string(expert) +
            "." + proj + "_proj";
 }
-}  // namespace
+}
 
 #include <chrono>
 #include <cstdint>
@@ -76,7 +48,7 @@ std::string read_text(const std::string& path, std::string& error) {
     return text;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::string model, cache;
@@ -110,15 +82,9 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    // ---- the geometry, CPU-inline (mimo_geometry.hpp) -------------------------------------
     std::string error;
     int64_t moe_layers = 0, n_expert = 0;
-    // layer_is_moe[l] marks the MoE layers by their REAL index (dense layers stay false), so the
-    // request list below can skip them exactly like the engine's own list does.  Qwen's MoE
-    // layers are the dense grid 0..max, so every derived layer is marked.
     std::vector<char> layer_is_moe;
-    // `false` keeps the historical MiMo behavior byte-identical (config-driven, sparse MoE
-    // layer map); `--qwen` derives the counts from the safetensors index itself.
     std::function<std::string(int, int, const char*)> expert_name = expert_prefix_of;
     if (qwen) {
         const std::string index_json = read_text(model + "/model.safetensors.index.json", error);
@@ -127,10 +93,6 @@ int main(int argc, char** argv) {
                          error.empty() ? "cannot read the index" : error.c_str());
             return 1;
         }
-        // Every model.language_model.layers.<l>.mlp.experts.<e>.<proj>_proj entry implies
-        // the (l, e) expert exists; the locate pass below then verifies each generated
-        // name individually, so a malformed index cannot pack a wrong list.  The in-file
-        // mtp.layers.0 block never matches this prefix and stays native.
         static const std::string key = "\"model.language_model.layers.";
         int64_t max_l = -1, max_e = -1;
         for (size_t at = index_json.find(key); at != std::string::npos;
@@ -183,13 +145,6 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // ---- the SAME explicit request list the engine builds ---------------------------------
-    // The loop visits the ACTUAL MoE layer indices, skipping dense layers exactly like the
-    // engine's own list (mimo_engine.cu STRATA_MIMO_BAND8 block: `if (!E.g.is_moe(l)) continue;`).
-    // MiMo v2's layer 0 is a dense FFN and layers 1..47 are MoE, so a plain 0..count-1 loop both
-    // requested layer 0 (no expert tensors there - a hard locate failure) and dropped layer 47;
-    // and any list that differs from the engine's changes the cache fingerprint, which would
-    // build a NEW ~79.5 GiB generation instead of reusing the one the engine opens.
     std::vector<std::string> prefixes;
     prefixes.reserve((size_t) moe_layers * (size_t) n_expert * 3);
     for (size_t l = 0; l < layer_is_moe.size(); ++l) {
@@ -203,7 +158,6 @@ int main(int argc, char** argv) {
                  (long long) moe_layers, (long long) n_expert, prefixes.size(),
                  prefixes.size() * 3);
 
-    // ---- the expected payload size, metadata-only (mapped shards, no native copy) ----------
     uint64_t expected = 0;
     {
         strata::Exl3Model m(model);
@@ -224,7 +178,6 @@ int main(int argc, char** argv) {
                      (double) expected / 1073741824.0, (unsigned long long) expected);
     }
 
-    // ---- the SAME generation the engine opens ---------------------------------------------
     const auto t0 = Clock::now();
     strata::Exl3Band8BuildOptions opts;
     opts.progress_every_triples = progress;

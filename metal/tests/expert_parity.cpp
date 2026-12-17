@@ -1,14 +1,3 @@
-// metal/tests/expert_parity.cpp - the grouped routed-expert kernels (moe.metal) against a double-precision CPU
-// reference, and their speed.
-//
-//   expert_parity [--gu Q2_0] [--dn Q2_0] [--ntok 1..8] [--gucfg L,R,S] [--dncfg L,R,S]     parity (synthetic)
-//   expert_parity --bench [--gu ..] [--dn ..] [--ntok N] [--layers 8] [--reps 96] [--sweep]  speed
-//
-// Parity: random valid blocks for 64 experts, random activations x ~ U(-1,1), random distinct top-10 per token,
-// weights summing to 1.  Checked: the plan (groups by expert id, entries in (token, k) order), h = silu(gate) * up
-// per entry and y = sum_k w * down . h, each against double; reported as max |err| / max |ref| and relative L2.
-// Bench: `layers` distinct copies of a 512-expert arena (no reuse across reps beyond chance; the SLC is ~32 MB),
-// a different random routing per rep; GB/s = bytes of the distinct experts the kernel must read / GPU time.
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -25,7 +14,6 @@
 namespace {
 
 constexpr int N_EMBD = 2560, N_FF = 640, TOPK = 10;
-// plan layout (moe.metal)
 constexpr int P_NG = 0, P_IGU = 4, P_IDN = 8, P_MAXE = 128, P_GEXP = 16, P_GSTART = P_GEXP + P_MAXE,
               P_ETOK = P_GSTART + P_MAXE + 4, P_EW = P_ETOK + P_MAXE, P_TOKENT = P_EW + P_MAXE,
               P_INTS = P_TOKENT + P_MAXE;
@@ -78,7 +66,6 @@ void random_routing(ref::Rng& r, int ntok, int n_expert, std::vector<int>& ids, 
         for (int k = 0; k < TOPK; ++k) {
             int e;
             do {
-                // with probability `share`, reuse an expert of the previous token (verify windows share experts)
                 if (t > 0 && share > 0 && r.uni() < share) e = ids[(t - 1) * TOPK + (r.next() % TOPK)];
                 else e = (int)(r.next() % n_expert);
             } while (used.count(e));
@@ -104,8 +91,7 @@ int xkind(int t) {
         default: return 0;
     }
 }
-constexpr int CAPE = 8 * TOPK;                     // entries capacity of h
-// prepared buffers: x [8][N_EMBD] -> XPX, h [CAPE][N_FF] -> XPH (4 planes + S16)
+constexpr int CAPE = 8 * TOPK;
 constexpr size_t PLANE_X = 8 * N_EMBD, PLANE_H = (size_t)CAPE * N_FF;
 
 mtl::Dispatch prep_dispatch(const mtl::Pipeline& p, const mtl::Buffer& x, const mtl::Buffer& xp, uint32_t n, uint32_t nt) {
@@ -118,7 +104,7 @@ mtl::Dispatch prep_dispatch(const mtl::Pipeline& p, const mtl::Buffer& x, const 
 }
 
 int g_gu_type = 0, g_dn_type = 0;
-bool g_dn_prep = false;   // Q2_0 down: prepared h (an xprep dispatch) instead of the raw-x decoder
+bool g_dn_prep = false;
 const mtl::Buffer* g_xpx = nullptr;
 const mtl::Buffer* g_xph = nullptr;
 
@@ -185,7 +171,7 @@ double median(std::vector<double> v) {
     return v[v.size() / 2];
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     int gu = ref::Q2_0, dn = ref::Q2_0, ntok = 1, layers = 8, reps = 96;
@@ -263,7 +249,6 @@ int main(int argc, char** argv) {
     }
 
     if (!bench) {
-        // ---------------- parity ----------------
         const int NE = 64;
         mtl::Buffer W = cx.alloc(L.blob * NE);
         for (int e = 0; e < NE; ++e) {
@@ -282,7 +267,6 @@ int main(int argc, char** argv) {
         std::vector<mtl::Dispatch> ds;
         encode_layer(ds, K, W, 0, x, h, ye, y, bid, bw, plan, 0, a, true, true, true, true);
         cx.run(ds);
-        // the plan
         const int* P = plan.as<int>();
         std::set<int> distinct(ids.begin(), ids.end());
         bool plan_ok = P[P_NG] == (int)distinct.size() && P[P_IGU + 1] == P[P_NG] && P[P_IDN + 1] == P[P_NG];
@@ -303,7 +287,6 @@ int main(int argc, char** argv) {
                 ++gi;
             }
         }
-        // the reference
         Err eh, ey;
         std::vector<float> wg(N_FF * N_EMBD), wu(N_FF * N_EMBD), wd(N_EMBD * N_FF);
         std::vector<double> yref(ntok * N_EMBD, 0.0);
@@ -327,7 +310,6 @@ int main(int argc, char** argv) {
             }
             for (int r = 0; r < N_EMBD; ++r) {
                 double s = 0;
-                // the reference down uses the GPU's h (float) so that the y check isolates the down kernel ...
                 for (int k = 0; k < N_FF; ++k) s += (double)wd[r * N_FF + k] * h.as<float>()[ent * N_FF + k];
                 yref[t * N_EMBD + r] += w[i] * s;
             }
@@ -342,14 +324,12 @@ int main(int argc, char** argv) {
         return ok ? 0 : 1;
     }
 
-    // ---------------- bench ----------------
     const int NE = 512;
     const size_t layer_bytes = L.blob * NE;
     std::printf("arena: %d layers x %d experts = %.2f GB (max buffer %.1f GB)\n", layers, NE, layers * layer_bytes / 1e9,
                 cx.max_buffer_length() / 1e9);
     mtl::Buffer W = cx.alloc(layer_bytes * layers);
     {
-        // 64 distinct random experts, copied over the arena
         std::vector<uint8_t> tmp(L.blob * 64);
         for (int e = 0; e < 64; ++e) {
             ref::random_blocks(gu, tmp.data() + e * L.blob, 2 * N_FF, N_EMBD, 1000 + e);
@@ -390,7 +370,7 @@ int main(int argc, char** argv) {
             dall.push_back(g[0]);
             for (auto& z : d) dall.push_back(z);
         }
-        cx.run(dp);   // plans in place
+        cx.run(dp);
         cx.warm(dall, 0.1);
         std::vector<double> tp, tg, td, ta;
         for (int it = 0; it < 7; ++it) {
@@ -418,7 +398,6 @@ int main(int argc, char** argv) {
     for (int nt : ntoks) {
         const double groups = set_routing(nt);
         if (sweep) {
-            // gate/up sweep with the default down, then down sweep with the best gate/up
             Cfg bgu = cgu, bdn = cdn;
             double best = 1e9;
             for (Cfg c : gus) {

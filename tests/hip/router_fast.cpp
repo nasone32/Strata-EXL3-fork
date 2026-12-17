@@ -1,7 +1,3 @@
-// S6: the AMD fast router (router_top10's default on HIP for 64 < n_expert <= 512, k <= 32) against the portable
-// kernel, BITWISE: ids and weights of 65,536 rows of 512 logits - normal rows, rows with many exact ties, near-ties,
-// a wide spread (tiny probabilities), all-equal rows and rows with a NaN - plus the fast kernel forced onto its
-// serial-sum path, and a 256-expert / k=8 geometry. Then the time per single-token call of each.
 #include <hip/hip_runtime.h>
 #include "strata/kernels/router_top10.hpp"
 
@@ -45,7 +41,7 @@ static int compare(int n_expert, int topk, int rows, unsigned seed) {
     for (int v = 0; v < 3; ++v) {
         CHECK(hipMalloc(&d_w[v], out * 4));
         CHECK(hipMalloc(&d_i[v], out * 4));
-        CHECK(hipMemset(d_w[v], 0x3c, out * 4));   // what an unwritten rank keeps (NaN rows)
+        CHECK(hipMemset(d_w[v], 0x3c, out * 4));
         CHECK(hipMemset(d_i[v], 0x11, out * 4));
         if (!k::router_top10_variant(d_l, rows, n_expert, topk, d_i[v], d_w[v], nullptr, v)) {
             std::fprintf(stderr, "router_top10_variant %d refused\n", v);
@@ -72,7 +68,6 @@ static int compare(int n_expert, int topk, int rows, unsigned seed) {
                     n_expert, topk, rows, v == 1 ? "fast kernel" : "fast kernel, serial path", bad);
         fails += bad != 0;
     }
-    // time: single-token calls back to back
     hipEvent_t e0, e1;
     CHECK(hipEventCreate(&e0));
     CHECK(hipEventCreate(&e1));

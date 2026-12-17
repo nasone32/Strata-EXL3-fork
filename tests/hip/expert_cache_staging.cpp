@@ -9,8 +9,6 @@ int main() {
         if (!ok) std::fprintf(stderr, "%s\n", err.c_str());
         return ok;
     };
-    // open_sized first allocates byte slots, then grows to the largest expert.
-    // Exercise that growth and repeated reuse with distinct pageable payloads.
     for (int reopen = 0; reopen < 2; ++reopen) {
         if (!check(cache.open_sized({4096, 8192, 16384}, 1, 3, err))) return 1;
         for (int round = 0; round < 8; ++round) {

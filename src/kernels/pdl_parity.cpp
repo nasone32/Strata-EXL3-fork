@@ -1,19 +1,3 @@
-// src/kernels/pdl_parity.cpp - programmatic dependent launch (pdl.hpp) in a captured graph, tested bitwise.
-//
-//     build/pdl_parity [--replays N]
-//
-// WHAT IT CHECKS.  A chain shaped like the verify window's - quantize, multi-column MMVQ (a small-K and a large-K
-// format), BF16 multi-row GEMV, the shared Q8_1 buffer rewritten by the next quantization, a memcpy node, a fork onto a
-// second stream and a join - is captured twice: with pdl_scope() off (ordinary launches) and on.  Then:
-//   1. every output of the PDL graph is bitwise the ordinary graph's, over many replays; before each replay every
-//      intermediate is overwritten with NaN bytes, so a kernel that read its input before the kernel writing it had
-//      finished would see NaNs and fail;
-//   2. every programmatic edge of the PDL graph joins two kernel nodes, and every node with a programmatic in-edge
-//      has kernels only before it (the kernel after the memcpy must be an ordinary launch); with STRATA_DF_PDL=2 also
-//      no programmatic edge into a node with a second in-edge (the kernel after the join);
-//   3. power: where pdl_supported() (sm_90+ with code built for it) the PDL graph has programmatic edges, elsewhere
-//      it has none.
-// Also copy_rows_strided against the cudaMemcpy2DAsync it replaces in the verify window.  GPU, synthetic, no model.
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -45,8 +29,6 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-// The set-up fills and copies run on the legacy default stream, which does not order the non-blocking streams the
-// kernels run on, and may return before the device has finished them: each one is completed before it is used.
 template <typename T>
 T* dalloc(size_t n) {
     T* p = nullptr;
@@ -56,13 +38,11 @@ T* dalloc(size_t n) {
     return p;
 }
 
-// a normal fp16 in +-[2^-10, 2^-5) (mmvq_multi_parity's: finite scales keep every output finite)
 uint16_t sane_half(std::mt19937& rng) {
     const uint32_t r = rng();
     return (uint16_t) (((r >> 31) << 15) | ((5u + (r >> 10) % 5u) << 10) | (r & 0x3ffu));
 }
 
-// random quantized weights with sane fp16 scales at byte 0 of each block (Q8_0: 34 bytes, IQ4_XS: 136 bytes)
 void* quant_weights(int type, int n_in, int n_out, int block_elems, int block_bytes, std::mt19937& rng) {
     const size_t bytes = k::native_mmvq_weight_bytes(type, n_in, n_out);
     std::vector<uint8_t> w(bytes);
@@ -93,33 +73,32 @@ uint16_t* bf16_weights(int n_in, int n_out, float scale, std::mt19937& rng) {
     return d;
 }
 
-constexpr int T = 4, N = 2560, NB = 6144;   // a window of 4 tokens, n_embd, a wide projection
+constexpr int T = 4, N = 2560, NB = 6144;
 
 struct Bufs {
     float *x0, *y1, *y2, *y3, *y4, *y5, *y5c, *y6, *y7, *y8;
     uint8_t *q, *q2;
 };
 
-// The chain (one capture).  `side`/`ev*`: the fork and join, as the verify window's branches make them.
 void record(const Bufs& b, void* w_q8, void* w_iq4, uint16_t* w_b1, uint16_t* w_b2, cudaStream_t s, cudaStream_t side,
             cudaEvent_t ev_fork, cudaEvent_t ev_join) {
-    k::native_quantize_q8_1(b.x0, b.q, N, T, s);                          // A
-    k::native_mmvq(8, w_q8, b.q, b.y1, N, N, T, s);                       // B  Q8_0, large K
-    k::native_quantize_q8_1(b.y1, b.q, N, T, s);                          // C  rewrites the q B read
-    k::native_mmvq(23, w_iq4, b.q, b.y2, N, NB, T, s);                    // D  IQ4_XS, small K
-    k::bf16_gemv_fp32_mmvf_multi(b.y2, NB, w_b1, b.y3, N, NB, N, T, s);  // E
-    ck(cudaMemcpyAsync(b.y4, b.y3, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, s), "memcpy node");   // F
-    k::native_quantize_q8_1(b.y4, b.q, N, T, s);                          // G  after a memcpy: ordinary
-    k::native_mmvq(8, w_q8, b.q, b.y5, N, N, T, s);                       // H
+    k::native_quantize_q8_1(b.x0, b.q, N, T, s);
+    k::native_mmvq(8, w_q8, b.q, b.y1, N, N, T, s);
+    k::native_quantize_q8_1(b.y1, b.q, N, T, s);
+    k::native_mmvq(23, w_iq4, b.q, b.y2, N, NB, T, s);
+    k::bf16_gemv_fp32_mmvf_multi(b.y2, NB, w_b1, b.y3, N, NB, N, T, s);
+    ck(cudaMemcpyAsync(b.y4, b.y3, (size_t) T * N * 4, cudaMemcpyDeviceToDevice, s), "memcpy node");
+    k::native_quantize_q8_1(b.y4, b.q, N, T, s);
+    k::native_mmvq(8, w_q8, b.q, b.y5, N, N, T, s);
     ck(cudaEventRecord(ev_fork, s), "fork");
     ck(cudaStreamWaitEvent(side, ev_fork, 0), "fork wait");
-    k::copy_rows_strided(b.y5c, b.y5, T, N, N, side);                     // side: an ordinary kernel after H
+    k::copy_rows_strided(b.y5c, b.y5, T, N, N, side);
     k::native_quantize_q8_1(b.y5c, b.q2, N, T, side);
     k::native_mmvq(8, w_q8, b.q2, b.y6, N, N, T, side);
-    k::bf16_gemv_fp32_mmvf_multi(b.y5, N, w_b2, b.y7, N, N, N, T, s);    // main: beside the side branch
+    k::bf16_gemv_fp32_mmvf_multi(b.y5, N, w_b2, b.y7, N, N, N, T, s);
     ck(cudaEventRecord(ev_join, side), "join");
     ck(cudaStreamWaitEvent(s, ev_join, 0), "join wait");
-    k::bf16_gemv_fp32_mmvf_multi(b.y6, N, w_b2, b.y8, N, N, N, T, s);    // after the join: ordinary
+    k::bf16_gemv_fp32_mmvf_multi(b.y6, N, w_b2, b.y8, N, N, N, T, s);
 }
 
 cudaGraphExec_t capture(bool pdl, const Bufs& b, void* w_q8, void* w_iq4, uint16_t* w_b1, uint16_t* w_b2,
@@ -179,7 +158,7 @@ std::vector<uint32_t> read(const float* d, size_t n) {
 }
 
 void copy_rows_strided_check(cudaStream_t s) {
-    const int64_t rows = 3 * 32, w = 256, src_w = 512;   // a 3-token window's q heads: query half of each q/gate pair
+    const int64_t rows = 3 * 32, w = 256, src_w = 512;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> src((size_t) rows * src_w);
@@ -201,7 +180,7 @@ void copy_rows_strided_check(cudaStream_t s) {
     cudaFree(ds); cudaFree(da); cudaFree(db);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     int replays = 200;
@@ -266,7 +245,7 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    auto poison = [&]() {   // NaN bytes in every intermediate and output
+    auto poison = [&]() {
         for (int i = 0; i < NOUT; ++i) ck(cudaMemsetAsync(*outs[i], 0xff, out_n[i] * 4, s), "poison");
         ck(cudaMemsetAsync(b.q, 0xff, qbytes, s), "poison");
         ck(cudaMemsetAsync(b.q2, 0xff, qbytes, s), "poison");

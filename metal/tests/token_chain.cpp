@@ -1,11 +1,3 @@
-// metal/tests/token_chain.cpp - one decode step of the whole model, every kernel of metal/ on the REAL weights of a
-// GGUF (mmapped, wrapped no-copy as one MTLBuffer), each layer with its own tensor formats, all dispatches in one
-// command buffer: the GPU time of a decode token (or a verify window) with these kernels, dispatch boundaries
-// included.  Not a numerical check (the activations are synthetic): a timing of the real byte stream.
-//
-//   token_chain <shard-1.gguf> [--ntok N] [--ctx P] [--reps R] [--skip-qsa] [--only CLASS]
-//
-// Left out: the PLE path (one table row and two small projections at one layer) and the MTP draft.
 #include "gguf_lite.h"
 #include "mtl_rt.h"
 #include "ref_quant.h"
@@ -47,26 +39,22 @@ int xkind(int t) {
 }
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 
-// a prepared activation: 4 planes of n_tok rows of n, then the per-16 sums
 struct Act {
     mtl::Buffer b;
     int n = 0;
     size_t plane_bytes() const { return (size_t)4 * MAXT * n; }
 };
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: token_chain <shard-1.gguf> [--ntok N] [--ctx P] [--reps R]\n"); return 2; }
     int ntok = 1, ctx = 1000, reps = 10;
     bool skip_qsa = false, graph = false;
-    // the HC read: Q8_0 copies through the 3-dispatch read by default (the owner's decision, as STRATA_HC_Q8 on gfx12);
-    // STRATA_HC_Q8=0 selects the exact BF16 path.  --hc 3: BF16, 3 dispatches; 2: BF16, 2 dispatches; q8: Q8_0 copies,
-    // 2 dispatches; q8_3: Q8_0 copies, 3 dispatches
     const char* hcq8 = std::getenv("STRATA_HC_Q8");
     std::string hc_mode = hcq8 && std::string(hcq8) == "0" ? "3" : "q8_3";
-    bool fuse = false;           // the GDN y prep in the step; no QSA score/top-k within the selection budget
-    bool fold_comb = false;      // the MoE combine folded into the next 2-dispatch HC read (measured slower)
+    bool fuse = false;
+    bool fold_comb = false;
     std::string only, skip;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
@@ -87,7 +75,6 @@ int main(int argc, char** argv) {
     mtl::Context cx;
     std::printf("device %s; %s: %zu tensors, %.1f GB; %d token(s), context %d\n", cx.device_name().c_str(),
                 argv[1], f.tensors.size(), f.file_bytes / 1e9, ntok, ctx);
-    // fault the file in (page cache), then wrap it
     {
         const double t0 = mtl::now_s();
         madvise(f.map, f.map_bytes, MADV_WILLNEED);
@@ -109,7 +96,6 @@ int main(int argc, char** argv) {
     const int lsmp = cx.compile({"sample.metal"}, "#define NO_GGML_COMMON 1\n");
     std::map<std::string, mtl::Pipeline> pcache;
 
-    // ---- buffers
     const int MAXC = std::max(4096, (ctx + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
     mtl::Buffer R = cx.alloc(4 * MAXT * HC * N), bo = cx.alloc(4 * MAXT * N), inj[2] = {cx.alloc(4 * MAXT * HC), cx.alloc(4 * MAXT * HC)},
                 xn = cx.alloc(4 * MAXT * HC * N), lo = cx.alloc(4 * MAXT * LR), qkv = cx.alloc(4 * MAXT * 10240),
@@ -133,7 +119,6 @@ int main(int argc, char** argv) {
             cs.as<float>()[(p * 32 + i) * 2] = (float)std::cos(th);
             cs.as<float>()[(p * 32 + i) * 2 + 1] = (float)std::sin(th);
         }
-    // per-layer recurrent state and QSA caches
     std::vector<mtl::Buffer> gst, ghist, ghist2, kq, vq, ksc, vsc, tail, dead, pooled;
     for (int l = 0; l < 48; ++l) {
         if (l % 4 != 3) {
@@ -152,13 +137,13 @@ int main(int argc, char** argv) {
     }
     for (int t = 0; t < MAXT; ++t)
         for (int c = 0; c < 2051; ++c) qids.as<int>()[t * 2051 + c] = c;
-    for (auto& b : vsc) for (size_t i = 0; i < b.bytes / 2; ++i) b.as<uint16_t>()[i] = 0x2000;   // small fp16 scales
+    for (auto& b : vsc) for (size_t i = 0; i < b.bytes / 2; ++i) b.as<uint16_t>()[i] = 0x2000;
     for (auto& b : ksc) for (size_t i = 0; i < b.bytes / 2; ++i) b.as<uint16_t>()[i] = 0x2000;
 
     std::vector<mtl::Dispatch> ds;
-    std::vector<std::string> cls;   // class of each dispatch (for --only)
+    std::vector<std::string> cls;
     std::map<std::string, double> bytes_by;
-    bool nb = false;   // the next push is independent of the previous dispatch (no barrier before it)
+    bool nb = false;
     auto push = [&](const mtl::Dispatch& d0, const std::string& c, double bytes = 0) {
         mtl::Dispatch d = d0;
         d.barrier = !nb;
@@ -169,22 +154,16 @@ int main(int argc, char** argv) {
         cls.push_back(c);
         bytes_by[c] += bytes;
     };
-    // pipelines whose names do not match the function (cached by key): create by function name first
     auto Pn = [&](int l, const std::string& fn, const std::string& key, const mtl::Constants& c) -> const mtl::Pipeline* {
         auto it = pcache.find(key);
         if (it == pcache.end()) it = pcache.emplace(key, cx.pipeline(l, fn, c)).first;
         return &it->second;
     };
-    // ---- SLC prefetch (--prefetch): the next HC read's weights touched concurrently with the first projection GEMV
-    // after the current read, so the latency-bound read finds them in the SLC
     const bool prefetch = std::getenv("CHAIN_PREFETCH") != nullptr;
-    const bool albe = std::getenv("CHAIN_ALBE") != nullptr;   // ssm_alpha + ssm_beta as one gemv_cat
-    // the router GEMV + moe_route as one router_route (default; CHAIN_ROUTE=0: separate)
+    const bool albe = std::getenv("CHAIN_ALBE") != nullptr;
     const bool routef = !(std::getenv("CHAIN_ROUTE") && std::string(std::getenv("CHAIN_ROUTE")) == "0");
-    const bool combf = std::getenv("CHAIN_COMB") != nullptr;   // the MoE combine folded into the next gr_norm
+    const bool combf = std::getenv("CHAIN_COMB") != nullptr;
     bool comb_pending = false;
-    // routed gate/up: the i-quant grids from constant memory (QUANT_CTAB, function constant 23; bitwise; default,
-    // CHAIN_CTAB=0: the threadgroup copy)
     const bool ctabf = !(std::getenv("CHAIN_CTAB") && std::string(std::getenv("CHAIN_CTAB")) == "0");
     mtl::Buffer rcounter = cx.alloc(16);
     struct Range { const mtl::Buffer* b; size_t off, bytes; };
@@ -204,7 +183,6 @@ int main(int argc, char** argv) {
         }
         pending.clear();
     };
-    // ---- GEMV by tensor, with a tile from the measured table
     auto gemv2 = [&](const gguf::Tensor& t, const Act& x, const mtl::Buffer& y, size_t y_stride, const std::string& c,
                      int ty_override = -1) {
         const int n_in = (int)t.shape[0], n_out = t.shape.size() > 1 ? (int)t.shape[1] : 1;
@@ -250,7 +228,6 @@ int main(int argc, char** argv) {
     const mtl::Pipeline* pam1 = Pn(lsmp, "argmax_part", "argmax_part", {});
     const mtl::Pipeline* pam2 = Pn(lsmp, "argmax_final", "argmax_final", {});
 
-    // the 2-dispatch read: residual and partial-dot ping-pong buffers, rs; the Q8_0 copies of the HC matrices
     mtl::Buffer Rb[2] = {R, cx.alloc(4 * MAXT * HC * N)}, Db[2] = {cx.alloc(4 * MAXT * (LR + HC) * HC), cx.alloc(4 * MAXT * (LR + HC) * HC)},
                 rsb = cx.alloc(4 * MAXT * HC);
     int cur_r = 0, cur_d = 0;
@@ -290,7 +267,6 @@ int main(int argc, char** argv) {
             const int tt = std::min(ntok, 3);
             const std::string dn = std::string("gr_down3_") + (q8 ? "8_" : "30_") + std::to_string(tt) + "_2";
             const std::string up = std::string("gr_up3_") + (q8 ? "8" : "30");
-            // after an MoE (the next layer's mixer read, the final read) the combine is folded in here
             const bool comb = fold_comb && apply && pre.find("hc_ffn") == std::string::npos;
             GrArgs3 a{N, HC, LR, MAXT, apply ? 1u : 0u, 1e-6f, (uint32_t)(q8 ? HC * N / 32 * 34 : HC * N * 2),
                       (uint32_t)(q8 ? LR / 32 * 34 : LR * 2), comb ? 1u : 0u, (uint32_t)TOPK};
@@ -332,7 +308,6 @@ int main(int argc, char** argv) {
         d1.args = {mtl::Arg::B(R), mtl::Arg::B(bo), mtl::Arg::B(inj[cur_inj]), mtl::Arg::B(W, tn.offset), mtl::Arg::B(xn),
                    mtl::Arg::V(a)};
         if (comb_pending) {
-            // the MoE combine folded into this norm (gr_norm_comb; bitwise moe_combine_sh + gr_norm)
             const uint32_t tk = TOPK;
             d1.p = pnormc;
             d1.args = {mtl::Arg::B(R), mtl::Arg::B(ye), mtl::Arg::B(inj[cur_inj]), mtl::Arg::B(W, tn.offset), mtl::Arg::B(xn),
@@ -358,7 +333,6 @@ int main(int argc, char** argv) {
         push(d3, "hc", (double)tup.bytes);
         cur_inj = 1 - cur_inj;
         if (prefetch && !final_) {
-            // the next read: blk.l.hc_attn -> blk.l.hc_ffn -> blk.(l+1).hc_attn ... -> output_hc
             std::string nx;
             const size_t at = pre.find(".hc_attn");
             if (at != std::string::npos) nx = pre.substr(0, at) + ".hc_ffn";
@@ -389,13 +363,10 @@ int main(int argc, char** argv) {
         d.grid[0] = (n / 16 * MAXT + 255) / 256;
         push(d, c, 0);
     };
-    // Every prepared activation has planes of MAXT rows (Act::plane_bytes); the producers that take a token count
-    // for the plane stride (gr_up, qsa_merge, swiglu_prep, xprep) are given MAXT there.
 
     int gi = 0, qi = 0;
     for (int l = 0; l < 48; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
-        // ---- mixer
         gr_read(b + "hc_attn", l > 0, XA, false);
         if (l % 4 != 3) {
             gemv2(T(b + "attn_qkv.weight"), XA, qkv, 10240, "gdn proj");
@@ -403,7 +374,6 @@ int main(int argc, char** argv) {
             gemv2(T(b + "attn_gate.weight"), XA, z, 6144, "gdn proj");
             nb = true;
             if (albe) {
-                // ssm_alpha + ssm_beta in one dispatch (gemv_cat; bitwise the two GEMVs)
                 const gguf::Tensor &ta = T(b + "ssm_alpha.weight"), &tb = T(b + "ssm_beta.weight");
                 const std::string fn = "gemvc_" + std::to_string(ta.type) + "_32_1_4";
                 mtl::Dispatch d;
@@ -457,7 +427,7 @@ int main(int argc, char** argv) {
             d.grid[1] = ntok;
             d.tg[0] = 256;
             push(d, "qsa attn", 0);
-            const bool sel = !(fuse && ctx + ntok <= 2051);   // within the budget the selection is the identity
+            const bool sel = !(fuse && ctx + ntok <= 2051);
             mtl::Dispatch s;
             s.p = qscore;
             s.args = {mtl::Arg::B(qidx), mtl::Arg::B(pooled[qi]), mtl::Arg::B(dead[qi]), mtl::Arg::B(scores), mtl::Arg::V(a)};
@@ -483,7 +453,7 @@ int main(int argc, char** argv) {
             mtl::Dispatch m;
             m.p = qmerge;
             QsaArgs am = a;
-            am.n_tok = MAXT;   // the plane stride (see above)
+            am.n_tok = MAXT;
             m.args = {mtl::Arg::B(part), mtl::Arg::B(qfull), mtl::Arg::B(XQ.b), mtl::Arg::V(am)};
             m.grid[0] = 24;
             m.grid[1] = ntok;
@@ -492,15 +462,13 @@ int main(int argc, char** argv) {
             gemv2(T(b + "attn_output.weight"), XQ, bo, N, "qsa proj");
             ++qi;
         }
-        // ---- MoE
         gr_read(b + "hc_ffn", true, XF, false);
         if (!routef) {
             gemv2(T(b + "ffn_gate_inp.weight"), XF, logits, 512, "router");
             nb = true;
         }
-        const bool pair = fuse && std::getenv("CHAIN_PAIR");   // measured slower (+0.11 ms): opt-in
+        const bool pair = fuse && std::getenv("CHAIN_PAIR");
         if (pair) {
-            // the shared expert's gate + up + SwiGLU in one dispatch, h raw into XH's raw plane
             const gguf::Tensor &tgs = T(b + "ffn_gate_shexp.weight"), &tus = T(b + "ffn_up_shexp.weight");
             const std::string fn = "gemv_pair_" + std::to_string(tgs.type) + "_" + std::to_string(tus.type);
             mtl::Dispatch d;
@@ -537,7 +505,6 @@ int main(int argc, char** argv) {
             a.n_tok = ntok;
             a.topk = TOPK;
             a.n_expert = NEXP;
-            // tiles (lanes per row, rows per lane, simdgroups): CHAIN_GU / CHAIN_DN / CHAIN_DN4 override
             const bool dq2 = td.type == ref::Q2_0;
             int gl = 32, gr = 1, gs = 4, dl = dq2 ? 8 : 4, dr = dq2 ? 1 : 2, ds_ = 4;
             if (const char* e = std::getenv("CHAIN_GU")) std::sscanf(e, "%d,%d,%d", &gl, &gr, &gs);
@@ -545,7 +512,6 @@ int main(int argc, char** argv) {
             a.gx_gu = NFF / (gs * (32 / gl) * gr);
             a.gx_dn = N / (ds_ * (32 / dl) * dr);
             if (routef) {
-                // the router GEMV + moe_route in one dispatch (router_route; bitwise), concurrent with the shared GEMVs
                 const gguf::Tensor& tr = T(b + "ffn_gate_inp.weight");
                 mtl::Dispatch r;
                 r.p = Pn(lib, "router_route_30", "router_route#" + std::to_string(ntok), mtl::Constants().i(0, ntok));
@@ -591,7 +557,6 @@ int main(int argc, char** argv) {
             nb = true;
             {
                 const gguf::Tensor& tds = T(b + "ffn_down_shexp.weight");
-                // with --fuse h is raw: a Q2_0 down reads it through the raw-activation decoder (type 142)
                 gemv2(tds, XH, ysh, N, "shared", pair && tds.type == ref::Q2_0 ? 142 : -1);
             }
             mtl::Dispatch dd;
@@ -609,11 +574,10 @@ int main(int argc, char** argv) {
             d.args = {mtl::Arg::B(ye), mtl::Arg::B(plan), mtl::Arg::B(ysh), mtl::Arg::B(sg), mtl::Arg::B(bo), mtl::Arg::V(a)};
             d.grid[0] = (ntok * N + 255) / 256;
             d.tg[0] = 256;
-            if (combf && (hc_mode == "3" || hc_mode == "q8_3")) comb_pending = true;   // folded into the next gr_norm
-            else if (!(fold_comb && hc_mode != "3")) push(d, "shared", 0);   // else folded into the next HC read
+            if (combf && (hc_mode == "3" || hc_mode == "q8_3")) comb_pending = true;
+            else if (!(fold_comb && hc_mode != "3")) push(d, "shared", 0);
         }
     }
-    // ---- the final mixer and the head
     gr_read("output_hc", true, XA, true);
     gemv2(T("output.weight"), XA, lm, 248320, "lm head");
     {
@@ -631,8 +595,6 @@ int main(int argc, char** argv) {
         d2.tg[0] = 256;
         push(d2, "lm head", 0);
     }
-    // the producers' plane stride must be MAXT rows: gr_up's and swiglu's args carry n_tok for the stride, so the
-    // gr_up launches above use a.n_tok = ntok - patch them to MAXT (the kernels loop over GR_NTOK tokens anyway)
     for (auto& d : ds)
         if (d.p == pup || d.p == pupq || d.p == pnorm || d.p == pdown || d.p == pdownq) {
             GrArgs a;

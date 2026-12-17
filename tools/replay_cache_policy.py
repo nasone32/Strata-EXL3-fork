@@ -21,7 +21,6 @@ def load_trace(path):
     raw = raw[: (len(raw) // rec) * rec].reshape(-1, rec)
     layer = raw[:, 0]
     ids = raw[:, 2:2 + k]
-    # layer groups
     chg = np.flatnonzero(np.diff(layer) != 0) + 1
     starts = np.concatenate([[0], chg])
     ends = np.concatenate([chg, [len(layer)]])
@@ -36,7 +35,6 @@ def load_trace(path):
         last = l
     if cur:
         windows.append(cur)
-    # keep complete windows only
     return [w for w in windows if len(w) == NL], k
 
 
@@ -69,7 +67,6 @@ def adapt_round(res, usage, pol):
         n = min(len(cand), len(vict))
         gain = u[cand[:n]] - u[vict[:n]]
         ok = u[cand[:n]] >= u[vict[:n]] + pol.margin
-        # the engine stops at the first pair that does not clear the margin
         bad = np.flatnonzero(~ok)
         n2 = int(bad[0]) if len(bad) else n
         for i in range(n2):

@@ -1,12 +1,3 @@
-// metal/kernels/units.metal - the dot of one unit with the window's tokens (after quant.metal).
-//
-// X<F>::load(xrow, u, xs, xsum) prepares unit u's x slice of one token (xrow = the token's row start), once per unit
-// and shared by every weight row the lane reads: the UNIT x values in the order the decoder produces weights, and
-// up to two partial sums (for the formats with an offset or a min).  Where the codes are read with the mask trick
-// (an AND keeps a field in place, so the code arrives multiplied by 2^k), the x values are pre-scaled by 2^-k here:
-// exact in float.
-
-// the threadgroup-memory form (x staged once per threadgroup; the same values)
 static inline void load16(threadgroup const float* p, thread float* xs) {
     threadgroup const float4* v = (threadgroup const float4*)p;
     for (int j = 0; j < 4; ++j) {
@@ -28,12 +19,6 @@ static inline void load16(device const float* p, thread float* xs) {
     }
 }
 
-// ---- prepared x (xprep): XP holds, per token row of n floats, the kinds
-//   XK_RAW  x                                  (every format without the mask trick)
-//   XK_Q2   x * 4^-(i % 8)                     (Q2_0: 2-bit fields in place in a 16-bit word)
-//   XK_P4   x * 2^-(8 (i % 4))                 (Q4_K, Q5_K: byte fields in place in a 32-bit word)
-//   XK_P2   x * 2^-(8 (i % 2))                 (Q6_K, Q3_K: byte fields in place in a 16-bit word)
-// and S16 = the sum of every 16 consecutive raw x (the formats with an offset or a min).
 #define XK_RAW 0
 #define XK_Q2 1
 #define XK_P4 2
@@ -45,7 +30,6 @@ template <> struct XKind<T_Q5_K> { enum { K = XK_P4 }; };
 template <> struct XKind<T_Q6_K> { enum { K = XK_P2 }; };
 template <> struct XKind<T_Q3_K> { enum { K = XK_P2 }; };
 
-// X<F>::load(xp, s16, u, xs, xsum): unit u's prepared x (xp = the token's row of the format's kind, s16 = its sums)
 template <int F> struct X {
     template <typename P> static inline void load(P xp, P, int u, thread float* xs, thread float* xsum) {
         constexpr int UNIT = fmt<F>::UNIT;
@@ -60,7 +44,6 @@ template <> struct X<T_Q2_0> {
         xsum[1] = 0.0f;
     }
 };
-// Q4_K / Q5_K: unit (block b, chunk c, half m): run0 at 256b + 64c + 16m, run1 = run0 + 32
 template <> struct X<T_Q4_K> {
     template <typename P> static inline void load(P xp, P s16, int u, thread float* xs, thread float* xsum) {
         const int p0 = 256 * (u >> 3) + 64 * ((u >> 1) & 3) + 16 * (u & 1);
@@ -75,7 +58,6 @@ template <> struct X<T_Q5_K> {
         X<T_Q4_K>::load(xp, s16, u, xs, xsum);
     }
 };
-// Q6_K: unit (block b, half n, m, p): run0 at 256b + 128n + 32p + 16m, run1 = run0 + 64
 template <> struct X<T_Q6_K> {
     template <typename P> static inline void load(P xp, P s16, int u, thread float* xs, thread float* xsum) {
         const int p0 = 256 * (u >> 3) + 128 * ((u >> 2) & 1) + 32 * (u & 1) + 16 * ((u >> 1) & 1);
@@ -85,8 +67,6 @@ template <> struct X<T_Q6_K> {
         xsum[1] = s16[(p0 >> 4) + 4];
     }
 };
-// Q5_1: 32 contiguous raw x, the two per-16 sums formed from them (the GEMVs that read Q5_1 - the routed down - get
-// h without prepared sums)
 template <> struct X<T_Q5_1> {
     template <typename P> static inline void load(P xp, P, int u, thread float* xs, thread float* xsum) {
         load16(xp + 32 * u, xs);
@@ -97,7 +77,6 @@ template <> struct X<T_Q5_1> {
         xsum[1] = b;
     }
 };
-// Q3_K: 32 contiguous, sums per 16
 template <> struct X<T_Q3_K> {
     template <typename P> static inline void load(P xp, P s16, int u, thread float* xs, thread float* xsum) {
         load16(xp + 32 * u, xs);
@@ -107,7 +86,6 @@ template <> struct X<T_Q3_K> {
     }
 };
 
-// xprep: one thread per 16 consecutive values of one token row; XP = [4 kinds][n_tok][n] then S16 [n_tok][n / 16]
 kernel void xprep(device const float* x [[buffer(0)]], device float* xp [[buffer(1)]], constant uint& n [[buffer(2)]],
                   constant uint& n_tok [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
     const uint per = n / 16;
@@ -131,9 +109,6 @@ kernel void xprep(device const float* x [[buffer(0)]], device float* xp [[buffer
     xp[4 * plane + t * per + i] = s0 + s1;
 }
 
-// ---- decoders: Dec<F>::run(row, u, q, sc) decodes unit u of a row into q[UNIT] and sc = (d1, d2, m1, m2), so that
-// for any token: dot = d1 * sum_{j < UNIT/2} q[j] xs[j] + d2 * sum_{j >= UNIT/2} q[j] xs[j] - (m1 xsum0 + m2 xsum1)
-// with xs, xsum from X<F>::load.  A unit's weights are decoded once per row and applied to every token.
 template <int F> struct Dec {
     static inline void run(device const uchar* row, int u, thread float* q, thread float4& sc, threadgroup const uint* tab) {
         constexpr int UNIT = fmt<F>::UNIT, UPB = fmt<F>::QK / UNIT;
@@ -156,7 +131,6 @@ template <> struct Dec<T_Q2_0> {
     }
 };
 
-// Q2_0 with raw x: q = c - 1 (shift, and, convert, subtract), one scale
 template <> struct Dec<T_Q2_0R> {
     static inline void run(device const uchar* row, int u, thread float* q, thread float4& sc, threadgroup const uint*) {
         device const uchar* b = row + (u >> 2) * 18;
@@ -191,7 +165,7 @@ static inline void bytes2(ushort w, thread float* q) {
     q[1] = float(w & 0xFF00);
 }
 
-template <> struct Dec<T_Q5_1> {   // w = d q + m:  sum = d (q . x) + m (sum x)
+template <> struct Dec<T_Q5_1> {
     static inline void run(device const uchar* row, int u, thread float* q, thread float4& sc, threadgroup const uint* tab) {
         device const uchar* b = row + u * 24;
         const float d = deq<T_Q5_1>(b, 0, q, tab), m = rdh(b + 2);
@@ -258,7 +232,6 @@ template <> struct Dec<T_Q3_K> {
     static inline void run(device const uchar* row, int u, thread float* q, thread float4& sc, threadgroup const uint*) {
         device const uchar* b = row + (u >> 3) * 110;
         const int n = (u >> 2) & 1, j = u & 3;
-        // qs and hmask as packed (2-byte aligned) vectors: blocks are 110 bytes, so odd blocks are only 2-aligned
         device const packed_ushort4* qv = (device const packed_ushort4*)(b + 32 + 32 * n);
         device const packed_ushort4* hv = (device const packed_ushort4*)b;
         ushort qq[16], hm[16];
@@ -282,7 +255,7 @@ template <> struct Dec<T_Q3_K> {
     }
 };
 
-template <> struct Dec<T_F32> {   // 16 floats a unit (the Unsloth files' router / alpha / beta / inject rows)
+template <> struct Dec<T_F32> {
     static inline void run(device const uchar* row, int u, thread float* q, thread float4& sc, threadgroup const uint*) {
         device const float4* p = (device const float4*)(row + 64 * u);
         for (int k = 0; k < 4; ++k) {
@@ -306,7 +279,6 @@ template <> struct Dec<T_BF16> {
     }
 };
 
-// acc += unit dot of decoded q / sc with one token's prepared slice
 template <int UNIT>
 static inline float unit_combine(thread const float* q, float4 sc, thread const float* xs, thread const float* xsum) {
     constexpr int H = UNIT / 2;

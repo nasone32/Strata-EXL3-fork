@@ -1,6 +1,3 @@
-// metal/tests/ref_dump.cpp - writes random blocks of every type ref_quant knows and their CPU-reference dequant, so
-// that the reference itself can be checked against gguf-py (metal/tools/check_ref.py):
-//   ref_dump <dir>   ->  <dir>/<TYPE>.bin (raw blocks, 16 rows x 2560) and <dir>/<TYPE>.f32
 #include "ref_quant.h"
 
 #include <cstdio>

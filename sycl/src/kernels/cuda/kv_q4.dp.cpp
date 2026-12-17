@@ -1,5 +1,3 @@
-// src/kernels/cuda/kv_q4.cu - see include/strata/kernels/kv_q4.hpp. Q4_0 KV with Walsh-Hadamard rotation
-// (from PR #21 by code-martin; KV-streaming integration and the deterministic group maximum added on merge).
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -15,23 +13,16 @@ namespace strata::kernels {
 namespace {
 
 void check(const char* what) {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const dpct::err0 e = 0;
 }
 
-// Fast Walsh-Hadamard Transform for N = 256: one warp per row, 8 values per lane in registers.
-// Orthonormal (scale 1/sqrt(256) = 1/16), so it is its own inverse.
 __dpct_inline__ void fwht256_kernel(const float *__restrict__ src,
                                     float *__restrict__ dst, int64_t n_rows,
                                     float scale) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int warp_size = 32;
     constexpr int N = 256;
-    constexpr int el_w = N / warp_size;   // 8
+    constexpr int el_w = N / warp_size;
 
     const int64_t r =
         (int64_t)item_ct1.get_group(2) * item_ct1.get_local_range(1) +
@@ -47,24 +38,17 @@ __dpct_inline__ void fwht256_kernel(const float *__restrict__ src,
 #pragma unroll
     for (int i = 0; i < el_w; ++i) reg[i] = row_src[i * warp_size + lane] * scale;
 
-    // the low 5 index bits live across lanes
 #pragma unroll
     for (int h = 1; h < warp_size; h *= 2) {
 #pragma unroll
         for (int j = 0; j < el_w; ++j) {
             const float val = reg[j];
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             const float val2 = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 val, h);
             reg[j] = (lane & h) == 0 ? val + val2 : val2 - val;
         }
     }
-    // the high 3 bits across each lane's registers
 #pragma unroll
     for (int h = warp_size; h < N; h *= 2) {
         const int step = h / warp_size;
@@ -83,27 +67,13 @@ __dpct_inline__ void fwht256_kernel(const float *__restrict__ src,
     for (int i = 0; i < el_w; ++i) row_dst[i * warp_size + lane] = reg[i];
 }
 
-// One 32-value group in one warp (lane = element), ggml's q4_0: d = (the value of largest |x|) / -8,
-// q = clamp(trunc(x / d + 8.5), 0, 15). Returns the scale bits; `byte` is lane t's packed byte for t < 16
-// (element t in the low nibble, t + 16 in the high one). Ties in |x| resolve to the larger value in EVERY lane,
-// so all lanes agree on d (a plain `a > amax` could leave lanes with opposite signs and one block two scales).
 __dpct_inline__ uint16_t q4_group(float x, int lane, uint8_t &byte) {
     float amax = sycl::fabs(x), mval = x;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         const float a = dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             amax, o);
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         const float v = dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             mval, o);
@@ -114,11 +84,6 @@ __dpct_inline__ uint16_t q4_group(float x, int lane, uint8_t &byte) {
     int q = sycl::vec<float, 1>{(x * id + 8.5f)}
                 .convert<int, sycl::rounding_mode::rtz>()[0];
     const uint8_t qc = (uint8_t) (q < 0 ? 0 : (q > 15 ? 15 : q));
-    /*
-    DPCT1108: '__shfl_down_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
     const uint8_t qhi = dpct::experimental::shift_sub_group_left(
         0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), qc,
         16);
@@ -134,7 +99,6 @@ __dpct_inline__ void q4_store(uint8_t *pool, long long row, int b, int lane,
     if (lane < 16) blk->qs[lane] = byte;
 }
 
-// One block = one 32-value group of one KV head of K (plane 0) or V (plane 1) for token step_idx; 32 threads.
 __dpct_inline__ void
 kv_append_q4_kernel(uint8_t *__restrict__ k_q4, uint8_t *__restrict__ v_q4,
                     const int32_t *__restrict__ table,
@@ -145,11 +109,6 @@ kv_append_q4_kernel(uint8_t *__restrict__ k_q4, uint8_t *__restrict__ v_q4,
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int step_idx = (int)(item_ct1.get_group(0) / (unsigned)planes);
     const bool is_v = (item_ct1.get_group(0) % (unsigned)planes) == 1u;
-    /*
-    DPCT1098: The '*' expression is used instead of the __ldg call. These
-    two expressions do not provide the exact same functionality. Check the
-    generated code for potential precision and/or performance issues.
-    */
     const long long pos =
         (long long)*(step + (long long)step_idx * step_stride + kStepPos);
     const int h = item_ct1.get_group(2), b = item_ct1.get_group(1),
@@ -165,7 +124,6 @@ kv_append_q4_kernel(uint8_t *__restrict__ k_q4, uint8_t *__restrict__ v_q4,
                  d, byte);
 }
 
-// The prompt path: grid (T, kv_heads, groups), K then V; also into the staging pool (identity layout) when given.
 __dpct_inline__ void kv_append_q4_batch_kernel(
     uint8_t *__restrict__ k_q4, uint8_t *__restrict__ v_q4,
     const int32_t *__restrict__ table, int64_t pos0,
@@ -188,21 +146,15 @@ __dpct_inline__ void kv_append_q4_batch_kernel(
     if (stage.k_q4 != nullptr) q4_store(is_v ? stage.v_q4 : stage.k_q4, row_id, b, th, d, byte);
 }
 
-// Gather step[kStepWidth] cells into FP16 scratch (the non-fused attention paths)
 __dpct_inline__ void kv_gather_q4_kernel(
     const uint8_t *__restrict__ k_q4, const uint8_t *__restrict__ v_q4,
     const int32_t *__restrict__ table, const int32_t *__restrict__ ids,
     const int32_t *__restrict__ step, int kv_heads, int head_dim, int page_size,
     uint16_t *__restrict__ k_scratch, uint16_t *__restrict__ v_scratch) {
-    /*
-    DPCT1098: The '*' expression is used instead of the __ldg call. These
-    two expressions do not provide the exact same functionality. Check the
-    generated code for potential precision and/or performance issues.
-    */
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const long long n_ids = (long long)*(step + kStepWidth);
-    const int blocks_per_head = head_dim / QK4_0;                        // 8
-    const int bytes_per_head = blocks_per_head * sizeof(block_q4_0);    // 144
+    const int blocks_per_head = head_dim / QK4_0;
+    const int bytes_per_head = blocks_per_head * sizeof(block_q4_0);
     const long long total_blocks = n_ids * kv_heads * blocks_per_head;
 
     const long long blk_idx =
@@ -241,7 +193,7 @@ void need_256(const QsaShapes& s, const char* what) {
     }
 }
 
-}  // namespace
+}
 
 void fwht256_cuda(const float* src, float* dst, int64_t n_rows, void* stream) {
     if (n_rows <= 0) return;
@@ -363,4 +315,4 @@ void kv_gather_q4_step(const uint8_t* k_q4, const uint8_t* v_q4, const int32_t* 
     check("kv_gather_q4 launch");
 }
 
-}  // namespace strata::kernels
+}

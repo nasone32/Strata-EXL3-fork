@@ -34,15 +34,15 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "ref"))
 
-import gguf_reader as G                                                    # noqa: E402
-import pack_layer as PL                                                    # noqa: E402
-from canonical_xcheck import (MAPPINGS, KV_IQ4NL, open_shard,             # noqa: E402
+import gguf_reader as G
+import pack_layer as PL
+from canonical_xcheck import (MAPPINGS, KV_IQ4NL, open_shard,
                               data_section_offset, reference_values)
 
 FORMAT_VERSION = 1
-ALIGN = 64                       # every plane starts on a 64-byte boundary (P1.S7)
+ALIGN = 64
 _HERE = pathlib.Path(__file__).resolve()
-STRATA = _HERE.parents[min(3, len(_HERE.parents) - 1)]   # the development layout; build takes the shard from --gguf
+STRATA = _HERE.parents[min(3, len(_HERE.parents) - 1)]
 SHARD2 = STRATA / "Q2_0" / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf"
 
 EXPERT_RE = ("ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight")
@@ -126,7 +126,6 @@ def tensor_entry(name, meta, tname, raw, seg_offset):
         "shape": list(meta.shape), "source_offset": meta.offset,
     }
 
-    # ---- P16/P32 are pass-through: one value plane, no codes, no scale, no offset
     if m.form in ("P16", "P32"):
         vals = np.ascontiguousarray(m.dec(m.enc(raw)), dtype=np.float32).reshape(-1)
         if m.form == "P32":
@@ -184,7 +183,7 @@ def decode_entry(head: bytes, ent: dict) -> np.ndarray:
     else:
         v = (codes.astype(np.int32) + ent["code_bias"]).astype(np.float32)
     g = ent["group_elems"]
-    if g == 1:                       # one scale for the whole tensor
+    if g == 1:
         return (v * sc[0]).reshape(-1) if off is None else (v * sc[0] + off[0]).reshape(-1)
     out = v.reshape(-1, g) * sc[:, None]
     if off is not None:
@@ -203,9 +202,6 @@ def sha256(path: pathlib.Path, chunk: int = 1 << 24) -> str:
     return h.hexdigest()
 
 
-# The files the engine reads a pack's identity from (src/core/expert_source.cpp, the fingerprint): one of them in
-# --out means the directory already holds a pack, this tool's or iq_pack.py's.  experts.bin on its own does not:
-# build writes manifest.json last, so experts.bin without it is a build that did not finish, and is rebuilt.
 PACK_MARKERS = ("manifest.json", "index.txt", "native_experts.txt")
 
 
@@ -218,19 +214,13 @@ def occupied(out_dir: pathlib.Path) -> pathlib.Path | None:
 
 
 def build(gguf: pathlib.Path, out_dir: pathlib.Path, n_layers: int | None, skip_hash: bool, force: bool = False) -> int:
-    # refused before anything is opened or written: build used to mkdir(exist_ok=True) and overwrite experts.bin,
-    # dense.bin, embd.bin and manifest.json of whatever pack was there, with nothing said
-    marker = None if force else occupied(out_dir)   # --force: setup rebuilding a pack that lost index.txt or experts.bin
+    marker = None if force else occupied(out_dir)
     if marker is not None:
         print("%s already holds a pack (%s is there) - refusing to build; delete the directory, pass another "
               "--out, or --force to rebuild it" % (out_dir, marker.name))
         return 1
     out_dir.mkdir(parents=True, exist_ok=True)
     if force:
-        # the old pack's markers go before a byte is written, so a forced build that stops part-way leaves an
-        # unfinished build (experts.bin without a manifest.json), which the next build or setup makes again - not
-        # the old manifest.json and index.txt over partly new experts, which setup's "index.txt and experts.bin are
-        # there" check would hand to the engine.  The data files need no removing: the build rewrites each one.
         for name in PACK_MARKERS:
             (out_dir / name).unlink(missing_ok=True)
     g = G.GGUFFile(gguf)
@@ -247,10 +237,6 @@ def build(gguf: pathlib.Path, out_dir: pathlib.Path, n_layers: int | None, skip_
         "tensors": {}, "experts": {}, "n_experts_per_layer": PL.NE,
     }
 
-    # ---- experts.bin: delegated to pack_layer so the blob layout has exactly ONE implementation
-    # pack_layer reads its own hardcoded SHARD1, so a different --gguf would silently take the expert arena
-    # from a different file than the dense tensors.  Refuse rather than produce a mixed-source pack.
-    # the expert arena and the dense tensors come from the same file: point pack_layer at it
     PL.SHARD1 = pathlib.Path(gguf).resolve()
     shard2 = pathlib.Path(str(PL.SHARD1).replace("00001-of-00002", "00002-of-00002"))
     man["source"]["shard2"] = str(shard2)
@@ -261,7 +247,6 @@ def build(gguf: pathlib.Path, out_dir: pathlib.Path, n_layers: int | None, skip_
                       "layers": em["layers"], "total_bytes": em["total_bytes"],
                       "scales_fp16": True, "source_type": "Q2_0", "form": "S2"}
 
-    # ---- dense.bin and embd.bin
     dense = []
     embd = []
     for t in g.tensors:
@@ -295,7 +280,6 @@ def build(gguf: pathlib.Path, out_dir: pathlib.Path, n_layers: int | None, skip_
         print("hashing shards (this is the slow part)...")
         man["source"]["shard1_sha256"] = sha256(gguf)
         man["source"]["shard2_sha256"] = sha256(shard2) if shard2.exists() else None
-    # shard 2 is NOT copied: the PLE table stays where it is and the manifest records how to find it
     if shard2.exists():
         g2 = G.GGUFFile(shard2)
         t2 = [t for t in g2.tensors if t.name == "per_layer_token_embd.weight"][0]
@@ -327,8 +311,8 @@ def rebuild_role(blob: bytes, role: str) -> bytes:
             slot = 2 * row + (0 if role == "gate" else 1)
             co = O["gate_up_codes"] + slot * PL.ROW_BYTES_GU + b_in * 16
             so = O["gate_up_scales"] + (slot * PL.SCALES_GU + b_in) * 2
-        out += blob[so:so + 2]          # fp16 d first, as block_q2_0 has it
-        out += blob[co:co + 16]         # then the 16 packed code bytes
+        out += blob[so:so + 2]
+        out += blob[co:co + 16]
     return bytes(out)
 
 
@@ -366,8 +350,6 @@ def verify_experts(gguf: pathlib.Path, out_dir: pathlib.Path, man: dict, every: 
 def verify(gguf: pathlib.Path, out_dir: pathlib.Path, limit: int | None, expert_every: int) -> int:
     """P1.T3 over the pack: decode it from disk and compare with the source, bit for bit."""
     man = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
-    # A full verify also reads back the source hash build recorded (absent after --skip-hash, which is how setup
-    # builds): a pack compared against a different shard than it was built from is a mismatch, not a decode bug.
     want = (man.get("source") or {}).get("shard1_sha256")
     if want and limit is None:
         got = sha256(gguf)

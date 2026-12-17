@@ -10,9 +10,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import research_run  # noqa: E402
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+import research_run
+from serve.frontend import ChatTemplate
+from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 
 class Recorder(MockEngine):
@@ -57,11 +57,11 @@ class ResearchRun(unittest.TestCase):
         self.engine.samplings.clear()
         code, out, text = self.go("--prefix", "on")
         self.assertEqual(code, 0, text)
-        self.assertEqual([q["q"] for q in out["questions"]], [0, 1, 2])          # the blank line is skipped
+        self.assertEqual([q["q"] for q in out["questions"]], [0, 1, 2])
         self.assertTrue(all(q["text"] for q in out["questions"]))
         self.assertEqual(len(self.engine.samplings), 3)
         for s in self.engine.samplings:
-            self.assertEqual(s["strata_prefix"]["tokens"] > 0, True)               # resolved by the server
+            self.assertEqual(s["strata_prefix"]["tokens"] > 0, True)
         self.assertIn("median first token", text)
 
     def test_prefix_off_and_the_joined_layout(self):

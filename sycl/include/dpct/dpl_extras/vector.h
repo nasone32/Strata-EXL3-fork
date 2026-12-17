@@ -22,29 +22,24 @@
 namespace dpct {
 
 namespace internal {
-template <typename Iter, typename Void = void> // for non-iterators
+template <typename Iter, typename Void = void>
 struct is_iterator : std::false_type {};
 
-template <typename Iter> // For iterators
+template <typename Iter>
 struct is_iterator<
     Iter,
     typename std::enable_if<
         !std::is_void<typename Iter::iterator_category>::value, void>::type>
     : std::true_type {};
 
-template <typename T> // For pointers
+template <typename T>
 struct is_iterator<T *> : std::true_type {};
-} // end namespace internal
+}
 
 #ifndef DPCT_USM_LEVEL_NONE
 
-// device_allocator_traits is a helper struct which makes use of custom
-//  allocator constructor routines when they are specified serially on the host,
-//  while enabling oneDPL pstl accelleration when such custom constructors are
-//  not provided.
 template <typename _Allocator> struct device_allocator_traits {
 
-  // taken from libc++
   template <class, class _Alloc, class... _Args>
   struct __has_construct_impl : ::std::false_type {};
 
@@ -63,7 +58,6 @@ template <typename _Allocator> struct device_allocator_traits {
   struct __has_destroy<_Alloc, _Pointer,
                        decltype((void)std::declval<_Alloc>().destroy(
                            std::declval<_Pointer>()))> : ::std::true_type {};
-  // end of taken from libc++
 
   template <typename T, typename Size>
   static void uninitialized_value_construct_n(_Allocator alloc, T *p, Size n) {
@@ -216,17 +210,11 @@ private:
 
   void _assign_elements(const device_vector &other) {
     if (other.size() <= _size) {
-      // if incoming elements fit within existing elements, copy then destroy
-      // excess
       ::std::copy(oneapi::dpl::execution::make_device_policy(
                       ::dpct::cs::get_default_queue()),
                   other.begin(), other.end(), begin());
       resize(other.size());
     } else if (other.size() < _capacity) {
-      // if incoming elements don't fit within existing elements but do fit
-      // within total capacity
-      // copy elements that fit, then use uninitialized copy to ge the rest
-      // and adjust size
       std::copy_n(oneapi::dpl::execution::make_device_policy(
                       ::dpct::cs::get_default_queue()),
                   other.begin(), _size, begin());
@@ -235,9 +223,6 @@ private:
           _storage + _size);
       _size = other.size();
     } else {
-      // If incoming elements exceed current capacity, destroy all existing
-      // elements, then allocate incoming vectors capacity, then use
-      // uninitialized copy
       clear();
       reserve(other.capacity());
       device_allocator_traits<Allocator>::uninitialized_device_copy_n(
@@ -261,7 +246,7 @@ public:
     _set_capacity_and_alloc();
   }
 
-  ~device_vector() /*= default*/ {
+  ~device_vector()  {
     clear();
     alloc_traits::deallocate(_alloc, _storage, _capacity);
   }
@@ -292,7 +277,7 @@ public:
   device_vector(device_vector &&other, const Allocator &alloc)
       : _alloc(alloc), _size(other.size()), _capacity(other.capacity()) {
     _storage = alloc_traits::allocate(_alloc, _capacity);
-    _construct_iter(other.begin(), _size); // ok to parallelize
+    _construct_iter(other.begin(), _size);
     other._size = 0;
     other._capacity = 0;
     other._storage = nullptr;
@@ -308,8 +293,6 @@ public:
       : _alloc(alloc) {
     _size = ::std::distance(first, last);
     _set_capacity_and_alloc();
-    // unsafe to parallelize on device as we dont know if InputIterator is
-    // valid oneDPL input type
     _construct_iter_host(first, _size);
   }
 
@@ -357,7 +340,6 @@ public:
   }
 
   device_vector &operator=(const device_vector &other) {
-    // Copy assignment operator:
     if constexpr (alloc_traits::propagate_on_container_copy_assignment::value) {
       clear();
       alloc_traits::deallocate(_alloc, _storage, _capacity);
@@ -368,7 +350,6 @@ public:
     return *this;
   }
   device_vector &operator=(device_vector &&other) {
-    // Move assignment operator:
     if constexpr (alloc_traits::propagate_on_container_move_assignment::value) {
       clear();
       alloc_traits::deallocate(_alloc, _storage, _capacity);
@@ -378,7 +359,6 @@ public:
       _size = ::std::move(other._size);
     } else {
       _assign_elements(other);
-      // destroy and deallocate other vector
       other.clear();
       alloc_traits::deallocate(other._alloc, other._storage, other._capacity);
     }
@@ -406,7 +386,6 @@ public:
       ::std::swap(_capacity, v._capacity);
       ::std::swap(_storage, v._storage);
     } else {
-      // swap all elements up to the minimum size between the two vectors
       size_type min_size = (::std::min)(size(), v.size());
       auto zip = oneapi::dpl::make_zip_iterator(begin(), v.begin());
       ::std::for_each(oneapi::dpl::execution::make_device_policy(
@@ -415,7 +394,6 @@ public:
                         std::swap(::std::get<0>(zip_ele),
                                   ::std::get<1>(zip_ele));
                       });
-      // then copy the elements beyond the end of the smaller list, and resize
       if (size() > v.size()) {
         v.reserve(capacity());
         device_allocator_traits<Allocator>::uninitialized_device_copy_n(
@@ -439,9 +417,7 @@ public:
   const_reference operator[](size_type n) const { return _storage[n]; }
   void reserve(size_type n) {
     if (n > capacity()) {
-      // allocate buffer for new size
       auto tmp = alloc_traits::allocate(_alloc, n);
-      // copy content (old buffer to new buffer)
       if (capacity() > 0) {
         device_allocator_traits<Allocator>::uninitialized_device_copy_n(
             _alloc, begin(), _size, tmp);
@@ -500,7 +476,6 @@ public:
     auto n = ::std::distance(first, last);
     resize(n);
     if (_size > 0) {
-      // unsafe to call on device as we don't know the InputIterator type
       ::std::copy(first, last, begin());
     }
   }
@@ -542,7 +517,6 @@ public:
       device_allocator_traits<Allocator>::destroy_n(_alloc, tmp, m);
       alloc_traits::deallocate(_alloc, tmp, m);
     }
-    // now destroy the remaining elements
     _destroy(n, size() - n);
     _size -= n;
     return begin() + first.get_idx() + n;
@@ -561,15 +535,11 @@ public:
       _size += n;
     } else {
       auto i_n = ::std::distance(begin(), position);
-      // allocate temporary storage
       auto m = ::std::distance(position, end());
-      // will throw if position is not inside active vector
       auto tmp = alloc_traits::allocate(_alloc, m);
-      // copy remainder
       device_allocator_traits<Allocator>::uninitialized_device_copy_n(
           _alloc, position, m, tmp);
       resize(size() + n);
-      // resizing might invalidate position
       position = begin() + position.get_idx();
       ::std::fill(oneapi::dpl::execution::make_device_policy(
                       ::dpct::cs::get_default_queue()),
@@ -589,21 +559,17 @@ public:
     auto n = ::std::distance(first, last);
     if (position == end()) {
       reserve(size() + n);
-      // unsafe to call on device as we dont know the InputIterator type
       ::std::uninitialized_copy(first, last, end());
       _size += n;
     } else {
       auto m = ::std::distance(position, end());
-      // will throw if position is not inside active vector
       auto tmp = alloc_traits::allocate(_alloc, m);
 
       device_allocator_traits<Allocator>::uninitialized_device_copy_n(
           _alloc, position, m, tmp);
 
       resize(size() + n);
-      // resizing might invalidate position
       position = begin() + position.get_idx();
-      // unsafe to call on device as we dont know the InputIterator type
       ::std::copy(first, last, position);
       ::std::copy(oneapi::dpl::execution::make_device_policy(
                       ::dpct::cs::get_default_queue()),
@@ -638,7 +604,6 @@ public:
 private:
   using Buffer = sycl::buffer<T, 1>;
   using Range = sycl::range<1>;
-  // Using mem_mgr to handle memory allocation
   void *_storage;
   size_type _size;
 
@@ -744,7 +709,6 @@ public:
   }
 
   device_vector &operator=(const device_vector &other) {
-    // Copy assignment operator:
     _size = other.size();
     void *tmp = alloc_store(_size * sizeof(T));
     auto tmp_buf =
@@ -760,7 +724,6 @@ public:
     return *this;
   }
   device_vector &operator=(device_vector &&other) {
-    // Move assignment operator:
     _size = other.size();
     this->_storage = std::move(other._storage);
     return *this;
@@ -796,18 +759,12 @@ public:
   const_iterator end() const { return device_iterator<T>(get_buffer(), _size); }
   const_iterator cend() const { return end(); }
   T *real_begin() {
-    // This code returns a pointer to a data within sycl buffer accessor which
-    // is leaving scope. This relies on undefined
-    // behavior and may not provide a valid pointer to data inside that buffer.
     return (detail::mem_mgr::instance()
                 .translate_ptr(_storage)
                 .buffer.get_host_access())
         .get_pointer();
   }
   const T *real_begin() const {
-    // This code returns a pointer to a data within sycl buffer accessor which
-    // is leaving scope. This relies on undefined
-    // behavior and may not provide a valid pointer to data inside that buffer.
     return const_cast<device_vector *>(this)->real_begin();
   }
   void swap(device_vector &v) {
@@ -820,10 +777,8 @@ public:
   const_reference operator[](size_type n) const { return *(begin() + n); }
   void reserve(size_type n) {
     if (n > capacity()) {
-      // create new buffer (allocate for new size)
       void *a = alloc_store(n * sizeof(T));
 
-      // copy content (old buffer to new buffer)
       if (_storage != nullptr) {
         auto tmp = detail::mem_mgr::instance()
                        .translate_ptr(a)
@@ -833,7 +788,6 @@ public:
                   oneapi::dpl::begin(src_buf), oneapi::dpl::end(src_buf),
                   oneapi::dpl::begin(tmp));
 
-        // deallocate old memory
         detail::mem_mgr::instance().mem_free(_storage);
       }
       _storage = a;
@@ -919,10 +873,8 @@ public:
       return end();
     }
     Buffer tmp{Range(std::distance(last, end()))};
-    // copy remainder to temporary buffer.
     std::copy(oneapi::dpl::execution::dpcpp_default, last, end(),
               oneapi::dpl::begin(tmp));
-    // override (erase) subsequence in storage.
     std::copy(oneapi::dpl::execution::dpcpp_default, oneapi::dpl::begin(tmp),
               oneapi::dpl::end(tmp), first);
     resize(_size - n);
@@ -940,14 +892,11 @@ public:
       std::fill(oneapi::dpl::execution::dpcpp_default, end() - n, end(), x);
     } else {
       auto i_n = std::distance(begin(), position);
-      // allocate temporary storage
       Buffer tmp{Range(std::distance(position, end()))};
-      // copy remainder
       std::copy(oneapi::dpl::execution::dpcpp_default, position, end(),
                 oneapi::dpl::begin(tmp));
 
       resize(size() + n);
-      // resizing might invalidate position
       position = begin() + position.get_idx();
 
       std::fill(oneapi::dpl::execution::dpcpp_default, position, position + n,
@@ -973,7 +922,6 @@ public:
                 oneapi::dpl::begin(tmp));
 
       resize(size() + n);
-      // resizing might invalidate position
       position = begin() + position.get_idx();
 
       std::copy(oneapi::dpl::execution::dpcpp_default, first, last, position);
@@ -985,6 +933,6 @@ public:
 
 #endif
 
-} // end namespace dpct
+}
 
 #endif

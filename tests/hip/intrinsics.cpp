@@ -1,4 +1,3 @@
-// Numerical parity for the CUDA intrinsics supplied by the HIP compatibility layer.
 #include <hip/hip_runtime.h>
 #include "strata/hip_compat/intrinsics.hpp"
 
@@ -64,9 +63,6 @@ __global__ void intrinsic_probe(int* integer_results, float* float_shuffle, doub
     }
 }
 
-// The byte-lane intrinsics over many operands: __byte_perm with selector bits it ignores (bit 3 of each nibble and
-// the upper half), since the i-quant table lookups pass data-dependent selectors; the packed subtracts and compare
-// on every sign and overflow combination (the compare's second operand keeps two lanes of the first).
 constexpr int kPermCases = 1024;
 constexpr int kPermResults = 4;
 __global__ void byte_perm_probe(const uint32_t* inputs, uint32_t* results) {
@@ -123,7 +119,7 @@ uint32_t not_equal_reference(uint32_t a, uint32_t b) {
     return out;
 }
 
-}  // namespace
+}
 
 int main() {
     int device = 0;

@@ -41,4 +41,4 @@ inline long page_size() {
 #endif
 }
 
-} // namespace strata::hy4_platform
+}

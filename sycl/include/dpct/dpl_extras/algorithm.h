@@ -20,9 +20,6 @@
 namespace dpct {
 
 namespace internal {
-// This function is ported from oneDPL with the check for an FPGA policy
-// removed. This function should be used to wrap a provided policy when multiple
-// oneDPL calls are made to ensure unique kernel names.
 template <template <typename> class NewKernelName, typename Policy>
 auto make_wrapped_policy(Policy &&policy)
     -> decltype(oneapi::dpl::execution::make_device_policy<
@@ -45,7 +42,7 @@ template <typename Name> class copy_call1;
 
 template <typename Name> class copy_call2;
 
-}; // namespace internal
+};
 
 
 template <typename Policy, typename Iter1, typename Iter2, typename Pred,
@@ -1046,7 +1043,6 @@ sort_keys(Policy &&policy, Iter1 keys_in, Iter2 keys_out, ::std::int64_t n,
 
 namespace internal {
 
-// Transforms key to a specific bit range and sorts the transformed key
 template <typename Policy, typename Iter1, typename Iter2,
           typename TransformedKeyT>
 inline void transform_and_sort(Policy &&policy, Iter1 keys_in, Iter2 keys_out,
@@ -1056,11 +1052,6 @@ inline void transform_and_sort(Policy &&policy, Iter1 keys_in, Iter2 keys_out,
   auto trans_key =
       translate_key<key_t_value_t, TransformedKeyT>(begin_bit, end_bit);
 
-  // Use of the comparison operator that is not simply std::greater() or
-  // std::less() will result in
-  //  not using radix sort which will cost some performance.  However, this is
-  //  necessary to provide the transformation of the key to the bitrange
-  //  desired.
   auto partial_sort_with_comp = [&](const auto &comp) {
     return oneapi::dpl::partial_sort_copy(
         std::forward<Policy>(policy), keys_in, keys_in + n, keys_out,
@@ -1081,18 +1072,12 @@ inline void sort_only(Policy &&policy, Iter1 keys_in, Iter2 keys_out,
 
   if constexpr (::std::is_floating_point<key_t_value_t>::value) {
     if (descending) {
-      // Comparison operator that is not std::greater() ensures stability of
-      // -0.0 and 0.0
-      // at the cost of some performance because radix sort will not be used.
       auto comp_descending = [=](const auto a, const auto b) { return a > b; };
 
       oneapi::dpl::partial_sort_copy(::std::forward<Policy>(policy), keys_in,
                                      keys_in + n, keys_out, keys_out + n,
                                      comp_descending);
     } else {
-      // Comparison operator that is not std::less() ensures stability of -0.0
-      // and 0.0
-      // at the cost of some performance because radix sort will not be used.
       auto comp_ascending = [=](const auto a, const auto b) { return a < b; };
 
       oneapi::dpl::partial_sort_copy(::std::forward<Policy>(policy), keys_in,
@@ -1112,8 +1097,6 @@ inline void sort_only(Policy &&policy, Iter1 keys_in, Iter2 keys_out,
   }
 }
 
-// Transforms key from a pair to a specific bit range and sorts the pairs by the
-// transformed key
 template <typename Policy, typename Iter1, typename Iter2,
           typename TransformedKeyT, typename Iter3, typename Iter4>
 inline void
@@ -1126,11 +1109,6 @@ transform_and_sort_pairs(Policy &&policy, Iter1 keys_in, Iter2 keys_out,
   auto trans_key =
       translate_key<key_t_value_t, TransformedKeyT>(begin_bit, end_bit);
 
-  // Use of the comparison operator that is not simply std::greater() or
-  // std::less() will result in
-  //  not using radix sort which will cost some performance.  However, this is
-  //  necessary to provide the transformation of the key to the bitrange desired
-  //  and also to select the key from the zipped pair.
   auto load_val = [=](const auto a) { return trans_key(std::get<0>(a)); };
 
   auto partial_sort_with_comp = [&](const auto &comp) {
@@ -1155,10 +1133,6 @@ inline void sort_only_pairs(Policy &&policy, Iter1 keys_in, Iter2 keys_out,
   auto zip_input = oneapi::dpl::zip_iterator(keys_in, values_in);
   auto zip_output = oneapi::dpl::zip_iterator(keys_out, values_out);
 
-  // Use of the comparison operator that is not simply std::greater() or
-  // std::less() will result in
-  //  not using radix sort which will cost some performance.  However, this is
-  //  necessary to select the key from the zipped pair.
   auto load_val = [=](const auto a) { return std::get<0>(a); };
 
   auto partial_sort_with_comp = [&](const auto &comp) {
@@ -1174,7 +1148,6 @@ inline void sort_only_pairs(Policy &&policy, Iter1 keys_in, Iter2 keys_out,
     partial_sort_with_comp(::std::less<key_t_value_t>());
 }
 
-// overload for Iter2 != std::nullptr_t
 template <typename Policy, typename Iter1, typename Iter2, typename Iter3,
           typename Iter4>
 typename ::std::enable_if<!::std::is_null_pointer<Iter2>::value>::type
@@ -1205,22 +1178,18 @@ sort_pairs_impl(Policy &&policy, Iter1 keys_in, Iter2 keys_out, Iter3 values_in,
     transform_and_sort_pairs_f.template operator()<uint16_t>(0);
   } else if (num_bytes <= 4) {
     transform_and_sort_pairs_f.template operator()<uint32_t>(0);
-  } else // if (num_bytes <= 8)
+  } else
   {
     transform_and_sort_pairs_f.template operator()<::std::uint64_t>(0);
   }
 }
 
-// overload for Iter2 == std::nullptr_t
 template <typename Policy, typename Iter1, typename Iter2, typename Iter3,
           typename Iter4>
 typename ::std::enable_if<::std::is_null_pointer<Iter2>::value>::type
 sort_pairs_impl(Policy &&policy, Iter1 keys_in, Iter2 keys_out, Iter3 values_in,
                 Iter4 values_out, ::std::int64_t n, bool descending,
                 int begin_bit, int end_bit) {
-  // create temporary keys_out to discard, memory footprint could be improved by
-  // a specialized iterator with a single
-  // unchanging dummy Iter1 element
   using key_t_value_t = typename std::iterator_traits<Iter1>::value_type;
   sycl::buffer<key_t_value_t, 1> temp_keys_out{sycl::range<1>(n)};
   internal::sort_pairs_impl(std::forward<Policy>(policy), keys_in,
@@ -1240,7 +1209,6 @@ inline void segmented_sort_pairs_by_parallel_sorts(
   using offset_type = typename ::std::iterator_traits<Iter5>::value_type;
   ::std::vector<offset_type> host_accessible_offset_starts(nsegments);
   ::std::vector<offset_type> host_accessible_offset_ends(nsegments);
-  // make offsets accessible on host
   ::std::copy(policy, begin_offsets, begin_offsets + nsegments,
               host_accessible_offset_starts.begin());
   ::std::copy(policy, end_offsets, end_offsets + nsegments,
@@ -1269,7 +1237,6 @@ inline void segmented_sort_keys_by_parallel_sorts(
   using offset_type = typename ::std::iterator_traits<Iter3>::value_type;
   ::std::vector<offset_type> host_accessible_offset_starts(nsegments);
   ::std::vector<offset_type> host_accessible_offset_ends(nsegments);
-  // make offsets accessible on host
   ::std::copy(policy, begin_offsets, begin_offsets + nsegments,
               host_accessible_offset_starts.begin());
   ::std::copy(policy, end_offsets, end_offsets + nsegments,
@@ -1355,8 +1322,6 @@ inline void mark_segments(Policy &&policy, OffsetIteratorT begin_offsets,
 
   float avg_seg_size = (float)n / (float)nsegments;
   if (avg_seg_size > work_group_size) {
-    // If average segment size is larger than workgroup, use workgroup to
-    // coordinate to mark segments
     policy.queue()
         .submit([&](sycl::handler &h) {
           auto segments_acc = segments.get_access<sycl::access_mode::write>(h);
@@ -1373,8 +1338,6 @@ inline void mark_segments(Policy &&policy, OffsetIteratorT begin_offsets,
         })
         .wait();
   } else if (sub_group_size > 0 && avg_seg_size > sub_group_size / 2) {
-    // If average segment size is larger than half a subgroup, use subgroup to
-    // coordinate to mark segments
     policy.queue()
         .submit([&](sycl::handler &h) {
           auto segments_acc = segments.get_access<sycl::access_mode::write>(h);
@@ -1401,8 +1364,6 @@ inline void mark_segments(Policy &&policy, OffsetIteratorT begin_offsets,
         })
         .wait();
   } else {
-    // If average segment size is small as compared to subgroup, use single
-    // work item to mark each segment
     policy.queue()
         .submit([&](sycl::handler &h) {
           auto segments_acc = segments.get_access<sycl::access_mode::write>(h);
@@ -1417,9 +1378,6 @@ inline void mark_segments(Policy &&policy, OffsetIteratorT begin_offsets,
   }
 }
 
-// The dpl_histogram namespace contains a temporary preview of an upcoming
-// oneDPL histogram API.  This namespace will be removed and replaced with
-// corresponding calls to oneapi::dpl::histogram()
 namespace dpl_histogram {
 
 template <typename T1, typename T2>
@@ -1431,7 +1389,7 @@ template <typename T1, bool _IsFloatingPoint>
 struct __evenly_divided_binhash_impl {};
 
 template <typename T>
-struct __evenly_divided_binhash_impl<T, /* is_floating_point = */ true> {
+struct __evenly_divided_binhash_impl<T,  true> {
   T __minimum;
   ::std::uint32_t __num_bins;
   T __scale;
@@ -1449,9 +1407,8 @@ struct __evenly_divided_binhash_impl<T, /* is_floating_point = */ true> {
   }
 };
 
-// non floating point type
 template <typename T>
-struct __evenly_divided_binhash_impl<T, /* is_floating_point= */ false> {
+struct __evenly_divided_binhash_impl<T,  false> {
   T __minimum;
   ::std::uint32_t __num_bins;
   T __range_size;
@@ -1582,8 +1539,6 @@ inline void __histogram_general_registers_local_reduction(
 
   ::std::size_t segments = __ceiling_div(N, work_group_size * ItersPerWorkItem);
   auto e = policy.queue().submit([&](auto &h) {
-    // Temporary use of stable non-public API from oneDPL,  this function will
-    // be replaced with oneDPL call in an upcoming release.
     oneapi::dpl::__ranges::__require_access(h, input, bins, opt_range...);
     sycl::local_accessor<__local_histogram_type, 1> local_histogram(
         sycl::range(num_bins), h);
@@ -1653,8 +1608,6 @@ inline void __histogram_general_local_atomics(Policy &&policy,
   const ::std::size_t N = input.size();
   ::std::size_t segments = __ceiling_div(N, work_group_size * ItersPerWorkItem);
   auto e = policy.queue().submit([&](auto &h) {
-    // Temporary use of stable non-public API from oneDPL,  this function will
-    // be replaced with oneDPL call in an upcoming release.
     oneapi::dpl::__ranges::__require_access(h, input, bins, opt_range...);
     sycl::local_accessor<::std::uint32_t, 1> local_histogram(
         sycl::range(num_bins), h);
@@ -1726,8 +1679,6 @@ inline void __histogram_general_private_global_atomics(
       sycl::range<1>(segments * num_bins));
 
   auto e = policy.queue().submit([&](auto &h) {
-    // Temporary use of stable non-public API from oneDPL,  this function will
-    // be replaced with oneDPL call in an upcoming release.
     oneapi::dpl::__ranges::__require_access(h, input, bins, opt_range...);
     sycl::accessor hacc_private(private_histograms, h, sycl::read_write,
                                 sycl::no_init);
@@ -1786,8 +1737,6 @@ __histogram_general_select_best(Policy &&policy, Iter1 first, Iter1 last,
           .template get_info<sycl::info::device::local_mem_size>();
   constexpr ::std::uint8_t __max_registers = 16;
 
-  // Temporary use of stable non-public API from oneDPL,  this function will be
-  // replaced with oneDPL call in an upcoming release.
   auto keep_bins = oneapi::dpl::__ranges::__get_sycl_range<
       oneapi::dpl::__par_backend_hetero::access_mode::write, Iter2>();
   auto bins_buf = keep_bins(histogram_first, histogram_first + num_bins);
@@ -1796,8 +1745,6 @@ __histogram_general_select_best(Policy &&policy, Iter1 first, Iter1 last,
                     bins_buf.all_view().end(), __histo_value_type(0));
   auto N = last - first;
   if (N > 0) {
-    // Temporary use of stable non-public API from oneDPL,  this function will
-    // be replaced with oneDPL call in an upcoming release.
     auto keep_input = oneapi::dpl::__ranges::__get_sycl_range<
         oneapi::dpl::__par_backend_hetero::access_mode::read, Iter1>();
     auto input_buf = keep_input(first, last);
@@ -1811,15 +1758,12 @@ __histogram_general_select_best(Policy &&policy, Iter1 first, Iter1 last,
 
     if (num_bins < __max_registers) {
 
-      // If bins fit into registers, use register private accumulation
       __histogram_general_registers_local_reduction<32, 16, __histo_value_type>(
           ::std::forward<Policy>(policy), work_group_size, input_buf.all_view(),
           bins_buf.all_view(), num_bins, func,
           ::std::forward<Range...>(opt_range)...);
     } else if (num_bins * sizeof(__histo_value_type) < __local_mem_size) {
-      // If bins fit into SLM, use local atomics
 
-      // Experimentally determined iters per work-item
       if (N <= 524288) {
         __histogram_general_local_atomics<4, __histo_value_type>(
             ::std::forward<Policy>(policy), work_group_size,
@@ -1831,9 +1775,8 @@ __histogram_general_select_best(Policy &&policy, Iter1 first, Iter1 last,
             input_buf.all_view(), bins_buf.all_view(), num_bins, func,
             ::std::forward<Range...>(opt_range)...);
       }
-    } else // Otherwise, use global atomics (private copies per workgroup)
+    } else
     {
-      // Experimentally determined iters per work-item
       if (N <= 524288) {
         __histogram_general_private_global_atomics<4, __histo_value_type>(
             ::std::forward<Policy>(policy), work_group_size,
@@ -1875,8 +1818,6 @@ inline ::std::enable_if_t<
     Iter2>
 histogram(Policy &&policy, Iter1 first, Iter1 last, Iter2 histogram_first,
           Iter3 boundary_first, Iter3 boundary_last) {
-  // Temporary use of stable non-public API from oneDPL,  this function will be
-  // replaced with oneDPL call in an upcoming release.
   auto keep_boundaries = oneapi::dpl::__ranges::__get_sycl_range<
       oneapi::dpl::__par_backend_hetero::access_mode::read, Iter3>();
   auto boundary_buf = keep_boundaries(boundary_first, boundary_last);
@@ -1886,11 +1827,10 @@ histogram(Policy &&policy, Iter1 first, Iter1 last, Iter2 histogram_first,
       (boundary_last - boundary_first) - 1,
       __custom_range_binhash{boundary_buf.all_view()}, boundary_buf.all_view());
 }
-} // end namespace dpl_histogram
+}
 
-} // end namespace internal
+}
 
-// Evenly Divided Histogram of a 1-D array
 template <typename Policy, typename Iter1, typename Iter2, typename T,
           typename Size>
 ::std::enable_if_t<
@@ -1904,7 +1844,6 @@ histogram_even(Policy &&policy, Iter1 d_samples, Iter2 d_histogram,
                                      num_levels - 1, lower_level, upper_level);
 }
 
-// Evenly Divided Histogram of a 2-D ROI in a flattened 2-D array
 template <typename Policy, typename Iter1, typename Iter2, typename T,
           typename OffsetT>
 ::std::enable_if_t<
@@ -1927,7 +1866,6 @@ histogram_even_roi(Policy &&policy, Iter1 d_samples, Iter2 d_histogram,
       num_row_samples * num_rows);
 }
 
-// Evenly Divided Multi-Channel Histogram of a 1-D array
 template <int NumChannels, int NumActiveChannels, typename Policy,
           typename Iter1, typename Iter2, typename T, typename Size>
 ::std::enable_if_t<
@@ -1951,7 +1889,6 @@ multi_histogram_even(Policy &&policy, Iter1 d_samples,
   }
 }
 
-// Evenly Divided Multi-Channel Histogram of a 2-D ROI in a flattened 2-D array
 template <int NumChannels, int NumActiveChannels, typename Policy,
           typename Iter1, typename Iter2, typename T, typename OffsetT>
 ::std::enable_if_t<
@@ -1985,7 +1922,6 @@ multi_histogram_even_roi(Policy &&policy, Iter1 d_samples,
   }
 }
 
-// Custom Range Histogram of a 1-D array
 template <typename Policy, typename Iter1, typename Iter2, typename Iter3,
           typename Size>
 ::std::enable_if_t<
@@ -2000,7 +1936,6 @@ histogram_range(Policy &&policy, Iter1 d_samples, Iter2 d_histogram,
                                      d_levels, d_levels + num_levels);
 }
 
-// Custom Range Histogram of a 2-D ROI in a flattened 2-D Array
 template <typename Policy, typename Iter1, typename Iter2, typename Iter3,
           typename OffsetT>
 ::std::enable_if_t<
@@ -2022,7 +1957,6 @@ histogram_range_roi(Policy &&policy, Iter1 d_samples, Iter2 d_histogram,
       d_histogram, num_levels, d_levels, num_row_samples * num_rows);
 }
 
-// Custom Range Multi-Channel Histogram of a 1-D array
 template <int NumChannels, int NumActiveChannels, typename Policy,
           typename Iter1, typename Iter2, typename Iter3, typename Size>
 ::std::enable_if_t<
@@ -2045,7 +1979,6 @@ multi_histogram_range(Policy &&policy, Iter1 d_samples,
   }
 }
 
-// Custom Range Multi-Channel Histogram of a 2-D ROI in a flattened 2-D array
 template <int NumChannels, int NumActiveChannels, typename Policy,
           typename Iter1, typename Iter2, typename Iter3, typename OffsetT>
 ::std::enable_if_t<
@@ -2136,7 +2069,7 @@ sort_keys(Policy &&policy, Iter1 keys_in, Iter2 keys_out, ::std::int64_t n,
     transform_and_sort_f.template operator()<uint16_t>(0);
   } else if (num_bytes <= 4) {
     transform_and_sort_f.template operator()<uint32_t>(0);
-  } else // if (num_bytes <= 8)
+  } else
   {
     transform_and_sort_f.template operator()<::std::uint64_t>(0);
   }
@@ -2171,9 +2104,6 @@ segmented_sort_keys(
                       .get_device()
                       .template get_info<sycl::info::device::sub_group_sizes>();
   int subgroup_size = sg_sizes.empty() ? 1 : sg_sizes.back();
-  // parallel for of serial sorts when we have sufficient number of segments for
-  // load balance when number of segments is large as compared to our target
-  // compute capability
   if (nsegments >
       compute_units *
           (policy.queue().get_device().is_gpu() ? subgroup_size : 1)) {
@@ -2224,9 +2154,6 @@ segmented_sort_pairs(
                       .get_device()
                       .template get_info<sycl::info::device::sub_group_sizes>();
   int subgroup_size = sg_sizes.empty() ? 1 : sg_sizes.back();
-  // parallel for of serial sorts when we have sufficient number of segments for
-  // load balance when number of segments is large as compared to our target
-  // compute capability
   if (nsegments >
       compute_units *
           (policy.queue().get_device().is_gpu() ? subgroup_size : 1)) {
@@ -2373,7 +2300,6 @@ void nontrivial_run_length_encode(ExecutionPolicy &&policy,
       typename ::std::iterator_traits<OutputIterator2>::value_type;
 
   auto input_end = input_beg + num_items;
-  // First element must be nontrivial run (start of first segment)
   auto first_adj_it = oneapi::dpl::adjacent_find(policy, input_beg, input_end);
   auto first_adj_idx = ::std::distance(input_beg, first_adj_it);
   if (first_adj_it == input_end) {
@@ -2388,17 +2314,13 @@ void nontrivial_run_length_encode(ExecutionPolicy &&policy,
     auto out_idx = idx + first_adj_idx;
     return (out_idx == num_items - 1) ? num_items - 1 : out_idx + 1;
   };
-  // TODO: Use shifted view to pad range once oneDPL ranges is non-experimental
   auto left_shifted_input_beg =
       oneapi::dpl::make_permutation_iterator(input_beg, get_prev_idx_element);
   auto right_shifted_input_beg =
       oneapi::dpl::make_permutation_iterator(input_beg, get_next_idx_element);
-  // Segment type for ith idx consists of zip of iterators at (i-1, i, i+1)
-  // padded at the ends
   auto zipped_keys_beg = make_zip_iterator(
       left_shifted_input_beg, input_beg, right_shifted_input_beg,
       oneapi::dpl::counting_iterator<offsets_t>(0));
-  // Set flag at the beginning of new nontrivial run (ex: (2, 3, 3) -> 1)
   auto key_flags_beg =
       make_transform_iterator(zipped_keys_beg, [num_items](const auto &zipped) {
         using ::std::get;
@@ -2408,13 +2330,11 @@ void nontrivial_run_length_encode(ExecutionPolicy &&policy,
                last_idx_mask;
       });
   auto count_beg = oneapi::dpl::counting_iterator<offsets_t>(0);
-  // Check for presence of nontrivial element at current index
   auto tr_nontrivial_flags = make_transform_iterator(
       make_zip_iterator(left_shifted_input_beg, input_beg,
                         right_shifted_input_beg, count_beg),
       [num_items](const auto &zip) {
         using ::std::get;
-        // Flag all elements in a run with special handling for padding
         return lengths_t{
             get<0>(zip) == get<1>(zip) ||
             (get<1>(zip) == get<2>(zip) && get<3>(zip) != num_items - 1)};
@@ -2423,9 +2343,6 @@ void nontrivial_run_length_encode(ExecutionPolicy &&policy,
   auto pred = [](bool lhs, bool rhs) { return !rhs; };
   auto op = [](auto lhs, const auto &rhs) {
     using std::get;
-    // Update the left-hand side length of the run and return the lhs tuple.
-    // This ensures that get<1> of the result contains the starting offset of
-    // the run.
     get<0>(lhs) += get<0>(rhs);
     return std::move(lhs);
   };
@@ -2480,13 +2397,9 @@ void partition_if(ExecutionPolicy &&policy, InputIterator input,
       internal::make_wrapped_policy<internal::partition_call2>(policy);
   __buffer<ValueType> tmp(num_items);
 
-  // Partition the first set (elements that satisfy pred1) and store the
-  // remaining in temporary storage.
   auto [output1_end, tmp_end] =
       dpct::stable_partition_copy(::std::move(partition1_policy), input,
                                   input + num_items, output1, tmp.get(), pred1);
-  // Partition the remaining two sets (elements that satisfy pred2 and
-  // unselected).
   auto [output2_end, output3_end] =
       dpct::stable_partition_copy(::std::move(partition2_policy), tmp.get(),
                                   tmp_end, output2, output3, pred2);
@@ -2557,6 +2470,6 @@ unique_count(ExecutionPolicy &&policy, InputIterator begin, InputIterator end) {
                             ::std::equal_to<T>());
 }
 
-} // end namespace dpct
+}
 
 #endif

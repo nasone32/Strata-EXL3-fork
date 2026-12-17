@@ -117,7 +117,7 @@ void full_session(int fmt, int mode, int experts) {
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
     SessionState ss;
     ss.max_cells=96; ss.qsa_states=&main.state;
-    ss.layer_hi=g.n_layers; ss.gdn_alloc=g.n_gdn_layers(); ss.qsa_alloc=g.n_qsa_layers();   // the whole-model carve
+    ss.layer_hi=g.n_layers; ss.gdn_alloc=g.n_gdn_layers(); ss.qsa_alloc=g.n_qsa_layers();
     std::string err;
     ConversationStateSizes sizes;
     check(conversation_state_sizes(g,sizes,err),"whole-session geometry sizes");
@@ -134,7 +134,6 @@ void full_session(int fmt, int mode, int experts) {
                  {ss.gdn_state,sizes.gdn},{ss.ple_hist,sizes.ple},{main.state.idx_tail,sizes.tail},
                  {main.state.idx_dead,sizes.dead},{main.state.idx_block_pos,sizes.block_pos}})
             cuda_check(cudaMemset(p,salt,n));
-        // A real indexer maintains its spare pooled row as a copy of idx_dead.
         cuda_check(cudaMemcpy(main.state.idx_pooled+(ids.size()/4)*g.idx_key_dim,
                               main.state.idx_dead,sizes.dead,cudaMemcpyDeviceToDevice));
         cuda_check(cudaDeviceSynchronize());
@@ -152,7 +151,6 @@ void full_session(int fmt, int mode, int experts) {
     fill(177);
     check(conversation_snapshot_save(b,view,ss,g,draft.state,err),"capture complete B");
     {
-        // disk save path: metadata + streamed K/V give the same file as the captured image
         SavedConversation meta;
         std::vector<SessionKvSource> sources;
         check(conversation_snapshot_sources(meta,sources,view,ss,g,draft.state,err),"disk-save sources");
@@ -223,7 +221,6 @@ void full_session(int fmt, int mode, int experts) {
         ids.resize(65);
     }
     {
-        // a layer split's later stage: the same image WITHOUT the draft layer's K/V (draft == nullptr)
         check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore A before stage images");
         size_t with_draft=0,without=0;
         check(conversation_snapshot_bytes(view,ss,g,draft.state,with_draft,err) &&
@@ -246,7 +243,6 @@ void full_session(int fmt, int mode, int experts) {
         check(conversation_snapshot_restore(stage,ss,g,nullptr,err)==ConversationRestore::restored,"restore a stage image");
         check(conversation_snapshot_save(stage_back,view,ss,g,nullptr,err) && stage_back.live.gdn==stage.live.gdn &&
               stage_back.live.dead==stage.live.dead && equal(stage_back.kv[0],stage.kv[0]),"stage A/B/A exactness");
-        // its retained K/V: the next park copies only what changed, and equals a full capture
         ConversationKvReuse reuse{stage.kv,65,65,{}};
         SavedConversation fresh,incremental;
         size_t peak=0,reused=0;
@@ -314,7 +310,6 @@ int main() {
             uint64_t fingerprint = 0;
             check(conversation_kv_verify(a,f.state,f.g,upto,index,fingerprint,err),"verify restored authoritative and resident bytes without rewriting them");
             {
-                // disk save streams the same bytes as a captured image, without the host copy
                 SessionKvSource src;
                 check(conversation_kv_source(src,f.state,f.g,upto,index,err),"K/V source for a disk save");
                 check(src.format==a.format && src.cells==a.cells && src.heads==a.heads && src.head_dim==a.head_dim &&
@@ -324,7 +319,7 @@ int main() {
                 for (size_t i=0;i<5;++i) {
                     check(src.sizes[i]==parts[i]->size(),"K/V source part size");
                     std::vector<uint8_t> got(src.sizes[i]), want(src.sizes[i]);
-                    const size_t half=src.sizes[i]/2;   // two reads: offsets are honoured
+                    const size_t half=src.sizes[i]/2;
                     check(src.read(i,0,got.data(),half) && src.read(i,half,got.data()+half,src.sizes[i]-half),
                           "K/V source reads");
                     check(parts[i]->read(want.data(),0,want.size()) && got==want,"K/V source bytes equal the image");
@@ -341,7 +336,6 @@ int main() {
                 const auto s=qsa_real_shapes();
                 const int64_t b1=(upto+s.page_size-1)/s.page_size,b0=std::max<int64_t>(0,b1-f.state.n_slots);
                 const size_t block=kv_block_bytes(s,fmt)/2;
-                // Codes and scales are separate in INT8; check code bytes here.
                 const size_t code_block=fmt==kKvInt8 ? s.page_size*s.n_head_kv*s.head_dim : block;
                 const void* slots=fmt==kKvQ4?(void*)f.state.k_q4:fmt==kKvInt8?(void*)f.state.k_q:(void*)f.state.k_pool;
                 std::vector<uint8_t> got(code_block);
@@ -355,8 +349,6 @@ int main() {
             auto bad=a; bad.head_dim++;
             check(!conversation_kv_restore(bad,f.state,f.g,upto,index,err),"reject incompatible geometry");
             if (fmt==kKvInt8) {
-                // #293: INT8 K/V saved through the Hadamard rotation (STRATA_KV_ROT=1) never restores into a state
-                // without it, nor the reverse
                 f.state.kv_rot=true;
                 ConversationKv rotated;
                 check(conversation_kv_save(rotated,f.state,f.g,upto,index,err),"save rotated INT8");

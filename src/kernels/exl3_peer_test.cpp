@@ -1,16 +1,3 @@
-// src/kernels/exl3_peer_test.cpp - Exl3Peer's test battery (ctest exl3_peer_test, SKIP 77).
-//
-// Oracle: expected rows are computed ROUTE BY ROUTE through the independent single-expert entry
-// (exl3_moe_rows, k=1) on GPU0 from device-resident planes - never through Exl3Peer - so a wrong
-// route->row mapping cannot pass on both sides.  Cross-path comparison uses the EXISTING
-// wave_check compare_rel rule PER COMPUTED ROW (5e-3 norm vs that row's own scale - the GEMV
-// accumulates with atomics and the two call shapes differ in the last ULPs); byte-identity is
-// NOT claimed across call shapes.  Sentinels on non-peer rows are compared EXACTLY; oracle and
-// actual computed rows are each checked finite + non-constant first.  The launch/finish wall
-// split and busy() are printed as OBSERVATIONAL enqueue-only evidence, never as pass/fail.
-// Sections: synthetic (K3/K4, two geometries, layers 1/5 and 2/3), real model (explicitly all
-// of layers 0/7/23), contract matrix, open() pre-check matrix, allocation/copy fault matrix
-// (STRATA_EXL3_PEER_FAULT).
 #include "strata/kernels/exl3_peer.hpp"
 #include "strata/kernels/exl3_experts.hpp"
 #include "strata/kernels/exl3_peer_adapt.hpp"
@@ -53,7 +40,7 @@ std::vector<uint8_t> pattern(size_t n, uint32_t seed) {
     for (size_t i = 0; i < n; ++i) { s = 1103515245u * s + 12345u; out[i] = (uint8_t) (s >> 16); }
     return out;
 }
-std::vector<uint8_t> scales(size_t count, uint32_t seed) {   // finite f16 in the calibrated 0x2800 band
+std::vector<uint8_t> scales(size_t count, uint32_t seed) {
     const std::vector<uint8_t> raw = pattern(count * 2, seed);
     std::vector<uint8_t> out(count * 2);
     for (size_t i = 0; i < count; ++i) {
@@ -104,7 +91,6 @@ HostExpert make_expert(int ki, int nj, int bits, int cb, uint32_t seed, int frac
     return h;
 }
 
-// per row: finite AND non-constant (a row of zeros or NaNs must never pass a byte compare)
 bool row_sane(const float* p, size_t n) {
     if (n == 0) return false;
     size_t finite = 0;
@@ -113,9 +99,6 @@ bool row_sane(const float* p, size_t n) {
     return finite == n && varied;
 }
 
-// The EXISTING wave_check rule (src/kernels/exl3_wave_check.cpp compare_rel, tol 5e-3), applied
-// PER COMPUTED ROW and normalized by THAT row's scale - a whole-output normalization could let a
-// strong row mask a wrong low-amplitude one, and sentinels must not dilute it.
 bool row_rel(const float* a, const float* b, size_t n, double* norm_out) {
     double scale = 0, worst = 0;
     for (size_t i = 0; i < n; ++i) {
@@ -134,7 +117,6 @@ void check(bool pass, const char* what) {
     if (!pass) ++g_fail;
 }
 
-// device-anchored: the tier allocates on device 1, so leak evidence must read THAT device
 size_t free_vram() {
     int prev = 0;
     (void) cudaGetDevice(&prev);
@@ -144,8 +126,6 @@ size_t free_vram() {
     return f;
 }
 
-// The independent oracle on GPU0: its OWN device copies of the planes (the kernels need device
-// pointers) and per-route exl3_moe_rows (k=1) calls - never Exl3Peer's code path.
 struct Oracle {
     int n_embd = 0;
     float* d_x32 = nullptr;
@@ -153,8 +133,8 @@ struct Oracle {
     cudaStream_t stream = nullptr;
     std::unique_ptr<strata::kernels::Exl3MoeWorkspace> ws;
     std::vector<uint16_t> h_row;
-    std::vector<uint8_t*> planes;      // 9 device planes per registered expert
-    std::vector<Exl3Mat> g, u, d;      // device-pointer mats, one per registered expert
+    std::vector<uint8_t*> planes;
+    std::vector<Exl3Mat> g, u, d;
 
     bool init(int n_embd_, int max_tokens, std::string& err) {
         n_embd = n_embd_;
@@ -191,8 +171,6 @@ struct Oracle {
             const void* src[3] = {host[p].trellis, host[p].suh, host[p].svh};
             void* dst[3] = {};
             for (int q = 0; q < 3; ++q) {
-                // single ownership: published into `planes` the moment it allocates; the
-                // destructor frees each exactly once (no local frees on the failure path)
                 if (cudaMalloc(&dst[q], sizes[q]) != cudaSuccess) {
                     err = "oracle plane alloc";
                     return -1;
@@ -217,7 +195,6 @@ struct Oracle {
         d.push_back(devm[2]);
         return (int) g.size() - 1;
     }
-    // expected[route * n_embd] = ffn(x[route/k], expert ridx[route]) for kind==2 routes
     bool expected(const std::vector<float>& x, const std::vector<int>& ridx, const std::vector<int32_t>& kind,
                   int tokens, int k, std::vector<float>& out, std::string& err) {
         On on(0);
@@ -236,7 +213,7 @@ struct Oracle {
             strata::kernels::exl3_moe_rows(&g[(size_t) e], &u[(size_t) e], &d[(size_t) e], nullptr, 1,
                                            d_x16 + (size_t) tok * n_embd, d_row, stream, ws.get());
             if (cudaGetLastError() != cudaSuccess) { err = "oracle rows"; return false; }
-            if (cudaStreamSynchronize(stream) != cudaSuccess ||   // order against the non-blocking stream
+            if (cudaStreamSynchronize(stream) != cudaSuccess ||
                 cudaMemcpy(h_row.data(), d_row, (size_t) n_embd * 2, cudaMemcpyDeviceToHost) != cudaSuccess) {
                 err = "oracle readback";
                 return false;
@@ -248,7 +225,7 @@ struct Oracle {
     }
 };
 
-}  // namespace
+}
 
 int main() {
     int ndev = 0;
@@ -260,9 +237,6 @@ int main() {
     std::printf("exl3_peer_test: 2 devices; independent oracle = per-route exl3_moe_rows on GPU0 "
                 "(device planes, k=1)\n");
 
-    // Exact SAME-FUSE comparison isolates grouping/scatter from the existing
-    // independent oracle's different reduction path. Exercise chunk tails,
-    // duplicate token rows, mixed route kinds, and unsupported-codebook fallback.
     if (strata::kernels::exl3_fused_multirow_supported()) {
         const char* old = std::getenv("STRATA_EXL3_PEER_MULTIROW");
         const std::string saved = old ? old : "";
@@ -308,20 +282,6 @@ int main() {
         set_width(saved.c_str());
     }
 
-    // ============ frac (half-integer K, the MiMo K2/K2.5 mix) through the grouped gate ============
-    // On the parity fixtures (exl3_moe_multi_parity's fused mixed-frac battery) the grouped RDNA
-    // twin decodes the TESTED frac configurations - K2/K2.5 mul1 tiles - with fused output
-    // byte-identical to the indexed entry at the same call shape.  That is a tested-fixture fact,
-    // not a universal guarantee over frac widths or geometries.  Pinned HERE, per arm of the
-    // opt-in STRATA_EXL3_PEER_MULTIROW_FRAC (engine default OFF; restored 2026-11-03 at the
-    // user's request after a negative-result removal - the end-to-end evidence was mixed, see
-    // notes/MIMO-PEER-FRAC-GROUPED-2026-11-03.md):
-    //   flag OFF: a launch holding any frac expert stays on the indexed entry (dispatch counters
-    //             do not move) and its bytes equal the width-0 control exactly;
-    //   flag ON : the same launch dispatches GROUPED and STILL equals the control bytes exactly -
-    //             grouping changes transport, never the row arithmetic;
-    //   both    : integer-K repeats still group, non-mul1 falls back, and an independent
-    //             per-route oracle agrees within this file's cross-shape tolerance.
     if (strata::kernels::exl3_fused_multirow_supported()) {
         const char* old_w = std::getenv("STRATA_EXL3_PEER_MULTIROW");
         const char* old_f = std::getenv("STRATA_EXL3_PEER_MULTIROW_FRAC");
@@ -333,9 +293,6 @@ int main() {
             if (value) setenv(name, value, 1); else unsetenv(name);
 #endif
         };
-        // experts 0..3: K2/K2.5 alternating (bits 2, frac 0/1, mul1); expert 4: K2 INTEGER
-        // non-mul1 (the codebook-fallback fixture - a non-mul1 FRAC tile cannot run anywhere
-        // under RDNA=1, the indexed entry rejects it too, so integer K is the runnable probe).
         std::vector<HostExpert> host;
         std::vector<Exl3Peer::Entry> subset;
         for (int i = 0; i < 5; ++i) {
@@ -349,17 +306,12 @@ int main() {
         set_env("STRATA_EXL3_PEER_MULTIROW", "0");
         set_env("STRATA_EXL3_PEER_MULTIROW_FRAC", nullptr);
         check(control.open(1, 2560, subset, 8, 10, err), "multirow frac: indexed control setup");
-        // STRATA_EXL3_NATIVE_GROUPED=1 (default off) puts the grouped arm on the native
-        // core (packed mul1 decode + fdot2) whose per-row accumulation/partitioning is a
-        // DIFFERENT arithmetic from the indexed arm's - byte equality is then reported,
-        // not enforced (the same self-disable the indexed byte check applies under
-        // STRATA_EXL3_RDNA_NATIVE=1); the flag-off default stays byte-exact.
         const char* ng_env = std::getenv("STRATA_EXL3_NATIVE_GROUPED");
         const char* rn_env = std::getenv("STRATA_EXL3_RDNA_NATIVE");
         const bool ng_on = (ng_env && ng_env[0] != '\0' && ng_env[0] != '0') ||
                            (rn_env && rn_env[0] == '1');
         set_env("STRATA_EXL3_PEER_MULTIROW", "2");
-        for (int arm = 0; arm < 2; ++arm) {   // 0: flag off (indexed expected), 1: flag on (grouped)
+        for (int arm = 0; arm < 2; ++arm) {
             const char* const arm_name = arm ? "grouped" : "indexed";
             set_env("STRATA_EXL3_PEER_MULTIROW_FRAC", arm ? "1" : nullptr);
             Exl3Peer candidate;
@@ -368,7 +320,7 @@ int main() {
                 const int k = 10, routes = tokens * k;
                 std::vector<float> x((size_t) tokens * 2560), want((size_t) routes * 2560, 3.25f), got = want;
                 for (size_t i = 0; i < x.size(); ++i) x[i] = ((int) ((i * 113 + tokens * 19) % 2000) - 1000) * 0.001f;
-                for (int mode = 0; mode < 2; ++mode) {   // 0: frac experts repeat (DFlash-window shape), 1: mixed kinds
+                for (int mode = 0; mode < 2; ++mode) {
                     std::vector<int32_t> ids(routes), kind(routes);
                     for (int r = 0; r < routes; ++r) {
                         ids[r] = 200 + (mode == 0 ? (r * 3 + r / 10) % 4 : (r % 5 == 0 ? 4 : (r * 3) % 4));
@@ -377,7 +329,7 @@ int main() {
                     auto outputs_agree = [&](const std::vector<float>& a, const std::vector<float>& b) {
                         if (a.size() != b.size()) return false;
                         if (!ng_on) return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
-                        double num = 0, den = 0;   // native core: closeness, not byte identity
+                        double num = 0, den = 0;
                         for (size_t i = 0; i < a.size(); ++i) {
                             num += (double) (a[i] - b[i]) * (a[i] - b[i]);
                             den += (double) b[i] * b[i];
@@ -398,12 +350,12 @@ int main() {
                           : "multirow frac: indexed/grouped bytes equal on the K2/K2.5 mix");
                 }
             }
-            {   // dispatch classification, pinned exactly
+            {
                 const int tokens = 2, k = 2, routes = tokens * k;
                 std::vector<float> x((size_t) tokens * 2560, 0.05f), got((size_t) routes * 2560, 3.25f);
                 std::vector<int32_t> kind(routes, 2);
                 const int64_t c0 = candidate.grouped_launches();
-                std::vector<int32_t> ids{200, 201, 200, 201};   // two would-be 2-row groups: K2 + K2.5
+                std::vector<int32_t> ids{200, 201, 200, 201};
                 check(candidate.launch(0, x.data(), ids.data(), tokens, k, kind.data(), err) &&
                       candidate.finish(got.data(), err), "multirow frac: classified launch");
                 if (arm == 0)
@@ -413,17 +365,17 @@ int main() {
                     check(candidate.grouped_launches() > c0,
                           "multirow frac: flag on dispatches repeated frac launches grouped");
                 const int64_t ci = candidate.grouped_launches();
-                std::vector<int32_t> integer{200, 200};   // INTEGER K2 repeats group in BOTH arms;
-                check(candidate.launch(0, x.data(), integer.data(), 1, 2, kind.data(), err) &&   // frac is the only
-                      candidate.finish(got.data(), err), "multirow frac: integer repeat launch");  // gated tile
+                std::vector<int32_t> integer{200, 200};
+                check(candidate.launch(0, x.data(), integer.data(), 1, 2, kind.data(), err) &&
+                      candidate.finish(got.data(), err), "multirow frac: integer repeat launch");
                 check(candidate.grouped_launches() == ci + 1, "multirow frac: integer repeats still group");
                 const int64_t c1 = candidate.grouped_launches();
-                std::vector<int32_t> wide{204, 204};   // non-mul1 INTEGER K2: grouped falls back
+                std::vector<int32_t> wide{204, 204};
                 check(candidate.launch(0, x.data(), wide.data(), 1, 2, kind.data(), err) &&
                       candidate.finish(got.data(), err), "multirow frac: non-mul1 launch");
                 check(candidate.grouped_launches() == c1, "multirow frac: non-mul1 falls back to indexed");
             }
-            {   // independent per-route oracle on a repeated frac shape (both K2 and K2.5 rows)
+            {
                 Oracle oracle;
                 check(oracle.init(2560, 4, err), "multirow frac: oracle init");
                 for (int i = 0; i < 4; ++i)
@@ -438,10 +390,6 @@ int main() {
                 check(candidate.launch(0, x.data(), ids.data(), tokens, k, kind.data(), err) &&
                       candidate.finish(got.data(), err), "multirow frac: oracle launch");
                 check(oracle.expected(x, table, kind, tokens, k, ref, err), "multirow frac: oracle rows");
-                // the oracle's per-route call shape (atomics reduction) differs from the peer's
-                // Partials shape in the last ULPs - this file's documented rule is per-row 5e-3
-                // tolerance for cross-shape checks; byte identity across arms was proven above
-                // at the SAME call shape
                 double worst_norm = 0;
                 bool rel_ok = true;
                 for (int r = 0; r < routes; ++r)
@@ -460,17 +408,6 @@ int main() {
                   "both arms, oracle-equal; integer repeats still group, non-mul1 falls back");
     }
 
-    // ============ STRATA_EXL3_PEER_NATIVE_WIDTH4 (default off): width-4 native groups ============
-    // MiMo-shaped wide geometry (n_embd 4096, hidden 2048) where the float twin's width-4 LDS
-    // rule (64 KiB > 40 KiB) downgraded the whole arm to indexed.  Pinned per arm:
-    //   gate OFF: the startup downgrade is EXACTLY the old one - native_width4() false, no
-    //             grouped dispatch, bytes equal the indexed control;
-    //   gate ON : width 4 survives open only with the native stack armed, every launch
-    //             re-plans (admitted K2/K2.5/K3/K4 mixes keep width 4; a K5 population, a
-    //             post-open native-env flip or a non-mul1 tile degrades 4 -> 2 -> indexed
-    //             per call, never sticky, refused populations byte-equal the control);
-    //   refills : descriptors are re-read per call - a smaller-rate replacement keeps width
-    //             4 admissible, a plane-growing replacement is refused by the slot capacity.
     if (strata::kernels::exl3_fused_multirow_supported()) {
         const char* names[6] = {"STRATA_EXL3_PEER_MULTIROW", "STRATA_EXL3_PEER_MULTIROW_FRAC",
                                 "STRATA_EXL3_NATIVE_GROUPED", "STRATA_EXL3_RDNA_NATIVE",
@@ -487,9 +424,6 @@ int main() {
         auto restore = [&]() {
             for (int i = 0; i < 6; ++i) set_env(names[i], saved[i].empty() ? nullptr : saved[i].c_str());
         };
-        // ---- host-only plan unit: a mid-list half-integer K3.5 (bits 3, frac 1) descriptor
-        // refuses the WHOLE window and the refusal zeroes every output (the audited
-        // commit(false) contract; nothing is dereferenced, no GPU needed)
         {
             HostExpert k2 = make_expert(256, 128, 2, 2, 555u), k35 = make_expert(256, 128, 3, 2, 557u, 1);
             const Exl3Mat gate[2] = {k2.g, k35.g}, up[2] = {k2.u, k35.u}, down[2] = {k2.d, k35.d};
@@ -499,8 +433,6 @@ int main() {
                   (rates[0] | rates[1] | rates[2] | parts[0] | parts[1] | parts[2]) == 0,
                   "native width-4: mid-rate K3.5 refuses and zeroes all plan outputs");
         }
-        // experts: 300/302 K2, 301/303 K2.5 (frac), 304 K2 non-mul1 (indexed probe),
-        // 305 K5 integer mul1 (plan-refuses probe), 306 K3, 307 K4 (mixed rates).
         std::vector<HostExpert> host;
         std::vector<Exl3Peer::Entry> subset;
         const int n_embd = 4096;
@@ -515,7 +447,6 @@ int main() {
         set_env("STRATA_EXL3_PEER_MULTIROW", "0");
         check(control.open(1, n_embd, subset, 8, 10, err), "native width-4: indexed control setup");
 
-        // ---- arm A: the new gate default-off keeps the OLD startup downgrade
         {
             set_env("STRATA_EXL3_PEER_MULTIROW", "4");
             set_env("STRATA_EXL3_PEER_MULTIROW_FRAC", "1");
@@ -542,7 +473,6 @@ int main() {
             cand.close();
         }
 
-        // ---- arm B: gate on - per-call width 4, degradation 4 -> 2 -> indexed, refills
         {
             set_env("STRATA_EXL3_PEER_MULTIROW", "4");
             set_env("STRATA_EXL3_PEER_MULTIROW_FRAC", "1");
@@ -552,8 +482,6 @@ int main() {
             Exl3Peer cand;
             check(cand.open(1, n_embd, subset, 8, 10, err), "native width-4: gate-on open");
             check(cand.native_width4(), "native width-4: armed open keeps width 4");
-            // Match the fallback's arithmetic and grouping. Indexed K2 uses native dot2,
-            // whereas an env-off grouped call uses the established FP32 grouped kernel.
             Exl3Peer fallback_control;
             set_env("STRATA_EXL3_PEER_MULTIROW", "2");
             check(fallback_control.open(1, n_embd, subset, 8, 10, err),
@@ -563,15 +491,14 @@ int main() {
             std::vector<float> x((size_t) tokens * n_embd), want((size_t) routes * n_embd, 3.25f), got = want;
             for (size_t i = 0; i < x.size(); ++i) x[i] = ((int) ((i * 113 + tokens * 19) % 2000) - 1000) * 0.001f;
             std::vector<int32_t> ids(routes), kind(routes, 2);
-            for (int r = 0; r < routes; ++r) ids[r] = 300 + (r % 4);   // K2/K2.5/K2/K2.5 repeats
+            for (int r = 0; r < routes; ++r) ids[r] = 300 + (r % 4);
             bool ok = control.launch(0, x.data(), ids.data(), tokens, k, kind.data(), err) &&
                       control.finish(want.data(), err) &&
                       cand.launch(0, x.data(), ids.data(), tokens, k, kind.data(), err) &&
                       cand.finish(got.data(), err);
             const int64_t n0 = cand.native_width4_calls();
             check(ok && n0 > 0, "native width-4: admissible mix dispatches at width 4");
-            {   // the native core's row arithmetic: closeness vs the indexed control (the
-                // established convention under the native flags - bytes are NOT asserted)
+            {
                 double worst = 0;
                 bool close = true;
                 for (int r = 0; r < routes; ++r)
@@ -580,7 +507,7 @@ int main() {
                 check(close,
                       "native width-4: native-core rows close to the indexed control");
             }
-            {   // mixed K2/K2.5/K3/K4 rates keep width 4 (per-group rate mixing is admitted)
+            {
                 std::vector<int32_t> mixed(routes);
                 for (int r = 0; r < routes; ++r) mixed[r] = 300 + (r % 8 == 6 ? 6 : r % 8 == 7 ? 7 : r % 2);
                 const int64_t m0 = cand.native_width4_calls();
@@ -588,16 +515,12 @@ int main() {
                       cand.finish(got.data(), err) && cand.native_width4_calls() == m0 + 1,
                       "native width-4: mixed K2/K2.5/K3/K4 groups keep width 4");
             }
-            {   // group-count sweep: the parts plan's occupancy floor moves with the group
-                // count (ceil(288 / ((outputs/128) * groups))), so pin width 4 at BOTH ends -
-                // one expert repeated 32x (8 groups of 4) and six admissible experts cycling
-                // (12 groups of mixed 2-4 rows) - and under explicit STRATA_EXL3_GEMV_SPLIT
-                // caps 1 and 2 (ps=1: 4096x4x2B = 32 KiB fits; ps=2: 16 KiB fits)
+            {
                 const int64_t split0 = cand.native_width4_calls();
-                std::vector<int32_t> single(routes, 300);   // 1 expert x 32 rows -> 8 groups
+                std::vector<int32_t> single(routes, 300);
                 bool sweep = cand.launch(0, x.data(), single.data(), tokens, k, kind.data(), err) &&
                              cand.finish(got.data(), err);
-                std::vector<int32_t> many(routes);          // 6 admissible experts -> 12 groups
+                std::vector<int32_t> many(routes);
                 const int32_t admissible[6] = {300, 301, 302, 303, 306, 307};
                 for (int r = 0; r < routes; ++r) many[r] = admissible[r % 6];
                 sweep = sweep && cand.launch(0, x.data(), many.data(), tokens, k, kind.data(), err) &&
@@ -615,8 +538,7 @@ int main() {
                 }
                 set_env("STRATA_EXL3_GEMV_SPLIT", saved[5].empty() ? nullptr : saved[5].c_str());
             }
-            {   // K5 population: the plan refuses -> width-2 re-chunk; the dispatcher refuses
-                // native there too, so the established twin computes and bytes equal control
+            {
                 std::vector<int32_t> wide(routes, 305);
                 std::fill(want.begin(), want.end(), 3.25f), std::fill(got.begin(), got.end(), 3.25f);
                 const int64_t w0 = cand.native_width4_calls(), g0 = cand.grouped_launches();
@@ -628,15 +550,14 @@ int main() {
                       std::memcmp(want.data(), got.data(), got.size() * sizeof(float)) == 0,
                       "native width-4: unsupported rate re-chunks at width 2, byte-equal, not sticky");
             }
-            {   // non-mul1 tile: the existing per-route eligibility keeps it indexed
+            {
                 std::vector<int32_t> cb0(routes, 304);
                 const int64_t g1 = cand.grouped_launches();
                 check(cand.launch(0, x.data(), cb0.data(), tokens, k, kind.data(), err) &&
                       cand.finish(got.data(), err) && cand.grouped_launches() == g1,
                       "native width-4: non-mul1 tile still falls back indexed");
             }
-            {   // native env flipped OFF after open: width-2 established twin, bytes equal;
-                // flipped back ON: width 4 resumes - per-call, never sticky
+            {
                 std::vector<int32_t> again(routes);
                 for (int r = 0; r < routes; ++r) again[r] = 300 + (r % 4);
                 set_env("STRATA_EXL3_NATIVE_GROUPED", "0");
@@ -654,20 +575,14 @@ int main() {
                       cand.finish(got.data(), err) && cand.native_width4_calls() == f0 + 1,
                       "native width-4: env back on resumes width 4 (never sticky)");
             }
-            {   // DESCRIPTOR-IDENTITY probes (the AAAABBBBCCCC bug class): three experts with
-                // distinct weights, NON-UNIFORM rows per expert (4/3/5), through both refusal
-                // triggers - the plan refusal (a 4-row K5 group mixed in) and the env flip -
-                // byte-equal to the indexed control, plus the positive width-4 admit.  Wrong
-                // descriptors (a stale group's mats after the re-chunk) would compute the
-                // wrong experts' rows and break the memcmp.  tokens=4 x k=3 -> 12 routes.  Runs BEFORE
-                // the refill block: 306 is still the K3 expert here (the refill below swaps it).
+            {
                 const int tokens3 = 4, k3 = 3, routes3 = tokens3 * k3;
                 std::vector<float> x3((size_t) tokens3 * n_embd), w3((size_t) routes3 * n_embd, 3.25f),
                     g3 = w3;
                 for (size_t i = 0; i < x3.size(); ++i) x3[i] = ((int) ((i * 71 + 3) % 2000) - 1000) * 0.001f;
                 std::vector<int32_t> kind3(routes3, 2);
                 std::vector<int32_t> nonuniform{300, 300, 300, 300, 301, 301, 301, 306, 306, 306, 306, 306};
-                std::vector<int32_t> shuffled = nonuniform;   // the peer sorts routes itself
+                std::vector<int32_t> shuffled = nonuniform;
                 for (size_t i = 1; i < shuffled.size(); ++i)
                     if (i % 3 == 0) std::swap(shuffled[i], shuffled[i - 1]);
                 for (int variant = 0; variant < 2; ++variant) {
@@ -679,8 +594,8 @@ int main() {
                     char what[128];
                     std::snprintf(what, sizeof what, "native width-4: %s 4/3/5 non-uniform admits at width 4", vname);
                     check(pos && cand.native_width4_calls() == p0 + 1, what);
-                    std::vector<int32_t> withk5 = idsv;   // replace one expert's rows with a
-                    for (int32_t& id : withk5) if (id == 300) id = 305;   // 4-row K5 group
+                    std::vector<int32_t> withk5 = idsv;
+                    for (int32_t& id : withk5) if (id == 300) id = 305;
                     const int64_t q0 = cand.native_width4_calls();
                     bool k5mix = fallback_control.launch(0, x3.data(), withk5.data(), tokens3, k3, kind3.data(), err) &&
                                  fallback_control.finish(w3.data(), err) &&
@@ -702,7 +617,7 @@ int main() {
                     set_env("STRATA_EXL3_NATIVE_GROUPED", "1");
                 }
             }
-            {   // Refill after the descriptor-identity probes, while expert 306 still exists.
+            {
                 HostExpert k25 = make_expert(256, 128, 2, 2, 9973u, 1);
                 HostExpert k5 = make_expert(256, 128, 5, 2, 9977u);
                 Exl3Peer::Replacement grow{}, shrink{};
@@ -721,7 +636,7 @@ int main() {
                       cand.finish(got.data(), err) && cand.native_width4_calls() == r0 + 1,
                       "native width-4: post-refill descriptors re-planned at width 4");
             }
-            {   // independent per-route oracle on a width-4 window (this file's 5e-3 rule)
+            {
                 Oracle oracle;
                 check(oracle.init(n_embd, 8, err), "native width-4: oracle init");
                 for (int i = 0; i < 8; ++i)
@@ -750,7 +665,6 @@ int main() {
                   "call (4 -> 2 -> indexed, refills re-read, never sticky)");
     }
 
-    // ================= SYNTHETIC: K3/K4, two geometries, layers 1/5 and 2/3 =================
     const int geoms[2][2] = {{160, 40}, {96, 24}};
     const int64_t layersA[2] = {1, 5}, layersB[2] = {2, 3};
     for (int gi = 0; gi < 2; ++gi) {
@@ -786,7 +700,7 @@ int main() {
 
         for (int tokens : {1, 2, 4, 8}) {
             for (int k : {1, 10}) {
-                for (int set = 0; set < 2; ++set) {   // 0: duplicates, all peer; 1: mixed kinds
+                for (int set = 0; set < 2; ++set) {
                     const int routes = tokens * k;
                     const int64_t layer = layers[(tokens + k) % 2];
                     const int32_t base = (int32_t) (layer == layers[0] ? 100 : 104);
@@ -836,7 +750,6 @@ int main() {
                 }
             }
         }
-        // ---- input lifetime: the request is copied before launch returns
         {
             const int tokens = 4, k = 10, routes = tokens * k;
             std::vector<float> x((size_t) tokens * n_embd, 0.31f), pristine = x;
@@ -861,7 +774,6 @@ int main() {
             }
             check(life_ok, "inputs copied before launch returns (clobbering x/ids changes nothing)");
         }
-        // ---- zero peer rows / non-resident (seam counter) / null finish
         {
             std::vector<float> x((size_t) 2 * n_embd, 0.5f), out((size_t) 8 * n_embd, 3.25f);
             std::vector<int32_t> ids(8, 100), kind(8, 0);
@@ -911,7 +823,6 @@ int main() {
             check(all_rejected && cand.enqueues() == e0 && !cand.pending(),
                   "invalid dims/caps/nulls/layer: all rejected, enqueue seam NOT reached");
         }
-        // ---- nested pending, repeat (observational walls), caller device, close-while-pending
         {
             std::vector<float> x((size_t) 8 * n_embd, 0.25f), out((size_t) 80 * n_embd, 3.25f);
             std::vector<int32_t> ids(80), kind(80, 2);
@@ -954,14 +865,10 @@ int main() {
                   "close drains and closes with work pending");
             check(cand.open(1, n_embd, subset, max_tokens, max_k, err) && cand.valid(), "reopen after close");
         }
-        // ---- open() pre-check matrix (reject + empty state + VRAM unchanged)
         {
             const size_t base_free = free_vram();
             auto expect_open_fail = [&](const std::vector<Exl3Peer::Entry>& s, int n_in, int mt, int mk,
                                         const char* what) {
-                // VRAM equality is banded: the runtime allocator oscillates its cached region on
-                // a ~32 MiB quantum (observed both directions); "no allocation" evidence is the
-                // rejection before the resource phase plus in-band VRAM.
                 const size_t band = (size_t) 32 << 20;
                 Exl3Peer p;
                 const bool okp = p.open(1, n_in, s, mt, mk, err);
@@ -998,12 +905,6 @@ int main() {
                 expect_open_fail(subset, n_embd, max_tokens, 0, "open precheck: max_k 0");
                 expect_open_fail(subset, n_embd, 65536, 1, "open precheck: routes cap >65535");
                 expect_open_fail(subset, n_embd + 8, max_tokens, max_k, "open precheck: n_embd mismatch");
-                // coherent-but-unaligned geometry with FAKE non-null plane pointers: rejection
-                // must happen before any read (a deref would crash here), allocation or enqueue.
-                // Baseline re-captured HERE: this check owns "this open() allocated nothing",
-                // not "nothing since the geometry block started" - the runtime pool legitimately
-                // drifts when earlier sections allocate (observed: sections in between grew it,
-                // failing the exact equality without any leak in open itself).
                 const size_t precheck_free = free_vram();
                 {
                     auto fake = [](uint16_t v) { return (const uint16_t*) (uintptr_t) v; };
@@ -1018,12 +919,12 @@ int main() {
                         g.bits = u.bits = d.bits = 3; g.cb = u.cb = d.cb = 2;
                         bad[0].g = g; bad[0].u = u; bad[0].d = d;
                     };
-                    rel(161, 40);   // relations hold, n_embd 2576 valid, ki % 8 != 0
+                    rel(161, 40);
                     Exl3Peer p;
                     check(!p.open(1, 2576, bad, max_tokens, max_k, err) && !p.valid() &&
                           free_vram() == precheck_free,
                           "open precheck: ki not multiple of 8 (fake pointers, no read/alloc)");
-                    rel(160, 39);   // hidden width not multiple of 8
+                    rel(160, 39);
                     Exl3Peer p2;
                     check(!p2.open(1, 2560, bad, max_tokens, max_k, err) && !p2.valid() &&
                           free_vram() == precheck_free,
@@ -1031,16 +932,6 @@ int main() {
                 }
             }
         }
-        // ---- allocation/copy fault matrix over the INJECTABLE positions.
-        // Scope: the tier's OWN operations only (stream create + 4 device buffers + 6 pinned
-        // buffers + 9 planes x alloc/copy per entry).  NOT injected: the workspace's MoeBuffer
-        // allocations, the row_of/map/vector allocations, and the upstream descriptor upload in
-        // exl3.cu (now checked and throwing - covered by contract, not by injection).  Evidence,
-        // stated exactly: the runs SURVIVE the allocator (a double free would abort inside
-        // malloc - surviving is evidence, not proof that no invalid free exists); empty-state
-        // introspection is exact; device-VRAM is checked within the runtime pool's documented
-        // band (banded VRAM can miss small leaks); pinned-host/heap release is by code
-        // inspection of free_all, NOT directly observed.
         {
             Exl3Peer limited;
             bool vram_short = false;
@@ -1061,17 +952,6 @@ int main() {
             const bool pooled = strata::core::exl3_flag("STRATA_EXL3_PEER_ARENA", nullptr, false);
             const int expected_sites = 11 + 18 * 8 + (extra_pinned ? 2 : 0) + (packed_plan ? 2 : 0) +
                                        (pooled ? 1 : 0);
-            // Pooling retains each borrowed-plane injection seam and adds one owner allocation.
-            // stream + 4 dev + 6 pinned + optional 2 group tables / 2 packed buffers + planes
-            // Two passes: the FIRST primes the runtime allocator (its pooling caches freed
-            // blocks and coalesces late), so the second pass's exact-equality invariant is
-            // about OUR unwind, not the runtime's caching granularity.
-            // Two full passes over the positions.  Leak evidence, stated exactly: the runtime
-            // allocator oscillates its cached region on a fixed ~32 MiB quantum (observed in
-            // BOTH directions), so per-position free VRAM is checked within that documented
-            // band and ACCUMULATION is checked pass-to-pass (a per-cycle leak of any plane
-            // would move the pass-final free by positions x bytes between passes - though
-            // banded VRAM can still miss small leaks).
             const size_t base_free = free_vram();
             const size_t band = (size_t) 32 << 20;
             size_t pass_final[2] = {0, 0};
@@ -1104,8 +984,7 @@ int main() {
                     pass_final[pass] = f;
                 }
             }
-            {   // accumulation between identical passes = leak (any plane or buffer leaks
-                // positions x bytes per pass, far beyond the runtime's one-time quantum)
+            {
                 const size_t d = pass_final[1] > pass_final[0] ? pass_final[1] - pass_final[0]
                                                               : pass_final[0] - pass_final[1];
                 if (d > band) {
@@ -1122,7 +1001,7 @@ int main() {
             check(failures == expected_sites, what);
             Exl3Peer p;
             check(p.open(1, n_embd, subset, max_tokens, max_k, err), "reopen after fault matrix");
-            for (int n = 1; n <= 4; ++n) {   // 4 injectable launch seams (x H2D, idx H2D, rows kernel, rows D2H)
+            for (int n = 1; n <= 4; ++n) {
                 char buf[16];
                 std::snprintf(buf, sizeof buf, "%d", n);
                 setenv("STRATA_EXL3_PEER_FAULT_LAUNCH", buf, 1);
@@ -1142,7 +1021,6 @@ int main() {
         cand.close();
     }
 
-    // ================= REAL MODEL: explicit loop over all of layers 0/7/23 =================
     if (const char* model = std::getenv("STRATA_EXL3_TEST_MODEL"); model && *model) {
         On on0(0);
         strata::Exl3Model mdl(model);
@@ -1168,8 +1046,6 @@ int main() {
             }
         const int n_embd = 2560, max_tokens = 8, max_k = 10;
         {
-            // Fixed CPU ownership mask composes with peer ownership. GPU rows
-            // stay exact, and neither owner may have its output overwritten.
             using strata::kernels::Exl3ExpertStream;
             std::vector<float> x(4*2560),want(8*2560),got(8*2560,3.25f);
             for(size_t i=0;i<x.size();++i) x[i]=((int)((i*113)%2000)-1000)*0.001f;
@@ -1222,7 +1098,7 @@ int main() {
                 for (auto& v : x) { s = 1103515245u * s + 12345u; v = (float) ((int) (s >> 16) % 2000 - 1000) * 0.001f; }
                 for (int r = 0; r < routes; ++r) {
                     ids[(size_t) r] = 100 + (r * 5 + tokens) % 4;
-                    kind[(size_t) r] = (r % 4 == 3) ? 0 : 2;        // mixed kinds
+                    kind[(size_t) r] = (r % 4 == 3) ? 0 : 2;
                     ridx[(size_t) r] = base + (ids[(size_t) r] - 100);
                 }
                 if (!oracle.expected(x, ridx, kind, tokens, k, want, err)) {
@@ -1285,7 +1161,7 @@ int main() {
                 if(!ok) std::printf("device output failure: %s\n",err.c_str());
             }
             check(exact,"device output: repeated captured replay, mixed routes and tails exactly match host finish");
-            service.close(); // transport frame must outlive peer weights/stream
+            service.close();
             output.empty();
             cudaMemcpyAsync(parts,sentinel.data(),sentinel.size()*sizeof(float),cudaMemcpyHostToDevice,stream);
             output.copy(parts,80,skip,1,stream); cudaStreamSynchronize(stream);
@@ -1294,8 +1170,6 @@ int main() {
             output.release();
             output.copy(parts,80,skip,1,stream);
             check(cudaStreamSynchronize(stream)==cudaSuccess,"device output: watchdog release drains captured waits");
-            // Hold the producer behind a separate mapped gate, so release must
-            // drain a genuinely incomplete frame rather than an already-ready one.
             strata::kernels::Exl3PeerOutput blocked;
             check(blocked.open(0,1,8,1,err,p2p,mode==2),"device output: blocked-frame setup");
             strata::kernels::Exl3PeerOutputRecord *gate=nullptr,*device_gate=nullptr;
@@ -1323,7 +1197,6 @@ int main() {
             cudaError_t status;
             do {status=cudaStreamQuery(stream);} while(status==cudaErrorNotReady && ms_now()<deadline);
             check(status==cudaSuccess,"device output: watchdog drains an unpublished frame without producer completion");
-            // Always unblock the producer before draining/freeing its resources.
             *(volatile uint32_t*)&gate->aborted=1;
             cudaSetDevice(1);
             cudaStreamSynchronize(producer);
@@ -1336,7 +1209,6 @@ int main() {
         std::printf("real-model section SKIPPED (set STRATA_EXL3_TEST_MODEL=<model-dir>)\n");
     }
 
-    // ============ ENGINE SEAM: stream ownership exclusion + mixed-route split vs full compute =
     if (const char* model = std::getenv("STRATA_EXL3_TEST_MODEL"); model && *model) {
         using strata::kernels::Exl3ExpertStream;
         const int n_embd = 2560, n_layers = 48, n_expert = 512;
@@ -1345,9 +1217,8 @@ int main() {
         std::unique_ptr<Exl3ExpertStream> prim;
         std::unique_ptr<Exl3Peer> peer;
         { On on(0);
-          // the arena backing (and thus the loan machinery) needs the opt-in at construction
           setenv("STRATA_EXL3_PREFILL_BORROW", "1", 1);
-          prim = std::make_unique<Exl3ExpertStream>(model, n_embd, n_layers, 8, nullptr);   // 8 slots: churny
+          prim = std::make_unique<Exl3ExpertStream>(model, n_embd, n_layers, 8, nullptr);
           unsetenv("STRATA_EXL3_PREFILL_BORROW");
           prim->set_owned_elsewhere(owned.data(), n_layers, n_expert); }
         {
@@ -1374,16 +1245,15 @@ int main() {
                 ++g_fail;
             }
         }
-        // churn the primary cache with many distinct experts, INCLUDING the peer-owned ones
         std::vector<float> x((size_t) 2 * n_embd), ref((size_t) 20 * n_embd, 0.0f), got((size_t) 20 * n_embd, 3.25f);
         uint32_t s2 = 4242u;
         for (auto& v : x) { s2 = 1103515245u * s2 + 12345u; v = (float) ((int) (s2 >> 16) % 2000 - 1000) * 0.001f; }
         std::vector<int32_t> churn(20);
-        for (int r = 0; r < 20; ++r) churn[(size_t) r] = (r * 7) % 80;   // experts 0..79: forces evictions
+        for (int r = 0; r < 20; ++r) churn[(size_t) r] = (r * 7) % 80;
         for (int rep = 0; rep < 6; ++rep) {
             if (!prim->run_multi(0, x.data(), churn.data(), 2, 10, ref.data(), nullptr)) ++g_fail;
             std::vector<int32_t> mix(20);
-            for (int r = 0; r < 20; ++r) mix[(size_t) r] = 100 + (r % 4);   // peer-owned traffic too
+            for (int r = 0; r < 20; ++r) mix[(size_t) r] = 100 + (r % 4);
             if (!prim->run_multi(0, x.data(), mix.data(), 2, 10, ref.data(), nullptr)) ++g_fail;
         }
         check(prim->owned_exclusions() > 0, "ownership exclusion engaged during churn");
@@ -1391,7 +1261,6 @@ int main() {
         for (int32_t e = 100; e < 104; ++e) disjoint = disjoint && !prim->holds(0, e);
         check(disjoint, "peer-owned experts never resident after churn");
         check(prim->holds(0, 0) || prim->holds(0, 7) || prim->holds(0, 14), "non-owned experts still admitted");
-        // loan lend/restore must not resurrect peer-owned weights
         {
             auto loan = prim->lend_tail(2);
             check(loan.address != nullptr, "loan opens over the primary cache");
@@ -1403,9 +1272,7 @@ int main() {
             for (int32_t e = 100; e < 104; ++e) disjoint = disjoint && !prim->holds(0, e);
             check(disjoint, "peer-owned experts still absent after lend/restore");
         }
-        // ---- mixed-route split vs the full primary compute (exact by destination)
         for (int shape = 0; shape < 4; ++shape) {
-            // categories: peer-owned, primary (resident or scratch), duplicates, and a zero-peer set
             std::vector<int32_t> ids(20), kind(20);
             if (shape == 2) for (int r = 0; r < 20; ++r) { ids[(size_t) r] = (r * 7) % 80; kind[(size_t) r] = -1; }
             else for (int r = 0; r < 20; ++r) {
@@ -1413,7 +1280,6 @@ int main() {
                 kind[(size_t) r] = 0;
             }
             if (shape == 3) for (int r = 0; r < 20; ++r) ids[(size_t) r] = 100 + r % 4;
-            // the split: classify -> peer.launch -> complement (k=1 layout) -> peer.finish -> scatter
             int64_t n_peer = 0;
             for (int r = 0; r < 20; ++r) {
                 kind[(size_t) r] = peer->has(0, ids[(size_t) r]) ? 2 : -1;
@@ -1439,7 +1305,6 @@ int main() {
                 for (int64_t j = 0; j < c; ++j)
                     std::memcpy(got.data() + (size_t) rowmap[(size_t) j] * n_embd,
                                 outc.data() + (size_t) j * n_embd, (size_t) n_embd * sizeof(float));
-            // the reference: the FULL primary compute of the same routes (owned rows via scratch)
             const bool okref = prim->run_multi(0, x.data(), ids.data(), 2, 10, ref.data(), nullptr);
             bool rows_ok = true;
             for (int r = 0; r < 20; ++r) rows_ok = rows_ok && row_sane(got.data() + (size_t) r * n_embd, (size_t) n_embd);
@@ -1449,8 +1314,6 @@ int main() {
                         shape == 2 ? "zero-peer" : (n_peer == 20 ? "all-peer" : "mixed"),
                         identical ? "split == full primary, byte-identical PASS" : "FAIL");
             check(identical, "mixed-route split vs full compute (exact by destination)");
-            // Sparse service must preserve original token/route indices and leave ALL peer
-            // destinations untouched until finish(), including the empty-complement case.
             std::fill(got.begin(), got.end(), 3.25f);
             bool sparse_ok = prim->run_multi_complement(0, x.data(), ids.data(), 2, 10, got.data(), nullptr);
             for (int r = 0; r < 20; ++r) {
@@ -1469,15 +1332,13 @@ int main() {
             check(sparse_ok && std::memcmp(got.data(), ref.data(), got.size() * sizeof(float)) == 0,
                   "sparse complement + peer == full primary (mixed/zero/all-peer)");
         }
-        // ---- already-warmed then exclude: enabling the table AFTER residency must invalidate
-        // the affected layer's whole cache (dense [0,filled) preserved for the loan machinery)
         {
             setenv("STRATA_EXL3_PREFILL_BORROW", "1", 1);
             std::unique_ptr<Exl3ExpertStream> warm;
             { On on(0); warm = std::make_unique<Exl3ExpertStream>(model, n_embd, n_layers, 8, nullptr); }
             unsetenv("STRATA_EXL3_PREFILL_BORROW");
             std::vector<int32_t> wids(20);
-            for (int r = 0; r < 20; ++r) wids[(size_t) r] = 100 + (r % 4);   // would-be-owned experts
+            for (int r = 0; r < 20; ++r) wids[(size_t) r] = 100 + (r % 4);
             std::vector<float> tmp((size_t) 20 * n_embd, 0.0f);
             bool warmed = true;
             for (int rep = 0; rep < 3; ++rep)
@@ -1487,11 +1348,9 @@ int main() {
             bool inv = true;
             for (int32_t e = 0; e < 80; ++e) inv = inv && !warm->holds(0, e);
             check(inv, "warm-then-exclude invalidates the affected layer entirely (dense layout)");
-            // capacity is RETURNED, not merely hidden from lookup: the invalidated layer (filled=0,
-            // dense [0,filled) restart) must refill its full 8 slots with non-owned experts
             {
                 std::vector<int32_t> rid(16);
-                for (int r = 0; r < 16; ++r) rid[(size_t) r] = r % 8;   // 8 distinct non-owned
+                for (int r = 0; r < 16; ++r) rid[(size_t) r] = r % 8;
                 const bool refilled = warm->run_multi(0, x.data(), rid.data(), 2, 8, tmp.data(), nullptr);
                 int residents = 0;
                 for (int32_t e = 0; e < 80; ++e) residents += warm->holds(0, e) ? 1 : 0;
@@ -1506,18 +1365,16 @@ int main() {
             check(inv, "owned experts still absent after lend/restore post-exclusion");
             warm.reset();
         }
-        // ---- scratch-vs-cache parity: the SAME window on a table-OFF stream (cache path) must
-        // match the table-ON stream (excluded experts compute via the bounded scratch)
         {
             setenv("STRATA_EXL3_PREFILL_BORROW", "1", 1);
             std::unique_ptr<Exl3ExpertStream> plain;
             { On on(0); plain = std::make_unique<Exl3ExpertStream>(model, n_embd, n_layers, 8, nullptr); }
             unsetenv("STRATA_EXL3_PREFILL_BORROW");
             std::vector<int32_t> wids(20);
-            for (int r = 0; r < 20; ++r) wids[(size_t) r] = 100 + (r % 4);   // all owned by the peer
+            for (int r = 0; r < 20; ++r) wids[(size_t) r] = 100 + (r % 4);
             std::vector<float> a((size_t) 20 * n_embd, 0.0f), b((size_t) 20 * n_embd, 0.0f);
             bool ok1 = true;
-            for (int rep = 0; rep < 4; ++rep) {   // churn both caches first, same traffic
+            for (int rep = 0; rep < 4; ++rep) {
                 ok1 = ok1 && plain->run_multi(0, x.data(), wids.data(), 2, 10, a.data(), nullptr);
                 ok1 = ok1 && prim->run_multi(0, x.data(), wids.data(), 2, 10, b.data(), nullptr);
             }
@@ -1529,11 +1386,6 @@ int main() {
             check(same, "excluded experts: scratch fallback == cache path rows");
             plain.reset();
         }
-        // ---- launch_prefill seam: both batch arms (PEER_RECON_BATCH and PEER_BATCH alone) take
-        // the same masked layer and must return the same weighted sums to fp16-rounding noise.
-        // The PEER_BATCH-only combination indexes the recon tables nowhere (a crash here was the
-        // first thing the WMMA unlock's WEBPB arm found on the real model), and >=16-row groups
-        // force both arms' batching to engage, not just the standalone group path.
         {
             const int64_t T = 40, k = 10;
             std::vector<uint16_t> x16((size_t) T * n_embd);
@@ -1545,7 +1397,7 @@ int main() {
             for (auto& v : x16)
                 v = strata::kernels::f16_from_f32((float) (rnd() % 2000 - 1000) * 0.001f);
             for (int64_t r = 0; r < T * k; ++r) {
-                const bool mine = (rnd() % 4) != 0;   // ~75% of routes on the peer's 4 experts
+                const bool mine = (rnd() % 4) != 0;
                 ids[(size_t) r] = mine ? 100 + (rnd() % 4) : (rnd() % 80);
                 mask[(size_t) r] = mine ? 1 : 0;
                 w[(size_t) r] = (float) (rnd() % 1000) / 4000.0f + 0.05f;
@@ -1599,22 +1451,21 @@ int main() {
                 const float* s = p->prefill_sums_host();
                 sums.assign(s, s + (size_t) T * n_embd);
                 p.reset();
-                (void) cudaGetLastError();   // a closed tier may leave a stale ring state: setup hygiene
+                (void) cudaGetLastError();
                 return sums;
             };
             const std::vector<float> a = seam(true), b = seam(false);
             check(!a.empty() && !b.empty(), "prefill seam: both arms produced sums");
-            {   // the minimal probe first: ONE token, ONE route, weight 1 - the sums must be the
-                // expert's plain FFN row, isolating the row from any summing/weights semantics
+            {
                 const int64_t one_T = 1, one_k = 1;
                 std::vector<uint16_t> ox16((size_t) one_T * n_embd);
                 std::vector<int32_t> oids{(int32_t) 100};
                 std::vector<uint8_t> omask{1};
-                const float oweight = 0.25f;   // not 1: the scatter-add's multiply is in the check
+                const float oweight = 0.25f;
                 std::vector<float> ow{oweight};
                 std::vector<float> xr((size_t) one_T * n_embd), rows((size_t) one_T * one_k * n_embd);
                 for (int i = 0; i < n_embd; ++i) {
-                    ox16[(size_t) i] = x16[(size_t) i];   // reuse the random activations
+                    ox16[(size_t) i] = x16[(size_t) i];
                     xr[(size_t) i] = strata::kernels::f32_from_f16(ox16[(size_t) i]);
                 }
                 const bool ran = prim->run_multi(0, xr.data(), oids.data(), (int) one_T, (int) one_k,
@@ -1657,7 +1508,7 @@ int main() {
                     const float* s = p->prefill_sums_host();
                     sums.assign(s, s + (size_t) one_T * n_embd);
                     p.reset();
-                    (void) cudaGetLastError();   // same setup-boundary hygiene as the engine
+                    (void) cudaGetLastError();
                     return sums;
                 };
                 if (ran) {
@@ -1677,11 +1528,6 @@ int main() {
                     check(opass, "prefill seam: the one-route weighted row matches the primary");
                 }
             }
-            // the multi-route layer stays STRUCTURAL (finite, zero-token zeros, per-token
-            // magnitudes) plus the one-route numeric probe above: a full multi-route numeric
-            // oracle needs its own per-route reference (run_multi's row order across a mixed
-            // 40x10 window does not line up with the caller's route order trivially) - a
-            // follow-up, noted in notes/MIMO-BRINGUP.md
             if (!a.empty() && !b.empty()) {
                 bool finite_ok = true, zero_ok = true;
                 for (int64_t t = 0; t < T; ++t) {
@@ -1704,8 +1550,6 @@ int main() {
         prim.reset();
     }
 
-    // Adaptive peer: pending ownership must reserve incoming experts without dropping their
-    // primary scratch results; old ownership must be released, and hot primary experts stay out.
     if (const char* model = std::getenv("STRATA_EXL3_TEST_MODEL"); model && *model) {
         On on(0);
         constexpr int n = 2560;
@@ -1758,12 +1602,6 @@ int main() {
               "adapt real: hottest primary resident excluded, two bounded swaps remain disjoint");
         check(primary.loan_dense_invariant(), "adapt real: dense primary slot invariant retained");
 
-        // ---- exclusive-residency regression (2026-11-01 ownership audit): a multi-round
-        // timeline of observe -> before_window (submit) -> primary traffic DURING the pending
-        // refill -> drain, asserting after EVERY stage that (a) no (layer,expert) is resident
-        // on both cards, (b) no primary-resident expert carries a live owned flag, (c) the
-        // owned table equals the peer's actual residency exactly (no phantom rows), and (d)
-        // the primary keeps its dense slot invariant (usable capacity, no leaked slots).
         {
             std::vector<int32_t> pres, qres;
             auto disjoint = [&](const char* stage) {
@@ -1772,8 +1610,8 @@ int main() {
                 int64_t np = 0, nq = 0, both = 0, table_bad = 0;
                 for (int32_t e = 0; e < 512; ++e) {
                     np += pres[e] >= 0; nq += qres[e] >= 0;
-                    if (pres[e] >= 0 && qres[e] >= 0) ++both;              // two GPU residents
-                    if (pres[e] >= 0 && owned[(size_t) e]) ++both;         // resident + owned
+                    if (pres[e] >= 0 && qres[e] >= 0) ++both;
+                    if (pres[e] >= 0 && owned[(size_t) e]) ++both;
                     if ((owned[(size_t) e] != 0) != (qres[e] >= 0)) ++table_bad;
                 }
                 const bool ok = both == 0 && table_bad == 0 && np <= 80 && primary.loan_dense_invariant();
@@ -1788,14 +1626,13 @@ int main() {
             std::vector<float> rout((size_t) 3 * 10 * n);
             bool ran = true;
             for (int round = 0; round < 6 && ran; ++round) {
-                const int32_t fresh = 300 + round;   // never routed on either card before
+                const int32_t fresh = 300 + round;
                 for (int i = 0; i < 16; ++i) adapt.observe(0, &fresh, 1);
                 ran = adapt.before_window(err);
                 check(ran, "ownership timeline: window submitted");
                 if (!ran) break;
                 check(!primary.holds(0, fresh),
                       "ownership timeline: pending incoming not admitted while in flight");
-                // churn the primary mid-flight: admissions + evictions under the pending refill
                 std::vector<int32_t> churn(30);
                 for (int r = 0; r < 30; ++r) churn[(size_t) r] = 200 + r;
                 ran = primary.run_multi(0, x.data(), churn.data(), 3, 10, rout.data(), nullptr);
@@ -1808,10 +1645,6 @@ int main() {
                 check(disjoint("landed"), "ownership timeline: disjoint after publication");
             }
         }
-        // ---- the runtime tripwire, on its own tier (the corruption must not poison the main
-        // one): a live ownership row dropped behind the table's back makes the peer-owned
-        // expert primary-admissible, and before_window's snapshot check must report the
-        // two-card overlap loudly instead of letting a duplicate compute silently
         {
             Exl3Peer peer2;
             std::vector<uint8_t> owned2(512, 0); owned2[0] = owned2[1] = 1;
@@ -1822,7 +1655,7 @@ int main() {
             o2.every = 1; o2.max_swaps = 1; o2.byte_cap = 2u << 20;
             strata::kernels::Exl3PeerAdapt adapt2(peer2, primary2, model, 1, 512, owned2, o2);
             check(adapt2.before_window(err), "ownership tripwire: the first window does not plan");
-            owned2[1] = 0;   // the table loses a live row; the peer still holds expert 1
+            owned2[1] = 0;
             const int32_t leaked = 1;
             const bool ran = primary2.run_multi(0, x.data(), &leaked, 1, 1, got.data(), nullptr);
             check(ran && primary2.holds(0, 1),
@@ -1830,9 +1663,6 @@ int main() {
             check(!adapt2.before_window(err) && err.find("overlap") != std::string::npos,
                   "ownership tripwire: before_window reports primary/peer overlap");
         }
-        // ---- a failed tier must not leave a stuck exclusion: fault the in-flight refill, the
-        // tier goes sticky-failed, the next window clears owned/incoming, and the primary
-        // re-admits a formerly peer-owned expert (full capacity, no scratch-only purgatory)
         {
             int32_t former = -1;
             for (int32_t e = 0; e < 512 && former < 0; ++e) if (owned[(size_t) e]) former = e;
@@ -1840,7 +1670,7 @@ int main() {
             const int32_t hot3 = 320;
             for (int i = 0; i < 16; ++i) adapt.observe(0, &hot3, 1);
             setenv("STRATA_EXL3_PEER_FAULT_REFILL", "2", 1);
-            const bool submitted = adapt.before_window(err);   // replace() faults mid-copy
+            const bool submitted = adapt.before_window(err);
             unsetenv("STRATA_EXL3_PEER_FAULT_REFILL");
             check(!submitted && !peer.valid(),
                   "ownership failure: refill fault fails the window and the tier");
@@ -1854,8 +1684,6 @@ int main() {
         }
     }
 
-    // Pooled planes preserve row bytes, refill capacities and transactional cleanup. Keep the
-    // original allocator/fault matrix above unchanged and explicitly exercise this opt-in arm.
     {
         auto a = make_expert(8, 8, 3, 2, 711), b = make_expert(8, 8, 4, 2, 713);
         const char* old = std::getenv("STRATA_EXL3_PEER_ARENA");
@@ -1897,8 +1725,6 @@ int main() {
         else unsetenv("STRATA_EXL3_PEER_ARENA");
     }
 
-    // Resource/validation seam: reject invalid batches before withdrawal and make a partial
-    // upload failure sticky, including close() while the refill stream still has work.
     {
         auto a=make_expert(8,8,3,2,101), b=make_expert(8,8,3,2,303), big=make_expert(8,8,4,2,505);
         Exl3Peer p;
@@ -1919,11 +1745,6 @@ int main() {
               "adapt synthetic: byte cap rejects oversized batch without withdrawal");
     }
 
-    // ---- lend_tail_preview (STRATA_EXL3_RESIDENT=peer's borrow): the preview must mirror
-    // lend_experts' selection exactly - same tail order, same quarter cap, same skips - and
-    // mutate nothing.  The engine copies the previewed experts' planes GPU->RAM between the
-    // preview and the lend; a divergence would free planes with no host copy (the post-lend
-    // invariant in generate.cpp catches that loudly; this pins the selection itself).
     {
         auto e0 = make_expert(8, 8, 3, 2, 911), e1 = make_expert(8, 8, 3, 2, 913),
              e2 = make_expert(8, 8, 3, 2, 917), e3 = make_expert(8, 8, 3, 2, 919),
@@ -1932,7 +1753,7 @@ int main() {
         Exl3Peer p;
         const char* old_arena = std::getenv("STRATA_EXL3_PEER_ARENA");
         const std::string saved_arena = old_arena ? old_arena : "";
-        unsetenv("STRATA_EXL3_PEER_ARENA");   // the loan refuses the pooled mode
+        unsetenv("STRATA_EXL3_PEER_ARENA");
         check(p.open(1, 128, {e0.entry(0, 0), e1.entry(0, 1), e2.entry(0, 2), e3.entry(0, 3),
                               e4.entry(1, 0), e5.entry(1, 1), e6.entry(1, 2), e7.entry(1, 3)},
                      1, 2, err), "loan preview: open 8 experts over 2 layers");
@@ -1948,7 +1769,6 @@ int main() {
               "loan preview: the lend freed exactly the previewed experts, same order");
         check(p.lend_tail_preview(3, preview) && preview.empty(),
               "loan preview: at the cap nothing further is previewed");
-        // restore, then the cycle again (the engine's per-prompt rhythm)
         std::vector<Exl3Peer::Entry> sources;
         for (const auto& key : lent)
             sources.push_back(key.first == 0

@@ -1,12 +1,3 @@
-// xmx_int8_bench (0.1.44): what a DPAS int8 expert GEMM costs next to the FP16 joint_matrix one, on one device.
-//   xmx_int8_bench [M=160] [experts=64] [reps=20]      build: -DSTRATA_XMX_SG16 for Xe2 (8x16x32), none for DG2 (8x8x32)
-// Shape of a Strata expert: gate+up N=1280, K=2560 (down: N=2560, K=640).  Modes:
-//   f16    : half A (M x K) and half W (N x K), float accumulate - the GEMM the current dequant + oneMKL path runs
-//   i8     : int8 A and W, int32 accumulate over the whole K (no per-block scale): the DPAS floor
-//   i8blk  : int8 A and W, one DPAS per 32 of K into a zeroed int32 tile, then acc += float(tile) * dw[n] * dx[m][kb]
-//            (the per-32 scales of the activations and of the IQ weights): the real fused-kernel epilogue
-// Weights are random int8 (decode cost excluded; a real kernel adds the IQ grid decode).  E different experts, so the
-// weights come from DRAM, not L2.  Prints us per expert and the effective TOPS; checks i8blk against a host reference.
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -24,10 +15,9 @@ constexpr int SGW = 16;
 #else
 constexpr int SGW = 8;
 #endif
-constexpr int SGM = 2, SGN = 4, MT = 4, NT = 2;          // 8 sub-groups: tile 64 x (4*2*SGW)
+constexpr int SGM = 2, SGN = 4, MT = 4, NT = 2;
 constexpr int BM = SGM * MT * 8, BN = SGN * NT * SGW, NSG = SGM * SGN, WG = NSG * SGW;
 
-// mode 0: f16
 template <class T>
 struct Slm;
 void run_f16(sycl::queue& q, const half* A, const half* W, float* C, int M, int N, int K, int E) {
@@ -72,7 +62,7 @@ void run_f16(sycl::queue& q, const half* A, const half* W, float* C, int M, int 
             }
             for (int i = 0; i < MT; ++i) {
                 const int r = m0 + sgm * MT * 8 + i * 8;
-                if (r + 8 > M) continue;   // the bench uses M a multiple of 8; rows beyond are zero-padded work only
+                if (r + 8 > M) continue;
                 for (int j = 0; j < NT; ++j)
                     jm::joint_matrix_store(sg, acc[i][j], sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
                         C + ((size_t) e * M + r) * N + n0 + sgn * NT * SGW + j * SGW), N, jm::layout::row_major);
@@ -81,11 +71,10 @@ void run_f16(sycl::queue& q, const half* A, const half* W, float* C, int M, int 
     });
 }
 
-// mode 1/2: int8.  BLK: per-32 float epilogue (dw: [E][N][K/32] float, dx: [M][K/32] float)
-constexpr int KI = 32;   // joint_matrix int8 K
+constexpr int KI = 32;
 template <bool BLK, class Name>
 void run_i8(sycl::queue& q, const int8_t* A, const int8_t* W, const float* dw, const float* dx, float* C, int M, int N, int K, int E) {
-    constexpr int KS = 64, LD = KS + 16;   // bytes
+    constexpr int KS = 64, LD = KS + 16;
     const int nmt = (M + BM - 1) / BM, nnt = N / BN, nkb = K / 32;
     q.submit([&](sycl::handler& h) {
         sycl::local_accessor<int8_t, 1> sa(BM * LD, h), sb(BN * LD, h);
@@ -153,7 +142,7 @@ void run_i8(sycl::queue& q, const int8_t* A, const int8_t* W, const float* dw, c
                 const int r = m0 + sgm * MT * 8 + i * 8;
                 if (r + 8 > M) continue;
                 for (int j = 0; j < NT; ++j) {
-                    if (!BLK) {   // int32 -> float through a per-element copy
+                    if (!BLK) {
                         jm::joint_matrix_apply(sg, tmp[i][j], acc[i][j], [&](int32_t& t, float& ac) { ac = (float) t; });
                     }
                     jm::joint_matrix_store(sg, acc[i][j], sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
@@ -199,13 +188,12 @@ int main(int argc, char** argv) {
                 fn(); q.wait();
                 best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
             }
-            return best / E;   // us per expert (launch overhead amortised over E experts)
+            return best / E;
         };
         const double ops = 2.0 * M * N * K;
         const double t0 = time([&] { run_f16(q, dAh, dWh, dC, M, N, K, E); });
         const double t1 = time([&] { run_i8<false, k_i8>(q, dA, dW, ddw, ddx, dC, M, N, K, E); });
         const double t2 = time([&] { run_i8<true, k_i8blk>(q, dA, dW, ddw, ddx, dC, M, N, K, E); });
-        // check i8blk expert 3 against a host reference
         std::vector<float> hC((size_t) M * N);
         q.memcpy(hC.data(), dC + (size_t) 3 * M * N, hC.size() * 4).wait();
         double maxerr = 0, maxref = 0;

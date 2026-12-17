@@ -1,5 +1,3 @@
-// Host-only validation fixtures. CUDA is linked but must never be initialized:
-// invalid restores must return before the first CUDA call or destination write.
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/kernels/kv_q4.hpp"
 
@@ -11,9 +9,6 @@
 #include <cstring>
 
 #if defined(CONVERSATION_TEST_TRANSFERS)
-// GNU/ELF link wrapping exercises the actual restore control flow without
-// initializing CUDA or deliberately poisoning a real device context. This is
-// host-backend fault injection, not a claim of hardware-failure recovery.
 namespace {
 int copy_calls = 0, sync_calls = 0, fail_copy = 0, fail_sync = 0;
 size_t copied_bytes = 0;
@@ -24,7 +19,6 @@ extern "C" cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t n, c
     std::memcpy(dst, src, n);
     return cudaSuccess;
 }
-// the snapshot/checkpoint copies go through a private non-blocking stream (conversation_copy.hpp)
 extern "C" cudaError_t __wrap_cudaGetDevice(int* dev) { *dev = 0; return cudaSuccess; }
 extern "C" cudaError_t __wrap_cudaStreamCreateWithFlags(cudaStream_t* s, unsigned int) {
     *s = reinterpret_cast<cudaStream_t>(static_cast<uintptr_t>(1)); return cudaSuccess;
@@ -92,7 +86,6 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     std::vector<uint8_t> gdn(z.gdn, 0xa5), history(ple ? z.ple : 0, 0xa5);
     SessionState ss;
     ss.max_cells = 96; ss.gdn_state = (float*) gdn.data();
-    // the whole-model carve, as session_init leaves a one-GPU session
     ss.layer_hi = g.n_layers; ss.gdn_alloc = g.n_gdn_layers(); ss.qsa_alloc = g.n_qsa_layers();
     ss.ple_hist = ple ? (float*) history.data() : nullptr;
     ss.qsa_states = zero_qsa ? nullptr : layers.data();
@@ -152,7 +145,6 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         check(!conversation_snapshot_validate(image,ss,g,draft.st,error), "missing QSA targets rejected");
         ss.qsa_states = layers.data();
         reject([](auto& s){s.layer_lo = 4;}, "snapshot from another layer range rejected");
-        // #216's carve: a split stage owning layers [4, 8) holds GDN rows 3..5 and QSA ordinal 1 only
         SessionState stage = ss;
         stage.layer_lo = 4; stage.gdn_alloc = 3; stage.qsa_ord0 = 1; stage.qsa_alloc = 1;
         ConversationStateSizes zs;

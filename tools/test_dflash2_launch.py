@@ -16,8 +16,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import run_exl3  # noqa: E402
-from strata_experts import Refused  # noqa: E402
+import run_exl3
+from strata_experts import Refused
 
 def check(name, ok):
     print(f"{'ok' if ok else 'FAIL':4} {name}")
@@ -30,7 +30,7 @@ def base_args(**over):
              expert_cache="auto", peer_slots=None, expert_profile=None, no_expert_profile=True,
              mtp_dir=None, drafter=None, port=8085, open=False, reserve=2048, peer_reserve=4096,
              expert_vram=None, aux_cpus=None, dry_run=False, repack_in_memory=False,
-             experts=None, ple_file=None)
+             experts=None, ple_file=None, ple_io="direct", spec_min_p=0.5)
     a.update(over)
     return SimpleNamespace(**a)
 
@@ -44,7 +44,7 @@ def make_fixture_qwen(root: Path):
           "output.weight": "model-00001-of-00001.safetensors"}
     (model / "model.safetensors.index.json").write_text(json.dumps({"weight_map": wm}))
     (model / "config.json").write_text(json.dumps({"model_type": "qwen4exp"}))
-    (model / "ngram_embedding.safetensors").write_bytes(b"")   # the Qwen PLE table's presence check
+    (model / "ngram_embedding.safetensors").write_bytes(b"")
     tok = root / "tokenizer"
     tok.mkdir()
     (tok / "vocab.json").write_text(json.dumps({"a": 0, "b": 1}))
@@ -58,7 +58,6 @@ def make_fixture_qwen(root: Path):
 
 def main():
     ok = True
-    # ---- draft_args: the exact engine flags, nothing else
     args = run_exl3.draft_args(base_args())
     ok &= check("draft_args: --draft dflash2 --draft-model --spec, nothing else",
                 args == ["--draft", "dflash2", "--draft-model", "/tmp/df2", "--spec", "4"])
@@ -71,7 +70,6 @@ def main():
     known = {action.dest for action in p._actions}
     ok &= check("parser: draft + dflash2_dir + spec registered", {"draft", "dflash2_dir", "spec"} <= known)
 
-    # ---- validate_dflash2: the refusals
     def refuses(name, **over):
         try:
             run_exl3.validate_dflash2(base_args(**over))
@@ -84,7 +82,7 @@ def main():
                   dflash2_dir="/nonexistent-xyz")
     ok &= refuses("refused: spec 1", spec=1)
     ok &= refuses("refused: spec 9", spec=9)
-    with tempfile.TemporaryDirectory(prefix="dflash2-peer-ok-") as td:   # a real drafter dir for the accept case
+    with tempfile.TemporaryDirectory(prefix="dflash2-peer-ok-") as td:
         d = Path(td) / "drafter"
         d.mkdir()
         (d / "config.json").write_text("{}")
@@ -95,7 +93,6 @@ def main():
         except Refused as e:
             ok &= check(f"accepted: --peer-device 1 ({e})", False)
 
-    # ---- make_config end to end against the fixture model
     with tempfile.TemporaryDirectory(prefix="dflash2-launch-test-") as td:
         model, tok, drafter = make_fixture_qwen(Path(td))
         cfg = run_exl3.make_config(base_args(model_dir=str(model), tokenizer=str(tok),
@@ -106,25 +103,21 @@ def main():
                     cargs[cargs.index("--draft-model") + 1] == str(drafter))
         ok &= check("make_config: no --mtp reached the engine", "--mtp" not in cargs)
         ok &= check("make_config: no --spec-min-p reached the engine", "--spec-min-p" not in cargs)
-        # an inherited --mtp-dir must not reach the engine args either
         cfg2 = run_exl3.make_config(base_args(model_dir=str(model), tokenizer=str(tok),
                                              dflash2_dir=str(drafter), mtp_dir=str(model)))
         ok &= check("make_config: an inherited --mtp-dir is not forwarded", "--mtp" not in cfg2["args"])
-        # a broken drafter dir is refused through make_config as well
         try:
             run_exl3.make_config(base_args(model_dir=str(model), tokenizer=str(tok),
                                            dflash2_dir=str(model / "nope")))
             ok &= check("make_config: a bad drafter dir is refused", False)
         except Refused:
             ok &= check("make_config: a bad drafter dir is refused", True)
-        # a missing model directory is still refused first when no draft is asked for
         try:
             run_exl3.make_config(base_args(draft="mtp", model_dir=str(Path(td) / "missing")))
             ok &= check("make_config: a missing model dir is refused", False)
         except Refused:
             ok &= check("make_config: a missing model dir is refused", True)
 
-    # the CLI wiring: a nonexistent model is refused before anything starts
     r = subprocess.run([sys.executable, str(Path(__file__).resolve().parent / "run_exl3.py"),
                         "--draft", "dflash2", "--model-dir", "/nonexistent-xyz"],
                        capture_output=True, text=True)

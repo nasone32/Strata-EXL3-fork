@@ -178,7 +178,6 @@ def detect_hip_arch(gpu_ordinal: int = 0, *, sysfs: str | Path = "/sys", engine_
         arches = _remap_visible_devices(arches, os.environ.get("HIP_VISIBLE_DEVICES"))
     else:
         arches = _rocminfo_gpu_arches()
-        # rocminfo already applies ROCR_VISIBLE_DEVICES internally, not HIP_VISIBLE_DEVICES.
         arches = _remap_visible_devices(arches, os.environ.get("HIP_VISIBLE_DEVICES"))
         if not arches:
             arches = _engine_gpu_arches(engine_bin)
@@ -419,14 +418,15 @@ def parser():
                    help="Qwen n-gram table I/O mode (default: direct; mmap uses OS page cache)")
     p.add_argument("--mtp-dir", default=os.environ.get("STRATA_EXL3_MTP_DIR"))
     p.add_argument("--no-mtp", action="store_true",
-                   help="disable MTP speculative decoding even when bundled mtp.* weights or --mtp-dir exist")
-    p.add_argument("--draft", choices=("mtp", "dflash2"), default="mtp",
-                   help="drafter for the Qwen target: mtp (needs --mtp-dir or bundled mtp.* weights; default) "
-                        "or dflash2 (the compressed-EXL3 DFlash2 drafter, needs --dflash2-dir)")
+                   help="unsupported in server mode (refused); use --draft mtp (default) or --draft dflash2 / --draft auto-df2")
+    p.add_argument("--draft", choices=("mtp", "dflash2", "auto-df2"), default="mtp",
+                   help="drafter for the Qwen target: mtp (default), dflash2 (solo compressed-EXL3 DFlash2, needs "
+                        "--dflash2-dir), or auto-df2 (DFlash2 when 1 request is active + MTP batch slots when "
+                        "--parallel >= 2 / vision images run concurrently)")
     p.add_argument("--dflash2-dir", default=os.environ.get("STRATA_EXL3_DFLASH2_DIR"),
                    help="the DFlash2 drafter's model directory (config.json + model.safetensors)")
     p.add_argument("--spec", type=int, default=None,
-                   help="speculative verify window size (default: 3 on Qwen4-35B MTP, 4 on Qwen3.8 / DFlash2)")
+                   help="speculative verify window size (default: 3 on Qwen4-35B MTP, 4 on Qwen3.8 MTP, 6 on DFlash2 / auto-df2)")
     p.add_argument("--spec-min-p", type=float, default=0.5)
     p.add_argument("--parallel", "--slots", "--batch", dest="parallel", type=int, default=None,
                    help="concurrent request slots on Qwen (default: 1; >=2 enables batched slots + --batch-mtp)")
@@ -487,10 +487,9 @@ def validate_dflash2(a):
 
 
 def draft_args(a):
-    """The engine's DFlash2 arguments (also the tested contract): --draft dflash2, the model directory,
-    the window - and NOTHING else: no --mtp (the engine clears it anyway), no --spec-min-p (an MTP
-    mechanism the DFlash2 window does not use), no draft-vocabulary file (the whole head)."""
-    return ["--draft", "dflash2", "--draft-model", str(Path(a.dflash2_dir).expanduser()), "--spec", str(a.spec)]
+    """The engine's DFlash2 arguments (also the tested contract): --draft dflash2|auto-df2, the model directory,
+    the window - and for pure dflash2 NOTHING else (no --mtp / --spec-min-p / vocab flag leaks)."""
+    return ["--draft", a.draft, "--draft-model", str(Path(a.dflash2_dir).expanduser()), "--spec", str(a.spec)]
 
 
 def experts_count(a):
@@ -503,7 +502,7 @@ def experts_count(a):
     try:
         n = int(str(a.experts).strip())
     except ValueError:
-        return None   # a legacy descriptor path
+        return None
     if a.family != "qwen":
         raise experts.Refused("--experts <count> is only supported on --family qwen")
     if not 1 <= n <= 32:
@@ -513,6 +512,11 @@ def experts_count(a):
 
 
 def make_config(a):
+    if getattr(a, "no_mtp", False):
+        raise experts.Refused(
+            "--no-mtp is not supported in server mode; use either --draft mtp (default) "
+            "or --draft dflash2 / --draft auto-df2."
+        )
     experts_used = experts_count(a)
     token_alpha_opt = getattr(a, "token_alpha", None)
     token_alpha_env = os.environ.get("STRATA_MOE_TOKEN_ALPHA")
@@ -542,10 +546,10 @@ def make_config(a):
             a.peer_slots = 7200
     a.max_context = a.max_context or (16384 if a.family == "mimo" else 65536)
     a.prefill = a.prefill or (512 if a.family == "mimo" else 8192)
-    if a.draft == "dflash2":
+    if a.draft in ("dflash2", "auto-df2"):
         if a.spec is None:
-            a.spec = 4
-        validate_dflash2(a)   # refuses --family mimo up front: the MiMo branch below never sees it
+            a.spec = 6
+        validate_dflash2(a)
     if not a.model_dir:
         raise experts.Refused("--model-dir (or STRATA_EXL3_MODEL) is required")
     model = Path(a.model_dir).expanduser().resolve()
@@ -570,7 +574,8 @@ def make_config(a):
         if getattr(a, "peer_prefill_pipe", False):
             raise experts.Refused("--parallel >= 2 cannot combine with --peer-prefill-pipe")
         if a.draft == "dflash2":
-            raise experts.Refused("--parallel >= 2 is not supported with --draft dflash2 (use default MTP or --no-mtp)")
+            raise experts.Refused("--parallel >= 2 is not supported with --draft dflash2 "
+                                  "(use --draft auto-df2 for DFlash2 solo + MTP parallel slots, or default MTP)")
     if not a.engine_bin:
         a.engine_bin = _default_engine_bin(qwen4_moe=qwen4_moe)
     wmap = experts.read_weight_map(str(model))
@@ -619,8 +624,8 @@ def make_config(a):
         pipe = os.environ.get("STRATA_EXL3_PF_PIPE", "0")
         if getattr(a, "peer_prefill_pipe", False) or (pipe and not pipe.startswith("0")):
             raise experts.Refused("--vision cannot combine with the peer prefill pipeline")
-        if a.draft == "dflash2":
-            raise experts.Refused("--vision does not support --draft dflash2")
+        if a.draft == "dflash2" and parallel is not None and parallel >= 2:
+            raise experts.Refused("--vision with --parallel >= 2 requires --draft auto-df2 or --draft mtp")
         if not (any(name.startswith("model.visual.") for name in wmap) or
                 any(path.is_file() for path in model.glob("vision*.safetensors"))):
             raise experts.Refused(f"no vision weights found in {model}")
@@ -675,7 +680,7 @@ def make_config(a):
     if sys.platform.startswith("linux"):
         env["GPU_PINNED_MIN_XFER_SIZE"] = os.environ.get("GPU_PINNED_MIN_XFER_SIZE", "1048576")
         env["HSA_USERPTR_FOR_PAGED_MEM"] = os.environ.get("HSA_USERPTR_FOR_PAGED_MEM", "0")
-    if os.environ.get("STRATA_EXL3_AR_GRAPH"):   # 0 turns the zero-doorbell expert graph off (on by default)
+    if os.environ.get("STRATA_EXL3_AR_GRAPH"):
         env["STRATA_EXL3_AR_GRAPH"] = os.environ["STRATA_EXL3_AR_GRAPH"]
     workers = a.cpu_threads or int(os.environ.get(
         "STRATA_MIMO_CPU_WORKERS" if a.family == "mimo" else "STRATA_EXL3_CPU_THREADS",
@@ -689,6 +694,15 @@ def make_config(a):
         env["STRATA_HIPBLASLT_TUNING"] = lt_tuning
     args = ["--exl3", str(model)]
     if a.family == "qwen":
+        for _k, _v in (
+            ("STRATA_GDN_WY", "1"),
+            ("STRATA_EXL3_PF_FUSE", "1"),
+            ("STRATA_GDN_SPLIT", "1"),
+            ("STRATA_GDN_QUAD", "2"),
+            ("STRATA_QSA_FUSE", "1"),
+            ("STRATA_DF2_GUMBEL", "1"),
+        ):
+            env[_k] = os.environ.get(_k, _v)
         if a.resident == "peer":
             env["STRATA_EXL3_PEER_PREFILL_BORROW"] = "0"
         elif qwen_16k_peer:
@@ -699,8 +713,6 @@ def make_config(a):
         if ple is None or not ple.is_file():
             raise experts.Refused("Qwen's n-gram table is missing; download the complete quant "
                                   "or pass --ple-file")
-        # --kv q8_0 (the default; alias q8) reaches the engine as q8_0: Hadamard-rotated 8-bit K/V.
-        # Legacy --kv int8 remains accepted in code and passes through unrotated.
         raw_kv = getattr(a, "kv", "q8_0")
         kv_fmt = "fp16" if raw_kv == "f16" else ("q8_0" if raw_kv == "q8" else raw_kv)
         args += ["--ple-exl3", str(ple), "--ple-io", a.ple_io, "--expert-cache", a.expert_cache,
@@ -738,21 +750,18 @@ def make_config(a):
             if a.peer_device is not None and a.resident != "peer":
                 env["STRATA_EXL3_CPU_HYBRID_PEER"] = os.environ.get("STRATA_EXL3_CPU_HYBRID_PEER", "1")
             if (a.peer_device is None and a.resident == "all" and not a.experts and not a.repack_in_memory
-                    and bw_probe is False and experts.probe_avx2() is True):   # DENIED, not merely unknown
-                # AVX2 without AVX-512BW: no Band8 repack here, so the arena itself holds the
-                # integer-rate experts in the CPU tier's Avx2Swz2 order (the engine permutes
-                # while the pinned RAM loads; GPU uploads unpermute on the fly).  The inherited
-                # value always wins - STRATA_QWEN_AVX2_SWZ2=0 keeps native tiles.
+                    and bw_probe is False and experts.probe_avx2() is True):
                 env["STRATA_QWEN_AVX2_SWZ2"] = "0" if a.repack_in_memory is False else "memory"
-            if "STRATA_QWEN_AVX2_SWZ2" in os.environ:   # an explicit value always wins; the engine refuses a bad one
+            if "STRATA_QWEN_AVX2_SWZ2" in os.environ:
                 env["STRATA_QWEN_AVX2_SWZ2"] = os.environ["STRATA_QWEN_AVX2_SWZ2"]
         mtp_active = False
         if a.draft == "dflash2":
-            # the compressed-EXL3 DFlash2 drafter (docs/EXL3.md): the MTP layer is NOT loaded - the
-            # engine clears an inherited --mtp itself, and no draft-vocabulary subset is read
             validate_dflash2(a)
             args += draft_args(a)
-        elif not getattr(a, "no_mtp", False):
+        else:
+            if a.draft == "auto-df2":
+                validate_dflash2(a)
+                args += ["--draft", "auto-df2", "--draft-model", str(Path(a.dflash2_dir).expanduser())]
             mtp_dir = a.mtp_dir
             if not mtp_dir and qwen4_moe and a.spec >= 2:
                 local_rt = model / "mtp-rt"
@@ -779,8 +788,6 @@ def make_config(a):
                 mtp_active = a.spec >= 2
             elif a.spec >= 1:
                 args += ["--spec", str(a.spec)]
-        elif a.spec >= 1:
-            args += ["--spec", "1"]
         if batch_mtp_opt is True and not mtp_active:
             raise experts.Refused("--batch-mtp requires active MTP speculative decoding (--mtp-dir or bundled MTP with --spec >= 2)")
         if parallel is not None and parallel >= 2:
@@ -802,7 +809,6 @@ def make_config(a):
             args += ["--cpu-tier"]
         if a.drafter:
             args += ["--dflash", str(Path(a.drafter).expanduser())]
-        # MiMo remains a separate experimental path, not Qwen's default profile.
         for k, v in experts.MIMO_AUTO_FLAGS:
             env[k] = os.environ.get(k, v)
         if cpu:
@@ -824,9 +830,6 @@ def make_config(a):
             env["STRATA_EXL3_PREFILL_BORROW"] = os.environ.get("STRATA_EXL3_PREFILL_BORROW", "0")
         if a.family == "qwen":
             args += ["--peer-reserve-mib", str(a.peer_reserve)]
-            # The inherited engine's unset cap is only 256 experts. Let its
-            # existing byte-budget check fill the card instead of hard-coding
-            # 10200/7200 slots for the developer's cards and quantization.
             args += ["--peer-slots", str(a.peer_slots if a.peer_slots is not None else 65535)]
         else:
             if a.peer_slots is not None:
@@ -843,6 +846,8 @@ def make_config(a):
             args += [flag, str(value)]
     engine_log = getattr(a, "engine_log", None)
     model_name = getattr(a, "model_name", None)
+    if model_name is None and qwen4_moe:
+        model_name = "qwen4-35b-a3b"
     reasoning_effort = getattr(a, "reasoning_effort", None)
     if reasoning_effort is None and a.family == "qwen":
         reasoning_effort = "xhigh"
@@ -889,7 +894,7 @@ def main(argv=None):
     try:
         if not a.dry_run:
             try:
-                import regex as _regex  # noqa: F401
+                import regex as _regex
             except ModuleNotFoundError:
                 raise experts.Refused(
                     f"Python interpreter ({sys.executable}) is missing 'regex'; create/activate .venv first:\n"

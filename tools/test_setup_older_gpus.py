@@ -17,9 +17,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import setup  # noqa: E402
-from test_setup_choices import quiet  # noqa: E402
-from test_setup_golden import PROFILES, install, argv_for  # noqa: E402
+import setup
+from test_setup_choices import quiet
+from test_setup_golden import PROFILES, install, argv_for
 
 
 def card(i, name, vram, arch, driver="580.97"):
@@ -41,7 +41,7 @@ class Choice(unittest.TestCase):
 
     def test_the_override_is_honored_with_a_warning(self):
         tk, why = setup.cuda_choice([70], "13")
-        self.assertEqual(tk, 13)                       # recommend, never force: kept, and said
+        self.assertEqual(tk, 13)
         self.assertIn("will not run on that card", why)
         self.assertEqual(setup.cuda_choice([86], "12")[0], 12)
         self.assertIn("#220", setup.cuda_choice([86, 120], "12")[1])
@@ -73,12 +73,12 @@ class OptIn(unittest.TestCase):
         rtx = card(0, "RTX 3090", 24.0, "86")
         v100 = {**V100, "index": 1}
         self.assertIsNone(setup.old_gpus_opt_in([rtx]))
-        self.assertIsNone(setup.old_gpus_opt_in([rtx, v100]))                  # the default: unchanged
+        self.assertIsNone(setup.old_gpus_opt_in([rtx, v100]))
         self.assertIn("you chose GPU 1", setup.old_gpus_opt_in([rtx, v100], [1]))
         self.assertIsNone(setup.old_gpus_opt_in([rtx, v100], [0]))
         self.assertEqual(setup.old_gpus_opt_in([rtx, v100], cuda="12"), "--cuda 12")
         self.assertIn("only kind", setup.old_gpus_opt_in([V100]))
-        self.assertIsNone(setup.old_gpus_opt_in([V100], other=True))            # an AMD card it can use instead
+        self.assertIsNone(setup.old_gpus_opt_in([V100], other=True))
         self.assertIsNone(setup.old_gpus_opt_in([card(0, "GTX 980", 4.0, "52")]))
         with mock.patch.dict(os.environ, {"STRATA_EXPERIMENTAL_SM60": "1"}):
             self.assertEqual(setup.old_gpus_opt_in([rtx, v100]), "STRATA_EXPERIMENTAL_SM60=1")
@@ -190,7 +190,7 @@ class Install(unittest.TestCase):
 
     def test_a_p40_with_an_older_driver(self):
         code, out, cfg, calls, _ = self.run_setup(95.0, [P40], argv_for("qwen", "IQ3_XXS"))
-        self.assertEqual(code, 0, out[-3000:])                 # driver 535: enough for CUDA 12
+        self.assertEqual(code, 0, out[-3000:])
         self.assertEqual(calls, [12])
 
     def test_a_newer_card_beside_a_v100_is_unchanged(self):
@@ -204,7 +204,7 @@ class Install(unittest.TestCase):
         self.assertNotIn("cuda", cfg)
         self.assertEqual(cfg["exe"], "<T>/engine/<EXE>")
         self.assertIn("choose it with --gpu 1", out)
-        skip = ("gpu", "gpus_asked", "lib_dirs")       # one card vs two; the fake engine's library folders
+        skip = ("gpu", "gpus_asked", "lib_dirs")
         self.assertEqual({k: v for k, v in cfg.items() if k not in skip}, {k: v for k, v in cfg0.items() if k not in skip})
 
     def test_naming_the_v100_beside_a_newer_card(self):

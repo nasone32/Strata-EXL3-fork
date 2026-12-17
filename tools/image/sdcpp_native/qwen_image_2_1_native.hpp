@@ -1,16 +1,3 @@
-// qwen_image_2_1_native.hpp - Strata's native Qwen-Image-2.1 DiT runner for stable-diffusion.cpp (CUDA / HIP builds).
-//
-// Copied into src/model/diffusion/ by tools/image/sdcpp_native/apply.py and chosen by model_builders.cpp when the
-// model args contain qwen_image_2_1_native=1.  sd.cpp keeps the text encoder, the VAE, the sampler and the RNG; this
-// runner replaces only QwenImage21Runner::compute (latent + timestep + text condition in, velocity out, on the host).
-//
-// Per step: the 32 blocks run on the image tokens only.  The text prefix (causal within the text, timestep-free:
-// its modulation row is the t = 0 one) goes through all blocks once per prompt and leaves each layer's K/V (fp16)
-// behind - the same prefix cache sd.cpp keeps.  GEMMs are ggml graphs on the runner's backend (the MMQ / BLAS
-// kernels sd.cpp uses, same numerics); LayerNorm+modulate, gate+residual, q/k RMSNorm+RoPE, SwiGLU and (on gfx11)
-// the image attention are Strata kernels (ggml/src/ggml-cuda/qi21-native.cu) on the backend's stream.  Anything this
-// runner does not cover (reference images, an unfused MLP, a CPU / Vulkan backend, too little VRAM) goes to the
-// stock runner.
 #ifndef __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_NATIVE_H__
 #define __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_NATIVE_H__
 
@@ -49,7 +36,7 @@ namespace Qwen {
     struct QwenImage21NativeRunner : public QwenImage21Runner {
         static constexpr int64_t C = 4096, D = 128, H = 32, F = 12288;
         std::string dit_path;
-        bool disabled = false;           // a failure: the stock runner from here on
+        bool disabled = false;
         bool loaded   = false;
         bool wmma_attn = false;
         bool timing    = false;
@@ -59,33 +46,30 @@ namespace Qwen {
         bool fast_ln    = true;
         bool fuse_qkv   = true;
 
-        // weights (our own copy: the stock runner's params are never loaded, they load lazily on first use)
         ggml_context* wctx               = nullptr;
         ggml_backend_buffer_t wbuf       = nullptr;
         std::map<std::string, ggml_tensor*> W;
 
-        // activations, sized for t_cap image tokens and l_cap prefix tokens
         ggml_context* actx         = nullptr;
         ggml_backend_buffer_t abuf = nullptr;
         int64_t t_cap = 0, l_cap = 0;
         ggml_tensor *x, *h, *q, *k, *v, *att, *gu, *mlp, *q16, *kw, *vw, *pe_img, *pe_txt, *latent, *outp, *timein,
             *mod, *gates, *scale_out, *ctx_in, *pk, *pv;
 
-        // the prefix cache: per layer K/V of the text tokens (fp16, head-major), for one condition
         uint64_t prefix_key = 0;
         int64_t prefix_len  = -1;
 
-        std::vector<char> gbuf;          // ggml graph metadata arena
+        std::vector<char> gbuf;
 
         QwenImage21NativeRunner(ggml_backend_t backend, const String2TensorStorage& weights, const std::string& prefix,
                                 std::shared_ptr<RunnerWeightManager> weight_manager, const char* model_args,
                                 std::string dit_path)
             : QwenImage21Runner(backend, weights, prefix, weight_manager, model_args), dit_path(std::move(dit_path)) {
             timing = getenv("STRATA_QI_TIMING") != nullptr;
-            qsplit     = getenv("STRATA_QI_QSPLIT") != nullptr;      // measured: no accuracy gain, +7% step time
+            qsplit     = getenv("STRATA_QI_QSPLIT") != nullptr;
             exact_attn = getenv("STRATA_QI_EXACT_ATTN") != nullptr;
             fuse_qkv   = getenv("STRATA_QI_NO_QKV_FUSE") == nullptr;
-            fast_ln    = getenv("STRATA_QI_FAST_LN") != nullptr;    // measured: no gain on the 3060 (2.10 vs 2.10 s/step)
+            fast_ln    = getenv("STRATA_QI_FAST_LN") != nullptr;
             gbuf.resize(64 << 20);
         }
 
@@ -116,7 +100,6 @@ namespace Qwen {
             return it == W.end() ? nullptr : it->second;
         }
 
-        // ---------------------------------------------------------------- weights
         bool load_weights() {
             ggml_context* meta = nullptr;
             gguf_init_params gp{true, &meta};
@@ -128,12 +111,10 @@ namespace Qwen {
             std::vector<Piece> plan;
             std::map<ggml_tensor*, ggml_type> widened;
             const size_t base = gguf_get_data_offset(g);
-            // q, k and v of a block in one tensor when they have the same type (one GEMM, one activation quantize):
-            // rows stay rows, so the three weights are simply laid one after the other
             auto qkv_name = [](int b, const char* w) {
                 return "model.diffusion_model.transformer_blocks." + std::to_string(b) + ".attn.to_" + w + ".weight";
             };
-            std::map<std::string, std::pair<ggml_tensor*, size_t>> fused_part;   // q/k/v name -> (fused, offset)
+            std::map<std::string, std::pair<ggml_tensor*, size_t>> fused_part;
             if (fuse_qkv) {
                 for (int b = 0; b < config.num_layers; ++b) {
                     ggml_tensor* tq = ggml_get_tensor(meta, qkv_name(b, "q").c_str());
@@ -162,7 +143,6 @@ namespace Qwen {
                     continue;
                 }
                 ggml_tensor* src = ggml_get_tensor(meta, name);
-                // a 1-D norm weight in BF16 / F16 is kept as F32 (elementwise ops on it then work on every backend)
                 const bool widen = ggml_n_dims(src) == 1 && src->type != GGML_TYPE_F32;
                 ggml_tensor* t   = widen ? ggml_new_tensor_1d(wctx, GGML_TYPE_F32, src->ne[0]) : ggml_dup_tensor(wctx, src);
                 if (widen) widened[t] = src->type;
@@ -236,14 +216,13 @@ namespace Qwen {
             return true;
         }
 
-        // ---------------------------------------------------------------- activations
         bool alloc_acts(int64_t T, int64_t L) {
             if (T <= t_cap && L <= l_cap) return true;
             if (abuf) ggml_backend_buffer_free(abuf);
             if (actx) ggml_free(actx);
             t_cap = std::max(T, t_cap);
             l_cap = std::max(L, l_cap);
-            const int64_t R = std::max(t_cap, l_cap);     // rows of the shared work buffers
+            const int64_t R = std::max(t_cap, l_cap);
             actx  = ggml_init({64 * ggml_tensor_overhead(), nullptr, true});
             x     = ggml_new_tensor_2d(actx, GGML_TYPE_F32, C, R);
             h     = ggml_new_tensor_2d(actx, GGML_TYPE_F32, C, R);
@@ -253,7 +232,7 @@ namespace Qwen {
             att   = ggml_new_tensor_2d(actx, GGML_TYPE_F32, C, R);
             gu    = ggml_new_tensor_2d(actx, GGML_TYPE_F32, 2 * F, R);
             mlp   = ggml_new_tensor_2d(actx, GGML_TYPE_F32, F, R);
-            q16   = ggml_new_tensor_3d(actx, GGML_TYPE_F32, D, R, H);     // fp16 or fp32 queries, head-major
+            q16   = ggml_new_tensor_3d(actx, GGML_TYPE_F32, D, R, H);
             kw    = ggml_new_tensor_3d(actx, GGML_TYPE_F16, D, l_cap + t_cap, H);
             vw    = ggml_new_tensor_3d(actx, GGML_TYPE_F16, D, l_cap + t_cap, H);
             pe_img = ggml_new_tensor_2d(actx, GGML_TYPE_F32, 4 * D / 2, t_cap);
@@ -262,17 +241,16 @@ namespace Qwen {
             outp   = ggml_new_tensor_2d(actx, GGML_TYPE_F32, config.out_channels, t_cap);
             timein = ggml_new_tensor_1d(actx, GGML_TYPE_F32, 2);
             mod    = ggml_new_tensor_2d(actx, GGML_TYPE_F32, 4 * C, 2);
-            gates  = ggml_new_tensor_2d(actx, GGML_TYPE_F32, 4 * C, 2);     // tanh(mod), the gate rows used
+            gates  = ggml_new_tensor_2d(actx, GGML_TYPE_F32, 4 * C, 2);
             scale_out = ggml_new_tensor_1d(actx, GGML_TYPE_F32, C);
             ctx_in = ggml_new_tensor_2d(actx, GGML_TYPE_F32, config.context_dim, std::max<int64_t>(l_cap, 1));
             pk     = ggml_new_tensor_3d(actx, GGML_TYPE_F16, D * H, std::max<int64_t>(l_cap, 1), config.num_layers);
             pv     = ggml_new_tensor_3d(actx, GGML_TYPE_F16, D * H, std::max<int64_t>(l_cap, 1), config.num_layers);
             abuf   = ggml_backend_alloc_ctx_tensors(actx, runtime_backend);
-            prefix_len = -1;                               // the cache lived in the old buffer
+            prefix_len = -1;
             return abuf != nullptr;
         }
 
-        // ---------------------------------------------------------------- ggml graph helpers
         struct G {
             ggml_context* ctx;
             ggml_cgraph* gf;
@@ -288,9 +266,6 @@ namespace Qwen {
             node->data   = (char*) storage->data + offset;
             node->buffer = storage->buffer;
         }
-        // compute a graph on the backend's stream (no wait).  Nodes the caller did not bind get scratch space in
-        // `gu` (only the small prelude / head / txt_in graphs have such nodes, and gu is free then); views get
-        // their source's memory.
         void run(G& g, std::initializer_list<ggml_tensor*> outs) {
             for (auto* o : outs) ggml_build_forward_expand(g.gf, o);
             size_t off = 0;
@@ -307,22 +282,17 @@ namespace Qwen {
             ggml_backend_graph_compute_async(runtime_backend, g.gf);
             ggml_free(g.ctx);
         }
-        // dst[N x n] = W . src[K x n] (rows `first..`)
         void gemm(G& g, ggml_tensor* weight, ggml_tensor* src, ggml_tensor* dst, int64_t n) {
             ggml_tensor* y = ggml_mul_mat(g.ctx, weight, rows(g.ctx, src, n));
             bind(y, dst);
             ggml_build_forward_expand(g.gf, y);
         }
 
-        // ---------------------------------------------------------------- the transformer blocks
-        // rows [0, n) of x are the tokens; mrow = 0 (image) or 1 (text prefix); pe: per-token rope table;
-        // attention: image -> [cached prefix K/V of the layer, these tokens' K/V]; prefix -> causal over itself, and
-        // each layer's K/V goes into the prefix cache.
         bool blocks_pass(int64_t n, int mrow, ggml_tensor* pe, int64_t L) {
             void* s       = qi21_stream(runtime_backend);
             const float* m = (const float*) mod->data + mrow * 4 * C;
             const float *m0 = m, *m1 = m + C, *m2 = m + 2 * C, *m3 = m + 3 * C;
-            const float* tgr = (const float*) gates->data + mrow * 4 * C;   // tanh of the same row
+            const float* tgr = (const float*) gates->data + mrow * 4 * C;
             const float *t1 = tgr + C, *t3 = tgr + 3 * C;
             auto res_ln = [&](float* xx, const float* hh, const float* graw, const float* tgate, float* out,
                               const float* mm) {
@@ -330,11 +300,8 @@ namespace Qwen {
                                : qi21_res_ln_mod(s, xx, hh, graw, out, mm, (int) n, (int) C, 1e-6f);
             };
             const bool prefix = mrow == 1;
-            const int64_t kvt = prefix ? n : L + n;       // keys per head in the work K/V
+            const int64_t kvt = prefix ? n : L + n;
             const bool use_wmma = !prefix && wmma_attn && !exact_attn;
-            // fp16 queries carry ~5e-4 relative error into logits that reach the tens here: the low half of each
-            // query (q - fp16(q)) goes through a second WMMA (STRATA_QI_QSPLIT=0 drops it).  It sits in the fp32-sized
-            // q16 buffer right after the fp16 high half.
             const size_t qlo_off = (size_t) H * n * D * sizeof(ggml_fp16_t);
             float* X = (float*) x->data;
             float* Hh = (float*) h->data;
@@ -346,7 +313,7 @@ namespace Qwen {
                 int ldq = (int) C;
                 {
                     G g = begin();
-                    if (wqkv != nullptr) {                 // [3C x n] into gu (free here), q | k | v per token
+                    if (wqkv != nullptr) {
                         gemm(g, wqkv, h, gu, n);
                         qs = (const float*) gu->data;
                         ks = qs + C;
@@ -366,9 +333,8 @@ namespace Qwen {
                                    use_wmma && qsplit ? (char*) q16->data + qlo_off : nullptr, use_wmma ? 1 : 0, (int) n, kw->data, vw->data, (int) kvt, (int) off, (int) n, (int) H,
                                    1e-6f);
                 if (rc) break;
-                const size_t pbytes = (size_t) L * D * sizeof(ggml_fp16_t);   // one head's prefix rows
+                const size_t pbytes = (size_t) L * D * sizeof(ggml_fp16_t);
                 if (prefix) {
-                    // keep this layer's text K/V (head-major rows 0..n) in the prefix cache, as [H][n][D]
                     for (int64_t hh = 0; hh < H && rc == 0; ++hh) {
                         char* pkd = (char*) pk->data + i * pk->nb[2] + hh * n * D * sizeof(ggml_fp16_t);
                         char* pvd = (char*) pv->data + i * pv->nb[2] + hh * n * D * sizeof(ggml_fp16_t);
@@ -389,7 +355,6 @@ namespace Qwen {
                     }
                     if (rc) break;
                     if (exact_attn) {
-                        // reference: fp32 attention (fp16 K/V as every path has them), slow; STRATA_QI_EXACT_ATTN=1
                         rc = qi21_attn_causal(s, (const float*) q16->data, (int) n, kw->data, vw->data, (int) kvt,
                                               (float*) att->data, (int) H, (int) n, (int) kvt, 0);
                     } else if (use_wmma) {
@@ -397,7 +362,6 @@ namespace Qwen {
                                             kw->data, vw->data, (int) kvt, (float*) att->data, (int) H, (int) n,
                                             (int) kvt);
                     } else {
-                        // ggml's flash attention (what sd.cpp runs on this backend)
                         G g = begin();
                         ggml_tensor* qt = ggml_view_3d(g.ctx, q16, D, n, H, D * sizeof(float), n * D * sizeof(float), 0);
                         ggml_tensor* kt = ggml_view_3d(g.ctx, kw, D, kvt, H, D * sizeof(ggml_fp16_t),
@@ -442,7 +406,6 @@ namespace Qwen {
             return rc == 0;
         }
 
-        // ---------------------------------------------------------------- compute
         sd::Tensor<float> compute(int n_threads, const DiffusionParams& inputs) override {
             if (disabled) return QwenImage21Runner::compute(n_threads, inputs);
             const auto& xin     = tensor_or_empty(inputs.x);
@@ -479,7 +442,6 @@ namespace Qwen {
                 fail("not enough GPU memory for the activations");
                 return QwenImage21Runner::compute(n_threads, inputs);
             }
-            // rope tables: sd.cpp's own layout and embedding for [text, image]
             std::vector<std::pair<int64_t, int64_t>> shapes{{Hd, Wd}};
             QwenImage21Layout layout;
             try {
@@ -504,7 +466,6 @@ namespace Qwen {
                 return QwenImage21Runner::compute(n_threads, inputs);
             }
             ggml_backend_tensor_set(pe_img, pe_all.data() + Lt * per_tok, 0, T * per_tok * sizeof(float));
-            // timestep embedding -> modulation rows (image: t, prefix: 0) and the final scale
             const float tv[2] = {inputs.timesteps->data()[0], 0.f};
             ggml_backend_tensor_set(timein, tv, 0, sizeof(tv));
             {
@@ -526,7 +487,6 @@ namespace Qwen {
                 fail("the gate kernel failed");
                 return QwenImage21Runner::compute(n_threads, inputs);
             }
-            // the text prefix: once per condition
             uint64_t key = extra != nullptr ? extra->prefix_id : 0;
             {
                 uint64_t hsh = 1469598103934665603ull;
@@ -539,7 +499,6 @@ namespace Qwen {
                 ggml_backend_tensor_set(pe_txt, pe_all.data(), 0, Lt * per_tok * sizeof(float));
                 ggml_backend_tensor_set(ctx_in, context.data(), 0, Lt * config.context_dim * sizeof(float));
                 {
-                    // txt_in: zero-centered RMSNorm (weight + 1) -> in_layer -> GELU -> out_layer, into x
                     G g = begin();
                     ggml_tensor* t  = ggml_rms_norm(g.ctx, rows(g.ctx, ctx_in, Lt), 1e-6f);
                     ggml_tensor* nw = ggml_scale_bias(g.ctx, w("txt_in.text_norm.weight"), 1.f, 1.f);
@@ -557,7 +516,6 @@ namespace Qwen {
                 prefix_key = key;
                 prefix_len = Lt;
             }
-            // the image tokens: patchify (patch 1: token h*W + w, channels), img_in, the blocks, the output head
             {
                 std::vector<float> tok((size_t) T * config.in_channels);
                 const float* xs = xin.data();
@@ -596,6 +554,6 @@ namespace Qwen {
         }
     };
 
-}  // namespace Qwen
+}
 
-#endif  // __SD_MODEL_DIFFUSION_QWEN_IMAGE_2_1_NATIVE_H__
+#endif

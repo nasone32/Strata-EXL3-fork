@@ -1,6 +1,3 @@
-// gemm_vary: the expert GEMMs of a prompt see a different row count every call.  Does oneMKL pay per distinct M (kernel
-// generation / lookup), and how much do rows that are not a multiple of 8, 16 or 32 cost?
-//   gemm_vary [calls=3000]
 #include <sycl/sycl.hpp>
 #include <oneapi/mkl.hpp>
 #include <chrono>
@@ -22,7 +19,6 @@ int main(int argc, char** argv) {
     const Shape shapes[] = {{"gate/up", 1280, N}, {"down", N, 640}};
     std::mt19937 rng(7);
     std::vector<int> ts(calls);
-    // skewed like a prompt's per-expert row counts: many small, a few large
     for (int& t : ts) { const double u = std::generate_canonical<double, 20>(rng); t = 1 + (int) (400.0 * u * u * u * u * 3.8); if (t > 1500) t = 1500; }
     double mean_t = 0; for (int t : ts) mean_t += t; mean_t /= calls;
     std::printf("rows per call: mean %.0f\n", mean_t);

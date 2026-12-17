@@ -1,9 +1,3 @@
-// src/kernels/dequant_wide_parity.cpp - the wide dequant kernels (a thread per 8 values, dequant_bf16.cu) against the
-// per-group ones, bitwise, for Q4_K / Q5_K / Q6_K / IQ4_XS into FP16, BF16 and FP32: whole tensors, row slices and a
-// padded row stride, on blocks with sane fields and on raw random bytes (NaN and Inf scales included).
-//
-//     build/dequant_wide_parity [--bench]
-// --bench adds each kernel's time per call on the prompt path's shapes (FP16 out).  Exit 0: every case bitwise equal.
 #include "strata/kernels/dequant_bf16.hpp"
 
 #include <cuda_runtime.h>
@@ -21,7 +15,7 @@ namespace K = strata::kernels;
 static void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "dequant_wide_parity: %s: %s\n", what, cudaGetErrorString(e)); std::exit(2); }
 }
-static uint16_t f2h(float f) {   // FP32 -> FP16 bits, round to nearest even (normal range only: the scales below)
+static uint16_t f2h(float f) {
     uint32_t u;
     std::memcpy(&u, &f, 4);
     const uint32_t sign = (u >> 16) & 0x8000u;
@@ -36,7 +30,6 @@ static uint16_t f2h(float f) {   // FP32 -> FP16 bits, round to nearest even (no
 struct Type { int id; const char* name; int block_bytes; };
 static const Type kTypes[] = {{12, "Q4_K", 144}, {13, "Q5_K", 176}, {14, "Q6_K", 210}, {23, "IQ4_XS", 136}};
 
-// `sane`: random codes and scales with a block scale in a weight's range; else raw random bytes
 static std::vector<uint8_t> make_blocks(const Type& t, int64_t rows, int64_t cols, bool sane, uint32_t seed) {
     std::mt19937 rng(seed);
     const int64_t nb = rows * (cols / 256);
@@ -72,13 +65,12 @@ int main(int argc, char** argv) {
                 uint8_t* db = nullptr;
                 ck(cudaMalloc((void**) &db, hb.size()), "blocks");
                 ck(cudaMemcpy(db, hb.data(), hb.size(), cudaMemcpyHostToDevice), "upload");
-                const int64_t ldp = cols + 64;                      // the padded stride (dequant_f16_ld)
+                const int64_t ldp = cols + 64;
                 const size_t cap = (size_t) rows * (size_t) ldp * 4;
                 uint8_t *o0 = nullptr, *o1 = nullptr;
                 ck(cudaMalloc((void**) &o0, cap), "out0");
                 ck(cudaMalloc((void**) &o1, cap), "out1");
                 std::vector<uint8_t> h0(cap), h1(cap);
-                // what: 0 FP16, 1 BF16, 2 FP32, 3 FP16 with the padded stride, 4 FP16 of a row slice
                 for (int what = 0; what < 5; ++what) {
                     const int64_t r0 = what == 4 ? rows / 3 : 0, nr = what == 4 ? rows - rows / 3 - rows / 5 : rows;
                     if (nr <= 0) continue;
@@ -101,7 +93,6 @@ int main(int argc, char** argv) {
                                     sane ? "sane" : "raw", what, nd, first);
                         ++failures;
                     }
-                    // the default-pattern bytes outside the written values must be untouched by both (the padded stride's gaps)
                     if (what == 3) {
                         size_t bad = 0;
                         for (int64_t r = 0; r < nr; ++r)

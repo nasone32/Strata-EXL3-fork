@@ -17,8 +17,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools" / "hip"))
 sys.path.insert(0, str(ROOT))
 
-import dll_closure as dc  # noqa: E402
-import setup  # noqa: E402
+import dll_closure as dc
+import setup
 
 
 def fake_pe(imports, delay=()):
@@ -83,11 +83,11 @@ class Closure(unittest.TestCase):
             (d / "msvcp140.dll").write_bytes(fake_pe(["VCRUNTIME140.dll", "api-ms-win-crt-heap-l1-1-0.dll"]))
             (d / "vcruntime140.dll").write_bytes(fake_pe(["KERNEL32.dll"]))
             (d / "amd_comgr.dll").write_bytes(fake_pe(["msvcp140.dll"]))
-            (d / "hipblas.dll").write_bytes(fake_pe(["amdhip64_7.dll", "rocblas.dll"]))     # not a root: left out
+            (d / "hipblas.dll").write_bytes(fake_pe(["amdhip64_7.dll", "rocblas.dll"]))
             got = dc.dll_closure(d, ["AmdHip64_7.dll", "amd_comgr.dll", "not_there.dll"])
             self.assertEqual(sorted(x.lower() for x in got),
                              ["amd_comgr.dll", "amdhip64_7.dll", "msvcp140.dll", "rocm_kpack.dll", "vcruntime140.dll"])
-            self.assertEqual(got[:2], ["AmdHip64_7.dll", "amd_comgr.dll"])               # roots first, as spelled
+            self.assertEqual(got[:2], ["AmdHip64_7.dll", "amd_comgr.dll"])
 
     def test_cycle_terminates(self):
         with tempfile.TemporaryDirectory() as d:
@@ -109,7 +109,7 @@ class Closure(unittest.TestCase):
             got = dc.dll_closure(Path(d) / "rocm" / "bin", ["amdhip64_7.dll", "amd_comgr.dll"])
             self.assertEqual(sorted(got), ["amd_comgr.dll", "amdhip64_7.dll", "msvcp140.dll", "rocm_kpack.dll",
                                            "vcruntime140.dll", "vcruntime140_1.dll"])
-            self.assertNotIn("hipblas.dll", got)            # strata.exe loads that one from rocm/bin by PATH
+            self.assertNotIn("hipblas.dll", got)
 
 
 class SetupCopy(unittest.TestCase):
@@ -127,7 +127,6 @@ class SetupCopy(unittest.TestCase):
             (rb / "amd_comgr.dll").write_bytes(fake_pe(["msvcp140.dll"]))
             (rb / "rocblas.dll").write_bytes(fake_pe(["amdhip64_7.dll"]))
             (rb / "hipblas.dll").write_bytes(fake_pe(["rocblas.dll"]))
-            # a 0.1.40.2 install: the two runtime DLLs beside the exe, and nothing else
             (eng / "amdhip64_7.dll").write_bytes((rb / "amdhip64_7.dll").read_bytes())
             with mock.patch.object(setup, "warn", lambda *a: None):
                 setup.hip_runtime_beside_exe(eng)
@@ -138,7 +137,7 @@ class SetupCopy(unittest.TestCase):
             self.assertFalse((eng / "hipblas.dll").exists())
             before = {p.name: p.stat().st_mtime_ns for p in eng.glob("*.dll")}
             with mock.patch.object(setup, "warn", lambda *a: None):
-                setup.hip_runtime_beside_exe(eng)           # a second run changes nothing
+                setup.hip_runtime_beside_exe(eng)
             self.assertEqual(before, {p.name: p.stat().st_mtime_ns for p in eng.glob("*.dll")})
 
     def test_unreadable_helper_falls_back_to_the_runtime_pair(self):
@@ -147,7 +146,7 @@ class SetupCopy(unittest.TestCase):
             (d / "amdhip64_7.dll").write_bytes(b"x")
             (d / "amd_comgr.dll").write_bytes(b"y")
             (d / "rocm_kpack.dll").write_bytes(b"z")
-            with mock.patch.object(setup, "ROOT", d):        # no tools/hip/dll_closure.py under this root
+            with mock.patch.object(setup, "ROOT", d):
                 self.assertEqual(setup.hip_runtime_closure(d), ["amd_comgr.dll", "amdhip64_7.dll"])
 
 

@@ -50,16 +50,12 @@ class LoaderTests(unittest.TestCase):
                 def edit(tensors):
                     t = tensors["linear.trellis"]
                     t["shape"] = shape
-                    # Give the malformed geometry its correct byte count; fail in linear(), not file parsing.
                     count = 2
                     for dim in shape:
                         count *= dim
                     t["data_offsets"][1] = count
                 result = self.run_model(edit, pad=True)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                # Half-integer K is a supported bitrate now (mul1 only): a shape like [8, 8, 24]
-                # is RECOGNIZED as K = 1.5 and rejected for its missing mul1 marker instead of the
-                # geometry rule; the malformed shapes keep failing the geometry rule.
                 self.assertTrue("K=1..8 in 0.5 steps" in result.stderr or
                                 "requires the mul1 codebook" in result.stderr, result.stderr)
 
@@ -109,7 +105,7 @@ class WaveSyncTests(unittest.TestCase):
     warm repeats and the prefill -> run() -> decode-window phase sequence."""
 
     def test_wave_sync_matches_per_tile(self):
-        experts, bits, ki_gu, nj_gu = 80, 4, 160, 40   # gate/up 2560->640, down 640->2560
+        experts, bits, ki_gu, nj_gu = 80, 4, 160, 40
         tensors, offset, payload = {}, 0, bytearray()
 
         def add(name, dtype, shape, nbytes):
@@ -140,15 +136,14 @@ class WaveSyncTests(unittest.TestCase):
         for e in range(experts):
             for p, (proj, ki, nj) in enumerate((("gate_proj", ki_gu, nj_gu), ("up_proj", ki_gu, nj_gu),
                                                 ("down_proj", nj_gu, ki_gu))):
-                seed = 7919 * e + 104729 * p + 12345   # distinct per (expert, projection)
+                seed = 7919 * e + 104729 * p + 12345
                 base = f"model.language_model.layers.0.mlp.experts.{e}.{proj}"
-                n = ki * nj * bits * 32   # uint16 words: ki*nj*(bits*16) * 2 bytes
+                n = ki * nj * bits * 32
                 add(base + ".trellis", "I16", [ki, nj, bits * 16], n)
                 payload += stream(seed, n)
                 add(base + ".suh", "F16", [ki * 16], ki * 32); payload += scales(seed + 1, ki * 16)
                 add(base + ".svh", "F16", [nj * 16], nj * 32); payload += scales(seed + 2, nj * 16)
                 add(base + ".mul1", "I16", [1], 2); payload += b"\x00\x00"
-        # A second layer with a different K and FFN width exercises rank/layer offsets.
         for e in range(16):
             for p, (proj, ki, nj) in enumerate((("gate_proj", 160, 8), ("up_proj", 160, 8),
                                                ("down_proj", 8, 160))):

@@ -48,9 +48,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ab_engine import PROMPTS, long_prompt          # noqa: E402  the same three short questions and word list
-from agent_turns_bench import SYSTEM, TOOLS         # noqa: E402  the same agent system prompt and tool list
-import serve_load                                   # noqa: E402  the burst client for --clients
+from ab_engine import PROMPTS, long_prompt
+from agent_turns_bench import SYSTEM, TOOLS
+import serve_load
 
 SCHEMA = 1
 CHAT_MAX_TOKENS = 100
@@ -58,11 +58,10 @@ LONG_MAX_TOKENS = 24
 AGENT_MAX_TOKENS = 64
 AGENT_TURNS = 5
 AGENT_WORDS = 1500
-AGENT_MIN_CONTEXT = 10240      # the last turn of the session holds about 10K tokens
+AGENT_MIN_CONTEXT = 10240
 BURST_MAX_TOKENS = 128
 
 
-# --------------------------------------------------------------------------------------------------------- redaction
 def redactor(extra: list[str] = (), key: str = ""):
     """-> f(text) -> text with this machine's home folders, user and host names, the Strata folder, IP addresses and the
     API key replaced.  Applied to everything that is written or printed from the server's or the machine's own text."""
@@ -80,7 +79,7 @@ def redactor(extra: list[str] = (), key: str = ""):
     add(tempfile.gettempdir(), "<tmp>")
     try:
         add(getpass.getuser(), "<user>", True)
-    except Exception:                                   # noqa: BLE001
+    except Exception:
         pass
     add(socket.gethostname(), "<host>", True)
     add(platform.node(), "<host>", True)
@@ -111,7 +110,6 @@ def redact_obj(obj, red):
     return red(obj) if isinstance(obj, str) else obj
 
 
-# ---------------------------------------------------------------------------------------------------------- HTTP
 def http_json(base: str, path: str, key: str = "", timeout: float = 20):
     req = urllib.request.Request(base + path, headers={"Authorization": "Bearer " + key} if key else {})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -121,7 +119,7 @@ def http_json(base: str, path: str, key: str = "", timeout: float = 20):
 def try_json(base, path, key="", timeout=20):
     try:
         return http_json(base, path, key, timeout)
-    except Exception:                                   # noqa: BLE001
+    except Exception:
         return None
 
 
@@ -168,7 +166,7 @@ def chat(base: str, key: str, messages: list, max_tokens: int, think: bool = Fal
                     timings = j["timings"]
     except urllib.error.HTTPError as e:
         err = f"HTTP {e.code}: {e.read()[:200]!r}"
-    except Exception as e:                              # noqa: BLE001
+    except Exception as e:
         err = repr(e)[:300]
     total = time.perf_counter() - t0
     return {"first": first, "total": total, "text": "".join(text), "usage": usage, "timings": timings, "err": err,
@@ -201,7 +199,6 @@ def digest(r: dict) -> dict:
             "drafts_offered": t.get("draft_n"), "drafts_accepted": t.get("draft_n_accepted")}
 
 
-# ----------------------------------------------------------------------------------------------------- statistics
 def stat(values) -> dict | None:
     v = [x for x in values if isinstance(x, (int, float))]
     if not v:
@@ -220,7 +217,6 @@ def pctl(values, p):
     return serve_load.pct(values, p)
 
 
-# ---------------------------------------------------------------------------------------------------- the suite
 class Suite:
     def __init__(self, base, key, ctx, runs, think, log=print, want_clients=0, want_long=False, quick=False):
         self.base, self.key, self.ctx, self.runs, self.think, self.log = base, key, ctx, runs, think, log
@@ -354,7 +350,6 @@ class Suite:
         follow = [[d for d in s if d["ok"] and d["turn"] > 0] for s in sessions]
         hit = [sum(d["reused_tokens"] or 0 for d in s) / max(1, sum(d["prompt_tokens"] or 0 for d in s)) * 100
                for s in follow if s]
-        # earlier conversation read again: what the previous turn held (prompt + its reply) minus what this turn reused
         reread, fresh = [], []
         for s in sessions:
             s = [d for d in s if d["ok"]]
@@ -429,7 +424,6 @@ def summary_metrics(out: dict) -> dict:
     return m
 
 
-# -------------------------------------------------------------------------------------------------- the machine
 def run_cmd(cmd, timeout=15) -> str:
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, encoding="utf-8", errors="replace")
@@ -442,7 +436,7 @@ def total_ram_gib() -> float | None:
     try:
         import psutil
         return round(psutil.virtual_memory().total / 2 ** 30, 1)
-    except Exception:                                   # noqa: BLE001
+    except Exception:
         pass
     try:
         for line in Path("/proc/meminfo").read_text().splitlines():
@@ -461,7 +455,7 @@ def total_ram_gib() -> float | None:
             ms.l = ctypes.sizeof(MS)
             ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms))
             return round(ms.total / 2 ** 30, 1)
-        except Exception:                               # noqa: BLE001
+        except Exception:
             pass
     return None
 
@@ -501,15 +495,13 @@ def gpu_info_local() -> dict:
         if m2:
             info["rocm_driver"] = m2.group(1)
     if not info["gpus"] and os.name == "nt":
-        # #1587: Windows with only an AMD card has neither nvidia-smi nor rocm-smi; the display class in the registry
-        # names the card, its VRAM and its driver (the run was labelled "CPU only" before)
         try:
             if str(ROOT) not in sys.path:
                 sys.path.insert(0, str(ROOT))
             from serve.telemetry import windows_amd_cards
             info["gpus"] = [{"name": c["name"], "vram_mib": (c["vram_bytes"] >> 20) if c["vram_bytes"] else None,
                              "driver": c["driver"]} for c in windows_amd_cards()]
-        except Exception:   # noqa: BLE001 - a report without the card's name is still a report
+        except Exception:
             pass
     return info
 
@@ -605,8 +597,6 @@ def collect_machine(base: str, key: str, cfg: dict | None, gpu_arg: str | None =
     eng = metrics.get("engine") or {}
     local = gpu_info_local()
     view = config_view(cfg) if cfg else {}
-    # #1985: only the GPUs the engine uses - the config's / --gpu selection; with none given the engine runs on one card
-    # (the one the server reports), not on every card the PC has
     used = local["gpus"]
     sel = gpu_selection(cfg, gpu_arg)
     if sel:
@@ -617,13 +607,10 @@ def collect_machine(base: str, key: str, cfg: dict | None, gpu_arg: str | None =
     gpu_names = [g["name"] for g in used] or ([static["gpu_name"]] if static.get("gpu_name") else [])
     m = status.get("machine") or {}
     vram_mib = (m.get("gpu") or {}).get("total_mib") or None
-    # #2001: the server names the cards it reads (" + " between them).  A name nvidia-smi does not list means the
-    # engine runs on another vendor's card (an Intel Arc beside a GeForce): the server's names are the right ones, and
-    # so is its VRAM total - the PC's NVIDIA cards were not used.
     served = [n for n in (static.get("gpu_name") or "").split(" + ") if n and n != "?"]
     if served and not all(n in {g["name"] for g in local["gpus"]} for n in served):
         gpu_names, used = served, []
-        local = {**local, "cuda": None}            # the PC's CUDA belongs to cards the engine did not use
+        local = {**local, "cuda": None}
     elif used and used[0].get("vram_mib"):
         vram_mib = sum(g.get("vram_mib") or 0 for g in used)
     n_ctx = None
@@ -647,7 +634,6 @@ def collect_machine(base: str, key: str, cfg: dict | None, gpu_arg: str | None =
     }
 
 
-# --------------------------------------------------------------------------------------------------- the server
 def find_configs(folder: Path = ROOT) -> list[Path]:
     out = []
     for p in folder.glob("strata-*.json"):
@@ -690,7 +676,7 @@ def start_server(cfg_path: Path, port: int, gpu: str | None, log_path: Path):
         cfg = None
     if isinstance(cfg, dict):
         safe, removed = without_profile_save(cfg)
-        if removed:                       # a copy beside the log: the user's config file is not touched
+        if removed:
             print("Note: the bench starts this model without --expert-profile-save, so its short prompts do not "
                   "overwrite your saved expert profile.", file=sys.stderr)
             tmp = log_path.with_suffix(".config.json")
@@ -738,7 +724,6 @@ def log_excerpt(path: Path, limit: int = 80) -> list[str]:
     return out[:limit]
 
 
-# --------------------------------------------------------------------------------------------------- the report
 def slug(text: str, limit: int = 40) -> str:
     s = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
     return s[:limit].strip("-") or "unknown"
@@ -748,8 +733,7 @@ def gpu_slug(machine: dict) -> str:
     names = machine.get("gpu") or []
     if not names:
         return "cpu"
-    # #2062: the cards one by one when they differ (rtx-5070-ti-plus-rtx-a4000), "2x-" only for identical ones
-    groups: list[list] = []                              # [name, count], in the order the cards are listed
+    groups: list[list] = []
     for name in names:
         same = next((g for g in groups if g[0] == name), None)
         if same:
@@ -916,7 +900,6 @@ def write_results(res: dict, parent: Path, red, log_lines: list[str]) -> Path:
     return d
 
 
-# --------------------------------------------------------------------------------------------------------- main
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Measure this Strata install and write a shareable report (see the top of this file).")
     ap.add_argument("--config", help="the model config to run (default: the newest strata-*.json of this folder)")
@@ -993,7 +976,7 @@ def main(argv=None) -> int:
             say(f"Note: the server runs {slots} request(s) at a time (--batch), so {a.clients} clients will partly wait their turn.")
         say("Running the suite (about 3-10 minutes) ...")
         out = suite.run()
-        machine = collect_machine(base, key, cfg, a.gpu)      # again: VRAM and the cache after the work
+        machine = collect_machine(base, key, cfg, a.gpu)
         if not machine.get("gpu"):
             machine["gpu"] = pre.get("gpu")
         res = {"schema": SCHEMA, "tool": "tools/strata_bench.py", "date": datetime.date.today().isoformat(),

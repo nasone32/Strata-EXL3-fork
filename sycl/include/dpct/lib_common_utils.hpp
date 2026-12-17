@@ -26,9 +26,6 @@ namespace dpct {
 
 enum class version_field : int { major, minor, update, patch };
 
-/// Returns the requested field of Intel(R) oneAPI Math Kernel Library version.
-/// \param field The version information field (major, minor, update or patch).
-/// \param result The result value.
 inline void mkl_get_version(version_field field, int *result) {
 #ifndef __INTEL_MKL__
   throw std::runtime_error("The oneAPI Math Kernel Library (oneMKL) Interfaces "
@@ -101,21 +98,14 @@ enum class compute_type : int {
 };
 
 #ifdef DPCT_USM_LEVEL_NONE
-/// Cast a "rvalue reference to a temporary object" to an "lvalue reference to
-/// that temporary object".
-/// CAUTION:
-/// The returned lvalue reference is available only before the last step in
-/// evaluating the full-expression that contains this function call.
-/// \param [in] temporary_object The rvalue reference to a temporary object.
-/// \returns The lvalue reference to that temporary object.
 template <typename T>
 inline typename std::enable_if_t<std::is_rvalue_reference_v<T &&>, T &>
 rvalue_ref_to_lvalue_ref(T &&temporary_object) {
   return temporary_object;
 }
 #endif
-} // namespace dpct
+}
 
 #include "detail/lib_common_utils_detail.hpp"
 
-#endif // __DPCT_LIB_COMMON_UTILS_HPP__
+#endif

@@ -16,8 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import setup  # noqa: E402
-import test_setup_golden as g  # noqa: E402
+import setup
+import test_setup_golden as g
 
 PC64 = (63.7, [g.card(0, "NVIDIA GeForce RTX 5070", 11.9, "120")])
 
@@ -44,7 +44,7 @@ class RerunKeepsSize(unittest.TestCase):
         out, cfg, asked = self.run_setup(["--family", "qwen", "--setup", "--no-start"], [earlier("IQ3_XXS")])
         self.assertEqual(cfg["model_name"], "qwen3.8-flash-next-iq3_xxs", out[-1500:])
         line_s = next(x for x in out.splitlines() if " IQ3_S " in x or " IQ3_S\t" in x or "IQ3_S    " in x)
-        self.assertIn("(recommended)", line_s)            # still marked, still a choice
+        self.assertIn("(recommended)", line_s)
         line_xxs = next(x for x in out.splitlines() if "IQ3_XXS" in x and "download" in x)
         self.assertIn("(installed)", line_xxs)
         self.assertTrue(any("Which size?" in a for a in asked))
@@ -59,7 +59,6 @@ class RerunKeepsSize(unittest.TestCase):
         self.assertEqual(cfg["model_name"], "qwen3.8-flash-next-iq3_s")
 
     def test_another_family_is_not_touched(self):
-        # a Qwen IQ3_XXS install does not pre-select anything for the Unsloth family
         _, cfg, _ = self.run_setup(["--family", "unsloth", "--setup", "--no-start"], [earlier("IQ3_XXS")])
         self.assertIn("unsloth", cfg["model_name"])
 
@@ -74,7 +73,7 @@ class RerunKeepsSize(unittest.TestCase):
                 p.write_text(json.dumps(cfg))
                 paths.append(p)
             names = [m for m in setup.MODELS if "qwen" in setup.MODELS[m].get("families", ("qwen", "swift"))]
-            self.assertEqual(setup.installed_size("qwen", names, paths), "IQ3_S")       # first = most recently used
+            self.assertEqual(setup.installed_size("qwen", names, paths), "IQ3_S")
             self.assertEqual(setup.installed_size("qwen", names, paths[1:]), "Q2_0")
             self.assertIsNone(setup.installed_size("qwen", names, []))
 
@@ -92,7 +91,7 @@ class RerunKeepsOwnEnv(unittest.TestCase):
         kept = setup.carry_over(dict(self.OLD), new)
         self.assertEqual(new["env"], {"STRATA_ROUTE_TAIL_SKIP": "0", "STRATA_MMQ_KQ": "1", "STRATA_HC_Q8": "0", "MY_VAR": "1"})
         self.assertIn("env STRATA_ROUTE_TAIL_SKIP", kept)
-        self.assertNotIn("env STRATA_RESIDENT_PIN", kept)             # the older entries stay setup's own
+        self.assertNotIn("env STRATA_RESIDENT_PIN", kept)
 
     def test_an_unsloth_config_gets_setups_values_not_the_old_ones(self):
         new = {"model_name": "qwen3.8-flash-next-unsloth-ud-q4_k_xl", "env": {"STRATA_HC_Q8": "1"}}

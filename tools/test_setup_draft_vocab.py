@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 
 class SavedChoice(unittest.TestCase):
@@ -45,17 +45,15 @@ class Refresh(unittest.TestCase):
             (rt / "draft_vocab.bin").write_bytes((ROOT / "data" / setup.DRAFT_VOCABS["cjk"]).read_bytes())
             setup.refresh_draft_vocab(rt, "cyrillic")
             self.assertEqual(hashlib.sha256((rt / "draft_vocab.bin").read_bytes()).hexdigest(), want)
-            setup.refresh_draft_vocab(rt, "cyrillic")                       # again: nothing changes
+            setup.refresh_draft_vocab(rt, "cyrillic")
             self.assertEqual(hashlib.sha256((rt / "draft_vocab.bin").read_bytes()).hexdigest(), want)
 
 
     def test_fr_replaces_a_shipped_subset_and_back(self):
-        # #597: the French subset is a shipped one too - a later --draft-vocab cjk (or en) replaces it again, while a
-        # subset made by hand stays
         data = ROOT / "data"
         if not (data / setup.DRAFT_VOCABS["fr"]).exists():
             self.skipTest("data/draft_vocab_fr.bin is not in this checkout")
-        sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()   # noqa: E731
+        sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
         with tempfile.TemporaryDirectory() as d:
             rt = Path(d)
             (rt / "draft_vocab.bin").write_bytes((data / setup.DRAFT_VOCABS["en"]).read_bytes())
@@ -63,12 +61,11 @@ class Refresh(unittest.TestCase):
             self.assertEqual(sha(rt / "draft_vocab.bin"), sha(data / setup.DRAFT_VOCABS["fr"]))
             setup.refresh_draft_vocab(rt, "cjk")
             self.assertEqual(sha(rt / "draft_vocab.bin"), sha(data / setup.DRAFT_VOCABS["cjk"]))
-            (rt / "draft_vocab.bin").write_bytes(bytes([1, 0, 0, 0]))   # made by hand: kept
+            (rt / "draft_vocab.bin").write_bytes(bytes([1, 0, 0, 0]))
             setup.refresh_draft_vocab(rt, "fr")
             self.assertEqual((rt / "draft_vocab.bin").read_bytes(), bytes([1, 0, 0, 0]))
 
     def test_fr_holds_the_en_subset_in_its_order(self):
-        # built with tools/draft_vocab.py --base data/draft_vocab_en.bin --corpus ...: the base first, unchanged
         from array import array
         data = ROOT / "data"
         if not (data / setup.DRAFT_VOCABS["fr"]).exists():
@@ -88,11 +85,11 @@ class SharedFolder(unittest.TestCase):
         self.data = ROOT / "data"
         if not all((self.data / setup.DRAFT_VOCABS[c]).exists() for c in ("cjk", "cyrillic", "en")):
             self.skipTest("the shipped draft subsets are not in this checkout")
-        self.sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()   # noqa: E731
+        self.sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
 
     def run_update(self, rt, cfgs):
         done: set = set()
-        for cfg in cfgs:                                                    # update_install's loop, newest first
+        for cfg in cfgs:
             setup.refresh_shared_draft_vocab(cfg, done)
         return self.sha(rt / "draft_vocab.bin")
 
@@ -101,7 +98,7 @@ class SharedFolder(unittest.TestCase):
             rt = Path(d)
             (rt / "draft_vocab.bin").write_bytes((self.data / setup.DRAFT_VOCABS["cyrillic"]).read_bytes())
             in_use = {"args": ["--mtp", str(rt), "--spec", "4"], "draft_vocab": "cyrillic"}
-            older = {"args": ["--mtp", str(rt), "--spec", "4"]}             # no key: the default subset (cjk)
+            older = {"args": ["--mtp", str(rt), "--spec", "4"]}
             self.assertEqual(self.run_update(rt, [in_use, older]), self.sha(self.data / setup.DRAFT_VOCABS["cyrillic"]))
             self.assertEqual(self.run_update(rt, [older, in_use]), self.sha(self.data / setup.DRAFT_VOCABS["cjk"]))
 
@@ -137,7 +134,6 @@ class SmallCardNote(unittest.TestCase):
             self.assertEqual(setup.draft_vocab_note(vram, chosen), [], (vram, chosen))
 
     def test_sizes_follow_the_shipped_subsets(self):
-        # the MiB the note gives scale with the subsets' token counts (4 bytes per token id in data/)
         sizes = {}
         for choice, name in setup.DRAFT_VOCABS.items():
             p = ROOT / "data" / name

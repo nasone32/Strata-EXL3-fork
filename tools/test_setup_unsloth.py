@@ -20,7 +20,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 M = "UD-Q4_K_XL"
 REV = "38bb39ee97821de2c9009abb7e93950eec396e66"
@@ -42,10 +42,10 @@ class Pins(unittest.TestCase):
             self.assertRegex(sha, r"^[0-9a-f]{64}$")
         self.assertEqual(fam["hf"].format(q=M),
                          f"https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/{REV}/UD-Q4_K_XL/")
-        self.assertEqual(setup.MODELS[M]["families"], ("unsloth",))   # no other family lists it
-        self.assertFalse(setup.MODELS[M].get("experimental"))         # MODEL-UPDATE Phase 2: official
+        self.assertEqual(setup.MODELS[M]["families"], ("unsloth",))
+        self.assertFalse(setup.MODELS[M].get("experimental"))
         self.assertFalse(fam.get("experimental"))
-        self.assertEqual(list(setup.FAMILIES)[0], "qwen")             # not the default choice
+        self.assertEqual(list(setup.FAMILIES)[0], "qwen")
 
     def test_not_in_the_other_families(self):
         for f in ("qwen", "swift", "coder"):
@@ -54,12 +54,12 @@ class Pins(unittest.TestCase):
 
 class Budget(unittest.TestCase):
     def test_ram_less_24(self):
-        self.assertEqual(setup.resident_budget_gib(M, 63.7), 40)       # this PC (64 GB): the measured setting
+        self.assertEqual(setup.resident_budget_gib(M, 63.7), 40)
         self.assertEqual(setup.resident_budget_gib(M, 47.8), 24)
-        self.assertEqual(setup.resident_budget_gib(M, 96), 71)         # at most all of the experts (77 GB = 71.7 GiB)
+        self.assertEqual(setup.resident_budget_gib(M, 96), 71)
         self.assertEqual(setup.resident_budget_gib(M, 256), 71)
-        self.assertEqual(setup.resident_budget_gib(M, 20), 8)          # the floor
-        self.assertEqual(setup.resident_budget_gib(M, 63.7, 1.7), 38)  # a KV cache streamed to RAM comes out of it
+        self.assertEqual(setup.resident_budget_gib(M, 20), 8)
+        self.assertEqual(setup.resident_budget_gib(M, 63.7, 1.7), 38)
 
 
 def quiet(fn, *args):
@@ -89,11 +89,11 @@ class Sha256(unittest.TestCase):
         self.assertIsNone(code, out)
         self.assertIn(f"sha256 {self.sha}", self.f.with_name(self.f.name + ".done").read_text())
         with mock.patch("hashlib.sha256", side_effect=AssertionError("hashed again")):
-            code, out = quiet(setup.verify_sha256, self.f, 6000, self.sha)    # the mark says it was checked
+            code, out = quiet(setup.verify_sha256, self.f, 6000, self.sha)
         self.assertIsNone(code, out)
 
     def test_a_download_mark_alone_is_not_enough(self):
-        setup.mark(self.f)                                             # the download's finish mark (a date)
+        setup.mark(self.f)
         with mock.patch("hashlib.sha256", wraps=hashlib.sha256) as h:
             code, out = quiet(setup.verify_sha256, self.f, 6000, self.sha)
         self.assertIsNone(code, out)
@@ -105,7 +105,7 @@ class Sha256(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("wrong SHA-256", out)
         self.assertFalse(self.f.exists())
-        self.assertFalse(self.f.with_name(self.f.name + ".done").exists())   # downloaded again next time
+        self.assertFalse(self.f.with_name(self.f.name + ".done").exists())
 
     def test_wrong_size(self):
         code, out = quiet(setup.verify_sha256, self.f, 6001, self.sha)
@@ -183,11 +183,11 @@ class Base(unittest.TestCase):
             mock.patch.object(setup, "amd_gpus", lambda *a: list(amd)),
             mock.patch.object(setup, "ram_gb", lambda: ram),
             mock.patch.object(setup, "cpu_info", lambda: ("Test CPU", True, True)),
-            mock.patch.object(setup, "cpu_cores", lambda: None),   # #642: not a hybrid CPU
+            mock.patch.object(setup, "cpu_cores", lambda: None),
             mock.patch.object(setup, "page_file_gb", lambda: 16.0),
             mock.patch.object(setup, "free_gb", lambda p: free),
-            mock.patch.object(setup, "rotational_disk", lambda p: None),   # #605: not the test PC's disk
-            mock.patch.object(setup, "is_wsl", lambda: False),            # #974: the tests are not run inside WSL
+            mock.patch.object(setup, "rotational_disk", lambda p: None),
+            mock.patch.object(setup, "is_wsl", lambda: False),
             mock.patch.object(setup, "pip_install", lambda *a, **k: None),
             mock.patch.object(setup, "get_llama_cpp", lambda: self.t / "llama.cpp"),
             mock.patch.object(setup, "get_prebuilt", lambda *a, **k: eng),
@@ -221,7 +221,7 @@ class Main(Base):
         self.assertEqual(code, 0, out)
         self.assertNotIn("EXPERIMENTAL", out)
         base = f"https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/{REV}/UD-Q4_K_XL/"
-        self.assertEqual(self.downloads, [base + n for n in setup.UNSLOTH_SHARDS])   # no image encoder
+        self.assertEqual(self.downloads, [base + n for n in setup.UNSLOTH_SHARDS])
         self.assertEqual([v[0] for v in self.verified], list(setup.UNSLOTH_SHARDS))
         self.assertEqual([v[1:] for v in self.verified], list(setup.UNSLOTH_SHARDS.values()))
         packs = [r for r in self.runs if r[1].endswith("iq_pack.py")]
@@ -266,10 +266,10 @@ class Main(Base):
         self.assertIsNone(cfg)
 
     def test_too_little_ram(self):
-        code, out, cfg = self.main(["--context", "8192"], ram=31.9, model=False)   # --yes alone: still a stop
+        code, out, cfg = self.main(["--context", "8192"], ram=31.9, model=False)
         self.assertEqual(code, 1)
         self.assertIn("needs 48 GB of RAM or more", out)
-        self.assertIn("--model UD-IQ4_XS --yes", out)       # the way to insist (0.1.39: the family's default size)
+        self.assertIn("--model UD-IQ4_XS --yes", out)
         self.assertEqual(self.downloads, [])
 
     def test_amd_is_not_asked(self):
@@ -292,12 +292,12 @@ class Main(Base):
             code, out, cfg = self.main(["--context", "8192"], free=8.001)
         self.assertNotIn("not enough free disk space", out)
         self.assertEqual(code, 0, out)
-        for f in d.iterdir():                                                         # the first run "downloaded" them
+        for f in d.iterdir():
             f.unlink()
         import shutil
-        shutil.rmtree(self.t / "data" / "mtp", ignore_errors=True)       # #897: a draft layer already there needs less room
+        shutil.rmtree(self.t / "data" / "mtp", ignore_errors=True)
         (d / (list(setup.UNSLOTH_SHARDS)[0] + ".part")).write_bytes(b"x" * 1_500_000)
-        with mock.patch.dict(setup.MODELS[M], {"download_gb": 0.003}):              # 1.5 MB still missing: no room
+        with mock.patch.dict(setup.MODELS[M], {"download_gb": 0.003}):
             code, out, cfg = self.main(["--context", "8192"], free=8.001)
         self.assertEqual(code, 1)
         self.assertIn("not enough free disk space", out)
@@ -326,13 +326,13 @@ class Main(Base):
         self.assertEqual(code, 0, out)
         args = cfg["args"]
         self.assertIn("--kv-resident", args)
-        self.assertEqual(args[args.index("--resident-budget-gib") + 1], "40")      # not 38: the user's number
+        self.assertEqual(args[args.index("--resident-budget-gib") + 1], "40")
         self.assertIn("come on top of your 40 GiB RAM budget", out)
 
     def test_budget_flag_needs_a_positive_number(self):
         with contextlib.redirect_stderr(io.StringIO()):
             code, out, cfg = self.main(["--context", "8192", "--resident-budget-gib", "0"])
-        self.assertEqual(code, 2)                                                   # argparse: N > 0
+        self.assertEqual(code, 2)
         self.assertIsNone(cfg)
 
     def test_one_gpu_and_images_with_a_warning(self):
@@ -342,7 +342,7 @@ class Main(Base):
         self.assertIn("(NVIDIA GeForce RTX 5070, 12 GB) only (--gpus 0,1 shares it across", out)
         self.assertNotIn("images are not available", out)
         self.assertIn("images: on", out)
-        self.assertNotIn("are untested", out)                      # MODEL-UPDATE: run end to end (CUDA, HIP)
+        self.assertNotIn("are untested", out)
         self.assertIn("--low-ram on does not apply", out)
         self.assertNotIn("layer_split", cfg)
         self.assertIn("--vision", cfg["args"])
@@ -351,9 +351,8 @@ class Main(Base):
         self.assertFalse(any("--experts-bin" in r for r in self.runs))
 
     @budget_mode()
-    @mock.patch.object(setup, "MIN_ENGINE", (0, 1, 39))   # before RESIDENT_SPLIT_ENGINE: no budget on a split
+    @mock.patch.object(setup, "MIN_ENGINE", (0, 1, 39))
     def test_split_when_the_ram_holds_it(self):
-        # #498: 165 GiB and --gpus 0,1: the split without the RAM budget (the engine refuses the pair)
         code, out, cfg = self.main(["--context", "8192", "--gpus", "0,1"], n_gpus=2, ram=165.0)
         self.assertEqual(code, 0, out)
         self.assertEqual(cfg["gpu"], [0, 1])
@@ -365,17 +364,16 @@ class Main(Base):
         self.assertNotIn("RAM budget: ", out)
 
     @budget_mode()
-    @mock.patch.object(setup, "MIN_ENGINE", (0, 1, 39))   # before RESIDENT_SPLIT_ENGINE: no budget on a split
+    @mock.patch.object(setup, "MIN_ENGINE", (0, 1, 39))
     def test_split_without_the_ram_is_a_warning_not_a_wall(self):
-        # #737: below the worst-case estimate (a 128 GB PC ran it) the split is still the user's call
         need = setup.unsloth_split_need_gb()
         self.assertAlmostEqual(need, setup.MODELS[M]["download_gb"] + setup.UNSLOTH_RAM_LEFT_GB)
-        code, out, cfg = self.main(["--context", "8192"], n_gpus=2, ram=127.8)       # no --gpus: stays on one GPU
+        code, out, cfg = self.main(["--context", "8192"], n_gpus=2, ram=127.8)
         self.assertEqual(code, 0, out)
         self.assertIn("uses them together anyway", out)
         self.assertNotIn("layer_split", cfg)
-        self.assertEqual(cfg["args"][cfg["args"].index("--resident-budget-gib") + 1], "71")   # all of them
-        code, out, cfg = self.main(["--context", "8192", "--gpus", "0,1"], n_gpus=2, ram=127.8)   # asked for by name
+        self.assertEqual(cfg["args"][cfg["args"].index("--resident-budget-gib") + 1], "71")
+        code, out, cfg = self.main(["--context", "8192", "--gpus", "0,1"], n_gpus=2, ram=127.8)
         self.assertEqual(code, 0, out)
         self.assertIn("worst case", out)
         self.assertIn("as you chose (--gpus), with 128 GB of RAM", out)
@@ -383,7 +381,7 @@ class Main(Base):
         self.assertNotIn("--resident-budget-gib", cfg["args"])
 
     @budget_mode()
-    @mock.patch.object(setup, "MIN_ENGINE", (0, 1, 39))   # before RESIDENT_SPLIT_ENGINE: no budget on a split
+    @mock.patch.object(setup, "MIN_ENGINE", (0, 1, 39))
     def test_an_explicit_budget_keeps_one_gpu(self):
         code, out, cfg = self.main(["--context", "8192", "--gpus", "0,1", "--resident-budget-gib", "60"], n_gpus=2,
                                    ram=165.0)
@@ -395,7 +393,7 @@ class Main(Base):
     def test_split_keeps_the_budget(self):
         """#642: with a resident-split engine the cards asked for keep the RAM budget, at any RAM."""
         with mock.patch.object(setup, "MIN_ENGINE", setup.RESIDENT_SPLIT_ENGINE):
-            code, out, cfg = self.main(["--context", "8192", "--gpus", "0,1"], n_gpus=2)      # 64 GB: no 135 GB asked
+            code, out, cfg = self.main(["--context", "8192", "--gpus", "0,1"], n_gpus=2)
             self.assertEqual(code, 0, out)
             self.assertEqual(cfg["gpu"], [0, 1])
             self.assertEqual(cfg["layer_split"], "auto")
@@ -406,7 +404,7 @@ class Main(Base):
             self.assertIn("RAM budget: 40 GiB", out)
             self.assertNotIn("worst case", out)
             code, out, cfg = self.main(["--context", "8192", "--gpus", "0,1", "--resident-budget-gib", "30"], n_gpus=2)
-            self.assertEqual(code, 0, out)                                                  # an explicit budget too
+            self.assertEqual(code, 0, out)
             self.assertEqual(cfg["gpu"], [0, 1])
             self.assertEqual(cfg["args"][cfg["args"].index("--resident-budget-gib") + 1], "30")
             self.assertNotIn("has no layer split", out)
@@ -414,7 +412,7 @@ class Main(Base):
     def test_asked_with_the_budget_one_gpu_by_default(self):
         """#642: asked as before (one GPU recommended); "2" takes both cards with the budget."""
         with mock.patch.object(setup, "MIN_ENGINE", setup.RESIDENT_SPLIT_ENGINE):
-            code, out, cfg = self.main(["--context", "8192"], n_gpus=2, answers={})          # Enter: one GPU
+            code, out, cfg = self.main(["--context", "8192"], n_gpus=2, answers={})
             self.assertEqual(code, 0, out)
             self.assertTrue(any(f"{M}: which GPUs?" in q and "[1]" in q for q in self.asked), self.asked)
             self.assertNotIn("layer_split", cfg)
@@ -450,13 +448,13 @@ class IQ4XS(Base):
         for n, (size, sha) in setup.UNSLOTH_IQ4_XS_SHARDS.items():
             self.assertRegex(sha, r"^[0-9a-f]{64}$")
             self.assertEqual(fam["sha256"][n], (size, sha))
-        for n in setup.UNSLOTH_SHARDS:                                         # UD-Q4_K_XL's are still there
+        for n in setup.UNSLOTH_SHARDS:
             self.assertEqual(fam["sha256"][n], setup.UNSLOTH_SHARDS[n])
         self.assertAlmostEqual(setup.MODELS[X]["download_gb"], 93682584224 / 1e9, places=1)
         self.assertEqual(setup.MODELS[X]["families"], ("unsloth",))
         self.assertEqual([m for m in setup.MODELS if "unsloth" in setup.MODELS[m].get("families", ())],
                          [X, M, "UD-Q5_K_XL", "UD-Q6_K_XL", "Q8_0"])
-        self.assertIsNone(setup.gguf_unsupported(names[0]))                    # #444: a file setup runs now
+        self.assertIsNone(setup.gguf_unsupported(names[0]))
         self.assertEqual(setup.gguf_choice(names[0]), ("unsloth", X))
         self.assertEqual(setup.budget_model({"args": ["--native", "/m/" + names[0]]}), X)
         self.assertEqual(setup.budget_model({"args": ["--native", "/m/" + list(setup.UNSLOTH_SHARDS)[0]]}), M)
@@ -464,13 +462,13 @@ class IQ4XS(Base):
 
     def test_budget(self):
         self.assertEqual(setup.resident_budget_gib(X, 63.7), 40)
-        self.assertEqual(setup.resident_budget_gib(X, 95.8), 55)              # at most all of them (59.5 GB)
+        self.assertEqual(setup.resident_budget_gib(X, 95.8), 55)
         self.assertAlmostEqual(setup.unsloth_split_need_gb(X), 93.7 + setup.UNSLOTH_RAM_LEFT_GB)
 
     def test_install(self):
         code, out, cfg = self.main(["--context", "8192"], version="0.1.38", m=X)
         self.assertEqual(code, 0, out)
-        self.assertNotIn("is EXPERIMENTAL", out)                               # (the menu still lists UD-Q4_K_XL)
+        self.assertNotIn("is EXPERIMENTAL", out)
         base = f"https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF/resolve/{REV}/UD-IQ4_XS/"
         self.assertEqual(self.downloads, [base + n for n in setup.UNSLOTH_IQ4_XS_SHARDS])
         self.assertEqual(self.verified, [(n, *v) for n, v in setup.UNSLOTH_IQ4_XS_SHARDS.items()])
@@ -485,12 +483,12 @@ class IQ4XS(Base):
         for flag in ("--ple-gguf", "--mmap-experts", "--resident-experts", "--vision"):
             self.assertNotIn(flag, args)
         self.assertEqual(cfg["model_name"], "qwen3.8-flash-next-unsloth-ud-iq4_xs")
-        pack = self.t / "data" / "packs" / "unsloth-ud-iq4_xs"                 # its own pack and tokenizer
+        pack = self.t / "data" / "packs" / "unsloth-ud-iq4_xs"
         self.assertEqual(packs[0][packs[0].index("--out") + 1], str(pack))
         self.assertEqual(args[args.index("--pack") + 1], str(pack))
         self.assertEqual(cfg["tokenizer"], str(pack / "tokenizer"))
-        self.assertNotIn("vision", cfg)                                        # images: asked, off by default
-        with tempfile.TemporaryDirectory() as t:                               # a start reads the choice back
+        self.assertNotIn("vision", cfg)
+        with tempfile.TemporaryDirectory() as t:
             p = Path(t) / "strata-unsloth-ud-iq4_xs.json"
             p.write_text(json.dumps(cfg))
             ch = setup.choices_from_config(p)
@@ -514,11 +512,11 @@ class IQ4XS(Base):
             self.assertNotIn("EXPERIMENTAL", line)
         self.assertTrue(any("Which size" in q and "[2]" in q for q in self.asked), self.asked)
         self.assertEqual(cfg["model_name"], "qwen3.8-flash-next-unsloth-ud-q4_k_xl")
-        code, out, cfg = self.main(["--context", "8192"], version="0.1.38", model=False, m=M)   # --yes: same default
+        code, out, cfg = self.main(["--context", "8192"], version="0.1.38", model=False, m=M)
         self.assertEqual(code, 0, out)
         self.assertEqual(cfg["model_name"], "qwen3.8-flash-next-unsloth-ud-q4_k_xl")
         for m, name in ((M, "qwen3.8-flash-next-unsloth-ud-q4_k_xl"), (X, "qwen3.8-flash-next-unsloth-ud-iq4_xs")):
-            code, out, cfg = self.main(["--context", "8192"], version="0.1.38", m=m)        # --model by name
+            code, out, cfg = self.main(["--context", "8192"], version="0.1.38", m=m)
             self.assertEqual((code, cfg["model_name"]), (0, name), out)
 
     def test_images(self):
@@ -542,7 +540,6 @@ class IQ4XS(Base):
         self.assertNotIn("EXPERIMENTAL", next(ln for ln in out.splitlines() if ln.strip().startswith(M)))
 
     def test_check_below_every_floor(self):
-        # #977: 16 GB fits no size; the RAM line is not [ok] and the verdict says so
         code, out, _ = self.main(["--check"], ram=16.0, m=X)
         self.assertEqual(code, 1, out)
         self.assertNotIn("[ok] RAM", out)
@@ -560,7 +557,7 @@ class IQ4XS(Base):
         r9700 = [{"index": 0, "name": "AMD Radeon AI PRO R9700", "vram_gb": 31.9, "arch": "gfx1201",
                   "driver": "amdgpu"}]
         with mock.patch.object(setup, "get_prebuilt_hip", lambda *a, **k: self.t / "engine"), \
-                mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"):  # Linux compiles it
+                mock.patch.object(setup, "build_engine_hip", lambda *a, **k: self.t / "engine"):
             code, out, cfg = self.main(["--context", "8192", "--backend", "hip"], version="0.1.38", amd=r9700, m=X)
         self.assertNotIn("has not been run on AMD cards yet", out)
         self.assertIn("RAM budget: 40 GiB of UD-IQ4_XS's experts", out)
@@ -584,7 +581,6 @@ class StrixHaloCache(Base):
         args = cfg["args"]
         self.assertEqual(args[args.index("--resident-budget-gib") + 1], "55")
         slots = int(args[args.index("--expert-cache") + 1])
-        # 124 - 24 (left) - 55 (budget) = 45 GiB of 1.1 x the average expert (59.5 GB / 24576)
         self.assertEqual(slots, int(45 / (59.5e9 / setup.UMA_EXPERTS * 1.1 / 2**30)))
         self.assertTrue(0 < slots < setup.UMA_EXPERTS)
         self.assertIn("expert cache: %d slots (not auto)" % slots, out)
@@ -614,8 +610,6 @@ class LayerSplit(unittest.TestCase):
     budget is kept on the split."""
 
     def setUp(self):
-        # the behaviour before RESIDENT_SPLIT_ENGINE (an engine from before 0.1.40); the tests of the newer engine
-        # patch MIN_ENGINE themselves
         p = mock.patch.object(setup, "MIN_ENGINE", (0, 1, 39))
         p.start()
         self.addCleanup(p.stop)
@@ -663,19 +657,18 @@ class LayerSplit(unittest.TestCase):
         self.assertIsNone(code, out)
         self.assertTrue(started)
         self.assertEqual(cfg["gpu"], [0, 1])
-        self.assertEqual(cfg["args"], ["--pack", "p", "--kv", "int8"])   # #1447: no helper cache
+        self.assertEqual(cfg["args"], ["--pack", "p", "--kv", "int8"])
         self.assertIn("no RAM budget", out)
 
     def test_start_with_gpus_without_the_ram_is_asked(self):
-        # #737: a warning and a question (default no), not a wall; --gpus with --yes is the consent
-        code, out, cfg, started = self.start(63.7, offered="n")          # asked: "n" stops, nothing saved
+        code, out, cfg, started = self.start(63.7, offered="n")
         self.assertEqual(code, 1)
         self.assertFalse(started)
         self.assertIn("cannot share its RAM budget across GPUs", out)
         self.assertIn("--gpu N", out)
         self.assertEqual(cfg["gpu"], 0)
         self.assertIn("--resident-budget-gib", cfg["args"])
-        code, out, cfg, started = self.start(63.7)                       # --gpus + --yes: goes on, no budget
+        code, out, cfg, started = self.start(63.7)
         self.assertIsNone(code, out)
         self.assertTrue(started)
         self.assertIn("cannot share its RAM budget across GPUs", out)
@@ -683,7 +676,7 @@ class LayerSplit(unittest.TestCase):
         self.assertNotIn("--resident-budget-gib", cfg["args"])
 
     def test_offered_at_a_start(self):
-        code, out, cfg, _ = self.start(165.0, gpu=None, offered="")    # Enter: one GPU (the default here)
+        code, out, cfg, _ = self.start(165.0, gpu=None, offered="")
         self.assertIsNone(code, out)
         self.assertEqual(cfg["gpu"], 0)
         self.assertIn("--resident-budget-gib", cfg["args"])
@@ -691,7 +684,7 @@ class LayerSplit(unittest.TestCase):
         code, out, cfg, _ = self.start(165.0, gpu=None, offered="y")
         self.assertEqual(cfg["gpu"], [0, 1])
         self.assertNotIn("--resident-budget-gib", cfg["args"])
-        code, out, cfg, _ = self.start(63.7, gpu=None, offered="y")    # not offered: the RAM does not hold it
+        code, out, cfg, _ = self.start(63.7, gpu=None, offered="y")
         self.assertEqual(cfg["gpu"], 0)
         self.assertNotIn("Use both", out)
 
@@ -706,7 +699,7 @@ class LayerSplit(unittest.TestCase):
                 self.assertEqual(cfg["args"], ["--pack", "p", "--resident-budget-gib", "40", "--kv", "int8"])
                 self.assertNotIn("no RAM budget", out)
                 self.assertNotIn("cannot share its RAM budget", out)
-            code, out, cfg, _ = self.start(63.7, gpu=None, offered="")    # offered at 64 GB too; Enter: one GPU
+            code, out, cfg, _ = self.start(63.7, gpu=None, offered="")
             self.assertIsNone(code, out)
             self.assertIn("On both it keeps the budget", out)
             self.assertIn("staying on one GPU", out)
@@ -729,15 +722,15 @@ class Resident(Base):
         need = {m: setup.MODELS[m]["arena_gb"] / 1.073741824 + 16 for m in (X, M, Q5, Q6, Q8)}
         self.assertEqual({m: round(v, 1) for m, v in need.items()},
                          {X: 71.4, M: 87.7, Q5: 107.6, Q6: 117.7, Q8: 135.5})
-        for m in (X, M, Q5, Q6, Q8):           # "ram_gb" of the bigger files is that need, so below it setup asks
+        for m in (X, M, Q5, Q6, Q8):
             if m in (Q5, Q6, Q8):
                 self.assertEqual(setup.MODELS[m]["ram_gb"], int(-(-need[m] // 1)))
         for ram, budget in ((63.7, {X, M, Q5, Q6, Q8}), (80.0, {M, Q5, Q6, Q8}), (95.8, {Q5, Q6, Q8}),
                             (127.8, {Q8}), (191.0, set())):
             for m in (X, M, Q5, Q6, Q8):
                 self.assertEqual(setup.unsloth_budget(m, ram), m in budget, (m, ram))
-        self.assertTrue(setup.unsloth_budget(X, 124.0, {"uma": True}))       # #1715: measured on discrete cards only
-        self.assertTrue(setup.unsloth_budget(M, 127.2, None, 40))             # --resident-budget-gib: asked for
+        self.assertTrue(setup.unsloth_budget(X, 124.0, {"uma": True}))
+        self.assertTrue(setup.unsloth_budget(M, 127.2, None, 40))
         self.assertFalse(setup.unsloth_budget(M, 127.2, {"uma": False}))
 
     def test_install_at_128_gb(self):
@@ -787,7 +780,7 @@ class Resident(Base):
         self.assertEqual([m for m in names if setup.size_tag("unsloth", m)], ["UD-IQ4_XS", "UD-Q4_K_XL"])
         self.assertEqual(setup.recommended_size("unsloth", names, 63.7), "UD-Q4_K_XL")
         self.assertEqual(setup.recommended_size("unsloth", names, 191.0), "UD-Q4_K_XL")
-        self.assertEqual(setup.recommended_size("unsloth", names, 40.0), "UD-IQ4_XS")   # nothing fits: the 4-bit i-quant
+        self.assertEqual(setup.recommended_size("unsloth", names, 40.0), "UD-IQ4_XS")
 
     def test_two_gpus_split_with_every_expert_in_ram(self):
         """Where the experts fit, two cards are the GGUF models' layer split (no budget question, no #498 note)."""
@@ -816,7 +809,7 @@ class BigFiles(Base):
             self.assertEqual(setup.gguf_choice(names[0]), ("unsloth", m))
             self.assertEqual(setup.budget_model({"args": ["--native", "/m/" + names[0]]}), m)
             self.assertAlmostEqual(setup.MODELS[m]["download_gb"], total / 1e9, places=1)
-        for i in (2, 3):                                   # the head and the PLE table: the same bytes in all three
+        for i in (2, 3):
             self.assertEqual(len({setup.UNSLOTH_BIG_SHARDS[setup.model_file(fam, m, i)] for m in (Q5, Q6, Q8)}), 1)
 
     def test_install_q8_at_192_gb(self):
@@ -839,7 +832,7 @@ class BigFiles(Base):
         self.assertEqual(code, 1, out)
         self.assertIn("Q8_0 needs 136 GB of RAM or more; this PC has 128 GB", out)
         self.assertEqual(self.downloads, [])
-        code, out, cfg = self.main(["--context", "8192"], ram=127.8, version="0.1.44", m=Q8)   # --model + --yes
+        code, out, cfg = self.main(["--context", "8192"], ram=127.8, version="0.1.44", m=Q8)
         self.assertEqual(code, 0, out)
         self.assertEqual(cfg["args"][cfg["args"].index("--resident-budget-gib") + 1], "104")
 

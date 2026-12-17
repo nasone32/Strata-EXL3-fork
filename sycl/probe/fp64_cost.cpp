@@ -1,7 +1,3 @@
-// fp64_cost: what does FP64 (emulated on Arc Alchemist and Battlemage) cost in the engine's small reduction kernels?
-// Same one-warp-per-row sum of squares + 1/sqrt as gdn_l2_norm / gdn_out_norm / the PLE rms norm, once with a double
-// accumulator (the engine today) and once in float, plus a silu over n values the way silu_inplace does it.
-//   fp64_cost [launches=4000]     (the A750 needs IGC_EnableDPEmulation=1 OverrideDefaultFP64Settings=1 for the double kernels)
 #include <sycl/sycl.hpp>
 #include <chrono>
 #include <cmath>
@@ -45,7 +41,6 @@ static void silu(sycl::queue& q, float* x, int n) {
 }
 
 
-// the sampler's tail: top_p cut and temperature draw over k kept logits, one warp (like sampled_tail_warp), 3 exps per element
 template <class Acc>
 static void sampler_tail(sycl::queue& q, const float* sel, int* out, int k, float top_p, float u) {
     q.parallel_for(sycl::nd_range<1>(32, 32), [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(32)]] {

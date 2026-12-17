@@ -1,4 +1,3 @@
-// src/artifact/exl3_pack_check.cpp - build the engine WeightTable from an EXL3 model and validate it.
 #include "strata/artifact/exl3_pack.hpp"
 
 #include "strata/core/layout.hpp"
@@ -15,8 +14,6 @@
 
 namespace {
 
-// The roles `--dump` writes, one file per role, for tools/exl3/check_engine_form.py to compare against
-// the converter's transforms.  Staged roles are their bytes; an EXL3 role is trellis|suh|svh.
 const char* kDumpRoles[] = {
     "blk.0.ssm_a", "blk.0.ssm_dt.bias", "blk.0.ssm_alpha.weight", "blk.0.ssm_beta.weight",
     "blk.0.ssm_conv1d.weight", "blk.0.hc_attn_norm.weight", "blk.0.hc_ffn_norm.weight",
@@ -59,7 +56,7 @@ int dump_roles(const strata::core::WeightTable& wt, const char* dir) {
     return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -77,7 +74,6 @@ int main(int argc, char** argv) {
         std::printf("check_all: OK\n");
         if (dump) return dump_roles(wt, argv[3]);
         if (argc < 3) return 0;
-        // Run every dense EXL3 projection on the real weights, exactly as the engine's gemv_quantized does.
         strata::kernels::exl3_gemv_reserve(8192, 262144);
         int bad = 0, ran = 0;
         for (const auto& kv : wt.all()) {

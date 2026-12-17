@@ -1,16 +1,3 @@
-// src/kernels/cpu/kq_avx2.cpp - Unsloth UD-Q4_K_XL's expert rows (Q4_K gate/up, Q5_1 and Q8_0 down) for several
-// tokens at once, BIT-EXACT against ggml-cpu's own dot products.
-//
-// ggml-cpu is built for AVX2 here (STRATA_PORTABLE: GGML_AVX2=ON, GGML_AVX512=OFF), so its vec_dot for these formats
-// is the __AVX2__ branch of ggml-cpu/arch/x86/quants.c: ggml_vec_dot_q4_K_q8_K, ggml_vec_dot_q5_1_q8_1,
-// ggml_vec_dot_q8_0_q8_0.  The functions below are those branches with the loop over tokens moved inside the loop
-// over blocks: everything that depends only on the weights (the 4-bit unpacking, the 6-bit scales and mins, the
-// fifth bits, the absolute values of the Q8_0 weights, the fp16 scales) is done once per block, and every token then
-// runs exactly ggml's integer chain and ggml's float operations in ggml's order - so each token's result is ggml's
-// to the bit (native_expert_parity checks it), whatever the number of tokens.  Unlike the i-quant kernels (#152)
-// the group size therefore never changes an answer.
-//
-// The gain is the weight-side work and the weight bytes, read once per verify window instead of once per token.
 #include "strata/kernels/cpu/kq_avx2.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -25,21 +12,19 @@
 namespace strata::kernels::cpu {
 namespace {
 
-constexpr int MAXT = 8;   // the verify window's tokens per group (kVerifyMaxT)
+constexpr int MAXT = 8;
 
 inline float h2f(ggml_half h) {
     uint16_t u;
     std::memcpy(&u, &h, 2);
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) u)));
 }
-// the fp16 pair {d, dmin} / {d, m} / {d, s} a block starts with (a union in ggml-common.h's C++ declarations)
 inline float half_at(const void* block, int i) {
     ggml_half h;
     std::memcpy(&h, (const uint8_t*) block + 2 * i, 2);
     return h2f(h);
 }
 
-// ---- ggml's helpers (ggml-cpu/arch/x86/quants.c, the AVX2 / non-VNNI forms), verbatim
 inline float hsum_float_8(const __m256 x) {
     __m128 res = _mm256_extractf128_ps(x, 1);
     res = _mm_add_ps(res, _mm256_castps256_ps128(x));
@@ -81,7 +66,6 @@ alignas(32) const uint8_t k_shuffle[256] = {
     14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15};
 inline __m256i get_scale_shuffle_k4(int i) { return _mm256_loadu_si256((const __m256i*) k_shuffle + i); }
 
-// ---- Q4_K x Q8_K (ggml_vec_dot_q4_K_q8_K, __AVX2__)
 void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res) {
     static const uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
     const __m256i m4 = _mm256_set1_epi8(0xF);
@@ -144,7 +128,6 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
     }
 }
 
-// ---- Q5_1 x Q8_1 (ggml_vec_dot_q5_1_q8_1, __AVX2__)
 void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, int nt, float* res) {
     __m256 acc[MAXT];
     float summs[MAXT];
@@ -168,7 +151,6 @@ void q5_1_dot(const block_q5_1* x, int nb, const void* const* act, int nt, float
     for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]) + summs[t];
 }
 
-// ---- Q8_0 x Q8_0 (ggml_vec_dot_q8_0_q8_0, __AVX2__; mul_sum_i8_pairs_float without AVX-VNNI-INT8)
 void q8_0_dot(const block_q8_0* x, int nb, const void* const* act, int nt, float* res) {
     __m256 acc[MAXT];
     for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
@@ -197,10 +179,9 @@ void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int n
     }
 }
 
-}  // namespace
+}
 
 void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, int nt, float* out) {
-    // each row is read once for all `nt` (<= 8) tokens: the router (2.6 MB per layer) streams once per prediction
     for (int r = 0; r < rows; ++r) {
         const uint16_t* wr = w + (size_t) r * (size_t) cols;
         __m256 acc[8];
@@ -210,7 +191,7 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
                 _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) (wr + c))), 16));
             for (int t = 0; t < nt; ++t) acc[t] = _mm256_fmadd_ps(wf, _mm256_loadu_ps(x + (size_t) t * cols + c), acc[t]);
         }
-        for (int t = 0; t < nt; ++t) out[(size_t) t * rows + r] = hsum_float_8(acc[t]);   // cols % 8 == 0 (2560)
+        for (int t = 0; t < nt; ++t) out[(size_t) t * rows + r] = hsum_float_8(acc[t]);
     }
 }
 
@@ -242,7 +223,6 @@ void kq256_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         for (int r = r0; r < r1; ++r) {
             dot_rows(type, blob + (size_t) r * gu_row, n, act + t0, m, g);
             dot_rows(type, blob + up_off + (size_t) r * gu_row, n, act + t0, m, u);
-            // native_gu_rows' own SwiGLU expression: the same bits as the per-token ggml path
             for (int t = 0; t < m; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
         }
     }
@@ -260,4 +240,4 @@ void kq256_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     }
 }
 
-}  // namespace strata::kernels::cpu
+}

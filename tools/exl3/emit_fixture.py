@@ -17,9 +17,9 @@ import numpy as np
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
-import exl3                                                        # noqa: E402
-from exl3.codebook import CB_MUL1, CB_3INST, CB_MCG               # noqa: E402
-from exl3 import ngram as ng                                       # noqa: E402
+import exl3
+from exl3.codebook import CB_MUL1, CB_3INST, CB_MCG
+from exl3 import ngram as ng
 
 MAGIC = b"EXL3"
 
@@ -45,10 +45,10 @@ def main() -> int:
     svh = (rng.standard_normal(n) * 0.5).astype(np.float16)
     x = (rng.standard_normal((tokens, k)) * 0.3).astype(np.float16)
 
-    lut = exl3.codebook_lut(args.cb)                              # (65536,) fp16
-    w_hat = exl3.decode_weight_hat(trellis, args.cb)              # (k,n) fp16
-    w = exl3.reconstruct_weight(trellis, suh, svh, args.cb)       # (k,n) fp16
-    y = exl3.folded_forward(x, trellis, suh, svh, args.cb)        # (tokens,n) fp32
+    lut = exl3.codebook_lut(args.cb)
+    w_hat = exl3.decode_weight_hat(trellis, args.cb)
+    w = exl3.reconstruct_weight(trellis, suh, svh, args.cb)
+    y = exl3.folded_forward(x, trellis, suh, svh, args.cb)
 
     out = pathlib.Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -57,15 +57,14 @@ def main() -> int:
         f.write(MAGIC)
         f.write(struct.pack("<iiiiii", args.cb, ki, nj, bits, tokens, words))
         f.write(trellis.astype("<i2").tobytes())
-        f.write(suh.astype("<f2").tobytes())                       # raw half bit patterns
+        f.write(suh.astype("<f2").tobytes())
         f.write(svh.astype("<f2").tobytes())
         f.write(x.astype("<f2").tobytes())
         f.write(lut.astype("<f2").tobytes())
         f.write(w_hat.astype("<f2").tobytes())
         f.write(w.astype("<f2").tobytes())
         f.write(y.astype("<f4").tobytes())
-        f.write(w.astype(np.float32).tobytes())                   # reference W in fp32, for the tol check
-        # ---- ngram ring block: K, dim, has_bias, ring words, bias, expected ----
+        f.write(w.astype(np.float32).tobytes())
         K, dim = 5, 160
         sym = rng.integers(0, 1 << K, size=dim, dtype=np.int64)
         st = np.zeros(dim, dtype=np.int64)

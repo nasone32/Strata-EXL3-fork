@@ -1,19 +1,3 @@
-// src/artifact/gguf_reader_test.cpp - the reader refuses what it cannot arbitrate (synthetic GGUF, no model,
-// no GPU).
-//
-//   1. two tensors with distinct names: the file opens and find() sees both;
-//   2. the same name twice: refused at open, and the error names the tensor and the file - GGUF has no
-//      index to say which of the two a name means, and find() is first-match, so the alternative is a
-//      lookup that silently picks by position.
-//   3. no tensors, and the file ends at its header, before the 32-byte-aligned data start: the file opens,
-//      with data_start() clamped to the file size.  A split model's first shard can hold metadata only and
-//      end unpadded (unsloth's UD-Q5_K_XL shard 1 ends 6 bytes before its aligned data start; llama.cpp's
-//      gguf-py reads it); nothing is ever read from its data section.
-//   4. one tensor, and the file ends at its header: still refused at open ("data section starts past EOF").
-//
-// The fixture is a minimal GGUF v3 written here (header, no metadata, two F32[8] tensors, 32-byte
-// alignment), so the test needs neither gguf-py nor a shard.  The file is closed before it is removed:
-// on Windows an open mapping keeps it.
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cstdint>
@@ -41,35 +25,33 @@ void put_str(std::vector<uint8_t>& b, const std::string& s) {
     b.insert(b.end(), s.begin(), s.end());
 }
 
-// A GGUF v3 file of F32[8] tensors named `names`, laid out 32 bytes apart from a 32-byte-aligned data start.
-// `header_only`: the file ends right after the tensor directory - no alignment padding, no data.
 std::filesystem::path write_gguf(const std::vector<std::string>& names, bool header_only = false,
                                  bool with_array = false) {
     std::vector<uint8_t> b;
-    put<uint32_t>(b, 0x46554747u);   // "GGUF"
+    put<uint32_t>(b, 0x46554747u);
     put<uint32_t>(b, 3);
-    put<uint64_t>(b, names.size());  // n_tensors
+    put<uint64_t>(b, names.size());
     put<uint64_t>(b, with_array ? 1 : 0);
     if (with_array) {
         put_str(b, "test.large_array");
-        put<uint32_t>(b, 9);         // array
-        put<uint32_t>(b, 10);        // uint64
+        put<uint32_t>(b, 9);
+        put<uint32_t>(b, 10);
         put<uint64_t>(b, 80);
         for (uint64_t i = 0; i < 80; ++i) put<uint64_t>(b, (uint64_t{1} << 54) + i);
     }
     for (size_t i = 0; i < names.size(); ++i) {
         put_str(b, names[i]);
-        put<uint32_t>(b, 1);         // n_dims
+        put<uint32_t>(b, 1);
         put<uint64_t>(b, 8);
-        put<uint32_t>(b, 0);         // F32
-        put<uint64_t>(b, 32 * i);    // offset from data_start
+        put<uint32_t>(b, 0);
+        put<uint64_t>(b, 32 * i);
     }
     if (!header_only) b.resize((b.size() + 31) / 32 * 32 + 32 * names.size(), 0);
     const auto path = std::filesystem::temp_directory_path() / "strata_gguf_reader_test.gguf";
     std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize)b.size());
     return path;
 }
-}  // namespace
+}
 
 int main() {
     std::printf("gguf_reader_test\n");
@@ -103,7 +85,7 @@ int main() {
         if (!err.empty()) std::printf("  (%s)\n", err.c_str());
     }
     {
-        const auto path = write_gguf({}, true);   // 24 bytes: the aligned data start (32) is past EOF
+        const auto path = write_gguf({}, true);
         std::string err;
         uint64_t size = 0, start = 1;
         size_t n = 1;

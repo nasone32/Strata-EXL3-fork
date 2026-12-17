@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# SYCLomatic needs CUDA SDK headers to parse the sources (no GPU, no toolkit). The pip wheels carry them.
 set -euo pipefail
-out=${1:-$PWD/cuda-headers}      # mount this at /cuda-headers in the dev image
-py=${PYTHON:-python3}          # needs pip
+out=${1:-$PWD/cuda-headers}
+py=${PYTHON:-python3}
 mkdir -p "$out/wheels" "$out/include"
 $py -m pip download -q --no-deps -d "$out/wheels" \
   nvidia-cuda-runtime-cu12==12.8.90 nvidia-cuda-nvcc-cu12==12.8.93 nvidia-cublas-cu12==12.8.4.1 nvidia-cuda-cccl-cu12==12.8.90 nvidia-curand-cu12==10.3.9.90

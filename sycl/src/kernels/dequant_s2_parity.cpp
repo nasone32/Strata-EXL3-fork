@@ -1,11 +1,3 @@
-// src/kernels/dequant_s2_parity.cpp - P2.S2's parity test for the S2 decode.
-//
-// THE REFERENCE IS THE CHAIN, NOT A SECOND OPINION.  `strata::dequantize_q2_0` (include/strata/artifact/
-// dequant.hpp) is a scalar transcription that `bench/micro/dequant_xcheck` checks against **ggml's own**
-// dequantizer on real block bytes; and `tools/canonical_xcheck.py --full` checks that the canonical form
-// decodes to the same values on every block of the artifact.  So this compares "GPU canonical decode" against
-// "CPU decode already proven equal to ggml", and a fault in either the canonicaliser or the kernel shows up
-// here.  A parity test whose two sides were written together would show neither.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -25,13 +17,10 @@ constexpr int QK = 64;
 void check(dpct::err0 e, const char *what) {
 }
 
-// fp16 patterns that are finite, normal and exactly representable.  Random 16-bit patterns would include NaN
-// and infinity, and a NaN makes `!=` true for a reason that has nothing to do with the kernel - the test
-// would fail for the wrong cause, or worse, a real fault would hide behind a NaN it caused itself.
 const uint16_t kScales[] = {0x3C00, 0x3800, 0x3400, 0x3000, 0x2C00, 0x2800, 0x2000,
                             0xBC00, 0xB800, 0xB400, 0xB000, 0xAC00, 0x1800, 0x1400};
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     long long n_blocks = 200000;
@@ -49,7 +38,6 @@ int main(int argc, char** argv) {
     std::mt19937 rng(12345);
     const int n_scales = (int) (sizeof(kScales) / sizeof(kScales[0]));
 
-    // raw Q2_0 blocks: { fp16 d ; uint8 qs[16] } - what ggml produced and what the artifact stores
     std::vector<uint8_t> raw((size_t) n_blocks * 18);
     for (long long b = 0; b < n_blocks; ++b) {
         const uint16_t d = kScales[rng() % n_scales];
@@ -58,15 +46,11 @@ int main(int argc, char** argv) {
         for (int t = 0; t < 16; ++t) raw[(size_t) b * 18 + 2 + t] = (uint8_t) (rng() & 0xFF);
     }
 
-    // the CPU reference, over the RAW blocks
     std::vector<float> cpu((size_t) n_blocks * QK);
     for (long long b = 0; b < n_blocks; ++b) {
         strata::dequantize_q2_0(&raw[(size_t) b * 18], &cpu[(size_t) b * QK]);
     }
 
-    // canonical planes: S2 packs 4 codes per byte exactly as Q2_0 stores them, so the codes plane is the raw
-    // qs bytes; the scales plane is the fp16 `d` widened.  Copied into planes of their own rather than
-    // aliased, because that is what the kernel will read in the engine.
     std::vector<uint8_t> codes((size_t) n_blocks * 16);
     std::vector<float> scales((size_t) n_blocks);
     for (long long b = 0; b < n_blocks; ++b) {
@@ -86,21 +70,9 @@ int main(int argc, char** argv) {
     check(DPCT_CHECK_ERROR(d_out = sycl::malloc_device<float>(
                                cpu.size(), dpct::get_in_order_queue())),
           "cudaMalloc out");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               d_codes, codes.data(), codes.size()).wait()),
           "copy codes");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               d_scales, scales.data(), scales.size() * sizeof(float)).wait()),
           "copy scales");
@@ -116,18 +88,12 @@ int main(int argc, char** argv) {
 
     long long bad = 0, first_bad = -1;
     for (size_t i = 0; i < cpu.size(); ++i) {
-        // bit comparison, not a tolerance: S2's decode is exact integer-to-float arithmetic, so ANY
-        // difference is a bug and a tolerance would only hide which one
         if (std::memcmp(&cpu[i], &gpu[i], sizeof(float)) != 0) {
             if (first_bad < 0) first_bad = (long long) i;
             ++bad;
         }
     }
 
-    // NON-VACUITY.  Two buffers of zeros compare equal, and so do two buffers a broken test filled with the
-    // same constant - an agreement check that cannot distinguish "both correct" from "both empty" is the
-    // failure this project keeps finding.  So the data must actually vary, and the four codes must all occur:
-    // an S2 decode that only ever saw one code would agree while being unable to tell -1 from +2.
     bool seen[4] = {false, false, false, false};
     for (size_t i = 0; i < codes.size(); ++i) {
         for (int t = 0; t < 4; ++t) seen[(codes[i] >> (2 * t)) & 3] = true;

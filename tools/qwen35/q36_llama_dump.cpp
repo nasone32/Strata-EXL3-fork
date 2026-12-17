@@ -1,16 +1,3 @@
-// tools/qwen35/q36_llama_dump.cpp - llama.cpp's side of the Qwen3.6 parity check (NEW-MODELS-PLAN.md T1): the same GGUF,
-// the same token ids, llama.cpp's own graph.  Prints the prompt's ids and the greedy ids, and dumps every processed
-// position's layer outputs ("l_out-N", through the scheduler's eval callback) in strata-q36ref's format
-// ([pos][layer][n_embd] f32) plus each greedy step's top-2 (id, logit).
-//
-// Built against a llama.cpp checkout (not part of Strata's build):
-//   g++ -O2 -std=c++17 q36_llama_dump.cpp -I<llama>/include -I<llama>/ggml/include -L<llama>/build/bin -lllama -lggml
-//       -lggml-base -Wl,-rpath,<llama>/build/bin -o q36_llama_dump
-// Usage: q36_llama_dump --model GGUF (--prompt TEXT | --tokens ID,ID,...) [--n 64] [--ngl 99] [--dump-layers F]
-//                       [--dump-logits F] [--force ID,ID,...] [--dump-full-logits F]
-//   --force feeds that continuation instead of the greedy ids (teacher forcing); --dump-full-logits writes every
-//   step's logits (f32, [step][vocab]).
-//   --prompt is tokenized with special tokens parsed and no BOS added (Qwen adds none).
 #include "llama.h"
 #include "ggml-backend.h"
 
@@ -24,7 +11,7 @@
 namespace {
 struct Capture {
     int n_embd = 0, n_layer = 0, n_tok = 0;
-    std::map<int, std::vector<float>> layers;   // layer -> [n_tok][n_embd] of the current batch
+    std::map<int, std::vector<float>> layers;
 };
 
 bool on_tensor(struct ggml_tensor* t, bool ask, void* user) {
@@ -51,7 +38,7 @@ std::vector<int> parse_ids(const std::string& s) {
     }
     return v;
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::string model, prompt, tokens, dump_layers, dump_logits, force, dump_full;
@@ -69,8 +56,6 @@ int main(int argc, char** argv) {
         else if (a == "--dump-full-logits") dump_full = v;
         else { std::fprintf(stderr, "unknown option %s\n", a.c_str()); return 2; }
     }
-    // STRATA_DUMP_NGL: the GPU layers when the caller asks for the GPU (--ngl > 0) but the file does not fit (UD-Q4_K_XL
-    // on a 12 GB card); the other layers run on llama.cpp's CPU backend
     if (const char* g = std::getenv("STRATA_DUMP_NGL"); g != nullptr && ngl > 0) ngl = std::atoi(g);
     llama_backend_init();
     llama_model_params mp = llama_model_default_params();
@@ -91,13 +76,11 @@ int main(int argc, char** argv) {
     cap.n_embd = llama_model_n_embd(mdl);
     cap.n_layer = llama_model_n_layer(mdl);
     llama_context_params cp = llama_context_default_params();
-    // STRATA_DUMP_CTX: a smaller context / batch (the parity sequences are a few hundred tokens) for a file whose
-    // weights leave no VRAM for the 4096-token compute buffers (UD-Q6_K_XL on a 32 GB card)
     const char* cx = std::getenv("STRATA_DUMP_CTX");
     const int nctx = cx ? std::atoi(cx) : 4096;
     cp.n_ctx = nctx;
     cp.n_batch = cp.n_ubatch = nctx;
-    cp.op_offload = ngl > 0;   // --ngl 0 is the CPU backend: no prompt matmuls offloaded to a GPU either
+    cp.op_offload = ngl > 0;
     cp.cb_eval = on_tensor;
     cp.cb_eval_user_data = &cap;
     llama_context* ctx = llama_init_from_model(mdl, cp);
@@ -110,8 +93,6 @@ int main(int argc, char** argv) {
     const int V = llama_vocab_n_tokens(vocab);
     auto write_layers = [&](int n_tok) {
         if (!fl) return;
-        // a layer may keep fewer rows than the batch (the last layer keeps only the output rows): those are the
-        // batch's LAST positions; the positions it did not compute are written as zeros
         std::vector<float> zero(cap.n_embd, 0.f);
         for (int t = 0; t < n_tok; ++t)
             for (int l = 0; l < cap.n_layer; ++l) {

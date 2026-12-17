@@ -1,47 +1,10 @@
-// src/program/hy4_dfly_exl3.hpp - the DFly2 tensors bundled in the Hy4 Flash EXL3 checkpoint
-// directory (hy4_dfly.hpp's Drafter::load_exl3).  Compiled only with STRATA_HY4_EXL3, and only from
-// hy4_dfly.cpp: a header because the runner's CMake target lists no other DFly source.
-//
-// WHAT THE PACK HOLDS.  The exllamav3 1.6.7 Hy4-flash patch that made this checkpoint
-// (<checkpoint>/convert/exllamav3-1.6.7-hy4-flash.patch, HyV4FlashDFlyModel) treats the DFly2
-// layers as a "side" model over the SAME tensors as the BF16 sidecar shard
-// (model-00148-of-00148.safetensors, 87 BF16 tensors), with every linear quantized:
-//
-//   model.dfly_layers.<name>.trellis  I16 [in/16, out/16, 16*K]   the native EXL3 tile order
-//   model.dfly_layers.<name>.suh      F16 [in]                   input scales
-//   model.dfly_layers.<name>.svh      F16 [out]                  output scales
-//   model.dfly_layers.<name>.mul1     I32 []                     the codebook marker, 0x83DCD12D
-//
-// and the norm, sink and gate vectors kept as stored (BF16).  K is 5 for the six attention
-// projections of each layer (exllamav3's high-quality attention bits, quantization_config
-// .head_bits) and 3 for the MLPs, the fusion and the hidden correction (quantization_config
-// .mtp_bits).  One linear is padded to whole 128-wide tiles: kv_a_proj_with_mqa stores 640 outputs
-// for 576 logical ones, and only the first 576 are ever read.  The table kLinears below is the
-// official layout; it is read from the real index and shard header and equals the pack's own
-// audit (quality/audit.json) and the BF16 header it came from.
-//
-// WHAT IS BUILT.  W = diag(suh) . H128 . What . H128 . diag(svh): the original-basis weight of each
-// linear, as fp16 [out][in] - the row-major shape the sidecar has, so Drafter::propose runs the
-// same kernels over it.  The 49 linears go into ONE host arena of 2 bytes per stored weight
-// (1,693,188,096 bytes for the official geometry: the sidecar's own size), reconstructed in
-// bounded 128 x 128 panels per thread; the trellis mapping is released afterwards.
-//
-// EXACTNESS.  Every fp16 value is bit for bit kernels::cpu::exl3_reconstruct_weight's value
-// (src/kernels/cpu/exl3.cpp, the twin of the numpy specification tools/exl3/reconstruct.py): the
-// tiles are decoded by the reference's own exl3_decode_tile, and the two Hadamards keep the
-// reference's operation order - for each output element a sequential sum over j of
-// fl(h[i][j] * m[j]), multiply then add, never contracted into an FMA - vectorized only ACROSS
-// output elements, where nothing is summed.  Sample column blocks are re-derived with the scalar
-// reference at every load and compared bitwise; a toolchain that rounds differently is refused
-// instead of serving another model's weights.  No product semantics of the pack are interpreted
-// beyond that: the drafter's arithmetic stays hy4_dfly.cpp's.
 #pragma once
 
 #if defined(STRATA_HY4_EXL3)
 
 #include "hy4_dfly.hpp"
 
-#include "strata/artifact/exl3_model.hpp"  // exl3_detail::parse_weight_map (the index reader)
+#include "strata/artifact/exl3_model.hpp"
 #include "strata/artifact/safetensors.hpp"
 #include "strata/kernels/cpu/exl3.hpp"
 
@@ -75,35 +38,29 @@
 
 namespace strata::hy4dfly::exl3 {
 
-// ------------------------------------------------------------------ the official layout
-
-// A trellis linear: the leaf after "model.dfly_layers." (a {n} takes each of 0..count-1), its
-// LOGICAL outputs and inputs, and whether it is an attention projection (the K class).
 struct LinearSpec {
     const char* leaf;
     int out, in, count;
     bool attention;
 };
 
-// 49 linears: 9 per layer and 4 shared.  (out, in) are the BF16 sidecar's shapes.
 constexpr LinearSpec kLinears[] = {
-    {"{n}.self_attn.q_a_proj", kQLora, kHidden, kLayers, true},                 // 1024 x 3072, K5
-    {"{n}.self_attn.q_b_proj", kHeads * kQHead, kQLora, kLayers, true},         // 8192 x 1024, K5
-    {"{n}.self_attn.kv_a_proj_with_mqa", kLatent, kHidden, kLayers, true},      // 576 x 3072, K5, 640 stored
-    {"{n}.self_attn.kv_b_proj", kHeads * (kNope + kV), kVLora, kLayers, true},  // 14336 x 512, K5
-    {"{n}.self_attn.o_proj", kHidden, kHeadsV, kLayers, true},                  // 3072 x 8192, K5
-    {"{n}.self_attn.linear_gate", kHeadsV, kHidden, kLayers, true},             // 8192 x 3072, K5
-    {"{n}.mlp.gate_proj", kFfn, kHidden, kLayers, false},                       // 9216 x 3072, K3
-    {"{n}.mlp.up_proj", kFfn, kHidden, kLayers, false},                         // 9216 x 3072, K3
-    {"{n}.mlp.down_proj", kHidden, kFfn, kLayers, false},                       // 3072 x 9216, K3
-    {"mtp_fusion.eh_proj", kHidden, 2 * kHidden, 1, false},                     // 3072 x 6144, K3
-    {"hidden_correction.gate_proj", kCorrection, 2 * kHidden, 1, false},        // 3072 x 6144, K3
-    {"hidden_correction.up_proj", kCorrection, 2 * kHidden, 1, false},          // 3072 x 6144, K3
-    {"hidden_correction.down_proj", kHidden, kCorrection, 1, false},            // 3072 x 3072, K3
+    {"{n}.self_attn.q_a_proj", kQLora, kHidden, kLayers, true},
+    {"{n}.self_attn.q_b_proj", kHeads * kQHead, kQLora, kLayers, true},
+    {"{n}.self_attn.kv_a_proj_with_mqa", kLatent, kHidden, kLayers, true},
+    {"{n}.self_attn.kv_b_proj", kHeads * (kNope + kV), kVLora, kLayers, true},
+    {"{n}.self_attn.o_proj", kHidden, kHeadsV, kLayers, true},
+    {"{n}.self_attn.linear_gate", kHeadsV, kHidden, kLayers, true},
+    {"{n}.mlp.gate_proj", kFfn, kHidden, kLayers, false},
+    {"{n}.mlp.up_proj", kFfn, kHidden, kLayers, false},
+    {"{n}.mlp.down_proj", kHidden, kFfn, kLayers, false},
+    {"mtp_fusion.eh_proj", kHidden, 2 * kHidden, 1, false},
+    {"hidden_correction.gate_proj", kCorrection, 2 * kHidden, 1, false},
+    {"hidden_correction.up_proj", kCorrection, 2 * kHidden, 1, false},
+    {"hidden_correction.down_proj", kHidden, kCorrection, 1, false},
 };
 constexpr int kLinearCount = 49;
 
-// The unquantized vectors (kept as stored in the pack), the sidecar's shapes.
 struct VectorSpec {
     const char* leaf;
     int n, count;
@@ -123,13 +80,10 @@ constexpr VectorSpec kVectors[] = {
     {"hidden_correction.embed_norm.weight", kHidden, 1},
 };
 
-// Skipped exactly as upstream ("if name.startswith('confidence_head.'): continue") and as the
-// sidecar loader does; they must still be present, so that the checkpoint is the official layout.
 constexpr const char* kSkipped[] = {"confidence_head.proj.weight", "confidence_head.proj.bias"};
 constexpr const char* kPrefix = "model.dfly_layers.";
 
-// The codebook marker every linear carries: the mul1 multiplier as an int32.
-constexpr int32_t kMul1Marker = INT32_C(-2082680531);  // 0x83DCD12D
+constexpr int32_t kMul1Marker = INT32_C(-2082680531);
 
 inline std::string spec_name(const char* leaf, int i) {
     std::string l = leaf;
@@ -137,17 +91,13 @@ inline std::string spec_name(const char* leaf, int i) {
     return std::string(kPrefix) + l;
 }
 
-// Stored outputs of a linear: whole 128-wide tiles, at least the logical count.
 inline int stored_outputs(int out) { return out % 128 == 0 ? out : out + 128 - out % 128; }
 
-// Host bytes of the arena the official geometry needs: 2 per stored weight.
 inline uint64_t arena_bytes_of() {
     uint64_t n = 0;
     for (const LinearSpec& s : kLinears) n += uint64_t(s.count) * stored_outputs(s.out) * uint64_t(s.in);
     return n * 2;
 }
-
-// ------------------------------------------------------------------ JSON (config.json)
 
 struct Json {
     enum Kind { Null, Bool, Number, String, Array, Object } kind = Null;
@@ -163,8 +113,6 @@ struct Json {
     }
 };
 
-// Enough of JSON for config.json: objects, arrays, strings, numbers, the two literals and null; a
-// trailing comma or trailing data is refused.
 class JsonParser {
 public:
     explicit JsonParser(const std::string& text) : p_(text.data()), end_(text.data() + text.size()) {}
@@ -320,14 +268,11 @@ inline std::string text_of(const Json& object, const char* key, const std::strin
     return v.text;
 }
 
-// What config.json has to say about the drafter.
 struct Config {
     int64_t mask_token = 0;
-    int head_bits = 0, mtp_bits = 0;  // 0: the key is absent
+    int head_bits = 0, mtp_bits = 0;
 };
 
-// config.json against the drafter's constants.  Anything else is refused, not approximated: the
-// DFly2 keys sit at the root, the target geometry under text_config.
 inline Config read_config(const std::string& dir) {
     const std::string w = "config.json", t = w + " text_config";
     const Json root = JsonParser(read_file(dir + "/config.json")).parse();
@@ -380,9 +325,6 @@ inline Config read_config(const std::string& dir) {
     return c;
 }
 
-// ------------------------------------------------------------------ numeric kernels
-
-// fp16 bit pattern -> float, exact (the reference's h2f).
 inline float h2f(uint16_t h) {
     const uint32_t sign = uint32_t(h >> 15) << 31;
     const uint32_t exp = (h >> 10) & 0x1Fu;
@@ -391,7 +333,7 @@ inline float h2f(uint16_t h) {
     if (exp == 0) {
         if (man == 0) {
             f = sign;
-        } else {  // subnormal half -> normal float
+        } else {
             uint32_t e = 127 - 15 + 1;
             while ((man & 0x400u) == 0) {
                 man <<= 1;
@@ -401,7 +343,7 @@ inline float h2f(uint16_t h) {
             f = sign | (e << 23) | (man << 13);
         }
     } else if (exp == 0x1F) {
-        f = sign | 0x7F800000u | (man << 13);  // inf / nan
+        f = sign | 0x7F800000u | (man << 13);
     } else {
         f = sign | ((exp + 127 - 15) << 23) | (man << 13);
     }
@@ -410,8 +352,6 @@ inline float h2f(uint16_t h) {
     return out;
 }
 
-// float -> fp16 bit pattern, round to nearest even (the reference's f2h: integer only, so no
-// rounding mode or flush setting of the host can change it).
 inline uint16_t f2h(float x) {
     uint32_t u;
     std::memcpy(&u, &x, 4);
@@ -446,9 +386,6 @@ inline uint64_t fnv1a(const void* data, size_t bytes) {
     return h;
 }
 
-// The natural-order Sylvester Hadamard of 128, scaled 1/sqrt(128), built with the reference's
-// expression so every entry is the same float.  A function-local static: C++11 initializes it
-// exactly once, before any thread reads it.
 inline const float (*hadamard())[128] {
     static const auto h = [] {
         auto* table = new float[128][128];
@@ -470,17 +407,11 @@ inline const uint16_t* mul1_lut() {
 }
 
 #if defined(__GNUC__) && !defined(__clang__)
-// The scalar panel below must stay multiply-then-add: the reference cannot contract (it is built
-// without an FMA ISA), so neither may this build.
 #define HY4DFLY_X3_NOCONTRACT __attribute__((optimize("fp-contract=off")))
 #else
 #define HY4DFLY_X3_NOCONTRACT
 #endif
 
-// One 128 x 128 panel of a linear's decoded matrix, row stride 128: B = H . A (the reference's
-// had_rows: B[i][c] = sum_j h[i][j] * A[j][c], summed over j in order), then A = B . H (had_cols:
-// A[r][j] = sum_k B[r][k] * h[k][j], summed over k in order).  Only output elements are lane
-// parallel, so every sum keeps the reference's order and its two roundings a term.
 HY4DFLY_X3_NOCONTRACT
 inline void hadamard_panel(const float* a_in, float* b, float* a_out) {
     const float(*h)[128] = hadamard();
@@ -542,22 +473,14 @@ inline void hadamard_panel(const float* a_in, float* b, float* a_out) {
 #endif
 }
 
-// ------------------------------------------------------------------ what the reader produces
-
 struct Options {
-    /// 0: OpenMP's default; N >= 1: reconstruct with N threads.
     int threads = 0;
-    /// The mask token the drafter will use: kMaskToken (the default) adopts the checkpoint's
-    /// dfly_mask_token_id; any other value must equal it.
     int64_t mask_token = kMaskToken;
-    /// Refuse a reconstruction above this many host bytes (0: no limit beyond arena_bytes_of()).
     uint64_t max_reconstructed_bytes = 0;
 };
 
-// One reconstructed linear: fp16, row-major [out][in] like the sidecar, `stored` rows of `in` in
-// the arena (the extra rows are the pack's tile padding; only `out` are ever read).
 struct Linear {
-    std::string name;  // the exllamav3 base, e.g. model.dfly_layers.0.self_attn.q_a_proj
+    std::string name;
     const uint16_t* w16 = nullptr;
     int out = 0, in = 0, stored = 0, bits = 0;
 };
@@ -567,19 +490,17 @@ struct LayerVectors {
 };
 
 struct Weights {
-    std::unique_ptr<uint16_t[]> arena;  // the linears, kLinears order
-    std::vector<Linear> linears;        // kLinearCount entries, kLinears order
+    std::unique_ptr<uint16_t[]> arena;
+    std::vector<Linear> linears;
     std::array<LayerVectors, kLayers> layer;
     std::vector<float> final_norm, enorm, hnorm, mtp_gate, hc_hidden_norm, hc_embed_norm;
-    int64_t mask_token = kMaskToken;  // the checkpoint's dfly_mask_token_id
-    int head_bits = 0, mtp_bits = 0;  // 0: absent from quantization_config
-    uint64_t arena_bytes = 0;     // host bytes held
-    uint64_t tensor_bytes = 0;    // payload bytes of the DFly2 tensors as stored
-    uint64_t checked_values = 0;  // weights the load-time comparison with the reference covered
-    double seconds = 0;           // the reconstruction's wall time
+    int64_t mask_token = kMaskToken;
+    int head_bits = 0, mtp_bits = 0;
+    uint64_t arena_bytes = 0;
+    uint64_t tensor_bytes = 0;
+    uint64_t checked_values = 0;
+    double seconds = 0;
 };
-
-// ------------------------------------------------------------------ the reader
 
 namespace detail {
 
@@ -594,16 +515,13 @@ inline std::string shape_text(const std::vector<int64_t>& shape) {
     return out + "]";
 }
 
-// The shards, opened once each and released together.
 class Shards {
 public:
     explicit Shards(std::string dir) : dir_(std::move(dir)) {}
 
-    // A tensor's descriptor, opening its shard the first time one of its tensors is asked for.
     const StTensor& find(const std::map<std::string, std::string>& index, const std::string& name) {
         const auto it = index.find(name);
         need(it != index.end(), "no tensor " + name + " in model.safetensors.index.json");
-        // The index names a file relative to the checkpoint directory, never a path out of it.
         need(!it->second.empty() && it->second.front() != '/' && it->second.find("..") == std::string::npos,
              "tensor " + name + " names a path outside the checkpoint: " + it->second);
         auto file = files_.find(it->second);
@@ -626,17 +544,14 @@ private:
     std::map<std::string, SafetensorsFile*> owner_;
 };
 
-// A linear's stored tensors, before reconstruction.
 struct Raw {
     const uint16_t *trellis = nullptr, *suh = nullptr, *svh = nullptr;
     int in = 0, out = 0, stored = 0, bits = 0;
-    size_t nj = 0, offset = 0;  // tiles across, and the arena offset in uint16
+    size_t nj = 0, offset = 0;
     bool attention = false;
     std::string name;
 };
 
-// One output block of 128 (eight tiles) of one linear: every 128-row panel decoded by the
-// reference's tile decoder, transformed, scaled and written to the arena as [out][in].
 struct Task {
     int linear, block;
 };
@@ -672,8 +587,6 @@ inline void reconstruct_block(const Raw& L, uint16_t* arena, int block, Scratch&
     }
 }
 
-// The load-time check: output block `block` (of `stored` / 128) of `L` through the scalar reference,
-// bitwise.
 inline bool block_matches_reference(const Raw& L, int block, const uint16_t* arena) {
     const int ki = L.in / 16, words = 16 * L.bits;
     std::vector<uint16_t> tiles(size_t(ki) * 8 * words), part(size_t(L.in) * 128);
@@ -688,7 +601,6 @@ inline bool block_matches_reference(const Raw& L, int block, const uint16_t* are
     return true;
 }
 
-// A stored BF16 / F16 / F32 vector as exact f32.
 inline std::vector<float> widen_vector(Shards& shards, const std::map<std::string, std::string>& index,
                                        const std::string& name, int n, uint64_t* bytes) {
     const StTensor& t = shards.find(index, name);
@@ -704,7 +616,7 @@ inline std::vector<float> widen_vector(Shards& shards, const std::map<std::strin
         } else {
             uint16_t h;
             std::memcpy(&h, data + size_t(i) * 2, 2);
-            if (t.dtype == "BF16") {  // the high 16 bits of an f32
+            if (t.dtype == "BF16") {
                 const uint32_t f = uint32_t(h) << 16;
                 std::memcpy(&out[size_t(i)], &f, 4);
             } else {
@@ -716,15 +628,11 @@ inline std::vector<float> widen_vector(Shards& shards, const std::map<std::strin
     return out;
 }
 
-}  // namespace detail
+}
 
-// Reads the DFly2 tensors of the EXL3 checkpoint directory `dir` into `out` (hy4_dfly.hpp's
-// Drafter::load_exl3).  False with the reason in `err` for anything that is not the official
-// layout; `out` then holds nothing.  On success the arena is the only memory held: the shards
-// are unmapped before returning.
 inline bool read(const std::string& dir, const Options& options, Weights& out, std::string& err) {
     namespace d = detail;
-    Weights w;  // built whole, moved out only on success
+    Weights w;
     try {
         struct stat sb {};
 #if defined(_WIN32)
@@ -742,10 +650,9 @@ inline bool read(const std::string& dir, const Options& options, Weights& out, s
                 "the reconstruction needs " + std::to_string(arena_bytes) + " bytes, above the limit of " +
                 std::to_string(options.max_reconstructed_bytes));
 
-        // Every DFly2 tensor of the index, and only those: four per linear, the vectors, the skipped.
         const std::map<std::string, std::string> index =
             exl3_detail::parse_weight_map(read_file(dir + "/model.safetensors.index.json"));
-        std::map<std::string, int> expected;  // tensor name -> its linear in kLinears order, else -1
+        std::map<std::string, int> expected;
         std::vector<d::Raw> raw;
         raw.resize(size_t(kLinearCount));
         {
@@ -777,7 +684,6 @@ inline bool read(const std::string& dir, const Options& options, Weights& out, s
         d::need(seen == expected.size(), "the index lists " + std::to_string(seen) +
                 " DFly2 tensors where the official layout has " + std::to_string(expected.size()));
 
-        // The linears as stored.
         d::Shards shards(dir);
         uint64_t tensor_bytes = 0;
         for (d::Raw& L : raw) {
@@ -818,7 +724,6 @@ inline bool read(const std::string& dir, const Options& options, Weights& out, s
             tensor_bytes += trellis.nbytes() + suh.nbytes() + svh.nbytes() + marker.nbytes();
         }
 
-        // The reconstruction: one task per output block of 128, every thread on its own panels.
         w.arena.reset(new uint16_t[size_t(arena_bytes / 2)]);
         std::vector<d::Task> tasks;
         for (int i = 0; i < kLinearCount; ++i)
@@ -839,10 +744,6 @@ inline bool read(const std::string& dir, const Options& options, Weights& out, s
         }
         const auto t1 = std::chrono::steady_clock::now();
 
-        // Sample blocks through the scalar reference: this build rounds as the reference does.
-        // One attention linear at the widest and at the narrowest input, one MLP linear at the
-        // widest, and the fusion; the middle 128-wide output block of each.  Nothing in the parallel
-        // loop may throw: the checks it needs are made here, before it.
         const auto at = [&raw](const char* name) {
             for (size_t i = 0; i < raw.size(); ++i)
                 if (raw[i].name == name) return int(i);
@@ -869,7 +770,6 @@ inline bool read(const std::string& dir, const Options& options, Weights& out, s
                         " differs from the scalar reference on this build; refusing to load");
         }
 
-        // The vectors, widened exactly; the skipped confidence head only checked to be present.
         const auto vec = [&](const std::string& name, int n) {
             return d::widen_vector(shards, index, name, n, &tensor_bytes);
         };
@@ -918,12 +818,8 @@ inline bool read(const std::string& dir, const Options& options, Weights& out, s
     }
 }
 
-// Native EXL3 DFly2 load for the GPU-resident drafter: validates the exact official checkpoint
-// layout, passes the 44 non-kv_b mul1 trellis linears straight from the mapped shards to `on_linear`
-// without allocating the 1.69 GB host FP16 arena, and reconstructs only the 5 kv_b_proj matrices
-// ([14336, 512], 70 MiB total) so the caller can split and transpose them into planar Q8_0 k_b/v_b.
 struct NativeWeights {
-    std::unique_ptr<uint16_t[]> kv_b_arena;          // [kLayers][14336][512] fp16
+    std::unique_ptr<uint16_t[]> kv_b_arena;
     std::array<const uint16_t*, kLayers> kv_b{};
     std::array<LayerVectors, kLayers> layer;
     std::vector<float> final_norm, enorm, hnorm, mtp_gate, hc_hidden_norm, hc_embed_norm;
@@ -1092,6 +988,6 @@ inline bool read_native(const std::string& dir, int threads, NativeWeights& out,
     }
 }
 
-}  // namespace strata::hy4dfly::exl3
+}
 
-#endif  // STRATA_HY4_EXL3
+#endif

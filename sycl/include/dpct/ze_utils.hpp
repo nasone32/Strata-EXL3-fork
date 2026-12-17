@@ -26,29 +26,24 @@ struct ipc_mem_handle_ext_t {
 namespace detail {
 
 #ifndef _SYS_pidfd_open
-#define _SYS_pidfd_open 434 // syscall number for pidfd_open
+#define _SYS_pidfd_open 434
 #endif
 
 #ifndef _SYS_pidfd_getfd
-#define _SYS_pidfd_getfd 438 // syscall number for pidfd_getfd
+#define _SYS_pidfd_getfd 438
 #endif
 
 inline int get_fd_of_peer_process(ipc_mem_handle_ext_t ext_handle) {
   int pidfd = syscall(_SYS_pidfd_open, ext_handle.pid,
-                      0); // obtain a file descriptor that refers to a
-                          // process(requires kernel 5.6+).
+                      0);
   if (pidfd < 0)
     return -1;
   return syscall(_SYS_pidfd_getfd, pidfd, *(int *)ext_handle.handle.data,
-                 0); // obtain a duplicate of another process's file
-                     // descriptor(requires kernel 5.6+).
+                 0);
 }
 
-} // namespace detail
+}
 
-/// Creates an IPC memory handle for the specified allocation.
-/// \param [in] ptr Pointer to the device memory allocation
-/// \param [out] ext_handle_ptr IPC memory handle extension
 inline ze_result_t get_mem_ipc_handle(const void *ptr,
                                       ipc_mem_handle_ext_t *ext_handle_ptr) {
   ext_handle_ptr->pid = getpid();
@@ -58,9 +53,6 @@ inline ze_result_t get_mem_ipc_handle(const void *ptr,
       ptr, &ext_handle_ptr->handle);
 }
 
-/// Opens an IPC memory handle to retrieve a device pointer.
-/// \param [in] ext_handle IPC memory handle extension
-/// \param [out] pptr Pointer to device allocation in this process
 inline ze_result_t open_mem_ipc_handle(ipc_mem_handle_ext_t ext_handle,
                                        void **pptr) {
   int fd = detail::get_fd_of_peer_process(ext_handle);
@@ -76,10 +68,10 @@ inline ze_result_t open_mem_ipc_handle(ipc_mem_handle_ext_t ext_handle,
       ext_handle.handle, 0u, pptr);
 }
 
-} // namespace experimental
-} // namespace dpct
+}
+}
 
-#endif // __linux__
-#endif // ONEAPI_BACKEND_LEVEL_ZERO_EXT
+#endif
+#endif
 
-#endif // ! __DPCT_ZE_UTILS_HPP__
+#endif

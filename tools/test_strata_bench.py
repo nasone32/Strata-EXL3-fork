@@ -15,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import strata_bench as B  # noqa: E402
+import strata_bench as B
 
 
 def text_of(messages) -> str:
@@ -120,13 +120,13 @@ class SuiteTests(unittest.TestCase):
         out = self.suite(want_clients=3).run()
         self.assertEqual(out["failures"], [])
         self.assertEqual(out["chat"]["decode_tps"]["median"], 60.0)
-        self.assertEqual(out["chat"]["decode_tps"]["n"], 9)                 # 3 questions x 3 runs
+        self.assertEqual(out["chat"]["decode_tps"]["n"], 9)
         self.assertEqual(set(out["prompts"]), {"4K", "16K"})
         for v in out["prompts"].values():
             self.assertEqual(v["prompt_tps"]["n"], 3)
-            self.assertLess(v["reused_tokens"]["median"], v["prompt_tokens"]["median"] / 100)   # a fresh tag at the start: next to nothing reused
+            self.assertLess(v["reused_tokens"]["median"], v["prompt_tokens"]["median"] / 100)
         p4, p16 = (out["prompts"][k]["prompt_tokens"]["median"] for k in ("4K", "16K"))
-        self.assertAlmostEqual(p16 / p4, 4, delta=0.6)                      # the sizes are calibrated, not guessed
+        self.assertAlmostEqual(p16 / p4, 4, delta=0.6)
         self.assertEqual(out["clients"]["clients"], 3)
         self.assertEqual(out["clients"]["errors"], 0)
         self.assertEqual(out["clients"]["rounds"][0]["tokens"], 3 * 12)
@@ -142,8 +142,8 @@ class SuiteTests(unittest.TestCase):
             self.assertGreater(t["reused_tokens"], 0)
             self.assertLess(t["read_tokens"], t["prompt_tokens"])
         self.assertGreater(ag["hit_pct"]["median"], 50)
-        self.assertLess(ag["reread_tokens"]["median"], ag["new_tokens"]["median"])      # new file text dominates, not re-reading
-        self.assertGreater(turns[-1]["prompt_tokens"], turns[1]["prompt_tokens"])    # the conversation grows
+        self.assertLess(ag["reread_tokens"]["median"], ag["new_tokens"]["median"])
+        self.assertGreater(turns[-1]["prompt_tokens"], turns[1]["prompt_tokens"])
 
     def test_small_context_skips_the_long_prompts(self):
         self.srv.ctx = 8192
@@ -151,7 +151,7 @@ class SuiteTests(unittest.TestCase):
         self.assertIn("4K", out["prompts"])
         self.assertEqual(set(out["skipped"]), {"16K", "32K", "agent"})
         self.assertIn("below ~10K", out["skipped"]["agent"])
-        self.assertEqual(out["agent"], {})                                  # no request was sent for the agent session
+        self.assertEqual(out["agent"], {})
 
     def test_agent_runs_when_the_context_fits_it(self):
         out = self.suite(ctx=16384, runs=1).run()
@@ -159,7 +159,7 @@ class SuiteTests(unittest.TestCase):
         self.assertTrue(out["agent"]["sessions"])
 
     def test_failures_are_reported_not_hidden(self):
-        self.srv.fail_after = 3                  # warm-up and calibration succeed, then every request fails
+        self.srv.fail_after = 3
         out = self.suite(runs=1).run()
         self.assertTrue(out["failures"])
         self.assertTrue(all("HTTP 500" in f["error"] for f in out["failures"]))
@@ -208,7 +208,7 @@ class RedactionTests(unittest.TestCase):
 
 class ReportTests(unittest.TestCase):
     def setUp(self):
-        p = mock.patch.object(B, "gpu_info_local", return_value={"gpus": []})     # the server's own GPU name, not this PC's
+        p = mock.patch.object(B, "gpu_info_local", return_value={"gpus": []})
         p.start()
         self.addCleanup(p.stop)
 
@@ -235,8 +235,7 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(raw["machine"]["engine_version"], "9.9.9")
             self.assertEqual(raw["results"]["chat"]["decode_tps"]["median"], 60.0)
             blob = readme + json.dumps(raw)
-            self.assertNotIn("Someone", blob)                    # the engine's model_path never reaches the report
-            # a second run the same day does not overwrite the first
+            self.assertNotIn("Someone", blob)
             self.assertEqual(self.run_main(srv, d), 0)
             self.assertEqual(len(list(Path(d).iterdir())), 2)
 
@@ -268,11 +267,10 @@ class ReportTests(unittest.TestCase):
             self.assertEqual((m["gpu"], m["gpu_vram_mib"]), (["NVIDIA GeForce RTX 9999"], 16384))
             m = B.collect_machine(srv.base, "", {"gpu": [0, 1]})
             self.assertEqual((m["gpu"], m["gpu_vram_mib"]), (["NVIDIA GeForce RTX 3060", "NVIDIA GeForce RTX 9999"], 28672))
-            m = B.collect_machine(srv.base, "", {"gpu": "0"}, "1")            # the bench's own --gpu wins
+            m = B.collect_machine(srv.base, "", {"gpu": "0"}, "1")
             self.assertEqual(m["gpu"], ["NVIDIA GeForce RTX 9999"])
             m = B.collect_machine(srv.base, "", {"args": ["--gpu", "0"]})
             self.assertEqual(m["gpu"], ["NVIDIA GeForce RTX 3060"])
-            # nothing selected: one card, the one the server reports (not every card of the PC)
             m = B.collect_machine(srv.base, "", {})
             self.assertEqual((m["gpu"], m["gpu_vram_mib"]), (["NVIDIA GeForce RTX 9999"], 16384))
         self.assertEqual(B.gpu_selection({"gpu": "0,2"}), [0, 2])
@@ -304,7 +302,7 @@ class ReportTests(unittest.TestCase):
         safe, removed = B.without_profile_save(cfg)
         self.assertTrue(removed)
         self.assertEqual(safe["args"], ["--expert-profile", "p.bin", "--spec", "4"])
-        self.assertEqual(cfg["args"][3], "p.bin")                       # the input is not changed
+        self.assertEqual(cfg["args"][3], "p.bin")
         safe, removed = B.without_profile_save({"args": ["--expert-profile-save=p.bin", "--spec", "4"]})
         self.assertEqual((safe["args"], removed), (["--spec", "4"], True))
         same = {"args": ["--spec", "4"]}
@@ -316,7 +314,7 @@ class ReportTests(unittest.TestCase):
                 B.start_server(c, 8080, None, Path(d) / "run.log")
             used = Path(popen.call_args[0][0][popen.call_args[0][0].index("--config") + 1])
             self.assertNotIn("--expert-profile-save", json.loads(used.read_text())["args"])
-            self.assertIn("--expert-profile-save", json.loads(c.read_text())["args"])   # the user's file is as it was
+            self.assertIn("--expert-profile-save", json.loads(c.read_text())["args"])
 
     def test_an_attached_server_is_not_stopped(self):
         """#2088: with --url the bench only reads; the server it did not start keeps running."""
@@ -329,10 +327,10 @@ class ReportTests(unittest.TestCase):
     def test_names(self):
         m = {"gpu": ["NVIDIA GeForce RTX 3060"], "model": "Qwen3.8 Flash-Next", "quant": "IQ3_XXS"}
         self.assertEqual(B.results_dir_name(m, "2026-10-10"), "2026-10-10-community-rtx-3060-qwen3-8-flash-next-iq3-xxs")
-        m["model"] = "qwen-iq3_xxs"                                      # a quant already in the name is not added twice
+        m["model"] = "qwen-iq3_xxs"
         self.assertEqual(B.results_dir_name(m, "2026-10-10"), "2026-10-10-community-rtx-3060-qwen-iq3-xxs")
         self.assertEqual(B.gpu_slug({"gpu": ["A B 4090", "A B 4090"]}), "2x-a-b-4090")
-        m["model"] = "qwen-iq3_xxs"                                      # a quant already in the name is not added twice
+        m["model"] = "qwen-iq3_xxs"
         self.assertEqual(B.results_dir_name(m, "2026-10-10"), "2026-10-10-community-rtx-3060-qwen-iq3-xxs")
         self.assertEqual(B.gpu_slug({"gpu": []}), "cpu")
 

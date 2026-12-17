@@ -1,4 +1,3 @@
-// src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
 #define DPCT_PROFILING_ENABLED
 #include <mutex>
 #include "strata/core/geometry.hpp"
@@ -24,37 +23,29 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int N = 2560;         // n_embd
-constexpr int HC = 4;           // streams
-constexpr int D = N * HC;       // 10240
-constexpr int LR = 320;         // hc_lr
+constexpr int N = 2560;
+constexpr int HC = 4;
+constexpr int D = N * HC;
+constexpr int LR = 320;
 static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc && LR == strata::core::kCompiledGeometry.hc_lr, "fused_gr is compiled for core/geometry.hpp");
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 #if defined(__HIPCC__)
-constexpr int TILE = 1280;             // eight-token tile fits gfx1100's 64 KiB LDS limit
+constexpr int TILE = 1280;
 #else
-constexpr int TILE = 2560;             // xn floats per token staged at a time: 320 chunks of 8, 10 per lane
+constexpr int TILE = 2560;
 #endif
-constexpr int TQ = TILE / 8 / 32;      // uint4 weight chunks per lane per tile
-// SYCL port: the down kernel's 41 work-groups filled 15% of the B70's threads (metrics 2026-09-30); each row's
-// D = 4 tiles are split over DOWN_SPLIT work-groups that write partial sums, summed in a fixed order by the up
-// kernel (deterministic, unlike atomics) before the row's nonlinearity.
+constexpr int TQ = TILE / 8 / 32;
 #ifndef STRATA_GR_DOWN_SPLIT
-#define STRATA_GR_DOWN_SPLIT (D / TILE)   // 4: one tile per split (1: the unsplit order, for A/B)
+#define STRATA_GR_DOWN_SPLIT (D / TILE)
 #endif
 constexpr int DOWN_SPLIT = STRATA_GR_DOWN_SPLIT;
-constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 blocks of 8 rows; one more for the inject rows
-constexpr int UP_COLS = 32;                      // columns d per `up` block (x 4 streams = 128 rows)
-constexpr int UP_BLOCKS = N / UP_COLS;           // 80
+constexpr int DOWN_BLOCKS = LR / WARPS;
+constexpr int UP_COLS = 32;
+constexpr int UP_BLOCKS = N / UP_COLS;
 
 __dpct_inline__ float warp_sum(float v) {
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
     for (int o = 16; o > 0; o >>= 1) v +=
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), v,
@@ -65,7 +56,6 @@ __dpct_inline__ float sigmoidf_(float x) {
     return 1.0f / (1.0f + sycl::native::exp(-x));
 }
 
-// 8 bf16 packed in a uint4 against 8 floats.
 __dpct_inline__ float dot8(const sycl::uint4 w, const float *x) {
     float acc = 0.0f;
     const uint32_t v[4] = {w.x(), w.y(), w.z(), w.w()};
@@ -79,12 +69,6 @@ __dpct_inline__ float dot8(const sycl::uint4 w, const float *x) {
     return acc;
 }
 
-/*
-DPCT1110: The total declared local variable size in device function
-gr_down_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void gr_down_kernel(FusedGrArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &xn = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(
@@ -99,7 +83,6 @@ auto &xn = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(
     float gw[HC];
 #pragma unroll
     for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
-    // 1. R' * w_norm into shared memory, and the per-stream sums of squares of R'.
     float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int i = t * 4; i < D; i += THREADS * 4) {
         const int c = i / N, d = i - c * N;
@@ -126,11 +109,6 @@ auto &xn = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(
         const float v = warp_sum(ss[c]);
         if (lane == 0) part[warp][c] = v;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (t < HC) {
         float s = 0.0f;
@@ -139,28 +117,15 @@ auto &xn = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[D]>(
         s_rs[t] = sycl::rsqrt(s / (float)N + a.eps);
         if (item_ct1.get_group(2) == 0) a.rs[t] = s_rs[t];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
 #pragma unroll
     for (int i = t; i < D; i += THREADS) xn[i] *= s_rs[i / N];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
-    // 2. one warp per output row: 10240 bf16 = 1280 chunks of 8, 40 per lane.
     const bool inject_block = item_ct1.get_group(2) == DOWN_BLOCKS;
     const int row = inject_block ? warp : item_ct1.get_group(2) * WARPS + warp;
     if (inject_block && (a.w_inject == nullptr || warp >= HC)) return;
     const uint16_t* wrow = (inject_block ? a.w_inject : a.w_down) + (size_t) row * D;
     const sycl::uint4 *w4 = reinterpret_cast<const sycl::uint4 *>(wrow);
-    // SYCL port: the multi kernel's order - per-tile partial sums for the split rows (gr_parity: bit-identical),
-    // the inject rows still one accumulation over the whole row (their block is not split there)
     float acc = 0.0f;
     if (inject_block) {
 #pragma unroll 4
@@ -194,28 +159,12 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[LR]>(
     const int d0 = item_ct1.get_group(2) * UP_COLS;
 #pragma unroll
     for (int k = t; k < LR; k += THREADS) lo[k] = a.lo[k];
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
-    // 128 rows (4 streams x 32 columns), 16 per warp: 320 bf16 = 40 chunks of 8.
     for (int r = warp; r < HC * UP_COLS; r += WARPS) {
         const int c = r / UP_COLS, dd = r - c * UP_COLS, i = c * N + d0 + dd;
         const sycl::uint4 *w4 =
             reinterpret_cast<const sycl::uint4 *>(a.w_up + (size_t)i * LR);
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
         float acc = dot8(*(w4 + lane), lo + lane * 8);
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
         if (lane < LR / 8 - 32) acc +=
             dot8(*(w4 + 32 + lane), lo + (32 + lane) * 8);
         acc = warp_sum(acc);
@@ -224,17 +173,12 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[LR]>(
             if (a.apply) {
                 rv = sycl::fma((float)(a.bo_prev[d0 + dd]),
                                2.0f * sigmoidf_(a.inj_prev[c] / (float)HC), rv);
-                a.R_out[i] = rv;                       // this block owns column d0+dd of every stream
+                a.R_out[i] = rv;
             }
             const float x = rv * a.w_norm[i] * a.rs[c];
             g[c][dd] = x * sigmoidf_(acc);
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (t < UP_COLS) {
         float s = 0.0f;
@@ -244,20 +188,15 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[LR]>(
     }
 }
 
-// ================================ plan v0.3 P6: T tokens, one weight read ================================
 struct GrMulti {
     FusedGrArgs a[kFusedGrMaxT];
     float* xn;
     int T;
-    float* part;   ///< [DOWN_SPLIT][kFusedGrMaxT][LR] partial row sums of the down kernel
-    int nsplit = DOWN_SPLIT;   ///< SYCL port: splits the up kernel sums (1 after the sliced down kernel's reduce)
-    float* part2 = nullptr;    ///< SYCL port: [GRS_SLICES][kFusedGrMaxT][LR + HC] slice partials of the sliced kernel
+    float* part;
+    int nsplit = DOWN_SPLIT;
+    float* part2 = nullptr;
 };
 
-// SYCL port (Arc): a RUNTIME index into the by-value kernel argument (m.a[k]) makes IGC copy the whole GrMulti
-// (~1.2 KB) into every work-item's private scratch - unitrace: ~40 KB private per SIMD32 thread on the A770 for
-// gr_up_multi / gr_down_reduce / gr_norm_split. GR_PICK selects ONE field with compile-time indices only (a chain
-// of selects over uniform kernel arguments), so nothing is copied. Addressing only: values and orders unchanged.
 template <class F, std::size_t... J>
 __dpct_inline__ auto gr_pick_impl(const GrMulti& m, int k, F f, std::index_sequence<J...>) {
     auto v = f(m.a[0]);
@@ -267,13 +206,6 @@ __dpct_inline__ auto gr_pick_impl(const GrMulti& m, int k, F f, std::index_seque
 #define GR_PICK(m, k, field) \
     gr_pick_impl((m), (k), [](const FusedGrArgs& x_) { return x_.field; }, std::make_index_sequence<kFusedGrMaxT>{})
 
-// Step 1 of `gr_down_kernel`, one block per token, same threads and reduction order: rs[t] and xn[t] to global.
-/*
-DPCT1110: The total declared local variable size in device function
-gr_norm_multi_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void gr_norm_multi_kernel(GrMulti m) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &part =
@@ -314,11 +246,6 @@ auto &part =
         const float v = warp_sum(ss[c]);
         if (lane == 0) part[warp][c] = v;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (t < HC) {
         float s = 0.0f;
@@ -327,22 +254,12 @@ auto &part =
         s_rs[t] = sycl::rsqrt(s / (float)N + a.eps);
         a.rs[t] = s_rs[t];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
 #pragma unroll
     for (int i = t; i < D; i += THREADS) xn[i] *= s_rs[i / N];
 }
 
 
-// SYCL port: gr_norm_multi_kernel with one work-group per (token, stream) instead of per token: T groups left the
-// B70 nearly idle (16 us a call). rs is per stream, so a group owns its stream outright. Thread t visits the same
-// elements of stream c in the same order as in the per-token kernel (i = 4t + 1024k), and the warp and cross-warp
-// sums run in the same order, so rs and xn are bitwise the old kernel's. The scaled values stay in registers
-// (at most 3 float4 per thread) instead of a second pass over global memory.
 __dpct_inline__ void gr_norm_split_port_kernel(GrMulti m) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     auto& part = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[WARPS]>(item.get_group());
@@ -357,7 +274,7 @@ __dpct_inline__ void gr_norm_split_port_kernel(GrMulti m) {
     float* xn = m.xn + (size_t) tok * D;
     const int t = (int) item.get_local_id(2), lane = t & 31, warp = t >> 5;
     const float gw = aapply ? 2.0f * sigmoidf_(GR_PICK(m, tok, inj_prev)[c] / (float) HC) : 0.0f;
-    constexpr int MAXK = (N + THREADS * 4 - 1) / (THREADS * 4) + 1;   // 3: float4s of one stream per thread
+    constexpr int MAXK = (N + THREADS * 4 - 1) / (THREADS * 4) + 1;
     sycl::float4 keep[MAXK];
     int kept = 0;
     float ss = 0.0f;
@@ -395,33 +312,16 @@ __dpct_inline__ void gr_norm_split_port_kernel(GrMulti m) {
         *reinterpret_cast<sycl::float4*>(xn + i) = sycl::float4(x.x() * rs, x.y() * rs, x.z() * rs, x.w() * rs);
     }
 }
-bool gr_norm_split() {   // default; STRATA_GR_NORM_SPLIT=0: one work-group per token
+bool gr_norm_split() {
     static const bool v = std::getenv("STRATA_GR_NORM_SPLIT") == nullptr || std::atoi(std::getenv("STRATA_GR_NORM_SPLIT")) != 0;
     return v;
 }
 
-// Step 2 of `gr_down_kernel` for T tokens.  One warp per row (so each lane accumulates the same chunks in the
-// same order as the single-token kernel); per tile the lane's weight chunks are loaded BEFORE the activation
-// tile is staged, so the DRAM and L2 traffic are in flight together.
-//
-// TILEV = xn floats per token staged at a time.  The tile only changes the staging granularity: the lane's chunk
-// order (lane + 32*q within the tile, tiles ascending) is strictly increasing for either value, so the results are
-// bitwise identical to `gr_down_kernel` for both.  2560 stages 320 chunks of 8 per tile (10 per lane); cards whose
-// opt-in below 8 * 2560 * 4 B slices the tokens - sm_75 (64 KiB) carries 6 tokens of it - run TILEV 1280 instead,
-// which fits all eight tokens in one 40 KiB launch and stages 160 chunks of 8 (5 per lane, half the registers held
-// for the weight prefetch); smaller tiles raise how many blocks share an SM (the 41-block grid), e.g. three blocks
-// of four tokens instead of one on sm_75.
 template <int TILEV, int MAX_T = kFusedGrMaxT>
-/*
-DPCT1110: The total declared local variable size in device function
-gr_down_multi_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void gr_down_multi_kernel(GrMulti m, uint8_t *dpct_local) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    constexpr int TQ = TILEV / 8 / 32; // uint4 weight chunks per lane per tile
-    auto tile = (float *)dpct_local;   // [T][TILEV]
+    constexpr int TQ = TILEV / 8 / 32;
+    auto tile = (float *)dpct_local;
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
     const int T = m.T;
     const int gid = (int) item_ct1.get_group(2);
@@ -438,40 +338,16 @@ __dpct_inline__ void gr_down_multi_kernel(GrMulti m, uint8_t *dpct_local) {
         sycl::uint4 wv[TQ];
         if (active) {
 #pragma unroll
-            /*
-            DPCT1098: The '*' expression is used instead of the __ldg call.
-            These two expressions do not provide the exact same functionality.
-            Check the generated code for potential precision and/or performance
-            issues.
-            */
             for (int q = 0; q < TQ; ++q)
                 wv[q] = *(w4 + base / 8 + lane + 32 * q);
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier(); // the previous tile is consumed
+        item_ct1.barrier();
         const sycl::float4 *src4 = reinterpret_cast<const sycl::float4 *>(m.xn);
         sycl::float4 *tile4 = reinterpret_cast<sycl::float4 *>(tile);
         for (int i = t; i < T * (TILEV / 4); i += THREADS) {
             const int k = i / (TILEV / 4), off = i - k * (TILEV / 4);
             tile4[i] = src4[((size_t) k * D + base) / 4 + off];
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         item_ct1.barrier();
         if (!active) continue;
 #pragma unroll
@@ -486,23 +362,17 @@ __dpct_inline__ void gr_down_multi_kernel(GrMulti m, uint8_t *dpct_local) {
     float s[MAX_T];
 #pragma unroll
     for (int k = 0; k < MAX_T; ++k) s[k] = k < T ? warp_sum(acc[k]) : 0.0f;
-    // lane k writes token k (every lane holds every sum after the xor reduction)
 #pragma unroll
     for (int k = 0; k < MAX_T; ++k) {
         if (k >= T || lane != k) continue;
         if (inject_block) {
             m.a[k].inject_out[row] = s[k];
         } else {
-            m.part[((size_t) split * kFusedGrMaxT + k) * LR + row] = s[k];   // the up kernel sums the splits
+            m.part[((size_t) split * kFusedGrMaxT + k) * LR + row] = s[k];
         }
     }
 }
 
-// SYCL port: gr_down_multi_kernel without the shared-memory tile. The tiled kernel stages T x 2560 floats per
-// work-group (60 KB at T = 6) for 8 rows (40 KB of weights): the copy outweighs the weights and the SLM caps the
-// B70 at ~2 groups per Xe core (unitrace: 64 us per call, ~100 GB/s). Here each lane reads its 8 xn floats per
-// token straight from global memory (T x 40 KB in all, L1/L2-resident, shared by every group). Same per-lane
-// order of the sums, so the outputs are bitwise the tiled kernel's.
 __dpct_inline__ void gr_down_multi_direct_kernel(GrMulti m) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
@@ -545,14 +415,8 @@ __dpct_inline__ void gr_down_multi_direct_kernel(GrMulti m) {
         else m.part[((size_t) split * kFusedGrMaxT + k) * LR + row] = s[k];
     }
 }
-// SYCL port: the down projection sliced by columns. The direct kernel above has each warp read T x 32 bytes of
-// activations (L2) per 16 bytes of weights - 12x the weight traffic at 6 tokens, ~134 GB/s. Here work-group s owns
-// columns [128 s, 128 s + 128) of all 324 rows (320 down + 4 inject): it stages that slice of xn for the T tokens
-// once (<= 4 KB of SLM) and streams the rows through it, 4 lanes per row (one 64-byte line per step), reducing over
-// those 4 lanes once per row. gr_down_reduce then sums the 80 slice partials in a fixed order.
-constexpr int GRS_COLS = 128, GRS_SLICES = D / GRS_COLS, GRS_ROWS = LR + HC;   // 80 slices, 324 rows
-constexpr int GRS_RB = (GRS_ROWS + WARPS * 8 - 1) / (WARPS * 8);                // 6 blocks of 64 rows
-// MORE (gr_more_groups): one work-group per (slice, row block) - 480 groups instead of 80; every row's sum is the same
+constexpr int GRS_COLS = 128, GRS_SLICES = D / GRS_COLS, GRS_ROWS = LR + HC;
+constexpr int GRS_RB = (GRS_ROWS + WARPS * 8 - 1) / (WARPS * 8);
 template <bool MORE = false>
 __dpct_inline__ void gr_down_sliced_kernel(GrMulti m, float* tile) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -605,8 +469,6 @@ __dpct_inline__ void gr_down_reduce_kernel(GrMulti m) {
     if (r >= LR && m.a[0].w_inject == nullptr) return;
     float x = 0.0f;
     if constexpr (MORE) {
-        // 8 loads in flight per step (the one-at-a-time loop was load-latency bound on the A770), then added one by
-        // one: x += slice 0, 1, 2, ... 79, the same sequence of float adds as the loop below (-fp-model=precise)
         const float* src = m.part2 + (size_t) k * GRS_ROWS + r;
         constexpr size_t SL_STRIDE = (size_t) kFusedGrMaxT * GRS_ROWS;
         for (int sl = 0; sl < GRS_SLICES; sl += 8) {
@@ -619,13 +481,9 @@ __dpct_inline__ void gr_down_reduce_kernel(GrMulti m) {
     } else {
         for (int sl = 0; sl < GRS_SLICES; ++sl) x += m.part2[((size_t) sl * kFusedGrMaxT + k) * GRS_ROWS + r];
     }
-    if (r < LR) m.part[(size_t) k * LR + r] = x;   // split 0
+    if (r < LR) m.part[(size_t) k * LR + r] = x;
     else GR_PICK(m, k, inject_out)[r - LR] = x;
 }
-// Large-GRF mode (256 registers per thread instead of 128) for the sliced down kernel and the multi-token up kernel.
-// On the A770 the up kernel spills ~3.4 KB per thread at 128 (unitrace). Large GRF halves the threads an Xe core keeps
-// resident, so it is the default on Arc A-series (Alchemist) only, where it was measured; Battlemage and anything else
-// keep the compiler's default GRF and the same kernels as before. STRATA_GR_LARGE_GRF=1 forces it on, =0 off.
 bool gr_large_grf(sycl::queue* q) {
     static const bool v = [q] {
         const char* e = std::getenv("STRATA_GR_LARGE_GRF");
@@ -634,12 +492,6 @@ bool gr_large_grf(sycl::queue* q) {
     }();
     return v;
 }
-// More, smaller work-groups for the multi-token read on Arc A-series: the sliced down kernel as (slice, row block)
-// = 480 groups instead of 80, its reduce with 8 loads in flight, and the up kernel with 8 columns per group (320
-// groups instead of 160), where only group 0 writes the per-token lo values (every group computes the same ones). Every
-// output is the same float sum in the same order (gr_bench checksums unchanged). A770, gr_bench 1-6 tokens:
-// 117-180 -> 87-149 us; decode 28.04-28.54 -> 29.99-30.00 tok/s. Default on Alchemist only, where it was measured;
-// elsewhere the 80 / 160-group kernels as before. STRATA_GR_MORE_GROUPS=1 forces it on, =0 off.
 bool gr_more_groups(sycl::queue* q) {
     static const bool v = [q] {
         const char* e = std::getenv("STRATA_GR_MORE_GROUPS");
@@ -648,7 +500,7 @@ bool gr_more_groups(sycl::queue* q) {
     }();
     return v;
 }
-bool gr_down_sliced() {   // default (gr_bench: GR read 108.6 -> 76.5 us at 6 tokens); STRATA_GR_DOWN_SLICED=0: direct
+bool gr_down_sliced() {
     static const bool v = std::getenv("STRATA_GR_DOWN_SLICED") == nullptr || std::atoi(std::getenv("STRATA_GR_DOWN_SLICED")) != 0;
     return v;
 }
@@ -662,27 +514,18 @@ float* slice_partials(sycl::queue* q) {
     bufs[q] = p;
     return p;
 }
-bool gr_down_direct() {   // default; STRATA_GR_DOWN_DIRECT=0: the tiled kernel (gr_bench: 13-19% slower at 3-6 tokens)
+bool gr_down_direct() {
     static const bool v = std::getenv("STRATA_GR_DOWN_DIRECT") == nullptr || std::atoi(std::getenv("STRATA_GR_DOWN_DIRECT")) != 0;
     return v;
 }
 
-constexpr int UPM_COLS = 16;                      // columns per block (x 4 streams = 64 rows, 8 per warp)
-constexpr int UPM_BLOCKS = N / UPM_COLS;          // 160
-constexpr int UPM_COLS_MORE = 8;                  // gr_more_groups: 8 columns (32 rows, 4 per warp)
-constexpr int UPM_BLOCKS_MORE = N / UPM_COLS_MORE;   // 320
+constexpr int UPM_COLS = 16;
+constexpr int UPM_BLOCKS = N / UPM_COLS;
+constexpr int UPM_COLS_MORE = 8;
+constexpr int UPM_BLOCKS_MORE = N / UPM_COLS_MORE;
 
-// `gr_up_kernel` for T tokens: each row of w_up read once; the T dots reduced by xor so every lane holds every
-// sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.
-/*
-DPCT1110: The total declared local variable size in device function
-gr_up_multi_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
-// COLS: columns per block (UPM_COLS, or UPM_COLS_MORE with LO_ONCE under gr_more_groups)
-template <int COLS = UPM_COLS, bool ILP = false, bool LO_ONCE = false>   // columns per block: 16 (the original), 8 or 4 - each row's dot, butterfly and the per-column
-__dpct_inline__ void gr_up_multi_kernel(GrMulti m) {   // stream sum unchanged, so the same bits; more blocks, fewer serial rows per warp
+template <int COLS = UPM_COLS, bool ILP = false, bool LO_ONCE = false>
+__dpct_inline__ void gr_up_multi_kernel(GrMulti m) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     float[kFusedGrMaxT][LR]>(
@@ -694,7 +537,7 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     const int T = m.T;
     const int d0 = item_ct1.get_group(2) * COLS;
 #pragma unroll
-    for (int i = t; i < T * LR; i += THREADS) {   // the down kernel's partial sums, in split order, then silu
+    for (int i = t; i < T * LR; i += THREADS) {
         const int k = i / LR, r = i % LR;
         float x = 0.0f;
 #pragma unroll
@@ -702,15 +545,9 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         x /= (float) HC;
         const float v = x / (1.0f + sycl::native::exp(-x));
         lo[k][r] = v;
-        if (!LO_ONCE || item_ct1.get_group(2) == 0) GR_PICK(m, k, lo)[r] = v;   // the same values in every block
+        if (!LO_ONCE || item_ct1.get_group(2) == 0) GR_PICK(m, k, lo)[r] = v;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
-    // this lane's token (lane < T), picked once - not per row
     const int pk = lane < T ? lane : 0;
     const float* const pR = GR_PICK(m, pk, R);
     const float* const pWn = GR_PICK(m, pk, w_norm);
@@ -723,20 +560,9 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
         const sycl::uint4 *w4 =
             reinterpret_cast<const sycl::uint4 *>(m.a[0].w_up + (size_t)i * LR);
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
         const sycl::uint4 wa = *(w4 + lane);
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
         const sycl::uint4 wb =
             lane < LR / 8 - 32 ? *(w4 + 32 + lane) : sycl::uint4(0, 0, 0, 0);
-        // the epilogue inputs of this lane's token, fetched while the dots run
         float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
         bool apply = false;
         if (lane < T) {
@@ -747,8 +573,8 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             if (apply) { bo = pBo[d0 + dd]; ip = pIp[c]; }
         }
         float mine = 0.0f;
-        if constexpr (ILP) {   // STRATA_GR_UP_ILP: the T dots first, then their butterflies interleaved step by step -
-            float accs[kFusedGrMaxT];   // each value sees warp_sum's shuffles in warp_sum's order: the same bits
+        if constexpr (ILP) {
+            float accs[kFusedGrMaxT];
 #pragma unroll
             for (int k = 0; k < kFusedGrMaxT; ++k) {
                 float acc = 0.0f;
@@ -785,11 +611,6 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             g[lane][c][dd] = x * sigmoidf_(mine);
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     for (int i = t; i < T * COLS; i += THREADS) {
         const int k = i / COLS, col = i - k * COLS;
@@ -800,7 +621,6 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     }
 }
 
-// gr_more_groups launches (BIG: large GRF, as gr_large_grf)
 template <bool BIG>
 void launch_gr_down_more(dpct::queue_ptr st, const GrMulti& m) {
     st->submit([&](sycl::handler& cgh) {
@@ -834,9 +654,6 @@ void launch_gr_up_more(dpct::queue_ptr st, const GrMulti& m) {
 }
 
 
-// SYCL port: the up step with COLS columns per block. 16 (160 blocks, 8 rows per warp one after another) was
-// latency-bound on Xe2 (B70: 23.7 us for 6.55 MB of BF16, 46% of the bandwidth). STRATA_GR_UP_COLS=8 / 4 run 320 /
-// 640 blocks with 4 / 2 rows per warp; every row's dot and butterfly and every column's stream sum are the same.
 inline int gr_up_cols() {
     static const int v = [] { const char* e = std::getenv("STRATA_GR_UP_COLS"); const int c = e ? std::atoi(e) : UPM_COLS;
                               return c == 4 || c == 8 || c == 32 || c == 64 ? c : UPM_COLS; }();
@@ -850,7 +667,7 @@ template <int C>
 void launch_gr_up_cols(dpct::queue_ptr st, const GrMulti& m, bool grf) {
     auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
     const sycl::nd_range<3> r(sycl::range(1, 1, N / C) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
-    if (grf) {   // Arc A-series: large-GRF mode (256 regs/thread); at 128 this kernel spills ~3.4 KB/thread on the A770
+    if (grf) {
         st->parallel_for<dpct_kernel_name<class gr_up_multi_cols_grf256, dpct_kernel_scalar<C>>>(r,
             sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync,
                                                         sycl::ext::intel::experimental::grf_size<256>},
@@ -874,43 +691,26 @@ inline void launch_gr_up_multi(dpct::queue_ptr st, const GrMulti& m, bool grf = 
     }
 }
 
-// ================================ hc read v3 (opt-in: STRATA_GR_V3=1) - two kernels, stream-split ================
-// The norm kernel runs on only T blocks (~16 us of pure latency per call) and `down` on 41 blocks (~280 GB/s).
-// v3: `down` is split over (row group, stream[, column half]) = 164 or 328 blocks; each block stages its slice of
-// R' * w_norm for the T tokens, reduces that slice's sum of squares itself, and writes UNSCALED partial dots.  The
-// rms scale is per stream, so  w_down . xn = sum_c rs[c] * (w_down[:, c] . (R'[c] * w_norm[c]))  - `up` applies it
-// in its prologue (lo, inject, rs).  Same maths, ANOTHER SUMMATION ORDER: not bitwise the default kernels, hence
-// opt-in.  Dynamic shared memory is T * (N / S) floats: S (1 or 2 column halves) is the smallest that fits the
-// card's opt-in limit at kFusedGrMaxT tokens (Ampere 99 KB: S = 1; Turing / HIP 64 KB: S = 2); a card where
-// neither fits keeps the default kernels.
-constexpr int PR = LR + HC;                        // partial rows per (token, stream): 320 down + 4 inject
-constexpr int TQ3 = N / 8 / 32;                    // uint4 weight chunks per lane in one stream's slice (10)
+constexpr int PR = LR + HC;
+constexpr int TQ3 = N / 8 / 32;
 
 template <int S>
-/*
-DPCT1110: The total declared local variable size in device function
-gr_down_v3_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void gr_down_v3_kernel(GrMulti m, float *__restrict__ part,
                                        float *__restrict__ ssg,
                                        uint8_t *dpct_local) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    auto xs = (float *)dpct_local;                 // [T][N / S]
-    constexpr int R2 = 1;                          // down rows per warp
+    auto xs = (float *)dpct_local;
+    constexpr int R2 = 1;
     auto &red = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         float[WARPS][kFusedGrMaxT]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
     const int T = m.T;
-    // S = 2: each stream's 2560 columns in two halves (blockIdx.y = stream * S + half): twice the blocks
     constexpr int SL = N / S, TQS = SL / 8 / 32;
     const int rg = item_ct1.get_group(2), c = item_ct1.get_group(1) / S,
               h = item_ct1.get_group(1) - (item_ct1.get_group(1) / S) * S;
-    constexpr int NDB = LR / (WARPS * R2);          // down row blocks per stream; block NDB = the inject rows
+    constexpr int NDB = LR / (WARPS * R2);
     const bool inject_block = rg == NDB;
-    // warp w owns rows row0 + w * R2 + r (r < R2); the inject block: warps 0-3, one row each
     const int row0 = inject_block ? warp : (rg * WARPS + warp) * R2;
     const int nrows = inject_block ? ((m.a[0].w_inject != nullptr && warp < HC) ? 1 : 0) : R2;
     const bool active = nrows > 0;
@@ -922,11 +722,6 @@ __dpct_inline__ void gr_down_v3_kernel(GrMulti m, float *__restrict__ part,
         const sycl::uint4 *w4 = reinterpret_cast<const sycl::uint4 *>(
             wbase + (size_t)(row0 + r) * D + (size_t)c * N + (size_t)h * SL);
 #pragma unroll
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
         for (int q = 0; q < TQS; ++q) wv[r][q] = *(w4 + lane + 32 * q);
     }
     float ssp[kFusedGrMaxT];
@@ -966,11 +761,6 @@ __dpct_inline__ void gr_down_v3_kernel(GrMulti m, float *__restrict__ part,
         const float v = warp_sum(ssp[k]);
         if (lane == 0) red[warp][k] = v;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (rg == 0 && t < T) {
         float sum = 0.0f;
@@ -1003,12 +793,6 @@ __dpct_inline__ void gr_down_v3_kernel(GrMulti m, float *__restrict__ part,
 }
 
 template <int S>
-/*
-DPCT1110: The total declared local variable size in device function
-gr_up_v3_kernel exceeds 128 bytes and may cause high register pressure. Consult
-with your hardware vendor to find the total register size available and adjust
-the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void gr_up_v3_kernel(GrMulti m, const float *__restrict__ part,
                                      const float *__restrict__ ssg) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -1024,7 +808,7 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
     const int T = m.T;
     const int d0 = item_ct1.get_group(2) * UPM_COLS;
-    constexpr int RPW = HC * UPM_COLS / WARPS;     // 8 rows per warp
+    constexpr int RPW = HC * UPM_COLS / WARPS;
     if (t < T * HC) {
         const int k = t / HC, c = t - k * HC;
         float ss = 0.0f;
@@ -1034,11 +818,6 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         rsS[k][c] = r;
         if (item_ct1.get_group(2) == 0) m.a[k].rs[c] = r;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     for (int i = t; i < T * LR; i += THREADS) {
         const int k = i / LR, r = i - k * LR;
@@ -1067,11 +846,6 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             m.a[k].inject_out[cc] = sum;
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
 #pragma unroll
     for (int q = 0; q < RPW; ++q) {
@@ -1079,17 +853,7 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
         const sycl::uint4 *w4 =
             reinterpret_cast<const sycl::uint4 *>(m.a[0].w_up + (size_t)i * LR);
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
         const sycl::uint4 wa = *(w4 + lane);
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
         const sycl::uint4 wb =
             lane < LR / 8 - 32 ? *(w4 + 32 + lane) : sycl::uint4(0, 0, 0, 0);
         float rv = 0.0f, wn = 0.0f, bo = 0.0f, ip = 0.0f;
@@ -1119,11 +883,6 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             g[lane][c][dd] = x * sigmoidf_(mine);
         }
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     for (int i = t; i < T * UPM_COLS; i += THREADS) {
         const int k = i / UPM_COLS, col = i - k * UPM_COLS;
@@ -1133,36 +892,13 @@ auto &lo = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         m.a[k].mixed[d0 + col] = sum / (float) HC;
     }
 }
-// ================================ #315: split / staged - the same arithmetic, split differently ==================
-// The multi read's variants beside the plain read (0.1.31's default; not main's opt-in STRATA_GR_V3 read, which sums
-// in another order).  Every variant computes each output with exactly the plain read's operations in its order (so
-// bitwise the plain read and the single-token read); only who does what, and when, changes.  `fused_gr_check`
-// compares them on the card before a verify window uses them (STRATA_HC_SPLIT below).
-//  - the norm (split and staged): one block per token AND stream instead of one per token.  Each thread visits
-//    exactly the elements, in the order, it visited for that stream in the plain read, so every sum of squares and rs
-//    is the same; then it recomputes its R' * w_norm and writes it times rs (the plain read stored the product and
-//    scaled it in place: the same two roundings).  On an RTX 4080 SUPER, the plain read's norm took 0.58 ms per
-//    4-token round (96 launches of 1-4 blocks), this one 0.23 ms.
-//  - the down projection, split: the plain read's kernel.
-//  - the down projection, staged: the plain read's 8 rows per block and lane order, but the activations arrive by
-//    cp.async in half-stream tiles, two in flight, so no thread waits on a chain of loads, and they sit in shared
-//    memory as two planes (floats 0-3 and 4-7 of every 8), so a warp's reads hit no bank twice.  The next tile's
-//    weights are loaded while the current one is used.  A tile is 160 = 5 x 32 chunks of 8, so a lane still
-//    accumulates its chunks lane + 32 q in ascending order, as in the plain read with either tile.  Before sm_80
-//    (and on HIP) the staging is a plain copy: the same bits, only not asynchronous.
 constexpr int kHcPlain = 1, kHcSplit = 2, kHcStaged = 3;
-constexpr int H_TILE = 1280;                          // staged tile: half a stream = 160 chunks of 8, 5 per lane
+constexpr int H_TILE = 1280;
 constexpr int HQ = H_TILE / 8 / 32;
-constexpr int N_HTILES = D / H_TILE;                  // 8
+constexpr int N_HTILES = D / H_TILE;
 static_assert(N % H_TILE == 0, "a staged tile never straddles two streams");
 static_assert(H_TILE % 256 == 0, "a staged tile holds whole rounds of 32 chunks: the plain read's lane order");
 
-/*
-DPCT1110: The total declared local variable size in device function
-gr_norm_split_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void gr_norm_split_kernel(GrMulti m) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &part = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[WARPS]>(
@@ -1176,7 +912,7 @@ auto &part = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[WARPS]>(
     const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
     float ss = 0.0f;
     for (int i = t * 4; i < D; i += THREADS * 4) {
-        if (i / N != c) continue;                       // another stream's element: another block's
+        if (i / N != c) continue;
         const int d = i - c * N;
         sycl::float4 r = *reinterpret_cast<const sycl::float4 *>(a.R + i);
         if (a.apply) {
@@ -1193,11 +929,6 @@ auto &part = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[WARPS]>(
     }
     const float v = warp_sum(ss);
     if (lane == 0) part[warp] = v;
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (t == 0) {
         float s = 0.0f;
@@ -1206,11 +937,6 @@ auto &part = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[WARPS]>(
         s_rs = sycl::rsqrt(s / (float)N + a.eps);
         a.rs[c] = s_rs;
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     const float rs = s_rs;
     for (int i = t * 4; i < D; i += THREADS * 4) {
@@ -1289,7 +1015,6 @@ __dpct_inline__ void cp_async_wait0() {
 #endif
 }
 
-// `dot8` with its 8 activations as two float4: the same eight fmaf in the same order
 __dpct_inline__ float dot8v(const sycl::uint4 w, const sycl::float4 x0,
                             const sycl::float4 x1) {
     float acc = 0.0f;
@@ -1308,26 +1033,19 @@ __dpct_inline__ float dot8v(const sycl::uint4 w, const sycl::float4 x0,
     return acc;
 }
 
-// Stage tile `h` of every token into `buf`: [T][2 planes][160 chunks] float4, plane 0 = floats 0-3 of a chunk.
 __dpct_inline__ void stage_htile(const GrMulti &m, int T, int h,
                                  sycl::float4 *buf, int t) {
     for (int i = t; i < T * (H_TILE / 4); i += THREADS) {
-        const int k = i / (H_TILE / 4), s4 = i - k * (H_TILE / 4);   // s4: float4 of the tile, chunk s4/2, half s4&1
+        const int k = i / (H_TILE / 4), s4 = i - k * (H_TILE / 4);
         const float* src = m.xn + (size_t) k * D + (size_t) h * H_TILE + (size_t) s4 * 4;
         cp_async16(buf + (size_t) k * (H_TILE / 4) + (s4 & 1) * (H_TILE / 8) + (s4 >> 1), src);
     }
 }
 
 template <int MAX_T = kFusedGrMaxT>
-/*
-DPCT1110: The total declared local variable size in device function
-gr_down_staged_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void gr_down_staged_kernel(GrMulti m, uint8_t *dpct_local) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
-    auto hbuf = (sycl::float4 *)dpct_local; // 2 buffers x [T][2][160] float4
+    auto hbuf = (sycl::float4 *)dpct_local;
     const int t = item_ct1.get_local_id(2), lane = t & 31, warp = t >> 5;
     const int T = m.T;
     const bool inject_block = item_ct1.get_group(2) == DOWN_BLOCKS;
@@ -1335,18 +1053,13 @@ __dpct_inline__ void gr_down_staged_kernel(GrMulti m, uint8_t *dpct_local) {
     const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
     const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
     const sycl::uint4 *w4 = reinterpret_cast<const sycl::uint4 *>(wrow);
-    const size_t buf_f4 = (size_t) T * (H_TILE / 4);    // float4 per buffer (the second one follows the first)
+    const size_t buf_f4 = (size_t) T * (H_TILE / 4);
     float acc[MAX_T];
 #pragma unroll
     for (int k = 0; k < MAX_T; ++k) acc[k] = 0.0f;
     sycl::uint4 wv[HQ], wnext[HQ];
     if (active) {
 #pragma unroll
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
         for (int q = 0; q < HQ; ++q) wv[q] = *(w4 + lane + 32 * q);
     }
     stage_htile(m, T, 0, hbuf, t);
@@ -1357,26 +1070,11 @@ __dpct_inline__ void gr_down_staged_kernel(GrMulti m, uint8_t *dpct_local) {
     for (int h = 0; h < N_HTILES; ++h) {
         if (active && h + 1 < N_HTILES) {
 #pragma unroll
-            /*
-            DPCT1098: The '*' expression is used instead of the __ldg call.
-            These two expressions do not provide the exact same functionality.
-            Check the generated code for potential precision and/or performance
-            issues.
-            */
             for (int q = 0; q < HQ; ++q)
                 wnext[q] = *(w4 + (h + 1) * (H_TILE / 8) + lane + 32 * q);
         }
-        if (h + 1 < N_HTILES) cp_async_wait1();         // tile h has landed (h + 1 may still be on its way)
+        if (h + 1 < N_HTILES) cp_async_wait1();
         else cp_async_wait0();
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         item_ct1.barrier();
         const sycl::float4 *cur = hbuf + (h & 1) * buf_f4;
         if (active) {
@@ -1392,18 +1090,9 @@ __dpct_inline__ void gr_down_staged_kernel(GrMulti m, uint8_t *dpct_local) {
                 }
             }
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
-        item_ct1.barrier(); // every warp is done with buffer h & 1
+        item_ct1.barrier();
         if (h + 2 < N_HTILES) stage_htile(m, T, h + 2, hbuf + (h & 1) * buf_f4, t);
-        cp_async_commit();                              // an empty group at the end keeps the wait counts simple
+        cp_async_commit();
         if (h + 1 < N_HTILES) {
 #pragma unroll
             for (int q = 0; q < HQ; ++q) wv[q] = wnext[q];
@@ -1413,7 +1102,6 @@ __dpct_inline__ void gr_down_staged_kernel(GrMulti m, uint8_t *dpct_local) {
     float s[MAX_T];
 #pragma unroll
     for (int k = 0; k < MAX_T; ++k) s[k] = k < T ? warp_sum(acc[k]) : 0.0f;
-    // lane k writes token k (every lane holds every sum after the xor reduction)
 #pragma unroll
     for (int k = 0; k < MAX_T; ++k) {
         if (k >= T || lane != k) continue;
@@ -1426,14 +1114,11 @@ __dpct_inline__ void gr_down_staged_kernel(GrMulti m, uint8_t *dpct_local) {
     }
 }
 
-// The tokens a down kernel may carry in one launch on the current card, and the plain read's tile: the plain read
-// stages n_tok * TILEV floats (1280 on sm_75, 2560 elsewhere), staged two tiles of n_tok * H_TILE.  The shared-memory
-// opt-in is set here once per device (a per-DEVICE setting: a layer split runs these kernels on two cards).
 int down_chunk(bool staged, int* tile_out) {
     static bool attr[64] = {};
-    static int chunk[64] = {};   // tokens the plain down kernel may carry in one launch on this card
-    static int chunk_staged[64] = {};  // the same for staged
-    static int tile[64] = {};    // the plain down kernel's TILEV on this card (1280 on sm_75, 2560 elsewhere)
+    static int chunk[64] = {};
+    static int chunk_staged[64] = {};
+    static int tile[64] = {};
     int dev = 0;
     dev = dpct::get_current_device_id();
     if (dev < 0 || dev >= 64) {
@@ -1442,21 +1127,10 @@ int down_chunk(bool staged, int* tile_out) {
     }
     if (!attr[dev]) {
         int optin = 0;
-        /*
-        DPCT1019: local_mem_size in SYCL is not a complete equivalent of
-        cudaDevAttrMaxSharedMemoryPerBlockOptin in CUDA. You may need to adjust
-        the code.
-        */
         optin = dpct::get_device(dev).get_local_mem_size();
-        optin = strata::smem_optin_of(optin);   // STRATA_EMULATE_CC (tests only)
-        // the down kernel stages n_tok*TILEV floats of dynamic shared memory - 80 KB at the full 8 tokens of the
-        // CUDA tile.  sm_75 gets the smaller tile: all eight tokens fit one 40 KiB launch there (no more slicing),
-        // the TQ-5 prefetch holds half the registers, and the smaller blocks raise how many of the 41-block grid
-        // share an SM.  Cards whose opt-in is still below that (or that report no opt-in at all) slice the tokens;
-        // the down kernel's outputs (lo, inject_out) are strictly per-token, so the chunk boundaries are safe, and
-        // the up kernel below still sees every token of the batch in one launch.
+        optin = strata::smem_optin_of(optin);
 #if defined(__HIPCC__)
-        const bool small_tile = true;   // all eight tokens fit gfx1100's 64 KiB LDS at this tile
+        const bool small_tile = true;
 #else
         int cc_maj = 0, cc_min = 0;
         cc_maj = dpct::get_device(dev).get_major_version();
@@ -1468,39 +1142,17 @@ int down_chunk(bool staged, int* tile_out) {
         int want = (int) (kFusedGrMaxT * tv * sizeof(float));
         if (optin > 0 && want > optin) want = optin;
         if (small_tile) {
-            /*
-            DPCT1026: The call to cudaFuncSetAttribute was removed because
-            SYCL currently does not support corresponding setting.
-            */
         } else {
-            /*
-            DPCT1026: The call to cudaFuncSetAttribute was removed because
-            SYCL currently does not support corresponding setting.
-            */
         }
         int want_staged = (int) (2 * kFusedGrMaxT * H_TILE * sizeof(float));
         if (optin > 0 && want_staged > optin) want_staged = optin;
-        /*
-        DPCT1026: The call to cudaFuncSetAttribute was removed because SYCL
-        currently does not support corresponding setting.
-        */
-        /*
-        DPCT1026: The call to cudaGetLastError was removed because this
-        functionality is redundant in SYCL.
-        */
-; // drop any error the attempt left behind
-  // The opt-in is a promise a pre-Volta card does not keep: an sm_60 answers
-  // 65536 and accepts the cudaFuncSetAttribute for 61440 B, then fails the
-  // LAUNCH with "invalid argument".  What such a card will launch is its
-  // per-block limit, so the capacity comes from that below sm_70 - the same
-  // tokens the "no opt-in" branch assumes, but taken from the attribute that is
-  // actually enforced.
+;
 #if defined(__HIPCC__)
         const int usable = optin > 0 ? optin : 48 * 1024;
 #else
         int cc = 0, per_block = 0;
         cc = dpct::get_device(dev).get_major_version();
-        per_block = (int) dpct::get_device(dev).get_local_mem_size();   // SYCL: the work-group local memory
+        per_block = (int) dpct::get_device(dev).get_local_mem_size();
         cc = strata::cc_major_of(cc);
         const int usable = (cc >= 7 && optin > 0) ? optin : per_block;
 #endif
@@ -1514,10 +1166,6 @@ int down_chunk(bool staged, int* tile_out) {
     return staged ? chunk_staged[dev] : chunk[dev];
 }
 
-// The multi read as `variant` (kHcPlain, kHcSplit or kHcStaged): the norm, the down projection in launches of as
-// many tokens as fit the card, the up projection; the profile's stamps after the norm and after the down projection.
-// kHcPlain is the default read exactly as before (never main's opt-in STRATA_GR_V3 path, which fused_gr_read_multi
-// takes first).
 void launch_multi(const GrMulti &m, int variant, dpct::queue_ptr st,
                   unsigned long long *stamp_buf, int stamp_i0) {
     const int n_tok = m.T;
@@ -1550,11 +1198,6 @@ void launch_multi(const GrMulti &m, int variant, dpct::queue_ptr st,
     const bool staged = variant >= kHcStaged;
     int tv = 2560;
     const int chunk_tok = down_chunk(staged, &tv);
-    /*
-    DPCT1083: The size of local memory in the migrated code may be different
-    from the original code. Check that the allocated memory size in the migrated
-    code is correct.
-    */
     const size_t per_tok =
         (staged ? (size_t)2 * H_TILE : (size_t)tv) * sizeof(float);
     for (int c0 = 0; c0 < n_tok; c0 += chunk_tok) {
@@ -1568,9 +1211,6 @@ void launch_multi(const GrMulti &m, int variant, dpct::queue_ptr st,
             for (int k = 0; k < ct; ++k) c.a[k] = m.a[c0 + k];
         }
         const size_t smem = (size_t) ct * per_tok;
-        // #443, opt-in STRATA_GR_DOWN_MAX4=1: launches of up to 4 tokens hold 4 tokens' sums per thread instead of
-        // kFusedGrMaxT - the same tile, block size, accumulation order and plain/split/staged path, so the same bits
-        // (read once: this runs per layer when decode is not captured)
         static const bool max4_on = [] { const char* v = std::getenv("STRATA_GR_DOWN_MAX4"); return v && std::atoi(v) != 0; }();
         const bool max4 = max4_on && ct <= 4;
         if (staged) {
@@ -1606,10 +1246,6 @@ void launch_multi(const GrMulti &m, int variant, dpct::queue_ptr st,
                     sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                         sycl::range(smem), cgh);
 
-                    /*
-                    DPCT1050: The template argument of the dpct_kernel_name
-                    could not be deduced. You need to update this code.
-                    */
                     cgh.parallel_for<dpct_kernel_name<
                         class gr_down_staged_kernel_41b428>>(
                         sycl::nd_range<3>(sycl::range(1, 1, DOWN_BLOCKS + 1) *
@@ -1659,10 +1295,6 @@ void launch_multi(const GrMulti &m, int variant, dpct::queue_ptr st,
                     sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                         sycl::range(smem), cgh);
 
-                    /*
-                    DPCT1050: The template argument of the dpct_kernel_name
-                    could not be deduced. You need to update this code.
-                    */
                     cgh.parallel_for<dpct_kernel_name<
                         class gr_down_multi_kernel_6a749c,
                         dpct_kernel_scalar<1280>, dpct_kernel_scalar<1280>>>(
@@ -1713,10 +1345,6 @@ void launch_multi(const GrMulti &m, int variant, dpct::queue_ptr st,
                     sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                         sycl::range(smem), cgh);
 
-                    /*
-                    DPCT1050: The template argument of the dpct_kernel_name
-                    could not be deduced. You need to update this code.
-                    */
                     cgh.parallel_for<dpct_kernel_name<
                         class gr_down_multi_kernel_df2ead,
                         dpct_kernel_scalar<2560>, dpct_kernel_scalar<2560>>>(
@@ -1737,10 +1365,9 @@ void launch_multi(const GrMulti &m, int variant, dpct::queue_ptr st,
         }
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-    launch_gr_up_multi(st, m);   // STRATA_GR_UP_COLS (16 default, 8, 4): the same bits
+    launch_gr_up_multi(st, m);
 }
 
-/// STRATA_HC_SPLIT: unset or 2 = the newest the check accepts (staged), 1 = at most split, 0 = the plain read
 int env_variant() {
     const char* e = std::getenv("STRATA_HC_SPLIT");
     if (e == nullptr || e[0] == '\0') return kHcStaged;
@@ -1749,13 +1376,10 @@ int env_variant() {
     return kHcStaged;
 }
 
-// per device: the variant `fused_gr_check` chose (0 = not checked yet)
 std::atomic<int> g_variant[64];
 
-}  // namespace
+}
 
-// one partials buffer per queue (the verifier's and the drafter's launches never share a queue; within a queue the
-// launches are ordered, and a graph capture records the pointer)
 static float* down_partials(sycl::queue* q) {
     static std::mutex mu;
     static std::unordered_map<sycl::queue*, float*> bufs;
@@ -1787,48 +1411,31 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     m.xn = xn_scratch;
     m.T = n_tok;
     dpct::queue_ptr st = strata::q_of(stream);
-    // STRATA_GR_V3=1: the two-kernel read above (another summation order - opt-in)
     static const bool v3 = [] { const char* v = std::getenv("STRATA_GR_V3"); return v != nullptr && std::atoi(v) != 0; }();
-    static int split3[64] = {};   // per device: 0 = not decided yet, 1 / 2 = column halves S, -1 = does not fit
+    static int split3[64] = {};
     int dev3 = 0;
     if (v3) {
         dev3 = dpct::get_current_device_id();
         if (dev3 >= 0 && dev3 < 64 && split3[dev3] == 0) {
             int optin = 0;
-            // SYCL port: the device's local memory is the limit (no per-kernel opt-in to raise)
             optin = (int) dpct::get_device(dev3).get_local_mem_size();
             const int limit = optin > 0 ? optin : 48 * 1024;
             const int need1 = (int) (kFusedGrMaxT * N * sizeof(float)), need2 = need1 / 2;
             int split = -1;
             if (need1 <= limit &&
-                /*
-                DPCT1027: The call to cudaFuncSetAttribute was replaced with
-                0 because SYCL currently does not support corresponding setting.
-                */
                 0 == 0)
                 split = 1;
             else if (need2 <= limit)
-                // #375 (kenh0u): the S = 2 split (a 64 KB opt-in card: Turing) disagrees with itself in gr_parity
-                // (graph replay vs direct call) - such a card keeps the default read until that split is fixed
                 std::fprintf(stderr, "strata: STRATA_GR_V3=1 needs the two-half split on this card, which fails its "
                                      "checks (#375): the default read is used\n");
-            /*
-            DPCT1026: The call to cudaGetLastError was removed because this
-            functionality is redundant in SYCL.
-            */
-; // drop any error the attempts left behind
+;
             split3[dev3] = split;
         }
     }
     const int split = v3 && dev3 >= 0 && dev3 < 64 ? split3[dev3] : -1;
-    if (split > 0) {   // 2 kernels; scratch = partials + sums of squares
+    if (split > 0) {
         float* part = xn_scratch;
-        float* ssg = xn_scratch + (size_t) n_tok * HC * 2 * PR;   // room for S = 2
-        /*
-        DPCT1083: The size of local memory in the migrated code may be
-        different from the original code. Check that the allocated memory size
-        in the migrated code is correct.
-        */
+        float* ssg = xn_scratch + (size_t) n_tok * HC * 2 * PR;
         const size_t sm = (size_t)n_tok * (N / split) * sizeof(float);
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
         if (split == 2) {
@@ -1908,14 +1515,9 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
                         gr_up_v3_kernel<1>(m, part, ssg);
                     });
         }
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use the
-        error codes. The cudaGetLastError function call was replaced with 0. You
-        need to rewrite this code.
-        */
         const dpct::err0 e3 = 0;
 
-        return false;   // SYCL port: never writes the q8_1 images (STRATA_QFUSE is not supported here)
+        return false;
     }
     m.part = down_partials(st);
     {
@@ -1937,13 +1539,8 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             });
     }
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
-    // the local-memory capacity is a per-DEVICE property: once per device (a layer split runs this on two cards).
-    // SYCL port: upstream picks TILEV 1280 on sm_75 and takes the per-block limit below sm_70 (CUDA compute
-    // capabilities, cudaFuncSetAttribute opt-ins); here the tile is the port's TILE and the device's local memory is
-    // the only limit. The tiled kernel is the fallback (STRATA_GR_DOWN_SLICED=0 STRATA_GR_DOWN_DIRECT=0); the
-    // default is the sliced kernel below.
     static bool attr[64] = {};
-    static int chunk[64] = {};   // tokens the tiled down kernel may carry in one launch on this card
+    static int chunk[64] = {};
     int dev = 0;
     dev = dpct::get_current_device_id();
     if (dev >= 0 && dev < 64 && !attr[dev]) {
@@ -2040,18 +1637,12 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         if (gr_large_grf(st)) launch_gr_up_more<true>(st, m);
         else launch_gr_up_more<false>(st, m);
     } else {
-        launch_gr_up_multi(st, m, gr_large_grf(st));   // STRATA_GR_UP_COLS (16 default, 8, 4): the same bits; Arc A-series: large GRF
+        launch_gr_up_multi(st, m, gr_large_grf(st));
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const dpct::err0 e = 0;
-    return false;   // SYCL port: the q8_1 images (S26 STRATA_QFUSE) and the Q8_0 reads (S23 STRATA_HC_Q8) are not built; the caller quantizes
+    return false;
 }
 
-// the bench only (AMD latency-hidden kernels): nothing to switch on the SYCL port
 void fused_gr_set_fast(int) {}
 
 bool fused_gr_supported(int64_t n_embd, int64_t hc, int64_t hc_lr) {
@@ -2066,10 +1657,6 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
         std::exit(1);
     }
     dpct::queue_ptr st = strata::q_of(stream);
-    // SYCL port: the multi-token read's sliced down kernel and per-(token, stream) norm sum in their own orders, so a
-    // window's token would differ in its last bits from this kernel's. The header promises "every token's outputs
-    // are bitwise fused_gr_read(a[t])" (gr_parity checks it): with those paths on, the single read IS the multi read
-    // of one token (each token's sums run in the same order whatever the window size).
     if (gr_down_sliced() || gr_norm_split() || gr_down_direct()) {
         static std::mutex mu;
         static std::unordered_map<sycl::queue*, float*> xn;
@@ -2109,24 +1696,15 @@ void fused_gr_read(const FusedGrArgs& a, void* stream) {
                 gr_up_kernel(a);
             });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const dpct::err0 e = 0;
 }
 
 
 namespace {
 
-/// The plain read, split, staged and (for one token) the single-token read on random bf16 weights and random inputs,
-/// 1..8 tokens, with and without the pending write; every output of split and staged compared with the plain read's
-/// bit for bit (and the plain read's with the single-token read's).  `why[v]` gets the first difference of variant
-/// v; false if the check itself could not run.
 bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) try {
     constexpr int TM = kFusedGrMaxT;
-    constexpr int NV = 4;                             // sets: 0 = plain, 1 = split, 2 = staged, 3 = single-token
+    constexpr int NV = 4;
     std::mt19937 rng(20260930u);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<uint16_t> h_down((size_t) LR * D), h_up((size_t) D * LR), h_inj((size_t) HC * D);
@@ -2140,16 +1718,12 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) try {
     for (auto& x : h_ip) x = 2.0f * nd(rng);
     for (int v = 0; v < 4; ++v) { ok_variant[v] = v == 1; why[v].clear(); }
 
-    const size_t n_set = (size_t) TM * (D + D + LR + HC + HC + N);   // R_out, xn, lo, rs, inject, mixed (floats)
+    const size_t n_set = (size_t) TM * (D + D + LR + HC + HC + N);
     const size_t bytes = h_down.size() * 2 + h_up.size() * 2 + h_inj.size() * 2 +
                          (h_norm.size() + h_R.size() + h_bo.size() + h_ip.size() + NV * n_set) * 4 + 32 * 256;
     uint8_t* base = nullptr;
     if (DPCT_CHECK_ERROR(base = (uint8_t *)sycl::malloc_device(
                              bytes, dpct::get_in_order_queue())) != 0) {
-        /*
-        DPCT1026: The call to cudaGetLastError was removed because this
-        functionality is redundant in SYCL.
-        */
         why[0] =
             "no room for the check (" + std::to_string(bytes >> 20) + " MiB)";
         return false;
@@ -2170,85 +1744,26 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) try {
         x.inj = (float*) take((size_t) TM * HC * 4); x.mixed = (float*) take((size_t) TM * N * 4);
     }
     dpct::queue_ptr st = &dpct::get_in_order_queue();
-    /*
-    DPCT1025: The SYCL queue is created ignoring the flag and priority
-    options.
-    */
     bool ok =
         off <= bytes &&
         DPCT_CHECK_ERROR(st = dpct::get_current_device().create_queue(true)) ==
             0 &&
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         DPCT_CHECK_ERROR(
             st->memcpy(d_down, h_down.data(), h_down.size() * 2)) == 0 &&
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         DPCT_CHECK_ERROR(st->memcpy(d_up, h_up.data(), h_up.size() * 2)) == 0 &&
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         DPCT_CHECK_ERROR(st->memcpy(d_inj, h_inj.data(), h_inj.size() * 2)) ==
             0 &&
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         DPCT_CHECK_ERROR(
             st->memcpy(d_norm, h_norm.data(), h_norm.size() * 4)) == 0 &&
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         DPCT_CHECK_ERROR(st->memcpy(d_R, h_R.data(), h_R.size() * 4)) == 0 &&
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         DPCT_CHECK_ERROR(st->memcpy(d_bo, h_bo.data(), h_bo.size() * 4)) == 0 &&
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         DPCT_CHECK_ERROR(st->memcpy(d_ip, h_ip.data(), h_ip.size() * 4)) == 0;
     if (!ok) why[0] = "setting up the check failed";
     std::vector<float> h1, h2;
-    // true when equal; false with the first difference in `w` (or a read-back failure in `ok`)
     auto same = [&](const float* d1, const float* d2, size_t n, const char* what, int T, int apply, std::string& w) {
         h1.resize(n);
         h2.resize(n);
-        /*
-        DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API.
-        While the origin API might be synchronous, it depends on the type of
-        operand memory, so you may need to call wait() on event return by memcpy
-        API to ensure synchronization behavior.
-        */
         if (DPCT_CHECK_ERROR(st->memcpy(h1.data(), d1, n * 4)) != 0 ||
-            /*
-            DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-            API. While the origin API might be synchronous, it depends on the
-            type of operand memory, so you may need to call wait() on event
-            return by memcpy API to ensure synchronization behavior.
-            */
             DPCT_CHECK_ERROR(st->memcpy(h2.data(), d2, n * 4)) != 0 ||
             DPCT_CHECK_ERROR(st->wait()) != 0) {
             why[0] = "reading back the check failed";
@@ -2285,7 +1800,7 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) try {
                 const size_t span = (size_t) ((uint8_t*) (set[v].mixed + (size_t) TM * N) - (uint8_t*) set[v].R_out);
                 ok = ok &&
                      DPCT_CHECK_ERROR(st->memset(set[v].R_out, 0xFF, span)) ==
-                         0; // the whole set
+                         0;
                 for (int k = 0; k < T; ++k) {
                     FusedGrArgs& x = a[v][k];
                     x.R = d_R + (size_t) k * D; x.R_out = set[v].R_out + (size_t) k * D; x.apply = apply != 0;
@@ -2303,11 +1818,6 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) try {
                 launch_multi(m, v + 1, st, nullptr, 0);
             }
             if (T == 1) fused_gr_read(a[3][0], st);
-            /*
-            DPCT1010: SYCL uses exceptions to report errors and does not
-            use the error codes. The cudaGetLastError function call was replaced
-            with 0. You need to rewrite this code.
-            */
             if (0 != 0 || DPCT_CHECK_ERROR(st->wait()) != 0) {
                 why[0] = "a kernel of the check failed";
                 ok = false;
@@ -2318,7 +1828,7 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) try {
             if (ok && T == 1 && single_ok && !all_same(set[3], set[0], T, apply, why[1])) single_ok = false;
         }
     }
-    if (!single_ok && ok) {                            // the plain read itself disagrees with the single-token read
+    if (!single_ok && ok) {
         why[2] = why[3] = "the plain read differs from the single-token read: " + why[1];
         ok_variant[2] = ok_variant[3] = false;
     }
@@ -2327,10 +1837,6 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) try {
         dpct::get_current_device().destroy_queue(st);
     }
     sycl::free(base, dpct::get_in_order_queue());
-    /*
-    DPCT1026: The call to cudaGetLastError was removed because this
-    functionality is redundant in SYCL.
-    */
     if (!ok) ok_variant[2] = ok_variant[3] = false;
     return ok;
 }
@@ -2340,14 +1846,13 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-}  // namespace
+}
 
 int fused_gr_variant() {
     int dev = 0;
     dev = dpct::get_current_device_id();
     const int v = dev >= 0 && dev < 64 ? g_variant[dev].load() : 0;
     if (v > 0) return v;
-    // not checked on this card: the plain read, unless STRATA_HC_SPLIT names a variant (a test such as gr_parity)
     const char* e = std::getenv("STRATA_HC_SPLIT");
     return e != nullptr && (e[0] == '1' || e[0] == '2') ? env_variant() : kHcPlain;
 }
@@ -2356,8 +1861,6 @@ void fused_gr_check() {
     int dev = 0;
     dev = dpct::get_current_device_id();
     if (dev < 0 || dev >= 64 || g_variant[dev].load() > 0) return;
-    // SYCL port: the port's own read (sliced down / split norm, STRATA_GR_DOWN_SLICED etc.) does not use upstream's
-    // variants, and their self-test crashes on the B70 (0.1.32 merge, under investigation): opt-in only.
     if (std::getenv("STRATA_HC_CHECK") == nullptr) {
         g_variant[dev].store(kHcPlain);
         return;
@@ -2393,4 +1896,4 @@ void fused_gr_check() {
 }
 
 
-}  // namespace strata::kernels
+}

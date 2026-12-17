@@ -45,19 +45,23 @@ inline bool query_amdgpu_gtt_bytes(int dev, uint64_t& gtt_total, uint64_t& gtt_u
     return false;
 }
 #endif
-} // namespace detail
+}
 
-// Use the SAME available-RAM/cgroup calculation as the GGUF arena. Paced
-// registration commits bounded chunks after physical pages are populated; on
-// Linux HIP we also bound KFD userptr registration by the AMDGPU GTT window
-// (default MemTotal/2) and avoid unlocked userptr zero-copy on discrete RDNA4
-// (gfx1200/gfx1201, XNACK off) or swap-pressured hosts, letting Exl3ExpertStream
-// stage through true kernel-allocated hipHostMalloc buffers instead.
 inline Exl3ResidentBacking::Options exl3_resident_host_options(uint64_t arena_need_bytes = 0) {
+    if (const char* ct = std::getenv("STRATA_EXL3_CPU_TIER"); ct && ct[0] == '0' && ct[1] == '\0') {
+        const char* swz = std::getenv("STRATA_QWEN_AVX2_SWZ2");
+        if (!swz || !*swz) {
+#if defined(_WIN32)
+            _putenv_s("STRATA_QWEN_AVX2_SWZ2", "0");
+#else
+            setenv("STRATA_QWEN_AVX2_SWZ2", "0", 0);
+#endif
+        }
+    }
     strata::core::detail::HostMemory memory;
     if (!strata::core::detail::host_available_memory(memory))
         throw std::runtime_error("resident EXL3: cannot determine available RAM/cgroup limit");
-    uint64_t headroom = 1536ull << 20; // 1.5 GiB default floor so 64 GB hosts are not prematurely refused
+    uint64_t headroom = 1536ull << 20;
     if (const char* env_hr = std::getenv("STRATA_EXL3_RESIDENT_HEADROOM_MIB"); env_hr && *env_hr) {
         const long mib = std::strtol(env_hr, nullptr, 10);
         if (mib >= 0) headroom = static_cast<uint64_t>(mib) << 20;
@@ -76,8 +80,6 @@ inline Exl3ResidentBacking::Options exl3_resident_host_options(uint64_t arena_ne
     opt.lock = [headroom](void* p, size_t n, std::string& error) {
         (void) n;
         strata::core::detail::HostMemory hm;
-        // Pages in [p, p + n) are already populated before lock() runs, so hm.available
-        // already reflects their physical RAM commitment.
         if (!strata::core::detail::host_available_memory(hm) || hm.available < headroom) {
             error = "available RAM fell below headroom floor during paced registration";
             return false;
@@ -119,16 +121,11 @@ inline Exl3ResidentBacking::Options exl3_resident_host_options(uint64_t arena_ne
 
         if (have_prop && gfx_arch_is_gfx12(prop.gcnArchName) &&
             prop.pageableMemoryAccessUsesHostPageTables == 0) {
-            // Discrete RDNA4 (gfx1200/gfx1201, XNACK off): KFD userptr (hipHostRegister) relies on
-            // MMU notifiers without page pinning, and background THP collapse / zram reclaim triggers
-            // GCVM_L2_PROTECTION_FAULT_STATUS: 0x00801030 (TCP, PERMISSION_FAULTS: 0x3) or stale reads.
-            // Stage through Exl3ExpertStream's kernel-allocated hipHostMalloc ring instead.
             opt.max_gpu_register_bytes = 0;
             opt.gpu_register_note = std::string(prop.gcnArchName) +
                                     " userptr-free hipHostMalloc staging (RDNA4 XNACK-off safety)";
         } else {
-            constexpr uint64_t kGttReserve = 4ull << 30;      // leave 4 GiB GTT for KV/verify/staging/desktop
-            constexpr uint64_t kSwapSafeMargin = 6ull << 30;  // avoid unlocked userptr under kswapd/zram pressure
+            constexpr uint64_t kSwapSafeMargin = 6ull << 30;
             uint64_t gtt_total = 0, gtt_used = 0;
             const bool have_gtt = have_prop && detail::query_amdgpu_gtt_bytes(dev, gtt_total, gtt_used);
             if (!have_gtt) {
@@ -136,13 +133,18 @@ inline Exl3ResidentBacking::Options exl3_resident_host_options(uint64_t arena_ne
                 if (pages > 0 && psize > 0)
                     gtt_total = (static_cast<uint64_t>(pages) * static_cast<uint64_t>(psize)) / 2;
             }
+            uint64_t gtt_reserve = (gtt_total >= (32ull << 30)) ? (2ull << 30) : (4ull << 30);
+            if (const char* env_gr = std::getenv("STRATA_EXL3_GTT_RESERVE_MIB"); env_gr && *env_gr) {
+                const long mib = std::strtol(env_gr, nullptr, 10);
+                if (mib >= 0) gtt_reserve = static_cast<uint64_t>(mib) << 20;
+            }
 
             if (arena_need_bytes > 0 && memory.available < arena_need_bytes + kSwapSafeMargin) {
                 opt.max_gpu_register_bytes = 0;
                 opt.gpu_register_note = "tight-RAM userptr-free hipHostMalloc staging";
             } else if (gtt_total > 0) {
                 const uint64_t gtt_free = gtt_total > gtt_used ? (gtt_total - gtt_used) : 0;
-                const uint64_t gtt_budget = gtt_free > kGttReserve ? (gtt_free - kGttReserve) : 0;
+                const uint64_t gtt_budget = gtt_free > gtt_reserve ? (gtt_free - gtt_reserve) : 0;
                 if (gtt_budget < opt.max_gpu_register_bytes &&
                     (arena_need_bytes == 0 || gtt_budget < arena_need_bytes)) {
                     opt.max_gpu_register_bytes = gtt_budget;
@@ -168,4 +170,4 @@ inline Exl3ResidentBacking::Options exl3_resident_host_options(uint64_t arena_ne
     opt.fast_coalesced_load = (threads > 1);
     return opt;
 }
-} // namespace strata::kernels
+}

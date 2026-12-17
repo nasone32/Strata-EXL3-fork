@@ -20,9 +20,6 @@ from unittest import mock
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, EngineDied, Service, StrataEngine, engine_args, parallel_args, serve
 
-# The fake engine: one token every STEP seconds per active slot (a "window" serves every active slot at once);
-# GEN (solo) streams T lines; BGEN reads the prompt (one T line, DONE), answers BADM and continues in the slot.
-# Every reply is the bytes of "ok, done." then <|im_end|> (ByteTokenizer: 257).
 FAKE_BATCH = r'''import queue, sys, threading, time
 args = sys.argv[1:]
 slots = int(args[args.index("--batch") + 1]) if "--batch" in args else 0
@@ -207,10 +204,10 @@ class ParallelArgs(unittest.TestCase):
         self.assertEqual(parallel_args({"parallel": 4}, []), ["--batch", "4"])
         self.assertEqual(parallel_args({"parallel": 1}, []), [])
         self.assertEqual(parallel_args({}, []), [])
-        self.assertEqual(parallel_args({"parallel": 2}, ["--batch", "3"]), [])       # the args' own value wins
-        self.assertEqual(parallel_args({"parallel": "4"}, []), [])                   # said and ignored
+        self.assertEqual(parallel_args({"parallel": 2}, ["--batch", "3"]), [])
+        self.assertEqual(parallel_args({"parallel": "4"}, []), [])
         self.assertEqual(parallel_args({"parallel": True}, []), [])
-        self.assertEqual(parallel_args({"parallel": 12}, []), ["--batch", "12"])     # the engine warns and caps
+        self.assertEqual(parallel_args({"parallel": 12}, []), ["--batch", "12"])
     def test_parallel_above_the_window_says_so_unless_batch_mtp(self):
         import contextlib, io, os
         def said(args, env):
@@ -230,9 +227,9 @@ class ParallelArgs(unittest.TestCase):
                     os.environ["STRATA_BATCH_MTP"] = old
             self.assertEqual(r, ["--batch", "12"])
             return "at most" in buf.getvalue()
-        self.assertTrue(said([], None))                  # 0.1.39: the window holds 8 rows
+        self.assertTrue(said([], None))
         self.assertTrue(said([], "0"))
-        self.assertFalse(said(["--batch-mtp"], None))    # --batch-mtp waves more through the window
+        self.assertFalse(said(["--batch-mtp"], None))
         self.assertFalse(said([], "1"))
 
         args = engine_args({"args": ["--pack", "p"], "parallel": 2})
@@ -255,28 +252,26 @@ class PickSlot(unittest.TestCase):
         e = self.engine(3)
         e.slot_held = [[1, 2, 3], [], [1, 2, 3, 4, 5]]
         e.slot_used = [5.0, 0.0, 9.0]
-        self.assertEqual(e.pick_slot([1, 2, 3, 4, 5, 6]), 2)       # the longest held start
+        self.assertEqual(e.pick_slot([1, 2, 3, 4, 5, 6]), 2)
         self.assertEqual(e.pick_slot([1, 2, 3, 9]), 0)
-        self.assertEqual(e.pick_slot([7, 8]), 1)                    # no match: the empty slot first
+        self.assertEqual(e.pick_slot([7, 8]), 1)
         e.slot_busy[1] = True
-        self.assertEqual(e.pick_slot([7, 8]), 0)                    # then the one used longest ago
+        self.assertEqual(e.pick_slot([7, 8]), 0)
         e.slot_busy = [True] * 3
         self.assertIsNone(e.pick_slot([7, 8]))
         e.slot_busy = [False] * 3
-        self.assertEqual(e.pick_slot([1, 2, 3]), 1)                 # a held prompt is never the WHOLE prompt
+        self.assertEqual(e.pick_slot([1, 2, 3]), 1)
 
     def test_batch_groups_spread_requests_over_the_groups(self):
-        # #1249: with --batch-groups 2 over 4 slots (groups {0,1} and {2,3}) a second request goes to the other group,
-        # and a short held prefix does not pull it back into the busy one
         e = self.engine(4)
         e.slot_groups = 2
         e.slot_group = [0, 0, 1, 1]
         e.slot_busy[0] = True
         e.slot_held[1] = [1, 2, 3]
         self.assertEqual(e.pick_slot([1, 2, 3, 4, 5]), 2)
-        e.slot_held[1] = list(range(1, 601))                       # a long prefix is worth the unbalanced group
+        e.slot_held[1] = list(range(1, 601))
         self.assertEqual(e.pick_slot(list(range(1, 700))), 1)
-        e.slot_groups, e.slot_group = 1, [0] * 4                   # without groups: any held prefix, as before
+        e.slot_groups, e.slot_group = 1, [0] * 4
         e.slot_held[1] = [1, 2, 3]
         self.assertEqual(e.pick_slot([1, 2, 3, 4, 5]), 1)
 
@@ -384,18 +379,18 @@ class ParallelService(unittest.TestCase):
             self._wait_until(eng, lambda: sum(eng.slot_busy) == 2 and all(eng.slot_live[b] is not None for b in (0, 1)))
             picture = threads.submit(generate, "image question", "picture.sve")
             self._wait_until(eng, lambda: any(eng.slot_live[b] for b in range(eng.batch) if b >= 2))
-            self.assertTrue(all(eng.slot_busy[b] for b in (0, 1)))     # the text went on decoding
+            self.assertTrue(all(eng.slot_busy[b] for b in (0, 1)))
             later = threads.submit(generate, "later text")
             for result in (first, second, picture, later):
                 self.assertEqual(result.result(timeout=20)[-1], 257)
         requests = [r.split() for r in self.log.read_text().splitlines()]
         kinds = [r[0] for r in requests]
-        self.assertNotIn("GENI", kinds)                           # never the solo path
-        self.assertEqual(kinds[kinds.index("BGENI"):], ["BGENI", "BGEN"])   # the later text went right in
+        self.assertNotIn("GENI", kinds)
+        self.assertEqual(kinds[kinds.index("BGENI"):], ["BGENI", "BGEN"])
         image = requests[kinds.index("BGENI")]
-        self.assertEqual(image[1:], ["2", "14", "2"])      # the free slot after the two busy ones, 2 slots live
+        self.assertEqual(image[1:], ["2", "14", "2"])
         after = requests[kinds.index("BGENI") + 1]
-        self.assertEqual((after[0], after[3]), ("BGEN", "3"))    # three slots decoding when it was admitted
+        self.assertEqual((after[0], after[3]), ("BGEN", "3"))
 
     def test_an_image_alone_goes_straight_to_a_slot(self):
         """No slot busy: still a BGENI (a solo GENI stopped and admitted again would lose its embeddings)."""
@@ -446,12 +441,12 @@ class ParallelService(unittest.TestCase):
             self._wait_until(eng, lambda: eng.batch_text_running == 1)
             picture = threads.submit(generate, "image question", "picture.sve")
             self._wait_until(eng, lambda: eng.batch_images_waiting == 1)
-            self.assertTrue(all(not b for b in eng.slot_busy))   # nothing was admitted meanwhile
+            self.assertTrue(all(not b for b in eng.slot_busy))
             later = threads.submit(generate, "later text")
             for result in (first, picture, later):
                 self.assertEqual(result.result(timeout=20)[-1], 257)
         requests = [r.split() for r in self.log.read_text().splitlines()]
-        self.assertEqual([r[0] for r in requests[-2:]], ["GENI", "GEN"])   # the picture ran solo at 0 slots live
+        self.assertEqual([r[0] for r in requests[-2:]], ["GENI", "GEN"])
         self.assertEqual(requests[-2][3], "0")
         self.assertTrue(requests[-2][1].startswith("None") or requests[-2][1] == "None")
 
@@ -475,7 +470,7 @@ class ParallelService(unittest.TestCase):
         out = self._two_at_once("BUSYSLOT hello")
         self.assertEqual(out["b"][0], "ok", out["b"])
         self.assertIn("REFUSED", self.log.read_text())
-        again = self.chat("BUSYSLOT hello")                     # the conversation is not poisoned
+        again = self.chat("BUSYSLOT hello")
         self.assertEqual(again["choices"][0]["message"]["content"], "ok, done.")
         time.sleep(0.5)
         self.assertEqual(self.engine.slot_busy, [False, False])
@@ -505,16 +500,16 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(e.slot_group, [0, 0, 1, 1, 2, 2, 3, 3])
         self.assertEqual(e.slot_order[:4], [0, 2, 4, 6])
         self.tearDown(); self.httpd = self.engine = self.tmp = None
-        self.start(8, more=["--batch-groups", "auto"])          # an engine that reports none: one group
+        self.start(8, more=["--batch-groups", "auto"])
         self.assertEqual(self.engine.slot_groups, 1)
         self.tearDown(); self.httpd = self.engine = self.tmp = None
         self.start(8, more=["--batch-groups", "2"])
         self.assertEqual(self.engine.slot_groups, 2)
         self.tearDown(); self.httpd = self.engine = self.tmp = None
-        self.start(8, says_groups=4)                           # 0.1.41: no flag on a layer split = the engine's choice
+        self.start(8, says_groups=4)
         self.assertEqual(self.engine.slot_groups, 4)
         self.tearDown(); self.httpd = self.engine = self.tmp = None
-        self.start(8, says_groups=4, more=["--batch-groups", "1"])   # the opt-out
+        self.start(8, says_groups=4, more=["--batch-groups", "1"])
         self.assertEqual(self.engine.slot_groups, 1)
 
     def test_a_burst_of_connections_is_not_reset(self):
@@ -528,7 +523,7 @@ class ParallelService(unittest.TestCase):
             try:
                 self.chat(f"burst {i}", max_tokens=8)
                 ok.append(i)
-            except Exception as e:                      # noqa: BLE001
+            except Exception as e:
                 errs.append(repr(e))
         th = [threading.Thread(target=one, args=(i,)) for i in range(60)]
         for t in th: t.start()
@@ -554,7 +549,6 @@ class ParallelService(unittest.TestCase):
 
     def test_concurrent_requests_share_the_slots(self):
         self.start(2)
-        # the first one decodes long enough for the others to arrive while it runs (also on a busy PC)
         texts = ["first question LONGREPLY", "second question, longer", "a third one waits for a slot"]
         reply = {t: "ok, " + "la " * 15 + "done." if "LONGREPLY" in t else "ok, done." for t in texts}
         out, errors, seen = {}, [], []
@@ -562,7 +556,7 @@ class ParallelService(unittest.TestCase):
         def go(t):
             try:
                 out[t] = self.chat(t)
-            except Exception as e:   # noqa: BLE001 - reported below
+            except Exception as e:
                 errors.append(e)
 
         threads = [threading.Thread(target=go, args=(t,)) for t in texts]
@@ -579,19 +573,15 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(errors, [])
         for t in texts:
             self.assertEqual(out[t]["choices"][0]["message"]["content"], reply[t])
-        # the slots were reported, and a request was admitted while another decoded in a slot (the fake logs how many
-        # slots were active at each admission)
         self.assertTrue(any(m.get("parallel") == 2 and len(m.get("slots", [])) == 2 for m in seen))
         admitted = [int(x.split()[3]) for x in self.log.read_text().splitlines() if x.startswith("BGEN")]
         self.assertIn(1, admitted)
-        # every request recorded its own row; nothing is left running
         with self.svc.status_lock:
             self.assertEqual(len(self.svc.history), 3)
             self.assertEqual(self.svc.live_reqs, {})
             self.assertFalse(self.svc.status["busy"])
         self.assertEqual(sorted(r["output_tokens"] for r in self.svc.history),
                          sorted(len(reply[t]) + 1 for t in texts))
-        # never more than two in the slots at once (the fake logs how many were active at each admission)
         active = [int(x.split()[3]) for x in self.log.read_text().splitlines() if x.startswith("BGEN")]
         self.assertTrue(all(a <= 1 for a in active), active)
 
@@ -618,7 +608,6 @@ class ParallelService(unittest.TestCase):
         res = self.race(long_q, short_q)
         self.assertEqual(res[long_q][0], "ok, done.")
         self.assertEqual(res[short_q][0], "ok, done.")
-        # the long read takes ~1 s (3,000 tokens, 32 a chunk, 10 ms a chunk): the short one did not wait for it
         self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
         log = self.log.read_text().splitlines()
         self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
@@ -631,7 +620,7 @@ class ParallelService(unittest.TestCase):
         at its end): the BYIELD goes out while the engine is quiet, so the read gives way at the first boundary after
         the short request came.  Asked only at a PP line, it reached the engine after that boundary's check and the
         read gave way one piece later."""
-        self.start(2, more=["--pp-every", "80"])   # a boundary every 80 chunks (~0.8 s): one in this read
+        self.start(2, more=["--pp-every", "80"])
         long_q, short_q = "long " * 600, "short"
         res = self.race(long_q, short_q)
         self.assertEqual(res[long_q][0], "ok, done.")
@@ -652,7 +641,7 @@ class ParallelService(unittest.TestCase):
             try:
                 r = self.chat(t, max_tokens=64)
                 res[t] = (r["choices"][0]["message"]["content"], time.time() - t0)
-            except Exception as e:      # noqa: BLE001 - a timeout is the failure this test looks for
+            except Exception as e:
                 errors.append((t[:6], repr(e)))
         threads = []
         for t in texts:
@@ -698,7 +687,7 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(res[short_q][0], "ok, done.")
         log = self.log.read_text().splitlines()
         admitted = [x.split() for x in log if x.startswith("BGEN ") and int(x.split()[2]) > 2600]
-        self.assertTrue(admitted, log)                                 # the long read was an admission
+        self.assertTrue(admitted, log)
         yields = [x.split()[1:] for x in log if x.startswith("YIELD ")]
         self.assertEqual(yields[:1], [[admitted[0][1], str(80 * 32)]], log)
         self.assertFalse(any(self.engine.slot_busy))
@@ -730,7 +719,6 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(short["choices"][0]["message"]["content"], "ok, done.")
         self.assertEqual(res["long"]["choices"][0]["message"]["content"], "ok, " + "la " * 15 + "done.")
         kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
-        # solo, then both in slots, then the long one alone again: a GEN after the BGENs
         self.assertIn("BGEN", kinds)
         self.assertEqual(kinds[-1], "GEN", kinds)
         self.assertFalse(any(self.engine.slot_busy))
@@ -746,12 +734,11 @@ class ParallelService(unittest.TestCase):
         time.sleep(0.05)
         first = self.chat(a)
         th.join(30)
-        deadline = time.time() + 10                     # a slot left at its stop token is freed at its BDONE
+        deadline = time.time() + 10
         while not [h for h in self.engine.slot_held if h] and time.time() < deadline:
             time.sleep(0.02)
         held = [h for h in self.engine.slot_held if h]
         self.assertTrue(held, "a finished slot request keeps what its slot holds")
-        # the held tokens are the prompt and every token fed: all of the reply but its last token
         reply = list(b"ok, done.") + [257]
         mine = [h for h in held if h[-len(reply) + 1:] == reply[:-1] and bytes(x for x in h if x < 256).find(b"conversation A") >= 0]
         self.assertEqual(len(mine), 1, held)
@@ -765,22 +752,17 @@ class ParallelService(unittest.TestCase):
         to a free slot before that read (an admission of what the main session holds, stopped at its second token)."""
         self.start(2)
         with mock.patch.object(self.engine, "PARK_MIN_TOKENS", 1), mock.patch.object(self.engine, "PARK_SLACK", 1):
-            # the first turn ends after 3 tokens (max_tokens): the parked copy then has a token to add before
-            # its own end (the fake engine's next token after a whole reply would be its stop token)
             self.assertEqual(self.chat("conversation A, first turn", max_tokens=3)["choices"][0]["message"]["content"],
                              "ok,")
             held = list(self.engine.main_held)
             self.assertTrue(bytes(x for x in held if x < 256).find(b"conversation A") >= 0, held)
             self.chat("conversation B, another conversation")
-            # the engine's requests, in order: A alone, the move of A's held tokens into slot 0, B alone
             self.assertEqual([x.split()[:2] for x in self.log.read_text().splitlines()],
                              [["GEN", "None"], ["BGEN", "0"], ["GEN", "None"]])
-            # the slot holds exactly what the main session held: the copy was offered all but its last token and
-            # produced that token itself (the fake engine's next token of the reply: the ",")
             parked = self.engine.slot_held[0]
             self.assertEqual(parked, held)
             self.assertFalse(any(self.engine.slot_busy))
-            self.assertEqual(self.engine.pick_slot(parked + [10, 11]), 0)      # A's next turn goes to that slot
+            self.assertEqual(self.engine.pick_slot(parked + [10, 11]), 0)
             self.assertEqual(self.engine.slot_held[1], [])
             self.assertEqual([x.split()[0] for x in self.log.read_text().splitlines()], ["GEN", "BGEN", "GEN"])
 
@@ -795,50 +777,45 @@ class ParallelService(unittest.TestCase):
         sent = []
         e._send = sent.append
         cancel = threading.Event()
-        e.PARK_SLACK = 8                                          # a generation header's worth of tokens
-        e.gen = 1                                                 # the engine answers nothing continues (BADM <slot> 0)
+        e.PARK_SLACK = 8
+        e.gen = 1
         e._control = lambda *a, **kw: iter(())
-        e._ctl_result = ("badm", False)                       # the engine answers nothing continues (BADM <slot> 0)
-        conversation = list(range(900)) + [5000, 5001, 5002]       # a prompt of 900 tokens, a reply of 3
+        e._ctl_result = ("badm", False)
+        conversation = list(range(900)) + [5000, 5001, 5002]
         for held, plen, fed, prompt in (
-                (conversation, 900, True, conversation + [6000, 6001]),                # its next turn, as generated
-                # ... the template changed the reply's first tokens (a closed think block), then the reply as fed
+                (conversation, 900, True, conversation + [6000, 6001]),
                 (conversation, 900, True, list(range(898)) + [9, 9] + [5000, 5001, 5002, 6000] + [7, 8]),
-                (list(range(80)), 60, True, list(range(40)) + [9] * 500),              # too short to be worth a move
-                (conversation, 900, False, list(range(500)) + [9] * 500),               # no reply token was fed
-                (conversation, 900, None, list(range(500)) + [9] * 500)):              # a reply with pictures
+                (list(range(80)), 60, True, list(range(40)) + [9] * 500),
+                (conversation, 900, False, list(range(500)) + [9] * 500),
+                (conversation, 900, None, list(range(500)) + [9] * 500)):
             e.main_held, e.main_len, e.main_fed = held, plen, fed
             e._park_main(prompt, cancel, "")
             self.assertEqual((sent, e.main_held), ([], []), "nothing was sent and nothing is left to move")
-        # another conversation: an empty slot takes it; with none free (or switched off) nothing is moved.
-        # The second one shares the whole prompt (a system prompt) and says something else where the reply was
         for other in ([91, 92, 93], list(range(500)) + [9] * 500, list(range(870)) + [6000, 6001] + [7, 8] * 300):
             e.main_held, e.main_len, e.main_fed = conversation, 900, True
             e.slot_busy, e.slot_held[1], e.slot_used = [False, False], [], [0.0, 0.0]
             sent.clear()
             e._park_main(other, cancel, "")
-            self.assertEqual([x.split()[:3] for x in sent], [["BGEN", "0", "2"]])   # the other empty slot, the longest unused
+            self.assertEqual([x.split()[:3] for x in sent], [["BGEN", "0", "2"]])
             e.slot_busy = [False, False]
         sent.clear()
-        # a free slot that already holds the conversation (an older copy, as a request that went back to the solo
-        # path leaves in its slot): nothing is moved for it, and it is the slot a new copy replaces
         other = list(range(500)) + [9] * 500
         e.slot_held[1] = conversation[:850]
         e.main_held, e.main_len, e.main_fed = conversation, 900, True
         e._park_main(other, cancel, "")
         self.assertEqual(sent, [])
-        e.slot_held[1] = conversation[:500] + [7] * 100          # a sibling: the same start, then its own words
-        e.slot_held[0] = conversation[880:] + [7] * 100          # ... as is this: neither holds the conversation
+        e.slot_held[1] = conversation[:500] + [7] * 100
+        e.slot_held[0] = conversation[880:] + [7] * 100
         e.main_held, e.main_len, e.main_fed = conversation, 900, True
         sent.clear()
         e._park_main(other, cancel, "")
-        self.assertEqual([x.split()[1] for x in sent], ["1"])   # over the copy of the same conversation, not slot 0
+        self.assertEqual([x.split()[1] for x in sent], ["1"])
         sent.clear()
         e.main_held, e.main_len, e.main_fed = conversation, 900, True
         e.slot_busy[0] = True
         e._park_main(other, cancel, "")
         self.assertEqual([x[:8] for x in sent], ["BGEN 1 2"])
-        self.assertTrue(sent[0].endswith(",".join(str(t) for t in conversation[:-1])))   # all it holds but the last token
+        self.assertTrue(sent[0].endswith(",".join(str(t) for t in conversation[:-1])))
         self.assertEqual((e.slot_busy, e.slot_held[1], e.slot_used[1] > 0), ([True, False], [], True))
         sent.clear()
         e.main_held, e.main_len, e.main_fed = conversation, 900, True
@@ -859,8 +836,6 @@ class ParallelService(unittest.TestCase):
         self.assertFalse(e.slot_claims)
 
     def test_a_failed_window_names_its_error(self):
-        # #997 #890: a batch window fails while every request reads its own slot's lines, so no request reads the
-        # engine's ERR line before it exits; the server's note on the death gives it instead of a guess
         self.start(2, fail=True)
         errors = []
 
@@ -887,7 +862,7 @@ class ParallelService(unittest.TestCase):
         self.start(2)
         self.assertEqual(self.chat("NFSOLO alone")["choices"][0]["message"]["content"], "ok, done.")
         gens = [x for x in self.log.read_text().splitlines() if x.startswith("GEN")]
-        self.assertEqual(len(gens), 2, gens)                              # sent again once
+        self.assertEqual(len(gens), 2, gens)
         res = self.race("first question LONGREPLY", "NFADMIT second")
         self.assertEqual(res["NFADMIT second"][0], "ok, done.")
         self.assertEqual(res["first question LONGREPLY"][0], "ok, " + "la " * 15 + "done.")
@@ -908,7 +883,6 @@ class ParallelService(unittest.TestCase):
         c = out["NFSLOT fourth"]
         self.assertEqual((c["message"]["content"], c["finish_reason"]), ("ok", "length"))
         self.assertEqual(out["third question LONGREPLY"]["message"]["content"], "ok, " + "la " * 15 + "done.")
-        # the engine dropped that slot's state: the server does not route the conversation's next turn to it
         self.assertFalse([h for h in self.engine.slot_held if bytes(t & 255 for t in h).find(b"NFSLOT") >= 0])
         with self.svc.status_lock:
             self.assertEqual(self.svc.live_reqs, {})
@@ -927,13 +901,13 @@ class ParallelService(unittest.TestCase):
         self.message("short", 200)
         long.join(30)
         kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
-        self.assertIn("BGEN", kinds)                    # it was continued: the case under test
+        self.assertIn("BGEN", kinds)
         u = res["long"]["usage"]
         prompt = self.svc.history[[h["output_tokens"] for h in self.svc.history].index(
             max(h["output_tokens"] for h in self.svc.history))]["prompt_total"]
         self.assertGreaterEqual(u["input_tokens"], 1, u)
         self.assertEqual(u["input_tokens"] + u["cache_read_input_tokens"], prompt, u)
-        self.assertEqual(u["cache_read_input_tokens"], 3, u)    # the first read's reuse, not the continuation's
+        self.assertEqual(u["cache_read_input_tokens"], 3, u)
 
     def test_a_slot_request_ended_by_its_stop_token_reports_the_slot_leg(self):
         """#1869: the consumer leaves at the stop token, before the BDONE: the request kept the admission's one token and
@@ -941,7 +915,7 @@ class ParallelService(unittest.TestCase):
         import serve.server as server
         self.start(2, slot_cache=True, reuse=True, more=("--readfield",))
         res = {}
-        with mock.patch.object(server, "EOS_IDS", {257}):          # the fake engine's stop token
+        with mock.patch.object(server, "EOS_IDS", {257}):
             a = threading.Thread(target=lambda: res.setdefault("a", self.chat("List three primes please", 200)))
             b = threading.Thread(target=lambda: res.setdefault("b", self.chat("Name two rivers in Germany", 200)))
             a.start(); b.start(); a.join(30); b.join(30)
@@ -953,7 +927,7 @@ class ParallelService(unittest.TestCase):
             t = r["timings"]
             self.assertEqual(t["prompt_n"] + t["cache_n"], r["usage"]["prompt_tokens"], t)
             self.assertEqual(t["predicted_n"], 10, t)
-        self.assertFalse(any(self.engine.slot_busy))                 # the slots are free (no BDONE left for a wait)
+        self.assertFalse(any(self.engine.slot_busy))
 
     def test_a_request_moved_between_solo_and_slot_keeps_its_totals(self):
         """#1869/#1870: a request that read its prompt and decoded on the solo path, was STOPped when another arrived and
@@ -963,19 +937,19 @@ class ParallelService(unittest.TestCase):
         res = {}
         long = threading.Thread(target=lambda: res.setdefault("long", self.chat("LONGREPLY please", max_tokens=200)))
         long.start()
-        time.sleep(0.25)                                   # a few solo tokens first
+        time.sleep(0.25)
         self.chat("short", max_tokens=200)
         long.join(30)
         kinds = [x.split()[0] for x in self.log.read_text().splitlines()]
-        self.assertEqual(kinds[:2], ["GEN", "BGEN"], kinds)           # solo, then continued in a slot: the case under test
+        self.assertEqual(kinds[:2], ["GEN", "BGEN"], kinds)
         n = res["long"]["usage"]["completion_tokens"]
         row = max(self.svc.history, key=lambda h: h["output_tokens"])
         self.assertEqual(row["engine_generated"], n, row)
-        self.assertGreater(row["decode_ms"], 20.0 * 3, row)          # the solo leg's STEP-long tokens are in it
-        self.assertGreater(row["prompt_read"], 1, row)                # the first read, not the copy leg's 1
+        self.assertGreater(row["decode_ms"], 20.0 * 3, row)
+        self.assertGreater(row["prompt_read"], 1, row)
         t = res["long"]["timings"]
         self.assertEqual(t["prompt_n"] + t["cache_n"], res["long"]["usage"]["prompt_tokens"], t)
-        self.assertEqual(t["cache_n"], 3, t)                          # the first read's reuse only
+        self.assertEqual(t["cache_n"], 3, t)
         self.assertGreater(t["predicted_ms"], 60.0, t)
 
     def test_a_leaked_busy_slot_does_not_hang_the_next_request(self):
@@ -987,13 +961,12 @@ class ParallelService(unittest.TestCase):
         e = self.engine
         e.ORPHAN_SLOT_S = 0.4
         with e.slot_cv:
-            e.slot_busy[0] = e.slot_busy[1] = True       # the leak: busy, claimed by nobody, nothing ending them
-        # the solo path needs a quiet engine; a busy flag sends the request to the slot path, which waits
+            e.slot_busy[0] = e.slot_busy[1] = True
         res, errs = {}, []
         def go():
             try:
                 res["r"] = self.chat("after the leak", max_tokens=16)
-            except Exception as ex:                       # noqa: BLE001
+            except Exception as ex:
                 errs.append(ex)
         t = threading.Thread(target=go)
         t0 = time.time()
@@ -1007,10 +980,9 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(errs, [])
         self.assertFalse(t.is_alive(), "the request hung on a slot nobody owns")
         self.assertEqual(res["r"]["choices"][0]["message"]["content"], "ok, done.")
-        # while it waited it was visible: running as a request, and counted as waiting for a slot - never 0 / 0 / 0
         self.assertTrue(any(r == 1 and a == 1 for r, q, a in seen), seen)
         first = next(i for i, x in enumerate(seen) if sum(v or 0 for v in x))
-        self.assertTrue(all(sum(v or 0 for v in x) for x in seen[first:-1]), seen)   # never invisible once it arrived
+        self.assertTrue(all(sum(v or 0 for v in x) for x in seen[first:-1]), seen)
         self.assertEqual(e.admitting, 0)
         self.assertEqual(e.slot_claims, set())
 
@@ -1038,13 +1010,13 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(self.chat("warm")["choices"][0]["message"]["content"], "ok, done.")
         self.svc.fifo.acquire()
         try:
-            r = self.chat("with the fifo held")             # would block here before
+            r = self.chat("with the fifo held")
             self.assertEqual(r["choices"][0]["message"]["content"], "ok, done.")
         finally:
             self.svc.fifo.release()
         import serve.server as server
         script, real = Path(self.tmp.name) / "fake_strata.py", server.subprocess.Popen
-        patch = mock.patch.object(server.subprocess, "Popen",      # the reload starts the fake again
+        patch = mock.patch.object(server.subprocess, "Popen",
                                   lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw))
         patch.start()
         self.addCleanup(patch.stop)
@@ -1061,7 +1033,7 @@ class ParallelService(unittest.TestCase):
                 if live.get("queued"):
                     break
                 time.sleep(0.05)
-            self.assertEqual(live.get("queued"), 1, live)    # waiting for the fifo: queued, not nothing
+            self.assertEqual(live.get("queued"), 1, live)
             self.assertEqual(live.get("running"), 0, live)
         finally:
             self.svc.fifo.release()

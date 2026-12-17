@@ -1,9 +1,3 @@
-// metal/tests/gr2_parity.cpp - the two-dispatch hyper-connection read (gr2.metal: gr_down3 + gr_up3), BF16 and Q8_0
-// weights, against a double-precision reference of fused_gr.hpp's formulas on the SAME weights (the Q8_0 copy
-// dequantized for its own check), plus how far the Q8_0 read lands from the BF16 one; and the speed.
-//
-//   gr2_parity            parity: 1, 3 and 8 tokens, with and without the folded write, BF16 and Q8_0
-//   gr2_parity --bench    GPU time of the 2 dispatches (48 weight sets rotated) per tile, vs the 3-dispatch read
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -25,7 +19,7 @@ struct Err {
     void add(double g, double r) { se += (g - r) * (g - r); sr += r * r; }
     double l2() const { return sr > 0 ? std::sqrt(se / sr) : std::sqrt(se); }
 };
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -63,7 +57,6 @@ int main(int argc, char** argv) {
     for (int i = 0; i < MAXT * NIN; ++i) R0.as<float>()[i] = rng.sym() * 2.0f;
     for (int i = 0; i < MAXT * N; ++i) bo.as<float>()[i] = rng.sym();
     for (int i = 0; i < MAXT * HC; ++i) inj.as<float>()[i] = rng.sym() * 3.0f;
-    // the previous read's inject partials: stream 0 carries the whole value
     for (int t = 0; t < MAXT; ++t)
         for (int c = 0; c < HC; ++c) Dprev.as<float>()[(t * NR + LR + c) * HC] = inj.as<float>()[t * HC + c];
     mtl::Pipeline pprep = cx.pipeline(lib, "xprep");

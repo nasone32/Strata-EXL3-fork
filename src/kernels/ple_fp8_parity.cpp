@@ -1,12 +1,3 @@
-// src/kernels/ple_fp8_parity.cpp - the FP8 PLE table (tools/ple_fp8_pack.py) read through PleTable, against values
-// decoded from the checkpoint itself, and against the IQ4_NL table it replaces.
-//
-//     ple_fp8_parity <ple-fp8.gguf> <reference.bin> [<iq4nl shard.gguf>]
-//
-// reference.bin: int32 n, uint32 rows[n], float32 values[n][160] - the rows as torch decodes the checkpoint's
-// F8_E4M3 bytes, times its weight_scale (n a multiple of 16 for the gather_batch check). Every row must match BIT FOR BIT through
-// both I/O modes (Direct and Mmap) and through the prompt path's gather_batch. With the IQ4_NL shard the same rows
-// are compared too: same table, so a correlation near 0.997 - a shifted row order would be ~0.
 #include "strata/kernels/ngram.hpp"
 
 #include <cmath>
@@ -43,7 +34,7 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; ++i) t.read_row(rows[(size_t) i], got.data() + (size_t) i * k::PLE_HEAD_DIM);
         int diff = 0;
         for (size_t j = 0; j < got.size(); ++j) diff += std::memcmp(&got[j], &ref[j], 4) != 0;
-        std::vector<float> batch((size_t) n * k::PLE_HEAD_DIM);   // the prompt path: all rows as one request
+        std::vector<float> batch((size_t) n * k::PLE_HEAD_DIM);
         const bool ok = t.gather_batch(rows.data(), (size_t) n / k::PLE_N_HEADS, batch.data(), err);
         int bdiff = 0;
         const size_t nb = (size_t) n / k::PLE_N_HEADS * k::PLE_N_HEADS * k::PLE_HEAD_DIM;
@@ -68,7 +59,7 @@ int main(int argc, char** argv) {
                 sa += r[j]; sb += v[j]; sab += (double) r[j] * v[j]; sa2 += (double) r[j] * r[j]; sb2 += (double) v[j] * v[j];
                 e2 += ((double) v[j] - r[j]) * ((double) v[j] - r[j]); r2 += (double) r[j] * r[j];
             }
-            if (r2 == 0) continue;                                      // an all-zero row (the table has some)
+            if (r2 == 0) continue;
             const double m = k::PLE_HEAD_DIM;
             const double c = (sab - sa * sb / m) / std::sqrt((sa2 - sa * sa / m) * (sb2 - sb * sb / m));
             cmin = std::fmin(cmin, c);

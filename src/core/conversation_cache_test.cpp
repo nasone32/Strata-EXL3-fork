@@ -99,9 +99,6 @@ int main() {
         check(cache.evictions() == 1, "eviction counter");
     }
     {
-        // evict_oldest(): the physical-RAM admission gate in generate.cpp frees parked conversations
-        // one at a time and re-checks the host's free memory, so this has to be exactly the oldest-first
-        // step make_room() takes - same accounting, same counters - and it has to stop at empty.
         ConversationCache cache(4096, 4);
         cache.put(image({1, 2, 3}));
         cache.put(image({9, 8, 7}));
@@ -117,7 +114,7 @@ int main() {
         check(!cache.evict_oldest(), "the gate's loop can reach an empty cache: false");
         check(cache.size() == 0 && cache.evictions() == 2, "evict_oldest on an empty cache is a no-op");
     }
-    {   // the RAM gate's eviction skips a conversation that holds a pinned shared prefix, and says so (false)
+    {
         ConversationCache cache(1 << 20, 4);
         auto pinned = image({1, 2, 3});
         pinned.checkpoints.push_back(ConversationCheckpoint{});
@@ -128,7 +125,6 @@ int main() {
         cache.put(image({9, 8, 7}));
         check(cache.evict_oldest() && cache.size() == 1, "the oldest unpinned conversation went (the pinned one is older)");
         check(!cache.evict_oldest() && cache.size() == 1, "only a pinned one is left: nothing more can go");
-        // #879: after non-finite logits every parked conversation goes, the pinned one too
         cache.put(image({4, 5, 6}));
         std::vector<ConversationKv> kv(1);
         kv[0].cells = 3;
@@ -186,9 +182,6 @@ int main() {
         check(!cache.make_room(0, one*2+1), "held larger than budget cannot underflow");
     }
     {
-        // #342: MAIN -> SUB (9 turns) -> MAIN with 4 slots.  Every SUB turn parks the previous turn's live state
-        // (its reply as generated, which the next request re-rendered) with a chain that holds that turn's
-        // boundary checkpoint; the copy a turn back adds only that stale tail and is dropped, so MAIN survives.
         auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
         auto with = [](std::vector<int32_t> prefix, std::initializer_list<int32_t> more) {
             prefix.insert(prefix.end(), more); return prefix;
@@ -200,16 +193,16 @@ int main() {
         const size_t big = 1 << 20;
         ConversationCache cache(big, 4);
         check(cache.put(std::move(main)), "park MAIN");
-        std::vector<int32_t> history = with(root, {20});         // SUB's conversation so far, re-rendered
+        std::vector<int32_t> history = with(root, {20});
         std::vector<ConversationCheckpoint> chain = {cp(root)};
         for (int turn = 1; turn <= 9; ++turn) {
-            chain.push_back(cp(history));                        // the turn boundary the next request resumes from
+            chain.push_back(cp(history));
             SavedConversation sub = image({});
-            sub.live.ids = with(history, {900, (int32_t) turn});   // + the reply with its thinking (stale tail)
+            sub.live.ids = with(history, {900, (int32_t) turn});
             sub.checkpoints = chain;
             check(cache.put(std::move(sub)), "park SUB turn");
             check(cache.size() <= 2, "one parked copy of SUB at a time");
-            history = with(history, {30, (int32_t) turn});       // the reply as the next request renders it
+            history = with(history, {30, (int32_t) turn});
         }
         check(cache.evictions() == 0 && cache.superseded() == 8, "8 superseded copies dropped, nothing evicted");
         const auto m = cache.best(with(with(root, {10, 11, 12}), {13, 14, 15}), {}, true);
@@ -218,14 +211,12 @@ int main() {
         check(s.tokens == (int64_t) history.size() - 2, "SUB resumes from its last turn boundary");
     }
     {
-        // what is NOT superseded: another conversation sharing only the root, an entry without checkpoints, the
-        // other steering mode, a branch whose deepest checkpoint the new chain does not hold
         auto cp = [](std::vector<int32_t> ids) { ConversationCheckpoint c; c.ids = std::move(ids); return c; };
         ConversationCache cache(1 << 20, 8);
         SavedConversation other = image({1, 2, 3, 4, 50, 51, 52});
         other.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 50, 51})};
         cache.put(std::move(other));
-        cache.put(image({1, 2, 3, 4, 7, 7}));                    // no checkpoints
+        cache.put(image({1, 2, 3, 4, 7, 7}));
         SavedConversation steered = image({1, 2, 3, 4, 60, 61}, false);
         steered.checkpoints = {cp({1, 2, 3, 4, 60})};
         cache.put(std::move(steered));
@@ -236,7 +227,7 @@ int main() {
         incoming.checkpoints = {cp({1, 2, 3, 4}), cp({1, 2, 3, 4, 60})};
         check(cache.put(std::move(incoming)), "park a conversation sharing roots with all of them");
         check(cache.size() == 5 && cache.superseded() == 0, "none of them is superseded");
-        SavedConversation same_state = image({1, 2, 3, 4, 60, 70});   // live equal to the branch's deepest point
+        SavedConversation same_state = image({1, 2, 3, 4, 60, 70});
         same_state.checkpoints = {cp({1, 2, 3, 4})};
         check(cache.put(std::move(same_state)) && cache.superseded() == 1 && cache.size() == 5,
               "the live state equal to an entry's deepest checkpoint supersedes it");
@@ -253,24 +244,17 @@ int main() {
         check(disabled.best(a,{},true).tokens == 0, "disabled cache has no matches");
     }
     {
-        // --conversation-cache-min-tokens: a conversation shorter than the minimum is not worth one of the slots.
-        // Parking is a switch-time decision, so without this a client's short side requests park themselves and,
-        // once the cache is full, evict the long conversation they were interleaved with (oldest first).
         ConversationCache any(1024, 4, 0), floor(1024, 4, 12288);
         check(any.enabled() && floor.enabled(), "the minimum does not disable the cache");
         check(any.wants(0) && any.wants(1) && any.wants(1 << 20), "0 parks every length, as before the flag");
         check(!floor.wants(0) && !floor.wants(1) && !floor.wants(12287), "below the minimum is not parked");
         check(floor.wants(12288) && floor.wants(12289), "the minimum itself and above are parked");
-        // the CLI rejects a negative, but the predicate must not invert for one that reaches it another way
         ConversationCache negative(1024, 4, -1);
         check(negative.wants(0) && negative.wants(1), "a negative minimum parks everything, like 0");
-        // wants() answers for the length alone; the gate is enabled() && wants(), so a disabled cache parks
-        // nothing whatever the length - keep the two independent rather than folding one into the other
         ConversationCache disabled_min(0, 4, 12288);
         check(!disabled_min.enabled() && disabled_min.wants(1 << 20), "a disabled cache still answers for length");
     }
     {
-        // layer-split parking: checkpoints moved apart into stage parts and put back, no running state copied
         auto running = [](std::initializer_list<int32_t> ids, uint8_t salt, size_t parts) {
             ConversationCheckpoint c;
             c.ids = ids;
@@ -286,7 +270,7 @@ int main() {
         };
         std::vector<ConversationCheckpoint> checks;
         checks.push_back(running({1, 2}, 3, 2));
-        checks.push_back(running({1, 2, 3}, 5, 1));       // an incomplete set: kept aside, put back in place
+        checks.push_back(running({1, 2, 3}, 5, 1));
         checks.push_back(running({1, 2, 3, 4}, 7, 2));
         const auto original = checks;
         const uint8_t* gdn0 = checks[0].gdn.data();
@@ -318,7 +302,6 @@ int main() {
         auto mixed = conversation_checkpoints_split(std::vector<ConversationCheckpoint>(original), 2);
         mixed.parts[0][0].ids = {9, 9};
         check(!conversation_checkpoints_merge(std::move(mixed), back) && back.empty(), "a part of another checkpoint is refused");
-        // a restored image: stage 0's checkpoints and each stage's, with no record of an incomplete one
         ConversationCheckpointSplit restored;
         restored.stage0.push_back(running({4, 5}, 11, 0));
         restored.parts.resize(2);
@@ -329,7 +312,6 @@ int main() {
         check(conversation_checkpoints_merge(std::move(none), back) && back.empty(), "no checkpoints: nothing to do");
     }
     {
-        // the later stages' retained K/V, kept with the first stage's and limited together
         auto kv = [](size_t n) {
             std::vector<ConversationKv> v(2);
             for (auto& l : v) l.k.resize(n, 1);
@@ -360,7 +342,7 @@ int main() {
         r = cache.take_reuse();
         check(r.kv.size() == 2 && r.stages.empty(), "no layer split: no stage reuse, as before");
     }
-    {   // pin=N: a parked conversation that holds a pinned shared prefix is not the one evicted
+    {
         const size_t one = image({1,2,3}).bytes();
         auto pinned = image({1,2,3});
         pinned.checkpoints.push_back(ConversationCheckpoint{});

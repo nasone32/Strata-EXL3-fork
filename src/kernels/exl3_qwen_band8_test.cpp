@@ -1,33 +1,3 @@
-// src/kernels/exl3_qwen_band8_test.cpp - the STRATA_QWEN_BAND8 opt-in's integration battery.
-//
-// Real Qwen3.8-Flash-Next EXL3 4 bpw GEOMETRY (read from the model's safetensors headers,
-// 2026-11-08: hidden 2560, FF 640, EVERY routed projection K4 mul1 - gate/up trellis
-// [160,40,64], down [40,160,64]) at small counts (2 layers x 6 experts + one mtp.layers.0
-// expert + one dense projection), so the FULL engine composition runs in seconds:
-//
-//   1. fixture EXL3 dir written as real safetensors (the store-test writer pattern);
-//   2. store round-trip on the ENGINE's exact request list (layer-major, expert-minor,
-//      gate/up/down - the order generate.cpp and exl3_band8_build --qwen must share): the
-//      band-8 permutation spot-checked tile-by-tile against the formula at nj=40/160 (both
-//      NON-identity, unlike the mini fixtures that once masked the peer bug), scales
-//      byte-copied, the mtp.layers.0 trio NOT covered;
-//   3. CPU tier parity through Exl3Model(dir, store) with the same layout mapping
-//      generate.cpp registers (Band8 tags): bitwise vs the native service;
-//   4. the RESIDENT=all composition the engine wires (create(dir, groups, store)):
-//      layout()==Band8, memory_only(), arena bytes == payload bytes, locate() refused,
-//      and the arena stays valid AFTER the store handle is released (the engine retires
-//      the store before activation);
-//   5. the main expert STREAM over the packed resident backing vs the plain native twin:
-//      run() and run_multi() (an MTP-shaped T=4 window) rows BYTE-EQUAL;
-//   6. the PEER tier: packed subset vs native twin at REQUESTED multirow widths 0/2/4,
-//      every open-filled slot Band8-tagged, plus a replace/apply_refill landing a fresh
-//      packed expert and byte-correct post-adapt rows (the 2026-11-06 regression class);
-//   7. the stream's managed-RAM-cache refusal beside a backing, at this geometry.
-//
-// Default path: nothing here reads STRATA_QWEN_BAND8; the opt-in's unset behavior is the
-// unchanged native path, covered by the unmodified existing gates. Fixture-sized payloads
-// only (< 40 MiB) under STRATA_QWEN_BAND8_TEST_TMP (default: a unique temporary dir) - no full-model
-// cache is built. CUDA/SYCL were unavailable to this session; HIP gfx1100 is the target.
 #include "strata/artifact/exl3_band8_store.hpp"
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/artifact/exl3_resident.hpp"
@@ -73,7 +43,6 @@ void check(bool ok, const char* what)
     if (!ok) ++g_failures;
 }
 
-// ---- tiny safetensors fixture writer (the exl3_band8_store_test pattern) ----------------
 struct FixtureTensor {
     std::string name, dtype;
     std::vector<int64_t> shape;
@@ -142,9 +111,6 @@ std::vector<uint8_t> synth_bytes(const std::string& name, size_t n)
     return b;
 }
 
-// Scale planes are NOT random bytes: random fp16 bit patterns include NaN/Inf and make rows
-// non-finite before any layout question. The GPU prototype's fixture (kept so future joint
-// runs share inputs): +-(0.10 + (rng%32)*0.001).
 std::vector<uint8_t> synth_scales(const std::string& name, size_t count)
 {
     std::vector<uint8_t> b(count * 2);
@@ -158,25 +124,18 @@ std::vector<uint8_t> synth_scales(const std::string& name, size_t count)
     return b;
 }
 
-// The engine's exact expert-name tuple (generate.cpp STRATA_QWEN_BAND8 block and
-// Exl3ExpertStream::Impl::expert_prefix): "model.language_model.layers.<l>.mlp.experts.<e>."
-// + proj + "_proj", proj in {gate, up, down}, layer-major / expert-minor order.
 std::string qwen_tensor(int layer, int expert, const char* proj)
 {
     return "model.language_model.layers." + std::to_string(layer) + ".mlp.experts." +
            std::to_string(expert) + "." + proj + "_proj";
 }
 
-constexpr int LAYERS = 2, EXPERTS = 64, EMB = 2560, FFD = 640, WORDS = 64;   // K4 (64 experts:
-// enough to sweep a real fill/arena at scale - the e2e divergence onset scales with the
-// peer subset size, pointing at a small fraction of affected experts)
+constexpr int LAYERS = 2, EXPERTS = 64, EMB = 2560, FFD = 640, WORDS = 64;
 
 struct Fixture {
     fs::path dir;
-    std::vector<std::string> expert_prefixes;   // the ENGINE's request list, same order
+    std::vector<std::string> expert_prefixes;
 
-    // `half` makes expert 0 of every layer a HALF rate (K4.5: 72 words per tile, frac = 1),
-    // the mixed-rate checkpoint shape the Avx2Swz2 repack must leave Native expert-wise.
     void build(const fs::path& d, int n_experts = EXPERTS, bool half = false)
     {
         dir = d;
@@ -201,9 +160,6 @@ struct Fixture {
             shard[shard_of].push_back(std::move(t));
             shard_of ^= 1;
         };
-        // routed experts at the REAL shapes: gate/up [160,40,64] (k=2560 n=640), down
-        // [40,160,64] (k=640 n=2560), all K4 mul1 - nj 40 and 160 divide band-8 exactly and
-        // make the permutation NON-identity at both widths.
         for (int l = 0; l < LAYERS; ++l)
             for (int e = 0; e < n_experts; ++e)
                 for (const char* proj : {"gate", "up", "down"}) {
@@ -211,13 +167,12 @@ struct Fixture {
                     expert_prefixes.push_back(p);
                     const bool down = std::strcmp(proj, "down") == 0;
                     const int64_t ki = down ? 40 : 160, nj = down ? 160 : 40;
-                    const int words = (half && e == 0) ? WORDS + 8 : WORDS;   // K4.5 / K4
+                    const int words = (half && e == 0) ? WORDS + 8 : WORDS;
                     add(p + ".trellis", "I16", {ki, nj, words}, (size_t)ki * nj * words * 2);
                     add_scales(p + ".suh", ki * 16);
                     add_scales(p + ".svh", nj * 16);
                     add(p + ".mul1", "U8", {1}, 1);
                 }
-        // the in-file MTP block: same geometry, DIFFERENT prefix - native, never requested
         for (const char* proj : {"gate", "up", "down"}) {
             const std::string p = "mtp.layers.0.mlp.experts.0." + std::string(proj) + "_proj";
             const bool down = std::strcmp(proj, "down") == 0;
@@ -227,7 +182,6 @@ struct Fixture {
             add_scales(p + ".svh", nj * 16);
             add(p + ".mul1", "U8", {1}, 1);
         }
-        // one dense projection: present, never requested
         add("model.language_model.layers.0.self_attn.q_proj.trellis", "I16", {160, 160, 96},
             160 * 160 * 96 * 2);
         add("model.language_model.layers.0.self_attn.q_proj.suh", "F16", {2560}, 5120);
@@ -239,7 +193,6 @@ struct Fixture {
     }
 };
 
-// Reference band-8 permutation straight from the formula (independent of the store impl).
 void reference_band8(const uint16_t* native, uint16_t* packed, int ki, int nj, int P)
 {
     for (int kt = 0; kt < ki; ++kt)
@@ -250,11 +203,11 @@ void reference_band8(const uint16_t* native, uint16_t* packed, int ki, int nj, i
         }
 }
 
-}  // namespace
+}
 
 int main()
 {
-    setbuf(stdout, nullptr);   // a crash must not swallow the checks that already passed
+    setbuf(stdout, nullptr);
     const char* root_env = std::getenv("STRATA_QWEN_BAND8_TEST_TMP");
     const fs::path base = root_env && root_env[0] ? fs::path(root_env) :
         fs::temp_directory_path() / ("strata-qwen-band8-test-" + std::to_string(::getpid()));
@@ -268,7 +221,6 @@ int main()
     const fs::path cache = base / "cache";
     std::string err;
 
-    // ---- 1: store round-trip on the engine's exact request list --------------------------
     std::shared_ptr<const Exl3Band8Store> store;
     try {
         store = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), fx.expert_prefixes);
@@ -279,7 +231,6 @@ int main()
     check(store->record_count() == 3 * fx.expert_prefixes.size(),
           "record count is 3 planes per prefix (73,728-scale list's exact structure)");
     {
-        // non-identity permutation + formula-exact bytes at BOTH nj widths, scales verbatim
         Exl3Model plain(fx.dir.string());
         Exl3Model packed(fx.dir.string(), store);
         check(plain.expert_layout() == Exl3TrellisLayout::Native &&
@@ -319,12 +270,10 @@ int main()
               "mtp tensors never resolve into the packed payload");
     }
 
-    // ---- 2: CPU tier parity through the model+store (generate.cpp's registration) --------
     if (strata::kernels::cpu::Exl3CpuMoe::band8_supported()) {
         Exl3Model plain(fx.dir.string()), packed(fx.dir.string(), store);
         strata::kernels::cpu::Exl3CpuMoe nat, bnd;
         std::vector<strata::kernels::cpu::Exl3CpuMatrix> gn, un, dn, gb, ub, db;
-        // the SAME fill generate.cpp uses, layout tag included
         auto fill = [](const Exl3Linear& L, strata::kernels::cpu::Exl3CpuMatrix& M) {
             M.trellis = L.trellis; M.suh = L.suh; M.svh = L.svh;
             M.k = L.in(); M.n = L.out(); M.bits = L.bits; M.hb = 0;
@@ -379,7 +328,6 @@ int main()
         std::printf("SKIP  CPU band-8 tier unavailable on this CPU (registration would refuse)\n");
     }
 
-    // ---- 3: the RESIDENT=all composition (create(dir, groups, store)) --------------------
     std::shared_ptr<Exl3ResidentBacking> resident;
     std::vector<Exl3ResidentBacking::Group> groups;
     for (int l = 0; l < LAYERS; ++l)
@@ -393,15 +341,13 @@ int main()
         opt.lock = [](void*, size_t, std::string&) { return true; };
         opt.unlock = [](void*, size_t) {};
         resident = Exl3ResidentBacking::create(fx.dir.string(), groups, store);
-        // the engine RETIRES the store before activation (source-lifetime rule): prove the
-        // arena needs nothing from it afterwards
         Exl3Model packed_probe(fx.dir.string(), store);
         const Exl3Linear before = packed_probe.linear(qwen_tensor(0, 1, "up"));
         const uint16_t* payload_trellis = before.trellis;
         std::vector<uint16_t> want((size_t)before.ki * before.nj * before.words());
         std::memcpy(want.data(), before.trellis, want.size() * 2);
         resident->activate({}, opt);
-        store.reset();   // the engine's exl3_band8 = nullptr
+        store.reset();
         check(resident->active() && resident->layout() == Exl3TrellisLayout::Band8 &&
                   resident->memory_only(),
               "resident arena over the packed source reports Band8 and memory-only");
@@ -417,7 +363,6 @@ int main()
               "resident locate() refuses the file tier (no pread beside the arena)");
     }
 
-    // ---- 4: the main expert stream: packed resident backing vs plain native twin ----------
     {
         k::Exl3ExpertStream native_stream(fx.dir.string(), EMB, LAYERS, 0, nullptr, 0,
                                           (size_t)16 << 20, 0, LAYERS, 0,
@@ -450,7 +395,6 @@ int main()
         check(window, "stream run_multi() MTP-window rows BYTE-equal: packed vs native twin");
     }
 
-    // ---- 5: the PEER tier: packed subset vs native twin, plus a landing refill ------------
     {
         Exl3Model plain(fx.dir.string()), packed(fx.dir.string(), resident);
         auto entry_of = [&](const Exl3Model& m, int e) {
@@ -517,8 +461,6 @@ int main()
             check(sane, (std::string("packed peer rows finite at width ") + width).c_str());
             check(bytes, (std::string("packed peer rows BYTE-equal the native twin at width ") + width).c_str());
             if (std::string(width) == "4") {
-                // the adapt path: land a fresh packed expert into slot 0, re-run - the exact
-                // 2026-11-06 mixed-tag regression surface
                 check(ppeer.enable_adaptation(4, (size_t)8 << 20, perr) &&
                           npeer.enable_adaptation(4, (size_t)8 << 20, nerr),
                       "peer adaptation enabled on both tiers");
@@ -554,7 +496,6 @@ int main()
         set_env("STRATA_EXL3_PEER_MULTIROW", keep_w.empty() ? nullptr : keep_w.c_str());
     }
 
-    // ---- 6: the stream's managed-RAM-cache refusal beside a backing, at this geometry ----
     {
         bool threw = false;
         try {
@@ -574,17 +515,6 @@ int main()
         check(native_ok, "the native stream still accepts a managed RAM cache (default unchanged)");
     }
 
-    // ---- 7: REAL launcher env, REAL verify-window shape (the e2e divergence pinpoint) ------
-    // The full-model screen/parity showed PN-vs-PNp greedy streams diverging at token 0
-    // (reproducible, adapt frozen, peer-prefill off) while every single-GPU arm is
-    // bit-identical - so the difference lives in the PEER decode/verify integration over
-    // packed planes. This section replays that surface at fixture scale with the launcher's
-    // EXACT peer/primary env and the REAL window geometry (T=5 spec4 windows, k=10, ragged
-    // width-4 chunks) on SLOTTED streams (the production cache-fill staging path), and
-    // byte-compares native twin vs packed for: the peer launch path, the primary complement
-    // (owned-elsewhere window), and the primary's plain run_multi. Any difference is
-    // reported with magnitude (route index, differing floats, worst relative error) so a
-    // reorder-level numeric delta is never confused with a wrong-value bug.
     {
         const char* env_block[] = {
             "STRATA_EXL3_RDNA=1", "STRATA_EXL3_FUSE=3", "STRATA_EXL3_RDNA_NATIVE=1",
@@ -614,19 +544,17 @@ int main()
             }
         } restore{saved};
 
-        const int tokens = 5, topk = 10, routes = tokens * topk;   // the spec4 verify window
+        const int tokens = 5, topk = 10, routes = tokens * topk;
         std::mt19937 rng(4242);
         std::normal_distribution<float> dist(0.0f, 0.5f);
         std::vector<float> x((size_t)tokens * EMB);
         for (auto& v : x) v = dist(rng);
-        // ragged repeated ids over experts 0..5: group counts 4/8/12/8/8/10 = 50 routes,
-        // permuted so width-4 chunking sees mixed tails
         std::vector<int32_t> window;
         {
             std::vector<int32_t> pool;
             for (int e = 0; e < EXPERTS; ++e)
                 for (int n = 0; n < (e == 2 ? 12 : e == 1 ? 8 : e == 0 ? 4 : e == 5 ? 10 : 8);
-                     ++n) pool.push_back(e);   // 4+8+12+8+8+10 = 50 = tokens*topk exactly
+                     ++n) pool.push_back(e);
             std::shuffle(pool.begin(), pool.end(), rng);
             window = pool;
         }
@@ -650,9 +578,6 @@ int main()
             }
         };
 
-        // slotted streams: the production cache-fill staging path (slots admit from the
-        // backing at first use; per-slot descriptors carry the layout tag). Outer scope of
-        // section 7: both the window blocks and the mixed-window replication use them.
         k::Exl3ExpertStream nstream(fx.dir.string(), EMB, LAYERS, EXPERTS, nullptr, 0,
                                     (size_t)64 << 20, 0, LAYERS, 0,
                                     "model.language_model.layers.");
@@ -660,7 +585,7 @@ int main()
                                     (size_t)64 << 20, 0, LAYERS, 0,
                                     "model.language_model.layers.", resident);
         {
-            {   // plain run_multi at the real window shape
+            {
                 std::vector<float> a((size_t)routes * EMB, -1e30f), b = a;
                 const bool okn = nstream.run_multi(1, x.data(), window.data(), tokens, topk,
                                                    a.data(), nullptr);
@@ -669,7 +594,7 @@ int main()
                 check(okn && okp, "real-env run_multi (T=5 k=10 ragged) ran on both streams");
                 diff_report(a, b, "real-env primary run_multi");
             }
-            {   // the peer complement window: experts 0,1 owned elsewhere
+            {
                 std::vector<uint8_t> owned((size_t)LAYERS * EXPERTS, 0);
                 owned[(size_t)1 * EXPERTS + 0] = 1;
                 owned[(size_t)1 * EXPERTS + 1] = 1;
@@ -681,11 +606,9 @@ int main()
                 const bool okp = pstream.run_multi_complement(1, x.data(), window.data(), tokens,
                                                               topk, b.data(), nullptr);
                 check(okn && okp, "real-env run_multi_complement ran on both streams");
-                // rows of owned experts are UNTOUCHED (still the sentinel): compare only the
-                // computed ones, and assert the untouched pattern matches between arms
                 size_t computed = 0;
                 for (int r = 0; r < routes; ++r)
-                    if (window[(size_t)r] >= 2) ++computed;   // experts 2..5 are the primary's
+                    if (window[(size_t)r] >= 2) ++computed;
                 std::vector<float> ca, cb;
                 for (int r = 0; r < routes; ++r)
                     if (window[(size_t)r] >= 2) {
@@ -701,7 +624,7 @@ int main()
                 check(untouched_same, "real-env complement leaves owned rows untouched in both arms");
             }
         }
-        {   // the peer launch path at the real window shape, launcher env (multirow read at open)
+        {
             Exl3Model plain(fx.dir.string()), packed(fx.dir.string(), resident);
             auto entry_of = [&](const Exl3Model& m, int e) {
                 k::Exl3Peer::Entry en;
@@ -716,7 +639,7 @@ int main()
                 set(en.g, "gate"); set(en.u, "up"); set(en.d, "down");
                 return en;
             };
-            std::vector<int32_t> peer_window;   // routes over the resident subset {0,1,2}
+            std::vector<int32_t> peer_window;
             for (int r = 0; r < routes; ++r) peer_window.push_back(window[(size_t)r] % 3);
             std::vector<int32_t> kind(routes, 2);
             k::Exl3Peer npeer, ppeer;
@@ -726,7 +649,7 @@ int main()
                 nsub.push_back(entry_of(plain, e));
                 psub.push_back(entry_of(packed, e));
             }
-            const bool nopen = npeer.open(0, EMB, nsub, 8, topk, nerr);   // caps cover the stress sweep (T<=8, k<=10)
+            const bool nopen = npeer.open(0, EMB, nsub, 8, topk, nerr);
             const bool popen = ppeer.open(0, EMB, psub, 8, topk, perr);
             check(nopen && popen, "real-env peer opens (native twin + packed)");
             if (nopen && popen) {
@@ -745,10 +668,6 @@ int main()
                                 (long long) ppeer.grouped_routes(), (long long) ppeer.grouped_groups(),
                                 (long long) ppeer.native_width4_calls());
                 }
-                // ---- randomized-shape stress: the e2e divergence needs packed bytes AND the
-                // peer tier together, in some window shape the single fixed window above does
-                // not hit. Sweep many random (T, k, id-multiplicity) windows over the same
-                // resident subset and byte-compare each; report the FIRST differing shape.
                 {
                     std::mt19937 srng(20261108);
                     bool all_equal = true;
@@ -782,7 +701,7 @@ int main()
                                 ++bad_floats;
                                 bad_worst = std::max(bad_worst,
                                     (double)std::fabs(sa[i] - sb[i]) / std::max(1e-30, (double)std::fabs(sa[i])));
-                                break;   // shape-level report; full count on the failing shape below
+                                break;
                             }
                     }
                     check(all_equal,
@@ -792,35 +711,26 @@ int main()
                         std::printf("      first differing shape T=%d k=%d; differing floats "
                                     ">= %zu, worst rel %.3g\n", bad_t, bad_k, bad_floats, bad_worst);
                 }
-                // ---- mixed-window replication: the engine's TWO primary strategies for a
-                // peer-mixed window, reproduced shape-for-shape. (a) STRATA_EXL3_PEER_SPARSE=1:
-                // run_multi_complement over the whole window (owned experts dropped); (b) sparse=0
-                // + PADDED=1: run_multi over the whole window with every PEER route's id replaced
-                // by a duplicated PRIMARY id (the pad forms giant repeated-id groups). Native is
-                // invariant to the choice (identical e2e streams); if packed is not, one of these
-                // two run_multi shapes is not bit-exact over Band8 - the e2e divergence source.
                 {
                     std::mt19937 mrng(90210);
                     bool comp_eq = true, pad_eq = true, cross_eq = true;
                     int bad = -1;
                     for (int iter = 0; iter < 160 && comp_eq && pad_eq; ++iter) {
-                        const int t = 1 + (int)(mrng() % 5);      // spec windows: T<=5
-                        const int kk = 10;                        // the model's top-k
+                        const int t = 1 + (int)(mrng() % 5);
+                        const int kk = 10;
                         const int rt = t * kk;
                         std::vector<float> sx((size_t)t * EMB);
                         for (auto& v : sx) v = std::normal_distribution<float>(0.0f, 0.5f)(mrng);
                         std::vector<int32_t> wid(rt);
                         for (int i = 0; i < rt; ++i) wid[(size_t)i] = (int32_t)(mrng() % EXPERTS);
-                        // whole-expert ownership: ~1/3 of experts owned by the peer
                         std::vector<uint8_t> owned((size_t)EXPERTS, 0);
                         for (int e = 0; e < EXPERTS; ++e) owned[(size_t)e] = (mrng() % 3) == 0;
                         std::vector<uint8_t> table((size_t)LAYERS * EXPERTS, 0);
                         for (int e = 0; e < EXPERTS; ++e) table[(size_t)1 * EXPERTS + e] = owned[(size_t)e];
-                        // the padded id form: every peer route's id -> the first primary id
                         int32_t pad_id = -1;
                         for (int i = 0; i < rt; ++i)
                             if (!owned[(size_t)wid[(size_t)i]]) { pad_id = wid[(size_t)i]; break; }
-                        if (pad_id < 0) continue;   // no primary route this draw; skip
+                        if (pad_id < 0) continue;
                         std::vector<int32_t> pad_ids(rt);
                         for (int i = 0; i < rt; ++i)
                             pad_ids[(size_t)i] = owned[(size_t)wid[(size_t)i]] ? pad_id : wid[(size_t)i];
@@ -833,8 +743,6 @@ int main()
                                          nstream.run_multi(1, sx.data(), pad_ids.data(), t, kk, pa.data(), nullptr) &&
                                          pstream.run_multi(1, sx.data(), pad_ids.data(), t, kk, pb.data(), nullptr);
                         if (!ran) { bad = iter; comp_eq = pad_eq = false; break; }
-                        // compare only PRIMARY-computed rows (owned rows: complement leaves the
-                        // sentinel; the padded form computed pad rows the caller discards)
                         std::vector<int> prim_rows;
                         for (int i = 0; i < rt; ++i) if (!owned[(size_t)wid[(size_t)i]]) prim_rows.push_back(i);
                         for (int r : prim_rows) {
@@ -853,11 +761,6 @@ int main()
                                    "BYTE-equal native vs packed");
                     check(pad_eq, "mixed-window PADDED whole-window run_multi (giant repeated-id "
                                   "groups): BYTE-equal native vs packed");
-                    // NOT a gate: a real, SYMMETRIC observation (present for native bytes
-                    // equally) - the engine's two mixed-window strategies differ in the last
-                    // ulps within each layout, so the primary result depends on
-                    // PEER_SPARSE/PEER_PADDED for BOTH storages. Recorded, never counted as
-                    // a packed regression (per-strategy native==packed is what gates).
                     std::printf("%s  OBSERVE: complement vs padded strategies differ within each "
                                 "layout (comp_eq=%d pad_eq=%d) - symmetric ulp-class wobble, "
                                 "engine sparse-mode dependent for BOTH storages\n",
@@ -871,17 +774,8 @@ int main()
         }
     }
 
-    // ---- 8: SCALE sweep - the e2e packed-peer divergence onset scales with the peer subset
-    // size (512 experts -> token 65; 7200 -> token 0), the signature of a small fraction of
-    // experts whose device bytes are wrong. Sweep EVERY expert at full scale: (a) the arena's
-    // bytes vs the store's payload for a stride of experts across all layers, (b) a peer
-    // opened over ALL of layer 1's experts, one T=1/k=1 launch per expert, byte-compared
-    // native twin vs packed - a single corrupted expert cannot hide.
     {
         {
-            // rebuild a store at THIS fixture's scale (sections above released theirs; the
-            // resident arena from section 4 is still alive) and sweep its bytes against a
-            // freshly opened store generation (same fingerprint, no new payload bytes)
             std::vector<std::string> scale_prefixes;
             for (int l = 0; l < LAYERS; ++l)
                 for (int e = 0; e < EXPERTS; ++e)
@@ -916,7 +810,7 @@ int main()
                                   "at 64-expert scale");
             (void) swept;
         }
-        {   // (b) full peer sweep: every expert of layer 1, one launch each
+        {
             Exl3Model plain(fx.dir.string()), packed(fx.dir.string(), resident);
             auto full_entry_of = [&](const Exl3Model& m, int e) {
                 k::Exl3Peer::Entry en;
@@ -974,12 +868,6 @@ int main()
         }
     }
 
-    // ---- 9: the RUNTIME in-memory repack (STRATA_QWEN_BAND8=memory's backing) ------------
-    // No store, no cache dir: create() validates the NATIVE fixture (K4 mul1, nj 40/160),
-    // activate() permutes the routed experts straight into the pinned-sim arena, and the
-    // result must be byte-identical to the offline store's payload - then the main expert
-    // stream must serve byte-equal rows to the native twin, exactly as the packed-store
-    // arena does in section 4.
     {
         std::shared_ptr<Exl3ResidentBacking> runtime;
         try {
@@ -1012,7 +900,6 @@ int main()
             runtime->activate({}, opt);
             check(runtime->active() && runtime->memory_only(),
                   "runtime repack activation publishes the memory-only arena");
-            // bytes: every expert, every plane, vs the store's payload (the offline truth)
             std::vector<std::string> all;
             for (int l = 0; l < LAYERS; ++l)
                 for (int e = 0; e < EXPERTS; ++e)
@@ -1041,8 +928,6 @@ int main()
             size_t off = 0, bytes_n = 0;
             check(!runtime->locate(qwen_tensor(0, 0, "gate") + ".trellis", path, off, bytes_n),
                   "runtime repack locate() refuses the file tier (no pread beside the arena)");
-            // stream parity vs the native twin - the same proof section 4 runs for the
-            // packed-store arena, now over the runtime-converted bytes
             k::Exl3ExpertStream native_stream(fx.dir.string(), EMB, LAYERS, 0, nullptr, 0,
                                               (size_t)16 << 20, 0, LAYERS, 0,
                                               "model.language_model.layers.");
@@ -1078,16 +963,8 @@ int main()
         }
     }
 
-    // ---- 10: the AVX2 hosts' in-arena Avx2Swz2 repack (STRATA_QWEN_AVX2_SWZ2=memory) --------
-    // A MIXED-rate fixture (expert 0 of each layer is K4.5, the rest K4): every integer-rate
-    // expert trio is held in the HOST-only Avx2Swz2 order, the half-rate trio stays Native.
-    // The GPU kernels read Native tiles only, so the stream must unpermute each Avx2Swz2
-    // trellis into its pinned staging buffer on EVERY upload - warm fill, miss staging, the
-    // per-plane (PACK_STAGE=0) and the packed-gather transports, the loan restore, and with
-    // the direct arena DMA ARMED (it must be skipped for these experts).  Rows are compared
-    // BYTE-equal against a native twin stream through all of it.
     {
-        constexpr int ME = 6;                   // experts per layer in the mixed fixture
+        constexpr int ME = 6;
         Fixture mf;
         mf.build(base / "fixture-mixed", ME, true);
         std::vector<Exl3ResidentBacking::Group> mgroups;
@@ -1100,10 +977,6 @@ int main()
         opt.headroom_bytes = 0;
         opt.lock = [](void*, size_t, std::string&) { return true; };
         opt.unlock = [](void*, size_t) {};
-        // TEST ONLY wiring: the direct-DMA guard for Avx2Swz2 experts must engage even when
-        // the backing answers "pinned" for its whole span (a real run needs the real
-        // registrar; the fake lock never DMAs anything because no such expert is ever sent
-        // direct - a leaked direct DMA would show up as wrong bytes against the native twin).
         opt.gpu_registered = true;
         auto swz = Exl3ResidentBacking::create(mf.dir.string(), mgroups, nullptr,
                                                strata::Exl3ResidentRepack::ToAvx2Swz2);
@@ -1114,7 +987,6 @@ int main()
         swz->activate({}, opt);
         check(swz->active() && swz->memory_only(), "ToAvx2Swz2 arena activates memory-only");
         {
-            // bytes: the K4 experts are the formula permutation, K4.5 verbatim native
             Exl3Model plain(mf.dir.string()), via(mf.dir.string(), swz);
             bool ok = true;
             int conv = 0, nat = 0;
@@ -1149,10 +1021,6 @@ int main()
         std::normal_distribution<float> dist(0.0f, 0.5f);
         std::vector<float> x((size_t)4 * EMB);
         for (auto& v : x) v = dist(rng);
-        // Determinism control on the engine's own shape, NO arena at all: two native streams
-        // over (a) the all-K4 fixture and (b) the mixed-rate fixture, same calls in the same
-        // order.  Recorded, not a gate: it says which sub-cases are byte-stable enough to
-        // compare an arena against (see `compare` below).
         {
             const int ids7[7] = {5, 0, 3, 1, 0, 4, 2}, ids3[3] = {0, 1, 2};
             const int tokens = 4, topk = 4;
@@ -1183,8 +1051,6 @@ int main()
             }
         }
         struct Env { const char* key; const char* value; };
-        // each transport: default (packed gather), per-plane jobs, per-plane + pinned-mmap
-        // opt-in, and the direct arena DMA armed on top of the packed gather
         const std::vector<std::vector<Env>> transports{
             {},
             {{"STRATA_EXL3_PACK_STAGE", "0"}},
@@ -1192,11 +1058,6 @@ int main()
             {{"STRATA_EXL3_RESIDENT_DIRECT_DMA", "1"}},
             {{"STRATA_EXL3_PACK_STAGE", "0"}, {"STRATA_EXL3_RESIDENT_DIRECT_DMA", "1"}},
         };
-        // Each gated sub-case runs against the swz2 stream AND as a determinism control
-        // (native vs a second native stream).  `run(L0, {0,1,2})` right after a run_multi is
-        // NOT byte-stable even native-vs-native (the CONTROL above: a pre-existing
-        // timing-dependent strategy choice of the window service), so it is only OBSERVED
-        // here; the gates are the two stable shapes.
         const auto compare = [&](k::Exl3ExpertStream& ns, k::Exl3ExpertStream& ss, const char* what) {
             k::Exl3ExpertStream n2(mf.dir.string(), EMB, LAYERS, ns.slots_per_layer(), nullptr, 0,
                                    (size_t)16 << 20, 0, LAYERS, 0, "model.language_model.layers.");
@@ -1248,7 +1109,6 @@ int main()
         int tno = 0;
         for (const auto& env : transports) {
             ++tno;
-            // the env is read at construction: set, build both streams, restore
             std::vector<std::string> saved;
             for (const Env& e : env) {
                 const char* old = std::getenv(e.key);
@@ -1260,7 +1120,6 @@ int main()
             bool no_cache = false, warm = false, loan = false;
             std::string detail;
             {
-                // (a) no slot cache: every expert is staged on demand
                 k::Exl3ExpertStream ns(mf.dir.string(), EMB, LAYERS, 0, nullptr, 0, (size_t)16 << 20, 0,
                                        LAYERS, 0, "model.language_model.layers.");
                 k::Exl3ExpertStream ss(mf.dir.string(), EMB, LAYERS, 0, nullptr, 0, (size_t)16 << 20, 0,
@@ -1269,9 +1128,6 @@ int main()
                                             "(every expert staged on demand)").c_str());
             }
             {
-                // (b) a 4-of-6 slot cache: the WARM FILL uploads 4 experts per layer through
-                // the same transport (its own first-slot verify compares against the
-                // unpermuted source), then misses stream the other two
                 k::Exl3ExpertStream ns(mf.dir.string(), EMB, LAYERS, 4, nullptr, 0, (size_t)16 << 20, 0,
                                        LAYERS, 0, "model.language_model.layers.");
                 k::Exl3ExpertStream ss(mf.dir.string(), EMB, LAYERS, 4, nullptr, 0, (size_t)16 << 20, 0,
@@ -1284,19 +1140,13 @@ int main()
                 const bool fok = ns.warmup_fill(rank, &nf, &nb, ferr);
                 const bool sok = ss.warmup_fill(rank, &nf, &nb, serr);
                 if (!sok) detail = serr;
-                {   // with the direct arena DMA armed, NO Avx2Swz2 expert may go direct (the
-                    // native twin may): the swizzled host bytes would reach a native reader
+                {
                     long long dj = 0, db = 0, df = 0, nj = 0, nb2 = 0, nf2 = 0;
                     long long pieces = 0;
                     ss.resident_direct_dma_debug(&dj, &db, &df, nullptr, &pieces);
                     ns.resident_direct_dma_debug(&nj, &nb2, &nf2);
                     const bool armed = std::getenv("STRATA_EXL3_RESIDENT_DIRECT_DMA") != nullptr &&
                                        std::string(std::getenv("STRATA_EXL3_RESIDENT_DIRECT_DMA")) != "0";
-                    // the warm fill uploaded 8 experts/layer pair: 6 Avx2Swz2 (18 trellis
-                    // pieces unpermuted into the staging) and the 2 K4.5 Native ones, which
-                    // alone may take the direct arena DMA - and do, when it is armed
-                    // (the direct form exists in the packed-gather transport only - with
-                    // STRATA_EXL3_PACK_STAGE=0 every job is a per-plane staged copy)
                     const bool pack = std::all_of(env.begin(), env.end(), [](const Env& e) {
                         return std::string(e.key) != "STRATA_EXL3_PACK_STAGE" || std::string(e.value) != "0"; });
                     const long long want_direct = (armed && pack) ? 2 : 0;
@@ -1315,9 +1165,6 @@ int main()
             }
             if (!detail.empty()) std::printf("      warmup error: %s\n", detail.c_str());
             {
-                // (c) the prefill LOAN: lend the tail ranks, run inside the loan (a stable
-                // hits+misses shape, with its own native control), restore them (re-upload
-                // through the same staging path), run again
                 k::Exl3ExpertStream ns(mf.dir.string(), EMB, LAYERS, 5, nullptr, 0, (size_t)16 << 20, 0,
                                        LAYERS, 0, "model.language_model.layers.");
                 k::Exl3ExpertStream n2(mf.dir.string(), EMB, LAYERS, 5, nullptr, 0, (size_t)16 << 20, 0,
@@ -1364,14 +1211,6 @@ int main()
                 else setenv(env[i].key, saved[i].c_str(), 1);
             }
         }
-        // (d) the DIRECT-DMA guard at the engine's own shape: a UNIFORM-rate fixture (all K4,
-        // the real Qwen3.8-Flash-Next case) with a slot cache.  Here every Avx2Swz2 expert's
-        // nine planes are contiguous in a capacity-sized slot AND in the arena, i.e. exactly
-        // the shape STRATA_EXL3_RESIDENT_DIRECT_DMA sends as ONE verbatim arena DMA - which
-        // would hand a native GPU reader the CPU tier's permuted bytes.  Armed, the native
-        // twin (over an equal Band8-free NATIVE arena copy... built below) must go direct while
-        // the Avx2Swz2 stream unpermutes every piece through the gather and goes direct for
-        // NONE.  Rows byte-equal, with its native control.
         {
             std::vector<Exl3ResidentBacking::Group> ugroups;
             for (int l = 0; l < LAYERS; ++l)
@@ -1405,13 +1244,12 @@ int main()
                      n2.warmup_fill(rank, &nf, &nb, err);
                 if (!ok) std::printf("      direct-DMA guard: warmup error: %s\n", err.c_str());
                 ss.resident_direct_dma_debug(&dj, &db, &df, nullptr, &pieces);
-                // 8 experts x 2 layers x 3 trellis pieces unpermuted; zero direct DMAs
                 const bool counted = pieces == 48 && dj == 0 && df >= 16;
                 check(counted, "direct DMA armed at the uniform K4 shape: all 48 Avx2Swz2 pieces "
                                "unpermuted through the gather, ZERO direct DMAs (guard engaged)");
                 if (!counted) std::printf("      pieces=%lld direct=%lld fallback=%lld\n", pieces, dj, df);
                 ok = ok && counted;
-                const int ids[7] = {15, 0, 9, 3, 0, 12, 1};   // warm-filled hits and cold misses
+                const int ids[7] = {15, 0, 9, 3, 0, 12, 1};
                 std::vector<float> a((size_t)7 * EMB, -1e30f), b = a, c = a;
                 ok = ok && ns.run(1, x.data(), ids, 7, a.data(), nullptr) &&
                      n2.run(1, x.data(), ids, 7, b.data(), nullptr) &&
@@ -1427,7 +1265,6 @@ int main()
             (void) ok;
         }
 
-        // (e) CPU tier on the AVX2 ISA: the same mixed arena, bitwise vs the native service
         if (strata::kernels::cpu::Exl3CpuMoe::avx2_swz2_supported()) {
             Exl3Model plain(mf.dir.string()), via(mf.dir.string(), swz);
             strata::kernels::cpu::Exl3CpuMoe nat, rep;
@@ -1458,7 +1295,6 @@ int main()
             nat.set_threads(4);
             rep.set_threads(4);
             bool ok = true;
-            // the section-2 decode shape (8 rows over 4 tokens, routes 0..7)
             const int ids8[8] = {0, 0, 1, 3, 3, 2, 2, 2}, t8[8] = {0, 1, 1, 2, 3, 0, 2, 3},
                       r8[8] = {4, 0, 3, 1, 7, 2, 6, 5};
             for (int l = 0; l < LAYERS && ok; ++l) {

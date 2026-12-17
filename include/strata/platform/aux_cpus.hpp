@@ -1,22 +1,3 @@
-// strata/platform/aux_cpus.hpp - where the engine's OTHER threads run.
-//
-// The pool pins its workers (one logical CPU per physical core) and the host thread pins itself to the pool's reserved
-// core.  Every thread the host creates afterwards inherits the host's single CPU (the adaptive tier's job thread, the
-// prefill helpers, the router lookahead ...), and the threads the CUDA driver creates float over every CPU, the pool
-// workers' included.  Measured on a 16-worker box: while the adaptive tier was busy the host thread was preempted 5x
-// as often and the per-layer wait for the host's flag was 60-155 us instead of 8.
-//
-// `--aux-cpus LIST|auto|off` (STRATA_AUX_CPUS) puts every thread that is neither a pool worker nor the host thread on
-// a small set of CPUs no worker uses:
-//   * threads the engine creates call `pin_current_thread()` first thing (a no-op while the feature is off);
-//   * threads somebody else created (the CUDA driver's) are caught by `sweep()` over /proc/self/task, run after the
-//     start-up and at every request.
-// `auto` takes the SMT siblings of the host's core, then every CPU of a physical core no worker is pinned to.  It
-// never takes a CPU that shares a core with a worker (that would steal the worker's cycles): with nothing spare the
-// feature does nothing.  A list (`--aux-cpus 24,26`) is taken as given, minus the host's CPU and the workers' CPUs.
-//
-// Linux only (the other systems get empty functions).  Header-only on purpose: the callers sit in four libraries that
-// do not link each other.  No output of the engine depends on where a thread runs.
 #pragma once
 
 #include <algorithm>
@@ -39,15 +20,12 @@
 
 namespace strata::aux_cpus {
 
-/// One logical CPU the process may use and the physical core it belongs to (-1: unknown).
 struct LogicalCpu {
     int cpu = -1;
     long pkg = -1;
     long core = -1;
 };
 
-/// "24,26,30-31" -> {24, 26, 30, 31} (sorted, no duplicates).  False for anything else (empty items, letters,
-/// reversed ranges, negative numbers); `out` is then empty.
 inline bool parse_cpu_list(const std::string& text, std::vector<int>& out) {
     out.clear();
     if (text.empty()) return false;
@@ -80,9 +58,6 @@ inline bool parse_cpu_list(const std::string& text, std::vector<int>& out) {
     return true;
 }
 
-/// The CPUs `auto` gives to the aux threads, in order: the SMT siblings of the host's physical core first, then every
-/// CPU of a physical core that has no worker and is not the host's.  A CPU that shares a core with a worker is never
-/// returned, and neither is one whose core is unknown (no sysfs): it might be a worker's sibling.
 inline std::vector<int> derive(const std::vector<LogicalCpu>& allowed, int host_cpu, const std::vector<int>& worker_cpus) {
     using Key = std::pair<long, long>;
     auto key_of = [&](int cpu, Key& k) {
@@ -114,7 +89,6 @@ inline std::vector<int> derive(const std::vector<LogicalCpu>& allowed, int host_
     return siblings;
 }
 
-/// An explicit list, restricted to CPUs the process may use, without the host's CPU and the workers' CPUs.
 inline std::vector<int> restrict_list(const std::vector<int>& list, const std::vector<LogicalCpu>& allowed, int host_cpu,
                                       const std::vector<int>& worker_cpus) {
     std::vector<int> out;
@@ -126,14 +100,12 @@ inline std::vector<int> restrict_list(const std::vector<int>& list, const std::v
     return out;
 }
 
-/// What `--aux-cpus` / STRATA_AUX_CPUS said.  `on`: placed from the start-up; `use_list`: the list, not `auto`.
 struct Config {
     bool on = false;
     bool use_list = false;
     std::vector<int> list;
 };
 
-/// "" and "off": off at start (a request can still turn it on with `auto`); "auto"; or a CPU list.
 inline bool parse_spec(const std::string& spec, Config& cfg, std::string& err) {
     cfg = Config{};
     if (spec.empty() || spec == "off") return true;
@@ -156,12 +128,12 @@ struct State {
     Config cfg;
     std::atomic<bool> enabled{false};
     std::atomic<bool> have_plan{false};
-    std::vector<int> allowed;                     ///< the process's CPUs, snapshotted before any thread is pinned
-    std::vector<int> plan;                        ///< the aux CPUs (empty: nothing to do)
-    std::vector<int> workers;                     ///< the pool's CPUs: their threads are never touched
+    std::vector<int> allowed;
+    std::vector<int> plan;
+    std::vector<int> workers;
     cpu_set_t target;
-    std::set<int> owned;                          ///< tids of pool workers and host threads
-    std::map<int, cpu_set_t> original;            ///< tid -> the mask it had before this module moved it
+    std::set<int> owned;
+    std::map<int, cpu_set_t> original;
     State() { CPU_ZERO(&target); }
 };
 
@@ -174,18 +146,17 @@ inline int self_tid() { return (int) syscall(SYS_gettid); }
 
 inline bool same_mask(const cpu_set_t& a, const cpu_set_t& b) { return CPU_EQUAL(&a, &b) != 0; }
 
-/// Moves `tid` to the aux set.  Caller holds `mu`.  Returns true if the thread's mask changed.
 inline bool move_locked(State& s, int tid) {
     cpu_set_t now;
     CPU_ZERO(&now);
     if (sched_getaffinity(tid, sizeof now, &now) != 0) return false;
     if (same_mask(now, s.target)) return false;
-    if (CPU_COUNT(&now) == 1) {                    // pinned to one CPU of a worker by somebody: not ours
+    if (CPU_COUNT(&now) == 1) {
         for (int w : s.workers)
             if (CPU_ISSET(w, &now)) return false;
     }
     if (sched_setaffinity(tid, sizeof s.target, &s.target) != 0) return false;
-    s.original.emplace(tid, now);                 // the first mask only: a second move keeps the real original
+    s.original.emplace(tid, now);
     return true;
 }
 
@@ -205,16 +176,13 @@ inline std::vector<int> task_ids() {
     return ids;
 }
 
-/// Forgets the threads that have ended (their tids may come back for another thread).  Caller holds `mu`.
 inline void purge_locked(State& s) {
     for (auto it = s.original.begin(); it != s.original.end();) it = alive(it->first) ? std::next(it) : s.original.erase(it);
     for (auto it = s.owned.begin(); it != s.owned.end();) it = alive(*it) ? std::next(it) : s.owned.erase(it);
 }
 
-}  // namespace detail
+}
 
-/// Reads the CPUs the calling thread may use and the spec.  Call once, early, on the thread that has not been pinned
-/// yet (the engine's main thread, before the pool exists).  The main thread counts as the host.
 inline bool configure(const std::string& spec, std::string& err) {
     detail::State& s = detail::state();
     Config cfg;
@@ -231,15 +199,12 @@ inline bool configure(const std::string& spec, std::string& err) {
     return true;
 }
 
-/// The calling thread belongs to the pool or is the host: the sweep leaves it alone.
 inline void note_owned_thread() {
     detail::State& s = detail::state();
     std::lock_guard<std::mutex> lk(s.mu);
     s.owned.insert(detail::self_tid());
 }
 
-/// Moves every thread of the process that is not owned to the aux set (or, with the feature off, does nothing).
-/// Returns the number of threads whose placement changed.
 inline int sweep() {
     detail::State& s = detail::state();
     if (!s.enabled.load(std::memory_order_acquire)) return 0;
@@ -251,7 +216,6 @@ inline int sweep() {
     return n;
 }
 
-/// First thing a thread the engine creates does: it goes to the aux set while the feature is on.  Cheap when off.
 inline void pin_current_thread() {
     detail::State& s = detail::state();
     if (!s.enabled.load(std::memory_order_acquire)) return;
@@ -260,7 +224,6 @@ inline void pin_current_thread() {
     if (s.owned.find(tid) == s.owned.end()) detail::move_locked(s, tid);
 }
 
-/// Puts back the placement every moved thread had.  Returns how many were restored.
 inline int restore() {
     detail::State& s = detail::state();
     std::lock_guard<std::mutex> lk(s.mu);
@@ -271,7 +234,6 @@ inline int restore() {
     return n;
 }
 
-/// Turns the placement on (sweeping at once) or off (restoring the moved threads).  A no-op without a plan.
 inline void set_enabled(bool on) {
     detail::State& s = detail::state();
     if (on) {
@@ -286,14 +248,12 @@ inline void set_enabled(bool on) {
 
 inline bool enabled() { return detail::state().enabled.load(std::memory_order_acquire); }
 
-/// The aux CPUs of the plan ({} when there is none).
 inline std::vector<int> plan() {
     detail::State& s = detail::state();
     std::lock_guard<std::mutex> lk(s.mu);
     return s.plan;
 }
 
-/// Reads sysfs for the cores of the process's CPUs.  `cpus` empty: every CPU `configure` saw.
 inline std::vector<LogicalCpu> read_topology(const std::vector<int>& cpus) {
     auto read_id = [](int cpu, const char* what) -> long {
         char path[96];
@@ -310,9 +270,6 @@ inline std::vector<LogicalCpu> read_topology(const std::vector<int>& cpus) {
     return out;
 }
 
-/// Works the plan out once the pool exists: `host_cpu` is the CPU the host thread is pinned to (-1: unknown) and
-/// `worker_cpus` the CPUs of the pool's workers.  With the start-up setting on, the placement starts now.  Returns one
-/// line for the log.
 inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpus) {
     detail::State& s = detail::state();
     std::vector<int> plan;
@@ -341,7 +298,7 @@ inline std::string set_topology(int host_cpu, const std::vector<int>& worker_cpu
             : plan.empty() ? " (nothing to do)" : " (on; " + std::to_string(moved) + " threads placed so far)");
 }
 
-#else  // not Linux: the same names, doing nothing
+#else
 
 inline bool configure(const std::string& spec, std::string& err) {
     Config cfg;
@@ -358,4 +315,4 @@ inline std::string set_topology(int, const std::vector<int>&) { return "strata a
 
 #endif
 
-}  // namespace strata::aux_cpus
+}

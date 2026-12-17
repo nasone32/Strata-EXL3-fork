@@ -1,8 +1,3 @@
-// A770 port: grouped FP16 XMX GEMM for the prompt path's experts (STRATA_PF_XMX=1).
-// Y[r][n] = sum_k X[r][k] * W_e[n][k] for each expert e of a group, its rows r in [row0 + off[e], row0 + off[e+1]).
-// One launch per group instead of one oneMKL call per expert.  joint_matrix 8x8x16 (DG2), SLM-tiled, 256 GRF.
-// Measured standalone on the A770 (64 experts, gamma-distributed rows, vs per-expert oneMKL): down 6.1x at mean 40
-// rows, 2.8x at 160, 1.75x at 320; gate/up 3.0x / 1.46x / 0.79x (oneMKL wins above ~250 rows: the caller picks).
 #include <sycl/sycl.hpp>
 #include <sycl/ext/oneapi/matrix/matrix.hpp>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
@@ -15,8 +10,6 @@ namespace strata::prefill::xmx {
 namespace {
 using half = sycl::half;
 namespace jm = sycl::ext::oneapi::experimental::matrix;
-// Sub-group width = the XMX tile's N: 8 on Alchemist (DG2, joint_matrix 8x8x16), 16 on Xe2 (Battlemage, 8x16x16; the
-// CMake switch STRATA_XMX_SG16 for an AOT bmg / lnl build).  A build has one shape: the other is not valid there.
 #ifdef STRATA_XMX_SG16
 constexpr int kSgW = 16;
 #else
@@ -25,8 +18,8 @@ constexpr int kSgW = 8;
 
 struct Grp {
     const half* w[kMaxGroup];
-    int off[kMaxGroup + 1];     // rows, relative to row0
-    int tstart[kMaxGroup + 1];  // first M-tile of each expert
+    int off[kMaxGroup + 1];
+    int tstart[kMaxGroup + 1];
     int n;
 };
 
@@ -103,7 +96,7 @@ void launch(sycl::queue& q, const half* X, float* Y, const Grp& gp, int ntiles, 
                         jm::joint_matrix_store(sg, acc[i][j],
                             sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
                                 Ye + (size_t) r * N + c), N, jm::layout::row_major);
-                    } else {   // partial rows: through this sub-group's own SLM slice
+                    } else {
                         float* st = reinterpret_cast<float*>(pa) + sgid * 8 * TN;
                         jm::joint_matrix_store(sg, acc[i][j],
                             sycl::address_space_cast<sycl::access::address_space::local_space, sycl::access::decorated::no>(st),
@@ -126,11 +119,11 @@ void launch(sycl::queue& q, const half* X, float* Y, const Grp& gp, int ntiles, 
 
 class k_small; class k_big;
 #ifdef STRATA_XMX_SG16
-using Small = Cfg<2, 4, 4, 2, 32>;   // 64 x 128 tile: few rows per expert (8 sub-groups of 16)
-using Big = Cfg<4, 2, 4, 4, 32>;     // 128 x 128 tile
+using Small = Cfg<2, 4, 4, 2, 32>;
+using Big = Cfg<4, 2, 4, 4, 32>;
 #else
-using Small = Cfg<2, 8, 4, 2, 32>;   // 64 x 128 tile: few rows per expert
-using Big = Cfg<4, 4, 4, 4, 32>;     // 128 x 128 tile
+using Small = Cfg<2, 8, 4, 2, 32>;
+using Big = Cfg<4, 4, 4, 4, 32>;
 #endif
 
 template <class C>
@@ -143,11 +136,9 @@ int fill(Grp& gp, const int32_t* cnt, int n) {
     gp.off[n] = o; gp.tstart[n] = t; gp.n = n;
     return t;
 }
-}  // namespace
+}
 
 int mode() {
-    // The kernels are joint_matrix 8x8x16 on sub-group 8 (DG2, Arc A-series) or, in a STRATA_XMX_SG16 build, 8x16x16 on
-    // sub-group 16 (Xe2, Battlemage).
     static const int v = [] {
         const char* e = std::getenv("STRATA_PF_XMX");
         const int want = e ? std::atoi(e) : 0;
@@ -191,4 +182,4 @@ void grouped_f16(const uint16_t* X, const uint16_t* const* W, const int32_t* cnt
         launch<Big, k_big>(q, Xh, Y, gp, nt, N, K);
     }
 }
-}  // namespace strata::prefill::xmx
+}

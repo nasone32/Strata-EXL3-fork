@@ -29,9 +29,9 @@ ROOT = HERE.parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(HERE))
 
-import serve.server as S  # noqa: E402
-import serve.telemetry as T  # noqa: E402
-from xe_telemetry import _XeGpu  # noqa: E402
+import serve.server as S
+import serve.telemetry as T
+from xe_telemetry import _XeGpu
 
 
 def install_xe_reader():
@@ -135,14 +135,14 @@ def install_logprobs():
     """`LP` lines next to their tokens, the request's `logprobs` to the engine, OpenAI's `logprobs` in the reply."""
     Eng = S.StrataEngine
 
-    def _pump(self):   # serve/server.py's StrataEngine._pump, plus: an LP line goes beside its token, not in the queue
+    def _pump(self):
         proc, lines = self.proc, self.lines
         slot_q = self.slot_q
         lp = self.__dict__.setdefault("lp_lines", collections.deque())
         last_t = None
         line = None
         for line in proc.stdout:
-            if line.startswith(S.FATAL_PREFIXES):   # as serve/server.py: never a slot's own line
+            if line.startswith(S.FATAL_PREFIXES):
                 if self.proc is proc:
                     self.silent_note = "Unrecoverable native verification failure: " + line[4:].strip()
                     self.ended = True
@@ -151,7 +151,7 @@ def install_logprobs():
                 except OSError:
                     pass
                 break
-            if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch ("parallel"): a batch slot's own lines
+            if line.startswith(("BT ", "BDONE ")) and slot_q:
                 try:
                     slot_q[int(line.split()[1])].put(line)
                     continue
@@ -185,7 +185,7 @@ def install_logprobs():
     generate = Eng.generate
 
     def gen(self, *a, **kw):
-        self.__dict__.setdefault("lp_lines", collections.deque()).clear()   # this request's lines only
+        self.__dict__.setdefault("lp_lines", collections.deque()).clear()
         return generate(self, *a, **kw)
     Eng.generate = gen
 
@@ -214,7 +214,7 @@ def install_logprobs():
                 got = []
                 while lp:
                     t, line = lp.popleft()
-                    if t in svc.stop_ids:   # the stop token ends the reply; OpenAI does not list it
+                    if t in svc.stop_ids:
                         continue
                     e = entry(svc.tok, t, line)
                     if e is not None:

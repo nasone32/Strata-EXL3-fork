@@ -1,14 +1,3 @@
-// src/kernels/qsa_topk_parity.cpp - the QSA top-k the engine dispatches (qsa_block_topk) against the original kernel
-// (qsa_block_topk_ref): the selected cells must be identical (GPU, synthetic, no model).
-//
-// A case is a context under a capacity (the engine's --max-context; max_blocks = capacity / 4 + 2, and without an
-// active-block count the dispatch follows it), with consecutive queries at the context's end so that the tail block
-// holds 0 to 3 cells.  Three score sets per case: continuous, 64 levels (many ties at the threshold) and all equal
-// (the rule's ties go to the lowest index).  The dispatch is called as a decode window calls it (no block count) and as
-// the prompt path does (with the call's largest block count).  The reference and the dispatched kernel are also timed.
-//
-// Usage: qsa_topk_parity --selftest
-//        qsa_topk_parity CONTEXT [QUERIES=256] [REPS=10] [CAPACITY=CONTEXT] [COUNT=1]   (COUNT=0: no block count)
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -27,11 +16,6 @@ namespace k = strata::kernels;
 
 namespace {
 void ck(dpct::err0 e, const char *w) {
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
 }
 
 bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted) {
@@ -53,10 +37,9 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
         const int32_t* st = steps.data() + i * k::kStepCount;
         float* row = scores.data() + i * max_blocks;
         for (int64_t b = 0; b < max_blocks; ++b) row[b] = nd(rng);
-        // the tail block as the scorers leave it: far above the others when it holds cells
         if (st[k::kStepNKv] % s.idx_block != 0) row[st[k::kStepNBid]] += 1e9f;
         for (int64_t b = 0; b < max_blocks; ++b)
-            tied[(size_t) (i * max_blocks + b)] = row[b] > 1e8f ? row[b] : std::floor(row[b] * 8.0f) / 8.0f;   // ~64 levels
+            tied[(size_t) (i * max_blocks + b)] = row[b] > 1e8f ? row[b] : std::floor(row[b] * 8.0f) / 8.0f;
     }
     int32_t *d_steps = nullptr, *ids_ref = nullptr, *ids_new = nullptr;
     float* d_scores = nullptr;
@@ -74,24 +57,12 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
            ids_new = (int32_t *)sycl::malloc_device(
                (size_t)(nq * cap) * 4, dpct::get_in_order_queue())),
        "malloc");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_steps, steps.data(),
                                                           steps.size() * 4).wait()),
        "upload");
     const int64_t active = counted ? steps[(size_t) ((nq - 1) * k::kStepCount + k::kStepNBid)] + 1 : -1;
     std::vector<int32_t> a((size_t) (nq * cap)), b(a.size());
     auto same = [&](const std::vector<float> &sc) -> int64_t {
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         try {
     ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_scores, sc.data(),
                                                           sc.size() * 4).wait()),
@@ -129,26 +100,14 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
       std::exit(1);
     }
     };
-    const int64_t same_tied = same(tied), same_equal = same(equal), same_cont = same(scores);   // d_scores: continuous
+    const int64_t same_tied = same(tied), same_equal = same(equal), same_cont = same(scores);
     dpct::event_ptr e0, e1;
     ck(DPCT_CHECK_ERROR(e0 = new sycl::event()), "event");
     ck(DPCT_CHECK_ERROR(e1 = new sycl::event()), "event");
     auto timed = [&](auto f) {
-        /*
-        DPCT1024: The original code returned the error code that was
-        further consumed by the program logic. This original code was replaced
-        with 0. You may need to rewrite the program logic consuming the error
-        code.
-        */
         try {
     ck(DPCT_CHECK_ERROR(dpct::sync_barrier(e0)), "record");
         for (int r = 0; r < reps; ++r) f();
-        /*
-        DPCT1024: The original code returned the error code that was
-        further consumed by the program logic. This original code was replaced
-        with 0. You may need to rewrite the program logic consuming the error
-        code.
-        */
         ck(DPCT_CHECK_ERROR(dpct::sync_barrier(e1)), "record");
         ck(DPCT_CHECK_ERROR(e1->wait_and_throw()), "time");
         float ms = 0;
@@ -183,20 +142,17 @@ bool run_case(int64_t ctx, int64_t nq, int reps, int64_t capacity, bool counted)
                 (long long) nq, (long long) same_equal, (long long) nq);
     return ok;
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--selftest") == 0) {
-        // {context, capacity}: both sides of the register kernel's reach (33,792 blocks = 135,168 cells), short
-        // contexts under a long capacity (fewer blocks than the kernel's threads; a prompt batch below the dispatch's
-        // 4,608 blocks), and the long contexts themselves
         const int64_t cases[][2] = {{9000, 9000},    {135160, 135160}, {135176, 135176}, {2100, 262144},
                                     {9000, 262144},  {32768, 262144},  {262144, 262144}, {300001, 524288},
                                     {524288, 524288}};
         bool ok = true;
         for (const auto& c : cases) {
-            ok = run_case(c[0], 8, 3, c[1], false) && ok;     // a decode window's call
-            ok = run_case(c[0], 64, 3, c[1], true) && ok;     // the prompt path's
+            ok = run_case(c[0], 8, 3, c[1], false) && ok;
+            ok = run_case(c[0], 64, 3, c[1], true) && ok;
         }
         std::printf("%s\n", ok ? "qsa_topk_parity: PASS" : "qsa_topk_parity: FAIL");
         return ok ? 0 : 1;

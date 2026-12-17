@@ -1,5 +1,3 @@
-// src/program/hy4_prefill_dense.cuh - Dense EXL3 K5/K3 tile reconstruction, BK=64 WMMA GEMM,
-// batched per-head planar Q8_0 64x64 WMMA, and layer norm / hyper-connection / Engram kernels.
 #pragma once
 
 #include <hip/hip_fp16.h>
@@ -34,7 +32,7 @@ using hy4::Vocab;
 using hy4::Window;
 
 constexpr int kHad = 128;
-constexpr float kUnit = 0.08838834764831845f; // 1 / sqrt(128)
+constexpr float kUnit = 0.08838834764831845f;
 
 using h16_vec = _Float16 __attribute__((ext_vector_type(16)));
 using bf16_vec = __bf16 __attribute__((ext_vector_type(16)));
@@ -152,10 +150,6 @@ __device__ __forceinline__ bf16_vec load_frag_bf16(const uint16_t* p) {
 }
 
 inline int padded_ld(int k) { return (k % 2048 == 0) ? (k + 64) : k; }
-
-// =====================================================================================================
-//  Activation & residual / hyper-connection / Engram kernels
-// =====================================================================================================
 
 __global__ void pf_embed_init_kernel(const float* __restrict__ tok_rows, float* __restrict__ x, int m) {
     const int j = int(blockIdx.x) * 256 + int(threadIdx.x);
@@ -385,10 +379,6 @@ __global__ void __launch_bounds__(256) pf_engram_gate_add_kernel(
     }
 }
 
-// =====================================================================================================
-//  Dense EXL3 K5 / K3 mul1 128x128 tile reconstruction into [N_stored, ldw] FP16 slab
-// =====================================================================================================
-
 __device__ __forceinline__ uint16_t pf_read_window(const uint16_t* __restrict__ tw, int pos, int bits, int frac = 0) {
     const uint32_t* p32 = reinterpret_cast<const uint32_t*>(tw);
     const int nw = 8 * bits + 4 * frac;
@@ -408,10 +398,6 @@ __device__ __forceinline__ float pf_decode_mul1_f32(uint16_t w) {
     return dh2f(f16b(__fmaf_rn(h, dh2f(0x1EEEu), dh2f(0xC931u))));
 }
 
-// Reconstructs a [ki*16, nj*16] mul1 trellis linear (including suh, svh, and both 128-point Hadamards)
-// into row-major W [nj*16, ldw] FP16 so kernel_bk64 consumes W directly.
-// Uses XOR column swizzling `c ^ (r & 31)` inside `float tile[128][128]` (64 KiB exact) so both H128
-// butterflies AND the transposed coalesced global store run with zero LDS bank conflicts.
 __global__ void __launch_bounds__(512) hy4_recon_tile_kernel(
         const uint16_t* __restrict__ trellis, const uint16_t* __restrict__ suh,
         const uint16_t* __restrict__ svh, int ki, int nj, int bits, int frac,
@@ -435,7 +421,6 @@ __global__ void __launch_bounds__(512) hy4_recon_tile_kernel(
     }
     __syncthreads();
 
-    // Input-axis 128-point Hadamard butterfly
     for (int step = 1; step < kHad; step <<= 1) {
         for (int idx = t; idx < kHad * kHad; idx += 512) {
             const int r = idx >> 7, c = idx & 127;
@@ -455,7 +440,6 @@ __global__ void __launch_bounds__(512) hy4_recon_tile_kernel(
     }
     __syncthreads();
 
-    // Output-axis 128-point Hadamard butterfly
     for (int step = 1; step < kHad; step <<= 1) {
         for (int idx = t; idx < kHad * kHad; idx += 512) {
             const int r = idx >> 7, c = idx & 127;
@@ -470,18 +454,16 @@ __global__ void __launch_bounds__(512) hy4_recon_tile_kernel(
         __syncthreads();
     }
 
-    // Coalesced transposed write to slab[(c0 + c) * ldw + (r0 + r)]
     const int r0 = int(blockIdx.y) * kHad;
     const int c0 = int(blockIdx.x) * kHad;
     for (int idx = t; idx < kHad * kHad; idx += 512) {
-        const int c = idx >> 7;   // output row within 128-tile (uniform across 32-lane wave)
-        const int r = idx & 127;  // input col within 128-tile (contiguous across 32-lane wave)
+        const int c = idx >> 7;
+        const int r = idx & 127;
         const float val = ((tile[r][c ^ (r & 31)] * kUnit) * dh2f(suh[r0 + r])) * dh2f(svh[c0 + c]);
         slab[size_t(c0 + c) * ldw + (r0 + r)] = f16b(val);
     }
 }
 
-// Dequantizes Planar Q8_0 [rows, cols] into FP16 slab [rows, ldw] (for Engram ekv [15360, 1536]).
 __global__ void dequant_q8_planar_f16_kernel(const uint8_t* __restrict__ q8_base, int rows, int cols,
                                              uint16_t* __restrict__ slab, int ldw) {
     const int col8 = int(blockIdx.x) * 64 + (int(threadIdx.x) & 63);
@@ -503,11 +485,6 @@ __global__ void dequant_q8_planar_f16_kernel(const uint8_t* __restrict__ q8_base
     *reinterpret_cast<uint4*>(slab + size_t(row) * ldw + c) = *reinterpret_cast<const uint4*>(h);
 }
 
-// =====================================================================================================
-//  RDNA3 BK=64 Grouped WMMA GEMM: Y[m, n] = scale * sum_k X[m, k] * W[n, k]
-//  BM = 128, BN = 256, BK = 64, LDK = 72 (54 KiB LDS, 12 named prefetch VGPR uint4s, GM = 8 L2 group)
-// =====================================================================================================
-
 template <bool BF16, bool HAS_SCALE, typename OutT = float>
 __global__ void __launch_bounds__(256) hy4_kernel_bk64(
         const uint16_t* __restrict__ X, const uint16_t* __restrict__ W, OutT* __restrict__ Y,
@@ -522,7 +499,7 @@ __global__ void __launch_bounds__(256) hy4_kernel_bk64(
     const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
     const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM;
     const int n0 = ((b % (GM * num_n)) / gsize) * BN;
-    const int sr = tid >> 3, sq = tid & 7; // 32 rows per pass, 8 x 8 halves per row
+    const int sr = tid >> 3, sq = tid & 7;
 
     auto ldA = [&](int k0, int r) -> uint4 {
         const int mr = min(m0 + r, M - 1);
@@ -670,18 +647,13 @@ inline void launch_trellis_bk64_bf16_out(const hy4g::Lin& L, const uint16_t* X16
         X16, w_slab, Y_bf16, M, L.out, K, ldy, ldx, ldw, 1.0f);
 }
 
-// =====================================================================================================
-//  Batched Strided Per-Head Planar Q8_0 64x64 4-Wave WMMA (k_b [heads, 512, 192], v_b [heads, 256, 512])
-//  Grid: (N / 64, (M + 63) / 64, heads), Block: 128 threads (4 waves), BK = 32 (1 Q8_0 scale block)
-// =====================================================================================================
-
 template <bool WRITE_F16, bool FUSE_GATE, typename GateT = float>
 __global__ void __launch_bounds__(128) q8_batched_wmma_64x64_4w(
         const uint8_t* __restrict__ q8_base, int N, int K,
         const float* __restrict__ X, int x_tok_stride, int x_head_stride,
         const GateT* __restrict__ gate, int gate_tok_stride,
         float* __restrict__ Y_f32, uint16_t* __restrict__ Y_f16, int ldy, int M) {
-    constexpr int BK = 32, LDK = BK + 8; // 40 halves = 80 bytes (16-byte aligned, bank-conflict-free)
+    constexpr int BK = 32, LDK = BK + 8;
     __shared__ __align__(16) uint16_t sA[64][LDK];
     __shared__ __align__(16) uint16_t sB[64][LDK];
 
@@ -703,17 +675,16 @@ __global__ void __launch_bounds__(128) q8_batched_wmma_64x64_4w(
     f8_vec acc2{0, 0, 0, 0, 0, 0, 0, 0};
     f8_vec acc3{0, 0, 0, 0, 0, 0, 0, 0};
 
-    const int b_row = tid >> 1;          // 0..63
-    const int b_col = (tid & 1) << 4;    // 0 or 16
+    const int b_row = tid >> 1;
+    const int b_col = (tid & 1) << 4;
     const int actual_n = n0 + b_row;
 
     for (int k0 = 0; k0 < K; k0 += BK) {
-        // Load A [64, 32] from strided float X -> FP16 sA (128 threads x 4 passes x float4 = 2048 floats)
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            const int idx = tid + 128 * p; // 0..511
-            const int r = idx >> 3;        // 0..63
-            const int c4 = (idx & 7) << 2; // 0..28
+            const int idx = tid + 128 * p;
+            const int r = idx >> 3;
+            const int c4 = (idx & 7) << 2;
             float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (m0 + r < M) {
                 xv = *reinterpret_cast<const float4*>(
@@ -724,7 +695,6 @@ __global__ void __launch_bounds__(128) q8_batched_wmma_64x64_4w(
             *reinterpret_cast<uint2*>(&sA[r][c4]) = pk;
         }
 
-        // Dequantize B [64, 32] from Planar Q8_0 -> FP16 sB (16 int8 codes + 1 fp16 scale per thread)
         uint4 q16 = make_uint4(0, 0, 0, 0);
         float sc = 0.0f;
         if (actual_n < N) {
@@ -788,4 +758,4 @@ __global__ void __launch_bounds__(128) q8_batched_wmma_64x64_4w(
     store_sub(acc3, n0 + 48);
 }
 
-} // namespace strata::hy4p::detail
+}

@@ -1,4 +1,3 @@
-// Real asynchronous CPU/GPU handoff and graph replay, including changing payloads.
 #include <hip/hip_runtime.h>
 #include "strata/kernels/elementwise.hpp"
 #include <atomic>
@@ -30,7 +29,6 @@ int main(){
  for(int r=1;r<=rounds;r++){
   *seq=r;
   CHECK(hipGraphLaunch(exec,stream));
-  // Producer deliberately arrives after the GPU consumer; a missing wait must fail.
   std::this_thread::sleep_for(std::chrono::microseconds(50+(r%17)*10));
   for(int i=0;i<N;i++)host[i]=(float)(r*10000+i);
   __atomic_store_n(flag,(uint32_t)r,__ATOMIC_RELEASE);
@@ -39,9 +37,6 @@ int main(){
   for(int i=0;i<N;i++)if(got[i]!=(float)(r*10000+i)*2.0f){std::fprintf(stderr,"stale payload r=%d i=%d got=%f\n",r,i,got[i]);return 1;}
  }
  CHECK(hipGraphExecDestroy(exec));CHECK(hipGraphDestroy(graph));
- // The production `moe_route` fallback records three device-to-device copies into
- // mapped pinned buffers, then launches `doorbell_ring` as a separate graph node.
- // Prove that seeing the increment publishes the preceding payload to the CPU.
  float *copy_out=nullptr,*mapped_copy_out=nullptr,*copy_weights=nullptr,*mapped_copy_weights=nullptr;
  int32_t *copy_ids=nullptr,*mapped_copy_ids=nullptr,*copy_ids_device=nullptr;
  float *copy_weights_device=nullptr;
@@ -72,7 +67,6 @@ int main(){
   CHECK(hipMemcpyAsync(copy_weights_device,copy_route_weights.data(),10*4,hipMemcpyHostToDevice,stream));
   CHECK(hipGraphLaunch(exec,stream));
   const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
-  // Do not query or synchronize the stream before validating the mapped payload.
   while(__atomic_load_n(copy_seq,__ATOMIC_ACQUIRE)!=(uint32_t)r){
    if(std::chrono::steady_clock::now()>deadline){std::fprintf(stderr,"separate copy/ring timeout\n");return 10;}
    std::this_thread::yield();
@@ -104,7 +98,6 @@ int main(){
   CHECK(hipMemcpyAsync(gw,ws.data(),40,hipMemcpyHostToDevice,stream));
   CHECK(hipGraphLaunch(exec,stream));
   const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(2);
-  // No driver query or stream sync may make the payload visible to this observer.
   while(__atomic_load_n(flag,__ATOMIC_ACQUIRE)!=(uint32_t)r){
    if(std::chrono::steady_clock::now()>deadline){std::fprintf(stderr,"publish timeout\n");return 7;}
    std::this_thread::yield();

@@ -28,7 +28,7 @@ class _ObjectError:
     message = "the answer is not a JSON object"
 
 
-_jsonschema = None                     # (validators, SchemaError, Registry, NoSuchResource), False when not installed
+_jsonschema = None
 _jsonschema_lock = threading.Lock()
 
 
@@ -90,7 +90,7 @@ def prepare_format(response_format, messages, with_tools=False):
         return messages, None
     if kind == "json_object":
         schema = {"type": "object"}
-        modules = None                 # the standard library is enough for "one JSON object"
+        modules = None
     elif kind == "json_schema":
         spec = response_format.get("json_schema")
         if not isinstance(spec, dict) or not isinstance(spec.get("schema"), dict):
@@ -137,7 +137,6 @@ def prepare_format(response_format, messages, with_tools=False):
                  "Put all requested writing inside the appropriate JSON string fields.\nJSON Schema:\n" +
                  json.dumps(schema, ensure_ascii=False, allow_nan=False, separators=(",", ":")))
     if with_tools:
-        # /v1/responses (#782): the schema is for the final answer; a turn that calls a tool is not an answer
         directive += ("\nThis applies only to your final answer. To use a tool, call it as usual; the JSON object is "
                       "what you write once you are done with the tools.")
     messages = [dict(message) for message in messages]

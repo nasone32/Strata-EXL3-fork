@@ -77,22 +77,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 FILE_ID = {"dense.bin": 0, "embd.bin": 1, "experts.bin": 2}
 VERBATIM, BF16_IN_F32, F32_COPY, F16_IN_F32 = 0, 1, 2, 3
 
-# WHICH ACTIVATION THIS WEIGHT WANTS, decided HERE because it is a property of `source_type` and the engine's
-# `SForm` cannot recover it.  The legacy formats (Q2_0, Q4_0, Q5_0, Q8_0, IQ4_NL) have `vec_dot_type` Q8_0; the
-# K-quants and IQ4_XS have Q8_K.  **NO COMBINATION OF THE S-FORM FIELDS TELLS THEM APART**: Q5_0 and Q5_K are
-# both 8-bit with bias -16 (only `has_offset` differs), and IQ4_NL and IQ4_XS are both 4-bit with the IQ4NL
-# codebook and no offset - they differ in NOTHING the S-form carries.  That is why this column exists rather
-# than the engine re-deriving the rule from `code_bits`.
 ACT_Q8_0, ACT_Q8_K = 0, 1
 VDT = {
     "Q2_0": ACT_Q8_0, "Q4_0": ACT_Q8_0, "Q5_0": ACT_Q8_0, "Q8_0": ACT_Q8_0, "IQ4_NL": ACT_Q8_0,
     "Q3_K": ACT_Q8_K, "Q4_K": ACT_Q8_K, "Q5_K": ACT_Q8_K, "Q6_K": ACT_Q8_K, "IQ4_XS": ACT_Q8_K,
 }
 
-# The plane key is `offsets`, NOT `mins`.  The first version of this list said `mins` - which is what ggml calls
-# the quantity conceptually, and the manifest does not - and a missing key in a loop like this is not an error,
-# it is a SHORTER SPAN: 54 Q4_K/Q5_K tensors loaded with their offset plane never copied.  Keys now come from
-# the manifest, and the layout is verified against the recorded plane offsets rather than assumed.
 PLANE_KEYS = ("codes", "scales", "offsets")
 
 
@@ -141,9 +131,6 @@ def main() -> int:
             hi = max(int(v[k]["offset"]) + int(v[k].get("bytes", 0)) for k in planes)
             src_off, src_bytes = lo, hi - lo
 
-            # the planes must be CONTIGUOUS, in order, because the loader reads them as one span.  If a future
-            # pack interleaves them this refuses; the alternative is reading the scale plane as offsets and
-            # decoding a plausible weight.
             expect = src_off
             for k in PLANE_KEYS:
                 if k not in planes:
@@ -163,7 +150,7 @@ def main() -> int:
                       file=sys.stderr)
                 return 1
 
-            act_kind = VDT.get(st, ACT_Q8_0)   # refuses below if the type is unknown
+            act_kind = VDT.get(st, ACT_Q8_0)
             code_bits = int(v.get("code_bits") or 0)
             group_elems = int(v.get("group_elems") or 0)
             if code_bits == 0 or group_elems == 0:
@@ -178,7 +165,6 @@ def main() -> int:
             codes_bytes = elems * code_bits // 8
             scales_fp16 = 1 if v.get("scales_fp16") else 0
             offs_fp16 = 1 if v.get("offsets_fp16") else 0
-            # engine-form plane sizes: ALWAYS 4 B per scale.  fp16 in the pack is widened; the load is exact.
             scales_bytes = ne1 * n_groups * 4
             offset_bytes = ne1 * n_groups * 4 if v.get("has_offset") else 0
             src_planes = (codes_bytes
@@ -199,7 +185,6 @@ def main() -> int:
                 widened += widen_here
                 n_widened += 1
 
-        # ---- the engine form, as an explicit KIND rather than a flag to interpret
         vf = bool(v.get("values_fp16"))
         if st == "BF16":
             kind = BF16_IN_F32
@@ -212,7 +197,7 @@ def main() -> int:
             saved += src_bytes - dst_bytes
             n_reduced += 1
         elif st == "F16":
-            kind = VERBATIM                      # already 2 bytes on disk
+            kind = VERBATIM
             dst_bytes = src_bytes
         elif st == "F32":
             kind = F32_COPY
@@ -220,8 +205,6 @@ def main() -> int:
         else:
             kind = VERBATIM
             dst_bytes = codes_bytes + scales_bytes + offset_bytes
-            # THE ENGINE FORM OF A QUANTIZED TENSOR DIFFERS FROM THE PACK BY EXACTLY THE WIDENING, and saying
-            # so here is what makes the two plane sizes a CHECK rather than two independent guesses.
             if dst_bytes != src_bytes + widen_here:
                 print("%s: engine form %d != pack %d + widening %d" % (name, dst_bytes, src_bytes, widen_here),
                       file=sys.stderr)

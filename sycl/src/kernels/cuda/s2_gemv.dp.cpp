@@ -1,8 +1,3 @@
-// src/kernels/cuda/s2_gemv.cu - P2.S2: the S2 GEMV, one thread per output row.
-//
-// Naive per the phase rule: dequantize on the fly, FP32 accumulation inside the row, no shared memory, no
-// vector loads, no __ldg hints.  Phase 3 changes this file; the parity test is what says whether a change is
-// still right.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -37,8 +32,6 @@ __dpct_inline__ void s2_gemv_kernel(const uint16_t *__restrict__ x,
         const uint8_t* cb = c + b * (QK / 4);
         const uint16_t* xb = x + b * QK;
         for (int j = 0; j < QK; ++j) {
-            // (code - 1) in the INTEGER domain, then the group scale, then the activation; the CPU reference
-            // below is written in the same order so the two differ only by floating-point contraction.
             const int code = (cb[j >> 2] >> ((j & 3) * 2)) & 0x03;
             acc += (float)(code - 1) * d *
                    sycl::vec<sycl::half, 1>(
@@ -49,7 +42,7 @@ __dpct_inline__ void s2_gemv_kernel(const uint16_t *__restrict__ x,
     y[o] = acc;
 }
 
-}  // namespace
+}
 
 void s2_gemv(const uint16_t *x, const uint8_t *codes, const float *scales,
              float *y, int64_t n_in, int64_t n_out) try {
@@ -82,4 +75,4 @@ catch (sycl::exception const &exc) {
   std::exit(1);
 }
 
-}  // namespace strata::kernels
+}

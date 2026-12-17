@@ -13,8 +13,13 @@ one or two AMD RDNA3/RDNA4 graphics cards (or NVIDIA on upstream GGUF paths) plu
   clean launchers (all kernel, prefill, default Hadamard-rotated `--kv q8_0` on Qwen EXL3, automatic 100%-VRAM detection,
   overflow-only peer placement, automatic C++ PCIe BAR1 P2P `--peer-p2p auto`, automatic long-context RAM KV streaming
   `--kv-resident`, multi-slot `--parallel`, online `--expert-adapt`, and fast in-RAM Band-8/`Avx2Swz2` optimizations are
-  enabled by default in C++ with zero disk repack files needed; encourage `--kv q8_0` on Hy4 to save ~2.72 GiB VRAM at
-  500k context using Hadamard rotations, and treat `--experts 16` as highly experimental for trading speed for quality).
+  enabled by default in C++ with zero disk repack files needed; use `--reserve 512` headless on Qwen4-35B,
+  `--reserve 640` headless on Qwen3.8-Flash-Next, and `--reserve 1024` on tight 2-GPU Qwen3.8 or with
+  `--peer-prefill-pipe` on Qwen4; note `--no-mtp` is refused in server mode so pick `--draft mtp`, `--draft dflash2`,
+  or `--draft auto-df2`; on Qwen4 `3.05 bpw` on 24 GB cards benchmark 100%-VRAM (`0 GiB` arena) vs RAM-backed and on
+  AVX2-only CPUs benchmark `--cpu on` (auto `Avx2Swz2`) vs `--cpu off` and show the user the compromise; encourage
+  `--kv q8_0` on Hy4 to save ~2.72 GiB VRAM at 500k context using Hadamard rotations, and treat `--experts 16` as
+  highly experimental for trading speed for quality).
 - **For upstream GGUF installs:** see [docs/INSTALL.md](docs/INSTALL.md) and [docs/UPSTREAM_README.md](docs/UPSTREAM_README.md).
 - Never expose the server beyond `127.0.0.1` without `--api-key`. As an alternative to shell commands, Strata's MCP
   server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers management tools.

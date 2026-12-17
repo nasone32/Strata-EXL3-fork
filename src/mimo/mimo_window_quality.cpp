@@ -1,28 +1,3 @@
-// src/mimo/mimo_window_quality.cpp - real-model teacher-forced layout/window-CPU check.
-//
-// NOT a quality or performance evaluation: synthetic fixed token ids through the existing
-// run_verify_logits seam (ctx 128, chunk 8, no T1 calibration, no peer, cache forced zero
-// for deterministic placement).  Four arms run as FRESH CHILD PROCESSES of this binary so
-// every process-static kernel flag is the same explicit value in all arms; the ONLY deltas
-// are STRATA_MIMO_BAND8 (storage: native source vs the shared packed cache) and
-// STRATA_MIMO_WINDOW_CPU (0 vs 1, groups 2 min 1 - the same CPU selection in both layouts).
-//
-//   A (storage, gate):  native/wcpu0 vs band8/wcpu0 logits must be BITWISE identical.
-//   B (window CPU, gate): native/wcpu1 vs band8/wcpu1 logits must be BITWISE identical
-//      (identical CPU selection and CPU arithmetic across layouts).
-//   Cross (report only): native wcpu0 vs wcpu1 MAY differ (CPU int8 vs GPU half on the
-//      CPU-selected rows) - diff count, max abs, rel RMS and per-row top1/margin are
-//      REPORTED, never waived as model quality.
-//
-// Evidence per arm (stderr logs): window_cpu forward jobs/groups/rows and the CPU tier's
-// repack_fills/cache_bytes/native_reads - the packed+wcpu1 arm must show jobs/rows > 0 AND
-// fills=0/cache=0/native_reads=0 (canonical reads off the payload, no runtime copies).
-// The cache generation is REUSED: build_or_open matches the fingerprint the CPU helper
-// verified (0.2 s); if the engine ever started a new ~80 GiB generation here that is a
-// STOP condition, not a fallback.
-//
-// Usage: mimo_window_quality --model <dir> --cache <root> --out <dir> [--widths 2,4]
-//   Child contract: --child <arm> <model> <out-file> <width>... (exit 0, writes F32 logits).
 #include "strata/mimo/engine.hpp"
 
 #include <algorithm>
@@ -58,10 +33,6 @@ const char* arm_env(const char* arm) {
            "STRATA_MIMO_WINDOW_CPU_MAX_GROUPS=2 STRATA_MIMO_WINDOW_CPU_MIN_GROUPS=1";
 }
 
-// Every process-static flag, identical in all four arms (the common kernel configuration
-// the current launcher uses: RDNA=1, QFUSE=3, native grouped=1, peer padded/multirow,
-// attention split, QKV share, q8 prefill columns 8, dense q8, small-M, primary multirow 2).
-// LD_LIBRARY_PATH and the rest of the parent environment carry through unchanged.
 const char* common_env() {
     return "STRATA_MIMO_ATTN_SPLIT=1 STRATA_MIMO_QKV_SHARE=1 STRATA_MIMO_Q8_PREFILL_COLS=8 "
            "STRATA_MIMO_DENSE_Q8=1 STRATA_MIMO_DECODE_DEVICE=1 STRATA_MIMO_DECODE_HANDOFF=1 "
@@ -73,7 +44,7 @@ const char* common_env() {
            "STRATA_MIMO_TEST_EXPERT_CACHE_ZERO=1 STRATA_MIMO_WINDOW_CPU_STATS=1";
 }
 
-int child_main(int argc, char** argv) {   // --child <arm> <model> <out-file> <width>...
+int child_main(int argc, char** argv) {
     const char* arm = argc > 2 ? argv[2] : "";
     const char* model = argc > 3 ? argv[3] : "";
     const char* out = argc > 4 ? argv[4] : "";
@@ -81,7 +52,7 @@ int child_main(int argc, char** argv) {   // --child <arm> <model> <out-file> <w
     for (int i = 5; i < argc; ++i) widths.push_back(std::atoi(argv[i]));
     std::vector<float> logits;
     std::string err;
-    const int rc = strata::mimo::run_verify_logits(model, widths, logits, err);   // no T1 calib
+    const int rc = strata::mimo::run_verify_logits(model, widths, logits, err);
     if (rc != 0 || logits.empty()) {
         std::printf("CHILD_FAIL rc=%d err=%s\n", rc, err.c_str());
         return 1;
@@ -149,8 +120,6 @@ void report(const char* name, const Diff& d) {
 }
 
 bool stats_ok(const std::string& log, bool packed, bool want_jobs, std::string& line) {
-    // The strongest evidence line: any forward with jobs>0; for the packed arm it (and every
-    // other forward line) must carry repack_fills=0 cache_bytes=0 native_reads=0.
     auto key = [](const char* text, const char* name, long long& out) {
         const char* p = std::strstr(text, name);
         out = p != nullptr ? std::atoll(p + std::strlen(name)) : -1;
@@ -173,7 +142,7 @@ bool stats_ok(const std::string& log, bool packed, bool want_jobs, std::string& 
     return any_jobs && all_canonical && (!want_jobs || any_jobs);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--child") == 0) return child_main(argc, argv);

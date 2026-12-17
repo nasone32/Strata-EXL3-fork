@@ -51,8 +51,6 @@ private:
       if (offset)
         return (target_t *)::dpct::cs::malloc(sizeof(target_t) * _ele_num, _q);
 #endif
-      // If (data type is same && it is device pointer && (USM || buffer offset
-      // is 0)), it can be used directly.
       _need_free = false;
       return _source;
     } else {
@@ -81,8 +79,8 @@ inline library_data_t compute_type_to_library_data_t(compute_type ct) {
     throw std::runtime_error("conversion is not supported.");
   }
 }
-} // namespace detail
-} // namespace blas
+}
+}
 
 namespace detail {
 
@@ -464,11 +462,6 @@ inline void rk_impl(sycl::queue &q, oneapi::mkl::uplo uplo,
                     oneapi::mkl::transpose trans, int n, int k, const T *alpha,
                     const T *a, int lda, const T *b, int ldb, const Tbeta *beta,
                     T *c, int ldc DPCT_COMPUTE_MODE_PARAM) {
-  // For symmetric matrix, this function performs: C = alpha*OP(A)*(OP(B))^T +
-  // beta*C For Hermitian matrix, this function performs: C =
-  // alpha*OP(A)*(OP(B))^H + beta*C The gemmt() function performs: C =
-  // alpha*OPA(A)*OPB(B) + beta*C So the OPB need be updated before we call
-  // gemmt().
   using Ty = typename ::dpct::detail::lib_data_traits_t<T>;
   using Ts = typename ::dpct::detail::lib_data_traits_t<Tbeta>;
   Ty alpha_value = get_value(reinterpret_cast<const Ty *>(alpha), q);
@@ -480,9 +473,6 @@ inline void rk_impl(sycl::queue &q, oneapi::mkl::uplo uplo,
   if ((is_hermitian && trans == oneapi::mkl::transpose::trans) ||
       (!is_hermitian && !std::is_floating_point_v<Ty> &&
        trans == oneapi::mkl::transpose::conjtrans)) {
-    // In this case, OPB need be a conjugate operation,
-    // but only notrans, conjtrans and trans are available.
-    // So we need do a conjtrans operation first, then do a trans operation.
     trans_B = oneapi::mkl::transpose::trans;
     auto data_a = get_memory<const Ty>(a);
     auto data_c = get_memory<Ty>(c);
@@ -589,7 +579,6 @@ inline void getrfnp_batch_wrapper(sycl::queue &exec_queue, int n, T *a[],
                            "Project does not support this API.");
 #else
   using Ty = typename ::dpct::detail::lib_data_traits_t<T>;
-  // Set the info array value to 0
   ::dpct::cs::fill<unsigned char>(exec_queue, info, 0,
                                   sizeof(int) * batch_size);
   std::int64_t stride_a = n * lda;
@@ -643,7 +632,7 @@ inline void getrfnp_batch_wrapper(sycl::queue &exec_queue, int n, T *a[],
   });
 #endif
 }
-} // namespace detail
-} // namespace dpct
+}
+}
 
-#endif // __DPCT_BLAS_UTILS_DETAIL_HPP__
+#endif

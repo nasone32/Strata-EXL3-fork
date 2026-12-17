@@ -54,7 +54,6 @@ static size_t initial_cpu_count() {
     return (std::max)(size_t(128), configured > 0 ? (size_t) configured : size_t(0));
 }
 
-// Query with CPU_ALLOC rather than cpu_set_t: this must observe CPUs beyond CPU_SETSIZE too.
 static bool get_affinity(std::vector<int>& ids) {
     size_t count = initial_cpu_count();
     for (int attempt = 0; attempt < 8; ++attempt) {
@@ -189,8 +188,6 @@ static bool round_trip_high_cpu(const std::vector<int>& allowed, bool require_hi
         return true;
     }
 
-    // Restrict the caller to one high-numbered CPU, then pin to a different originally allowed CPU.
-    // Restoring the high-only mask catches truncation even when the original process mask is sparse.
     const std::vector<int> high_only{*it};
     if (!set_affinity(high_only) || !expect_affinity(high_only, "establish high-only mask") ||
         !topology_respects_current_mask()) return false;
@@ -232,8 +229,6 @@ static bool worker_thread_can_pin(int target) {
 static bool failed_pin_preserves_affinity() {
     std::vector<int> before;
     if (!get_affinity(before)) return false;
-    // An ID outside the caller's current mask may still be online and legal, so it is not a
-    // reliable failure case. INT_MAX is rejected before allocating or changing any CPU set.
     const int error = cpu::detail::pin_thread_to_cpu(INT_MAX);
     std::vector<int> after;
     const bool helper_unchanged = get_affinity(after) && before == after;

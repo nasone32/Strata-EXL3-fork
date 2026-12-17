@@ -23,8 +23,6 @@
 namespace rdna_native {
 using HalfPair = _Float16 __attribute__((ext_vector_type(2)));
 
-// RDNA3/RDNA4 VALU butterfly lane exchange: 1-cycle DPP row_xmask for offsets 1..8 and
-// v_permlanex16 across half-waves for offset 16, keeping wave reductions off the LDS/DS pipe.
 template <int STEP>
 __device__ __forceinline__ float xor_f32(float v) {
 #if defined(__GFX11__) || defined(__GFX12__)
@@ -83,10 +81,15 @@ __device__ __forceinline__ uint32_t opaque_u32(uint32_t v) {
     asm volatile("" : "+v"(v));
     return v;
 }
+template <bool NonTemporal, typename T>
+__device__ __forceinline__ T load_trellis(const T* p) {
+#if defined(__HIP_PLATFORM_AMD__)
+    if constexpr (NonTemporal) return __builtin_nontemporal_load(p);
+#endif
+    return *p;
+}
 template <bool FastHash>
 __device__ __forceinline__ uint32_t raw_pair(uint32_t a, uint32_t b) {
-    // Full-rate RDNA3 16-bit hash (`v_pk_mul_lo_u16` + `v_mad_u32_u16`) is bit-identical to
-    // `(uint16_t(x) * 0x83DCD12Du) mod 2^32` for every 16-bit window, at 4x VALU throughput.
     return raw_pair_h(hash16(a), hash16(b));
 }
 
@@ -96,7 +99,6 @@ __device__ __forceinline__ void unit(const Exl3Mat& m, const float* xh, float* o
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int e = blockIdx.z, part = blockIdx.y;
     const int k = m.ki * 16, n = m.nj * 16;
-    // Whole H128 blocks, matching the input/output Hadamard boundaries.
     const int kb0 = (m.ki / 8) * part / parts, kb1 = (m.ki / 8) * (part + 1) / parts;
     const int kt0 = kb0 * 8, kt1 = kb1 * 8;
     const int nt = blockIdx.x * 8 + wave;
@@ -114,8 +116,6 @@ __device__ __forceinline__ void unit(const Exl3Mat& m, const float* xh, float* o
             tw = tr + (size_t) blockIdx.x * m.ki * 8 * words + wave * words + (size_t) kt * 8 * words;
         else tw = tr + ((size_t) kt * m.nj + nt) * words;
         if constexpr (Frac) {
-            // Two four-window runs per lane. Each span fits in 24 bits at K2.5,
-            // so four coalesced dword loads replace sixteen cross-lane gathers.
             const int first = lane * 20 + 642, last = first + 8;
             a = tw[((first - 16) >> 5) % 20]; b = tw[((last - 1) >> 5) % 20];
             c = tw[((first - 6) >> 5) % 20]; d = tw[((last + 9) >> 5) % 20];
@@ -195,55 +195,7 @@ __global__ __launch_bounds__(256) void gemv(const float* xh, const Exl3Mat* mats
     unit<Frac, Band8>(m, xh, out, parts, xs);
 }
 
-// The GROUPED twin of gemv: the block's z unit is a GROUP (one expert, first..first+rows
-// routes) instead of one route, so the trellis words are prefetched, the windows extracted
-// and the packed mul1 pair decoded ONCE per (k tile, column tile, lane) and the resulting
-// half2 weights are applied to every LIVE row with the indexed native kernel's own dot2
-// arithmetic.  The decode core (load lambda, window extraction incl. the K2.5 half-integer
-// geometry, raw_pair + the frac hfma2 scale/bias, the !Frac x-sum correction constants and
-// the quad butterfly) is unit<Frac>'s code verbatim - only the activation source (an fp16
-// pair slice per row instead of unit's on-the-fly pack of one float row; the pair() rounding
-// of the SAME float value, so the bits the dot2s consume are unchanged), the accumulator
-// count (2 + the !Frac sum per live row, <= 4 rows) and the output loop (one partials row
-// per live route) are new.  Per-row accumulation ORDER therefore matches the indexed native
-// kernel's lane/quad structure; it is NOT the scalar twin's (i, r, t) FMA order and no byte
-// identity between the arms is claimed - parity is measured in exl3_moe_multi_parity.
-//
-// Grid: (nj/8 column tiles, ps k partitions, groups); 256 threads = 8 waves of one 16-col
-// tile.  Dynamic shared = width * widest partition * 2 bytes (fp16 rows; width = the
-// compiled row count 1/2/4 >= the window's widest group).  Fused (the peer's FUSE=3 form)
-// folds the prescale Hadamard into the prologue (per-row butterfly, writing the fp16
-// slice; FusedSilu is the down projection's silu(g)*up product) and STOPS at the partials:
-// the output stage is the PROVEN postscale_grouped_kernel, not a last-arrival epilogue.  A
-// fused epilogue on the per-(group, 128-column segment) counters was built and REMOVED on
-// evidence: even with fence.sc + acq_rel arrivals + volatile partials, gfx1100 still showed
-// intermittent one-segment tears where the reducer saw one partition's stores only (the
-// fused scalar twin's identical arrival pattern has not shown this in its proven shapes -
-// the native core's different instruction mix widens the window).  With postscale doing
-// the reduce, no block of this kernel ever reads another block's writes: two launches per
-// projection instead of the scalar twin's one, but prescale's global x round-trip still
-// disappears.  Mixed-rate windows launch the <false> and <true> instantiations together;
-// each returns before any shared state for the groups that are not its rate.
-// KBits extends the integer-rate decode beyond K2 (2026-11-05, Qwen3.8-Flash-Next EXL3
-// 3bpw/4bpw whose experts are pure K3/K4 mul1): the lane->position assignment is the SAME
-// sequential 8L..8L+7 for every rate (proven for K2/K2.5 by simulation), but a K>=3 lane's
-// eight 16-bit windows span 7K+16 ring bits (37 at K3, 44 at K4), no longer one funnel, so
-// the K3/K4 arm splits them into the SAME two runs of four the K2.5 geometry uses.  Run g
-// covers positions 8L+4g..+3: its four windows live in ring bits [K*(8L+4g+1)-16,
-// K*(8L+4g+4)), a 3K+16-bit span (<= 28 bits at K4), so ONE alignbit funnel from the two
-// span dwords decodes the whole run with window j at shift K*(3-j) - the established
-// grouped RDNA twin's own run geometry (gemv_grouped_rdna_kernel), NOT a new bit layout.
-// Verified against read_window/window16 on the host before landing: 200k random tiles per
-// rate plus a full bit-flip sweep and all-zero/all-one/single-bit tiles (51.6M window
-// comparisons per rate, 0 mismatches), and the halves through raw_pair reproduce the
-// oracle's h = 0x6400+bytesum(hash(window)) per (row, col) over the full 256-weight tile.
-// The integer-K epilogue (the fmaf/sum correction) is rate-independent algebra: every half
-// is exactly 1024+S with S <= 1020 whatever K is, so K3/K4 keep the deferred scale/bias
-// and the raw_pair<FastHash=false> plain-multiply hash.  OUT of this kernel: KBits > 5, and the
-// half-integer tiles above K4.5 (KBits == 5 && Frac), which the host plan refuses (such a run's
-// alternating spans would need per-window S() shifts).  In: K2..K5 integer and K2.5..K4.5
-// half-integer (KBits <= 5 && (!Frac || KBits <= 4)).
-template <bool Frac, int MAX_ROWS, bool Fused = false, bool FusedSilu = false, int KBits = 2, bool Band8 = false, bool DualGU = false>
+template <bool Frac, int MAX_ROWS, bool Fused = false, bool FusedSilu = false, int KBits = 2, bool Band8 = false, bool DualGU = false, bool NonTemporal = true>
 __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh,
                                     const Exl3Mat* __restrict__ gmats,
                                     const int* __restrict__ gfirst, const int* __restrict__ grows,
@@ -252,6 +204,7 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
                                     const uint16_t* __restrict__ x_up = nullptr,
                                     const Exl3Mat* __restrict__ gmats_up = nullptr,
                                     int total_routes = 0) {
+    static_assert(MAX_ROWS >= 1 && MAX_ROWS <= 8, "wave0 quad-lane xsum reduction covers 1..8 rows");
     static_assert(KBits >= 2 && KBits <= 5, "the native grouped core decodes integer K2..K5 (plus K2.5..K4.5 via Frac)");
     static_assert(!Frac || (KBits >= 2 && KBits <= 4), "the half-integer arm covers K2.5, K3.5, K4.5");
     static_assert(!DualGU || (Fused && !FusedSilu), "DualGU requires Fused=true and FusedSilu=false");
@@ -269,8 +222,6 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
     const int elems = (kt1 - kt0) * 16;
     extern __shared__ __half2 slices[];
     if constexpr (Fused) {
-        // Zero-LDS-barrier Wave32 shuffle H128 prologue: all 8 warps transform independent
-        // (row, H128-block) pairs in registers with exact step=1..64 IEEE-754 order.
         const int hb0 = (kt0 * 16) / HAD, hb1 = (kt1 * 16 + HAD - 1) / HAD;
         const int n_hb = hb1 - hb0;
         const int total_jobs = rows * n_hb;
@@ -311,7 +262,6 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         }
         __syncthreads();
     } else {
-        // Unfused: pack the prescaled fp32 route rows into the same fp16 slice layout.
         __half* dst = (__half*) slices;
         for (int mm = 0; mm < rows; ++mm) {
             const float* src = xh + (size_t) (first + mm) * k + (size_t) kt0 * 16;
@@ -325,8 +275,6 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
     constexpr int words = Frac ? (8 * KBits + 4) : (8 * KBits);
     constexpr bool kTwoWord = !Frac && (KBits == 2 || KBits == 3 || KBits == 4);
     const auto* tr_raw = reinterpret_cast<const uint32_t*>(m.trellis);
-    // Wave-uniform tile base + constant per-lane dword offsets -> global_load saddr with zero
-    // 64-bit VGPR address math per K-tile.
     const uint32_t* tr_base = uni_ptr(
         Band8 ? (tr_raw + (size_t) blockIdx.x * m.ki * 8 * words + (size_t) wave * words)
               : (tr_raw + (size_t) nt * words));
@@ -374,19 +322,43 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         a = b = c = d = 0;
         if (kt >= kt1 || nt >= m.nj) return;
         const uint32_t* tw = tr_base + static_cast<size_t>(kt) * kt_stride;
-        a = tw[off0];
-        b = tw[off1];
+        a = load_trellis<NonTemporal>(&tw[off0]);
+        b = load_trellis<NonTemporal>(&tw[off1]);
         if constexpr (!kTwoWord) {
-            c = tw[off2];
-            d = tw[off3];
+            c = load_trellis<NonTemporal>(&tw[off2]);
+            d = load_trellis<NonTemporal>(&tw[off3]);
         }
     };
 #pragma unroll
     for (int p = 0; p < 4; ++p) load(kt0 + p, pf0[p], pf1[p], pf2[p], pf3[p]);
-    float acc0[MAX_ROWS], acc1[MAX_ROWS], xsum[MAX_ROWS];
-#pragma unroll
-    for (int mm = 0; mm < MAX_ROWS; ++mm) acc0[mm] = acc1[mm] = xsum[mm] = 0;
     const int row_pairs = elems >> 1;
+    __shared__ float sh_xsum[MAX_ROWS];
+    if constexpr (!Frac) {
+        if (wave == 0) {
+            const int mm = lane >> 2;
+            const int ql = lane & 3;
+            float s = 0.0f;
+            if (mm < rows) {
+                const __half2* row_sl = slices + (size_t) mm * row_pairs;
+                const int n_kt = kt1 - kt0;
+                for (int t = 0; t < n_kt; ++t) {
+                    const uint32_t x0 = __builtin_bit_cast(uint32_t, row_sl[t * 8 + ql]);
+                    const uint32_t x1 = __builtin_bit_cast(uint32_t, row_sl[t * 8 + ql + 4]);
+                    s += __half2float(__ushort_as_half((uint16_t) x0)) +
+                         __half2float(__ushort_as_half(x0 >> 16)) +
+                         __half2float(__ushort_as_half((uint16_t) x1)) +
+                         __half2float(__ushort_as_half(x1 >> 16));
+                }
+            }
+            s += xor_f32<1>(s);
+            s += xor_f32<2>(s);
+            if (ql == 0 && mm < rows) sh_xsum[mm] = s;
+        }
+        __syncthreads();
+    }
+    float acc0[MAX_ROWS], acc1[MAX_ROWS];
+#pragma unroll
+    for (int mm = 0; mm < MAX_ROWS; ++mm) acc0[mm] = acc1[mm] = 0.0f;
     for (int kt = kt0; kt < kt1; ++kt) {
         const int at = (kt - kt0) & 3;
         const uint32_t a = pf0[at], b = pf1[at];
@@ -446,31 +418,23 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
             const uint32_t x1 = __builtin_bit_cast(uint32_t, slices[(size_t) mm * row_pairs + p1]);
             acc0[mm] = dot2(w[0], x0, acc0[mm]); acc0[mm] = dot2(w[1], x1, acc0[mm]);
             acc1[mm] = dot2(w[2], x0, acc1[mm]); acc1[mm] = dot2(w[3], x1, acc1[mm]);
-            if constexpr (!Frac) {
-                xsum[mm] += __half2float(__ushort_as_half((uint16_t) x0)) +
-                            __half2float(__ushort_as_half(x0 >> 16)) +
-                            __half2float(__ushort_as_half((uint16_t) x1)) + __half2float(__ushort_as_half(x1 >> 16));
-            }
         }
     }
 #pragma unroll
     for (int mm = 0; mm < MAX_ROWS; ++mm) {
-        if (mm >= rows) break;   // rows is uniform across the block: full wave32 executes
+        if (mm >= rows) break;
         acc0[mm] += xor_f32<1>(acc0[mm]);
         acc1[mm] += xor_f32<1>(acc1[mm]);
-        if constexpr (!Frac) xsum[mm] += xor_f32<1>(xsum[mm]);
         acc0[mm] += xor_f32<2>(acc0[mm]);
         acc1[mm] += xor_f32<2>(acc1[mm]);
-        if constexpr (!Frac) xsum[mm] += xor_f32<2>(xsum[mm]);
     }
     if constexpr (!Frac) {
-        // unit's own integer-K epilogue: the dot2s accumulated the raw [0x6400+s] fp16 values
-        // (1024 + s); this folds the mul1 scale/bias into one fmaf per row
 #pragma unroll
         for (int mm = 0; mm < MAX_ROWS; ++mm) {
             if (mm >= rows) break;
-            acc0[mm] = fmaf(acc0[mm], 0.00676727294921875f, xsum[mm] * -10.3828125f);
-            acc1[mm] = fmaf(acc1[mm], 0.00676727294921875f, xsum[mm] * -10.3828125f);
+            const float xsum_bias = sh_xsum[mm] * -10.3828125f;
+            acc0[mm] = fmaf(acc0[mm], 0.00676727294921875f, xsum_bias);
+            acc1[mm] = fmaf(acc1[mm], 0.00676727294921875f, xsum_bias);
         }
     }
     if ((lane & 3) == 0 && nt < m.nj) {
@@ -483,5 +447,5 @@ __global__ __launch_bounds__(256) void gemv_grouped(const float* __restrict__ xh
         }
     }
 }
-}  // namespace rdna_native
+}
 #endif

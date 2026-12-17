@@ -1,4 +1,3 @@
-// src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
 #include "strata/core/peer_experts.hpp"
 
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -23,18 +22,17 @@ bool peer_portable() { return g_peer_portable; }
 namespace {
 
 constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int64_t CAP = strata::kernels::cpu::MAXT * 10;   // entries per layer: MAXT tokens x top-10
+constexpr int64_t CAP = strata::kernels::cpu::MAXT * 10;
 
-struct Meta {                           // one block, uploaded with one copy per layer
+struct Meta {
     unsigned long long ptr[CAP];
     int32_t start[CAP + 1];
     int32_t dst[CAP];
     int32_t tok[CAP];
-    int32_t count[4];                   // [0] groups, [1] entries
-    int32_t out_row[CAP];               // multi-GPU: compact row -> entry row in the host `out`
+    int32_t count[4];
+    int32_t out_row[CAP];
 };
 
-/// Switches the calling thread to `dev` and back.  The engine's own thread lives on device 0.
 struct On {
     int prev = 0;
     explicit On(int dev) { cudaGetDevice(&prev); if (prev != dev) cudaSetDevice(dev); }
@@ -47,7 +45,7 @@ bool ck(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 
-}  // namespace
+}
 
 PeerExperts::~PeerExperts() { close(); }
 
@@ -94,11 +92,11 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     n_expert_ = n_expert;
     src_ = &src;
     res_.assign((size_t) (n_layers * n_expert), kNotResident);
-    {   // direct access both ways (NVLink or another P2P path): the prompt path copies activations and results over it
+    {
         int a = 0, b = 0;
         cudaDeviceCanAccessPeer(&a, 0, device);
         cudaDeviceCanAccessPeer(&b, device, 0);
-        if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) a = 0;   // test knob: pretend the pair has no P2P
+        if (const char* np = std::getenv("STRATA_PEER_NO_P2P"); np != nullptr && std::atoi(np) != 0) a = 0;
         p2p_ = a && b;
         if (p2p_) {
             On on0(0);
@@ -112,7 +110,6 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     }
     On on(device);
     device_ = device;
-    // scratch first, so the slots take what is really left
     int64_t ff = strata::kernels::cpu::FF;
     if (lay.native)
         for (const auto& f : lay.fmt) ff = std::max<int64_t>(ff, f.n_ff);
@@ -132,7 +129,6 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         ck(cudaMalloc(&d_scratch_, scratch), "scratch", err);
     if (!alloc_ok) { close(); return false; }
 
-    // the pairs the primary does not hold, in rank order, as many as fit
     size_t free_b = 0, total_b = 0;
     if (!ck(cudaMemGetInfo(&free_b, &total_b), "cudaMemGetInfo", err)) { close(); return false; }
     const uint64_t reserve = (uint64_t) std::max(reserve_mib, 128) << 20;
@@ -154,10 +150,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     const bool opened = lay.native ? cache_.open_sized(sizes, n_layers, n_expert, err)
                                    : cache_.open((int64_t) pick.size(), n_layers, n_expert, (int64_t) lay.max_blob, err);
     if (!opened) { err = "peer experts: " + err; close(); return false; }
-    // open() zeroes the arena with cudaMemset on the legacy stream, which is not ordered against the non-blocking
-    // refill stream: wait for it, or the zeroing can land on top of the fills
     if (!ck(cudaDeviceSynchronize(), "arena zeroing", err)) { close(); return false; }
-    // mapped reads: advise the next kAhead pairs so their reads overlap
     constexpr size_t kAhead = 256;
     const bool advise = src.advise_pairs(pick.data(), (int64_t) std::min(kAhead, pick.size()));
     for (size_t i = 0; i < pick.size(); ++i) {
@@ -170,7 +163,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
             close();
             return false;
         }
-        src.note_async_read(b, refill_);   // #1237
+        src.note_async_read(b, refill_);
         res_[(size_t) (pr.first * n_expert + pr.second)] = slot;
     }
     if (!ck(cudaStreamSynchronize(refill_), "fill", err)) { close(); return false; }
@@ -196,7 +189,6 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     if (n > CAP) { err = "peer experts: window too large"; return false; }
     Meta& m = *(Meta*) h_meta_;
     int groups = 0, rows = 0;
-    // distinct experts in routing order; each one's entries become compact rows
     for (int64_t i = 0; i < n; ++i) {
         if (kind[i] != 2) continue;
         bool seen = false;
@@ -224,7 +216,6 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
     m.count[1] = rows;
     entries_ += rows;
     launched_rows_ = rows;
-    // direct: x is the verifier's pinned (portable) doorbell row block - copied from where it is
     if (!direct) std::memcpy(h_x_, x, (size_t) (n_tok * H) * sizeof(float));
     On on(device_);
     const cudaStream_t s = stream_;
@@ -243,7 +234,7 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         err = "peer experts: only native packs are supported";
         return false;
     }
-    if (direct) {   // the rows straight into the host `out` (zero-copy, coalesced float4 writes)
+    if (direct) {
         try {
             strata::kernels::scatter_rows_f32(d_out_, out, dm->out_row, rows, H, s);
         } catch (const std::exception& e) { err = std::string("peer experts: scatter: ") + e.what(); return false; }
@@ -259,7 +250,6 @@ bool PeerExperts::finish(float* out, std::string& err) {
     const auto t0 = std::chrono::steady_clock::now();
     {
         On on(device_);
-        // spin on the stream (a blocking sync would sleep the pool thread and wake it late)
         cudaError_t e;
         while ((e = cudaStreamQuery(stream_)) == cudaErrorNotReady) {
         }
@@ -311,7 +301,7 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
         if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
                                 refill_), "refill", err))
             return false;
-        res_[out] = kNotResident;              // evicted now: the CPU computes it meanwhile
+        res_[out] = kNotResident;
         pending_.emplace_back((int32_t) in, slot);
         ++swaps_;
     }
@@ -329,4 +319,4 @@ void PeerExperts::apply_pending(bool wait) {
     pending_.clear();
 }
 
-}  // namespace strata::core
+}

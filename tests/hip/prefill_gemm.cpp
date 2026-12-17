@@ -1,4 +1,3 @@
-// BF16/F16 prefill through the actual engine GEMM path against a CPU reference.
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>

@@ -1,23 +1,13 @@
-// metal/kernels/gemv.metal - y[t][r] = W[r] . x[t] for a window of 1..8 tokens (dense projections, the shared
-// expert, the LM head), any format of quant.metal/units.metal.
-//
-// Shape of a threadgroup: SG simdgroups; KS of them split the row's units (KS = 1: no split), the other SG/KS cover
-// different rows.  In a simdgroup, LPR lanes share a row and 32/LPR rows run side by side; each lane holds NR rows.
-// The weights of a unit are decoded once and applied to every token.  Partial sums of a K split are added in a
-// fixed order (deterministic).
-
 struct GemvArgs {
     uint n_in;
     uint n_out;
     uint n_tok;
     uint row_bytes;
-    uint x_stride;   // floats between tokens' x rows
-    uint y_stride;   // floats between tokens' y rows
+    uint x_stride;
+    uint y_stride;
 };
 
-constant int NTOK [[function_constant(0)]];   // tokens of the window (1..8): the token loops are specialised
-// a bench probe (function constant 9): 1 = tokens past the first reuse token 0's x (no load; wrong values),
-// 2 = tokens past the first skip the combine (wrong values)
+constant int NTOK [[function_constant(0)]];
 constant int GEMV_PROBE [[function_constant(9)]];
 constant int gemv_probe = is_function_constant_defined(GEMV_PROBE) ? GEMV_PROBE : 0;
 
@@ -44,7 +34,6 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
     for (int r = 0; r < NR; ++r) rp[r] = W + (ulong)min(row0 + r, int(a.n_out) - 1) * a.row_bytes;
     const int s16n = int(a.n_in) / 16;
     if (gemv_probe == 3) {
-        // rows outer, tokens inner: one row's decoded unit in registers at a time (x re-read per row from L1)
         for (int u = u0 + li; u < u1; u += LPR)
             for (int r = 0; r < NR; ++r) {
                 float q[UNIT];
@@ -100,9 +89,6 @@ kernel void gemv(device const uchar* W [[buffer(0)]], device const float* xp [[b
 #endif
 GEMV_TYPES
 
-// The shared expert's gate and up in one dispatch: h[t][r] = silu(Wg[r] . x[t]) * (Wu[r] . x[t]), each with its own
-// format (and so its own prepared activation kind); h is written raw (its consumer reads raw activations).
-// KS = 1; tiles as gemv.  Buffers: Wg, xg (Wg's kind), Wu, xu (Wu's kind), s16, h, args (row_bytes = Wg's), rb_up.
 template <int F1, int F2, int LPR, int SG>
 kernel void gemv_pair(device const uchar* Wg [[buffer(0)]], device const float* xg [[buffer(1)]],
                       device const uchar* Wu [[buffer(2)]], device const float* xu [[buffer(3)]],
@@ -156,13 +142,8 @@ kernel void gemv_pair(device const uchar* Wg [[buffer(0)]], device const float* 
 #define GP(F1, F2) GP_(F1, F2)
 #define GP_ROW(F1) GP(F1, T_IQ3_S) GP(F1, T_IQ4_XS) GP(F1, T_Q2_0) GP(F1, T_Q3_K) GP(F1, T_Q4_K) GP(F1, T_Q5_K) GP(F1, T_Q6_K)
 GP_ROW(T_IQ3_S) GP_ROW(T_IQ4_XS) GP_ROW(T_Q2_0) GP_ROW(T_Q3_K) GP_ROW(T_Q4_K) GP_ROW(T_Q5_K) GP_ROW(T_Q6_K)
-// Q2_0 with raw activations (the shared expert's down reading the pair's raw h)
 GV_SET(T_Q2_0R)
 
-// gemv_cat: two matrices of the same format and n_in over the same x in one dispatch - rows [0, n_split) are W's
-// (into y), rows [n_split, n_out) are W2's (into y2, from its row 0).  Each row's arithmetic is gemv's (KS = 1), so the
-// outputs are bitwise the two separate GEMVs'.  (GDN's ssm_alpha + ssm_beta: 48 + 48 rows.)
-// Buffers: W, xp, s16, y, args (n_out = both), W2, y2, n_split.
 template <int F, int LPR, int NR, int SG>
 kernel void gemv_cat(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
                      device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],
@@ -210,11 +191,6 @@ kernel void gemv_cat(device const uchar* W [[buffer(0)]], device const float* xp
 GVC(T_BF16, 32, 1, 4) GVC(T_BF16, 32, 1, 8) GVC(T_BF16, 16, 1, 4) GVC(T_BF16, 32, 2, 4)
 GVC(T_F32, 32, 1, 4) GVC(T_F32, 32, 1, 8) GVC(T_F32, 16, 1, 4) GVC(T_F32, 32, 2, 4)
 
-// gemv_x: gemv (KS = 1) with the window's prepared x (the format's plane, NTOK rows, and its per-16 sums) staged in
-// threadgroup memory once per threadgroup, so the per-unit x reads of every token come from threadgroup memory
-// instead of L1 (on the M4 the x traffic through L1 - 4 B a weight a token, shared by the rows in a simdgroup - is
-// what a window token costs).  Same tile meaning and the same arithmetic as gemv_<F>_<LPR>_<NR>_<SG>_1: bitwise.
-// Dynamic threadgroup memory 0: 4 * NTOK * (n_in + n_in / 16) bytes.
 template <int F, int LPR, int NR, int SG>
 kernel void gemv_x(device const uchar* W [[buffer(0)]], device const float* xp [[buffer(1)]],
                    device const float* s16 [[buffer(2)]], device float* y [[buffer(3)]], constant GemvArgs& a [[buffer(4)]],

@@ -15,7 +15,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import setup  # noqa: E402
+import setup
 
 
 def engine(folder: Path, version: str, exe: bytes) -> None:
@@ -48,7 +48,7 @@ class KeepPrevious(unittest.TestCase):
             self.assertEqual(setup.rollback_engine(), 0)
             self.assertEqual((self.eng / "strata.exe").read_bytes(), b"old")
             self.assertEqual(setup.engine_version_of(self.eng), "0.1.39")
-            self.assertEqual(setup.engine_version_of(prev), "0.1.40")     # forward again
+            self.assertEqual(setup.engine_version_of(prev), "0.1.40")
             self.assertEqual(setup.rollback_engine(), 0)
             self.assertEqual((self.eng / "strata.exe").read_bytes(), b"new")
 
@@ -68,7 +68,7 @@ class KeepPrevious(unittest.TestCase):
         for version, exe in (("0.1.39", b"b"), ("0.1.40", b"c")):
             engine(self.new, version, exe)
             setup.install_unpacked(self.new, self.eng)
-            for p in self.new.iterdir():          # (get_prebuilt removes what is left of the unpack)
+            for p in self.new.iterdir():
                 p.unlink() if p.is_file() else None
         self.assertEqual(setup.engine_version_of(self.eng / ".previous"), "0.1.39")
 

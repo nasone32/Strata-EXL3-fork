@@ -1,13 +1,3 @@
-// src/prefill/gemm_bf16_parity.cu - Gemm::bf16 against cuBLAS's own BF16 product (GPU, synthetic, no model).
-//
-// Below sm_80 (no BF16 tensor cores) Gemm::bf16 converts the weight and the activations to FP16 and runs the FP16
-// tensor-core GEMM (Volta by default, Turing with STRATA_BF16_TC=1) or widens them to fp32 (Pascal); everywhere else
-// it is the cuBLAS BF16 call itself.  (On Pascal the cuBLAS BF16 reference itself may be refused: the test then fails
-// at the reference, which says so.)  This
-// checks the result against cublasGemmEx on the same BF16 inputs, within fp32-accumulation rounding, over the prompt
-// path's shapes: the hyper-connection down / up projections, the router and indexer rows, the PLE value matrix, a T
-// large enough to slice the activations, beta = 1 accumulation (the bf16x2 low parts) and an output row stride wider
-// than N.  --bench adds the time of each against the cuBLAS BF16 product.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -27,7 +17,7 @@
 
 namespace {
 
-uint16_t to_bf16(float f) {   // round to nearest even
+uint16_t to_bf16(float f) {
     uint32_t u;
     std::memcpy(&u, &f, 4);
     u += 0x7fffu + ((u >> 16) & 1u);
@@ -35,11 +25,6 @@ uint16_t to_bf16(float f) {   // round to nearest even
 }
 
 bool ok_or(dpct::err0 e, const char *what) {
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
 
     return e == 0;
 }
@@ -49,7 +34,7 @@ struct Shape {
     const char* what;
 };
 
-}  // namespace
+}
 
 int main(int argc, char **argv) try {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -88,9 +73,9 @@ int main(int argc, char **argv) try {
         const int64_t ldy = s.ldy > 0 ? s.ldy : s.N;
         std::vector<uint16_t> x((size_t) (s.T * s.K)), xlo(x.size()), w((size_t) (s.N * s.K));
         for (size_t i = 0; i < x.size(); ++i) {
-            const float v = 3.0f * nd(rng);          // activations: normalized, a few units
+            const float v = 3.0f * nd(rng);
             x[i] = to_bf16(v);
-            xlo[i] = to_bf16(1e-3f * nd(rng));       // a bf16x2 low part
+            xlo[i] = to_bf16(1e-3f * nd(rng));
         }
         for (auto& v : w) v = to_bf16(0.02f * nd(rng));
         uint16_t *dx = nullptr, *dxlo = nullptr, *dw = nullptr;
@@ -116,42 +101,16 @@ int main(int argc, char **argv) try {
                                        ybytes, dpct::get_in_order_queue())),
                   "ref");
         if (!ok) return 1;
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         dpct::get_in_order_queue().memcpy(dx, x.data(), x.size() * 2).wait();
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         dpct::get_in_order_queue().memcpy(dxlo, xlo.data(), xlo.size() * 2).wait();
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         dpct::get_in_order_queue().memcpy(dw, w.data(), w.size() * 2).wait();
         dpct::get_in_order_queue().memset(dy, 0, ybytes).wait();
         dpct::get_in_order_queue().memset(dr, 0, ybytes).wait();
 
-        // the product under test: X . W^T, then the low part added with beta = 1
         gemm.bf16(dx, dw, dy, s.T, s.N, s.K, ldy);
         gemm.bf16(dxlo, dw, dy, s.T, s.N, s.K, ldy, 1.0f);
-        // the reference: cuBLAS on the BF16 inputs, the same two calls
         const float one = 1.0f, zero = 0.0f;
         auto ref = [&](const uint16_t* X, float beta) {
-            /*
-            DPCT1020: Migration of cublasGemmEx, if it is called from
-            __global__ or __device__ function, is not supported. You may need to
-            redesign the code to use the host-side dpct::blas::gemm instead,
-            which submits this call to the SYCL queue automatically.
-            */
             return cublasGemmEx(
                 h, oneapi::mkl::transpose::trans,
                 oneapi::mkl::transpose::nontrans, (int)s.N, (int)s.T, (int)s.K,
@@ -177,7 +136,6 @@ int main(int argc, char **argv) try {
                 worst = std::max(worst, (double) std::fabs(a - b));
                 mag = std::max(mag, (double) std::fabs(b));
             }
-        // the untouched columns of a wider row stride stay as they were
         for (int64_t t = 0; t < s.T && ldy > s.N; ++t)
             for (int64_t c = s.N; c < ldy; ++c)
                 if (y[(size_t) (t * ldy + c)] != 0.0f) ++bad;

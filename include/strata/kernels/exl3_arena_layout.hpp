@@ -8,8 +8,6 @@
 
 namespace strata::kernels {
 
-// Rank-major backing: [slot rank][owned layers][gate/up/down planes]. All plane starts
-// and rank boundaries are 256-byte aligned. No allocation or residency policy lives here.
 struct Exl3ArenaLayout {
     using Planes = std::array<size_t, 9>;
     std::vector<Planes> offsets;
@@ -42,4 +40,4 @@ struct Exl3ArenaLayout {
     }
 };
 
-} // namespace strata::kernels
+}

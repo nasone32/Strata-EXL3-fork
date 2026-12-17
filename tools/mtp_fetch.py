@@ -26,27 +26,17 @@ import time
 import urllib.error
 import urllib.request
 
-# #214: a fixed commit of the checkpoint (its `sha` from https://huggingface.co/api/models/Qwen/Qwen3.8-Flash-Next
-# on 2026-09-30), so every install reads the same tensors; STRATA_MTP_REVISION overrides it (e.g. main).  When the
-# repository no longer has it, the current files are read instead, with a message (resolve_repo).
 PINNED_REVISION = "de4b8e4d43b917e7706784d8bb445c9af86a3540"
 REVISION = os.environ.get("STRATA_MTP_REVISION") or PINNED_REVISION
-# #495: HF_ENDPOINT (a mirror, e.g. https://hf-mirror.com) serves the same revision; the SHA256 checks below still apply
 HF_ENDPOINT = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or "https://huggingface.co"
 REPO = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % REVISION
-PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION   # SHA256's revision
-# STRATA_SOURCE=modelscope (setup's --source): the same checkpoint from ModelScope.  It serves the repository's current
-# files, not a pinned revision, so REPO and PINNED are one URL here: every tensor is still checked against the pinned
-# revision's SHA256 below, so a tensor that differs from it is caught, not used.
+PINNED = HF_ENDPOINT + "/Qwen/Qwen3.8-Flash-Next/resolve/%s/" % PINNED_REVISION
 if (os.environ.get("STRATA_SOURCE") or "").strip().lower() in ("ms", "modelscope"):
     MS_ENDPOINT = (os.environ.get("MODELSCOPE_ENDPOINT") or "").strip().rstrip("/") or "https://www.modelscope.cn"
     REPO = PINNED = MS_ENDPOINT + "/models/Qwen/Qwen3.8-Flash-Next/resolve/master/"
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F8_E4M3": 1, "I64": 8, "I32": 4}
-BAD = 3                                             # `verify`'s exit code: a tensor is missing or corrupt
+BAD = 3
 
-# #327: sha256 of every MTP tensor's bytes at PINNED_REVISION (two independent fetches agree, and 29 of them were read
-# again from that revision; the two expert tensors' first and last 16 MiB), so a mirror that ignored the
-# Range header (it sent the shard's start: its JSON header) is caught, and an install it corrupted is fetched again.
 SHA256 = {
     "mtp.fc_embedding.weight":
         "241d6e87ded317a61b1aeb3ca4e28c53f1caba09ad5be66092e91fe5e3e14751",
@@ -126,7 +116,7 @@ def get(url, start=None, end=None, retries=4):
             if start is not None and len(data) != end - start + 1:
                 raise IOError("short range read: %d of %d" % (len(data), end - start + 1))
             return data
-        except Exception as e:  # network errors are retried, then surfaced
+        except Exception as e:
             if attempt == retries - 1:
                 raise
             time.sleep(2 ** attempt)
@@ -169,7 +159,7 @@ def resolve_repo():
                   file=sys.stderr)
             REPO = REPO.replace("/resolve/%s/" % REVISION, "/resolve/main/")
     except OSError:
-        pass                                        # no answer: get() retries and reports it
+        pass
     return REPO
 
 
@@ -220,8 +210,6 @@ def fetch(out, only):
                 inv = json.load(f)
         except ValueError:
             inv = None
-    # The byte ranges belong to one revision: an inventory read from another repository or revision is read again,
-    # and a tensor fetched from there is not resumed - it is kept only when it is the pinned revision's (sha256).
     same = isinstance(inv, dict) and inv.get("repo") == REPO
     rows = inv["tensors"] if same else inventory(out)
     os.makedirs(tdir, exist_ok=True)
@@ -252,7 +240,7 @@ def fetch(out, only):
             digest = sha256_of(path)
             if want is None or digest == want:
                 break
-            os.remove(path)                         # wrong bytes (#327): the whole tensor again, once
+            os.remove(path)
             if attempt:
                 sys.exit("%s: sha256 %s is not the checkpoint's %s - the download source sends wrong data (a mirror "
                          "that ignores Range requests?)" % (r["name"], digest, want))
@@ -301,7 +289,7 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--only")
     a = ap.parse_args()
-    if a.cmd == "verify":                           # offline: the hashes are the pinned revision's
+    if a.cmd == "verify":
         bad = verify(a.out)
         for name in bad:
             print("MTP tensor missing or corrupt: %s" % name, file=sys.stderr)

@@ -10,7 +10,7 @@ import argparse, json, re, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from batch_test import Engine, tokenizer  # noqa: E402
+from batch_test import Engine, tokenizer
 
 DOC = ("The history of the printing press begins with movable type in East Asia and continues with Gutenberg's "
        "press in Mainz around 1450, which spread across Europe within decades, lowered the cost of books, changed "
@@ -34,7 +34,6 @@ def gen(eng, out, ids, n):
 
 
 def run(a, cfg, tok, with_b):
-    # STRATA_SNAPSHOT_VERIFY: the engine reads the restored draft ring back (on the GPU that holds it) after a restore
     eng = Engine(a.exe, cfg, 0, {"STRATA_IQ_MT_MIN": "1", "STRATA_SNAPSHOT_VERIFY": "1"}, a.extra.split())
     out = eng.lines()
     pa = tok.encode(chat(DOC * a.repeat + "\nSummarize this text in five sentences."), parse_special=True)
@@ -48,7 +47,7 @@ def run(a, cfg, tok, with_b):
     t0 = time.time()
     got, done = gen(eng, out, follow, a.max_new)
     dt = time.time() - t0
-    if with_b:   # B again: A is parked a second time, from retained K/V (every stage's) - only its new tail copied
+    if with_b:
         gen(eng, out, pb, 8)
     eng.send("QUIT")
     eng.p.wait(timeout=180)

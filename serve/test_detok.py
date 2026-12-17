@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
-from serve.server import Detokenizer  # noqa: E402
+from serve.server import Detokenizer
 
 
 def find_tokenizer():
@@ -78,7 +78,7 @@ class Detok(unittest.TestCase):
     def test_random_ids_and_broken_bytes(self):
         rng = random.Random(5)
         n = len(self.tok.tokens)
-        for _ in range(20):   # random ids: split and invalid UTF-8 sequences everywhere (no U+FFFD token itself)
+        for _ in range(20):
             ids = [rng.randrange(n) for _ in range(300)]
             ids = [t for t in ids if "\ufffd" not in self.tok.decode([t], errors="strict" if False else "replace")
                    or len(self.tok.token_bytes(t)) < 3]
@@ -103,7 +103,6 @@ class Detok(unittest.TestCase):
         self.assertLess(late, early * 5 + 0.002)
 
 
-# ------------------------------------------------------------------ #268: the heap BPE for long words
 _REAL = []
 
 
@@ -132,12 +131,12 @@ def random_text(rng, n_pieces=40):
         return "".join(chr(rng.randint(lo, hi)) for _ in range(k))
 
     kinds = [
-        lambda: run(0x4E00, 0x9FFF, rng.randint(1, 400)),                       # CJK
-        lambda: run(0xAC00, 0xD7A3, rng.randint(1, 200)),                       # Hangul syllables
+        lambda: run(0x4E00, 0x9FFF, rng.randint(1, 400)),
+        lambda: run(0xAC00, 0xD7A3, rng.randint(1, 200)),
         lambda: "".join(chr(0x1100 + rng.randrange(19)) + chr(0x1161 + rng.randrange(21))
-                        for _ in range(rng.randint(1, 60))),                    # conjoining jamo
+                        for _ in range(rng.randint(1, 60))),
         lambda: "".join(rng.choice("aeiouxyz") + run(0x0300, 0x036F, rng.randint(0, 4))
-                        for _ in range(rng.randint(1, 80))),                    # combining marks
+                        for _ in range(rng.randint(1, 80))),
         lambda: "https://example.com/" + "/".join(run(0x61, 0x7A, rng.randint(1, 12))
                                                   for _ in range(rng.randint(1, 20))) + "?q=" + run(0x30, 0x39, 8),
         lambda: "".join(rng.choice(["var ", "a=", "b", "(", ")", "{", "}", ";", "function", "return", "x", "+",
@@ -178,7 +177,7 @@ def synthetic_tokenizer(seed=268, n_merges=1500):
             continue
         i = rng.randrange(len(w) - 1)
         a, b = w[i], w[i + 1]
-        w[i:i + 2] = [a + b]                        # learn in place, so later merges build on earlier ones
+        w[i:i + 2] = [a + b]
         if a + b in have or f"{a} {b}" in merges:
             continue
         merges.append(f"{a} {b}")
@@ -210,7 +209,7 @@ class ThreadedEncode(unittest.TestCase):
                     for t, w in zip(texts, want):
                         if tok.encode(t) != w:
                             errors.append("mismatch")
-            except Exception as e:                  # noqa: BLE001
+            except Exception as e:
                 errors.append(repr(e))
 
         ts = [threading.Thread(target=work) for _ in range(8)]
@@ -227,8 +226,8 @@ class HeapBpe(unittest.TestCase):
     def parity(self, tok, texts):
         for k, text in enumerate(texts):
             for ps in (False, True):
-                old = encode_with(tok, text, ps, 10 ** 9)           # the scan for every word
-                self.assertEqual(encode_with(tok, text, ps, 0), old, f"text {k} parse_special={ps}")   # the heap
+                old = encode_with(tok, text, ps, 10 ** 9)
+                self.assertEqual(encode_with(tok, text, ps, 0), old, f"text {k} parse_special={ps}")
                 self.assertEqual(tok.encode(text, parse_special=ps), old, f"text {k} parse_special={ps}")
 
     def test_words_directly(self):
@@ -263,7 +262,7 @@ class HeapBpe(unittest.TestCase):
 
     def check_speed(self, tok):
         rng = random.Random(4)
-        text = "".join(chr(rng.randint(0x4E00, 0x9FFF)) for _ in range(8192))       # one 24K-byte piece
+        text = "".join(chr(rng.randint(0x4E00, 0x9FFF)) for _ in range(8192))
         t0 = time.perf_counter()
         ids = tok.encode(text)
         took = time.perf_counter() - t0

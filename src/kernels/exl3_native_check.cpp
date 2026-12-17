@@ -1,7 +1,3 @@
-// src/kernels/exl3_native_check.cpp - what the dense EXL3 linears would cost if they were requantized to a
-// ggml K-quant at load and served by the engine's native MMVQ instead of decoded from the trellis.
-//
-// Usage: strata-exl3-native <model_dir> <base_name> [q4k|q5k]
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/kernels/exl3.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -33,7 +29,6 @@ int main(int argc, char** argv) {
         const int n_in = ki * 16, n_out = nj * 16;
         std::printf("%s: in=%d out=%d bits=%d cb=%d\n", argv[2], n_in, n_out, L.bits, L.cb);
 
-        // ---- 1. reconstruct to fp16 on the GPU (the reconstruct takes DEVICE pointers: upload first)
         const int words = 256 * L.bits / 16;
         uint16_t *d_tr = nullptr, *d_suh = nullptr, *d_svh = nullptr, *d_w = nullptr;
         if (cudaMalloc(&d_tr, (size_t) ki * nj * words * 2) != cudaSuccess ||
@@ -46,13 +41,11 @@ int main(int argc, char** argv) {
         exl3_reconstruct_weight(d_tr, ki, nj, L.bits, L.cb, d_suh, d_svh, d_w, nullptr);
         const cudaError_t re = cudaDeviceSynchronize();
         if (re != cudaSuccess) { std::fprintf(stderr, "reconstruct failed: %s\n", cudaGetErrorString(re)); return 1; }
-        // the reconstruct is [in][out]; a block quant stores a row of n_in per output
         uint16_t* d_wt = nullptr;
         if (cudaMalloc(&d_wt, (size_t) n_in * n_out * 2) != cudaSuccess) { std::fprintf(stderr, "malloc\n"); return 1; }
         exl3_transpose_f16(d_w, d_wt, n_in, n_out, nullptr);
         std::vector<uint16_t> h_w((size_t) n_in * n_out);
         (void) cudaMemcpy(h_w.data(), d_wt, h_w.size() * 2, cudaMemcpyDeviceToHost);
-        // ---- 1b. orientation check against the CPU reconstruct
         {
             std::vector<uint16_t> cpu_w((size_t) n_in * n_out);
             strata::kernels::cpu::exl3_reconstruct_weight(L.trellis, L.ki, L.nj, L.bits,
@@ -78,7 +71,6 @@ int main(int argc, char** argv) {
             std::printf("orientation: as-is rel %.3e, transposed rel %.3e\n", std::sqrt(same / den), std::sqrt(transp / den));
         }
 
-        // ---- 2. requantize on the CPU, one row at a time (ggml's own from_float)
         const size_t row_bytes = ggml_row_size(type, n_in);
         std::vector<uint8_t> q(row_bytes * (size_t) n_out);
         const ggml_type_traits* tr = ggml_get_type_traits(type);
@@ -103,7 +95,6 @@ int main(int argc, char** argv) {
                     std::chrono::duration<double>(tq1 - tq0).count());
         (void) cudaFree(d_w);
 
-        // ---- 3. the two GEMVs on the same matrix
         void* d_q = nullptr; void* d_scratch = nullptr; float* d_x = nullptr; float* d_y = nullptr;
         if (cudaMalloc(&d_q, q.size()) != cudaSuccess || cudaMalloc(&d_scratch, native_q8_1_bytes(n_in)) != cudaSuccess ||
             cudaMalloc(&d_x, (size_t) n_in * 4) != cudaSuccess || cudaMalloc(&d_y, (size_t) n_out * 4) != cudaSuccess) {
@@ -111,7 +102,6 @@ int main(int argc, char** argv) {
         }
         (void) cudaMemcpy(d_q, q.data(), q.size(), cudaMemcpyHostToDevice);
         {
-            // a NONZERO input: a zeroed one makes both GEMVs output zero and their difference meaningless
             std::vector<float> x((size_t) n_in);
             for (int i = 0; i < n_in; ++i) x[(size_t) i] = std::sin(0.37f * (float) i) * 0.3f;
             (void) cudaMemcpy(d_x, x.data(), x.size() * 4, cudaMemcpyHostToDevice);

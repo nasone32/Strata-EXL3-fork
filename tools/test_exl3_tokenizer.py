@@ -11,9 +11,6 @@ from strata_tokenizer import BYTE_TO_UNICODE, QWEN35_PATTERN, Tokenizer
 
 SCRIPT = Path(__file__).resolve().parent / "exl3/tokenizer_to_pack.py"
 
-# MiMo v2's own declared split (tokenizer.json pre_tokenizer), as the real repo ships it: qwen35's
-# `[\p{L}\p{M}]+` letter run this is not, and the difference changes ids (a combining mark becomes its
-# own punctuation piece here).
 MIMO_PATTERN = (r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*"
                 r"|\s*[\r\n]+|\s+(?!\S)|\s+")
 
@@ -40,7 +37,7 @@ class ExportTokenizer(unittest.TestCase):
             for token, index in raw.items(): tokens[index] = token
             types = json.loads((exported / "token_type.json").read_text())
             cfg = json.loads((exported / "tokenizer.json").read_text())
-            self.assertEqual(cfg["pre_pattern"], QWEN35_PATTERN)   # no model_type: the qwen path, unchanged
+            self.assertEqual(cfg["pre_pattern"], QWEN35_PATTERN)
             tk = Tokenizer(tokens, [], types)
             for text in ["Hello!", "你好🌍", "def f(x):\n  return x + 1", "<|im_end|>"]:
                 self.assertEqual(tk.decode(tk.encode(text, parse_special=True)), text)
@@ -56,7 +53,7 @@ class ExportTokenizer(unittest.TestCase):
             hf = root / "hf"
             hf.mkdir()
             vocab = {token: byte for byte, token in BYTE_TO_UNICODE.items()}
-            vocab.update({"in": 256, "Ġt": 257})     # the two merges' results, as a base vocab carries them
+            vocab.update({"in": 256, "Ġt": 257})
             added = [{"id": 258, "content": "<|endoftext|>", "special": True},
                      {"id": 259, "content": "<|im_start|>", "special": True},
                      {"id": 260, "content": "<|im_end|>", "special": True},
@@ -91,23 +88,22 @@ class ExportTokenizer(unittest.TestCase):
             self.assertEqual((cfg["mask_token_id"], cfg["mask_token"]), (270, "<|mask|>"))
             self.assertEqual(cfg["added_special_tokens"], [dict(a, special=a["special"]) for a in added])
             self.assertEqual((exported / "chat_template.jinja").read_text(),
-                             "<|im_start|>user\n{% raw x %}")     # no separate file: the embedded one
+                             "<|im_start|>user\n{% raw x %}")
             raw = json.loads((exported / "vocab.json").read_text(encoding="utf-8"))
-            self.assertEqual(len(raw), 300)                       # padded to the config's vocab_size
+            self.assertEqual(len(raw), 300)
             tokens = [None] * len(raw)
             for token, index in raw.items(): tokens[index] = token
             types = json.loads((exported / "token_type.json").read_text())
             self.assertEqual(tokens[270], "<|mask|>")
-            self.assertEqual(types[270], 5)                       # UNUSED: never matched, never emitted
+            self.assertEqual(types[270], 5)
             self.assertEqual(tokens[299], "<|reserved_299|>")
-            self.assertEqual(tokens[261], "<think>")              # special=false -> USER_DEFINED, always matched
+            self.assertEqual(tokens[261], "<think>")
             self.assertEqual(types[261], 4)
             tk = Tokenizer(tokens, ["i n", "Ġ t"], types, pre_pattern=cfg["pre_pattern"],
                            normalizer=cfg["normalizer"])
             for text in ["Hello!", "你好🌍", "in it", "<|im_end|><think>"]:
                 self.assertEqual(tk.decode(tk.encode(text, parse_special=True)), text, text)
             self.assertEqual(tk.encode("<|im_end|>", parse_special=True), [260])
-            # NFC, as declared: the round trip is the composed form, exactly the HF tokenizer's own
             self.assertEqual(tk.decode(tk.encode("e\u0301")), unicodedata.normalize("NFC", "e\u0301"))
 
 

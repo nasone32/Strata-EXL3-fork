@@ -1,16 +1,10 @@
-// metal/kernels/glue.metal - small elementwise steps between the big kernels (after quant/units/moe.metal).
-//
-//   swiglu_prep    h = silu(g) * u for the shared expert, written as prepared activations (xprep layout)
-//   moe_combine_sh bo[t] = sum_k ye[entry(t, k)] + sigmoid(sg[t]) * ysh[t]   (k in order)
-
 struct GlueArgs {
-    uint n;        // vector width
+    uint n;
     uint n_tok;
     uint n_embd;
     uint topk;
 };
 
-// grid (n / 16, n_tok), 16 threads: one group of 16 values
 kernel void swiglu_prep(device const float* g [[buffer(0)]], device const float* u [[buffer(1)]],
                         device float* xp [[buffer(2)]], constant GlueArgs& a [[buffer(3)]],
                         uint3 tg [[threadgroup_position_in_grid]], ushort j [[thread_index_in_threadgroup]]) {
@@ -46,9 +40,6 @@ kernel void moe_combine_sh(device const float* ye [[buffer(0)]], device const in
     bo[gid] = fma(gs, ysh[gid], s);
 }
 
-// slc_touch: reads n16 16-byte words (a weight range the next kernels will need) so they sit in the SLC; the xor is
-// written only if it equals a value it never takes (keeps the loads alive).  grid (ceil(n16 / 1024)), 256 threads,
-// 4 words a thread.
 kernel void slc_touch(device const uint4* src [[buffer(0)]], device uint* sink [[buffer(1)]], constant uint& n16 [[buffer(2)]],
                       uint gid [[thread_position_in_grid]]) {
     uint s = 0;

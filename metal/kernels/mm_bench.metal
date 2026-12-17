@@ -1,7 +1,3 @@
-// metal/kernels/mm_bench.metal - matrix throughput probes (mm_bench.cpp): C[M][N] = A[M][K] . B[N][K]^T, fp32 out.
-//   mpp_mm<T, TM, TN, SG>   Metal 4 MetalPerformancePrimitives matmul2d (the M5's neural accelerators), a TM x TN
-//                           tile of C per threadgroup, K dynamic, A and B straight from device memory
-//   sg_mm<T>                simdgroup_matrix 8x8, a 32 x 32 tile per simdgroup (4 x 4 accumulators), 4 simdgroups
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace mpp::tensor_ops;
 
@@ -10,7 +6,6 @@ struct MmArgs { int M, N, K; };
 template <typename T, int TM, int TN, int SG>
 kernel void mpp_mm(device T* A [[buffer(0)]], device T* B [[buffer(1)]], device float* C [[buffer(2)]],
                    constant MmArgs& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]]) {
-    // extents are (inner, outer): A is M rows of K, B is N rows of K, C is M rows of N
     tensor<device T, dextents<int32_t, 2>, tensor_inline> tA(A, dextents<int32_t, 2>(a.K, a.M));
     tensor<device T, dextents<int32_t, 2>, tensor_inline> tB(B, dextents<int32_t, 2>(a.K, a.N));
     tensor<device float, dextents<int32_t, 2>, tensor_inline> tC(C, dextents<int32_t, 2>(a.N, a.M));
@@ -30,7 +25,6 @@ MPP(half, 32, 32, 2) MPP(half, 16, 32, 1) MPP(half, 16, 16, 1) MPP(half, 128, 48
 MPP(float, 64, 32, 4) MPP(float, 64, 64, 4) MPP(float, 128, 64, 4)
 MPP(bfloat, 64, 64, 4) MPP(bfloat, 128, 64, 4)
 
-// simdgroup_matrix: threadgroup tile 64 x 64 (4 simdgroups x 32 x 32), K in steps of 8, operands from device memory
 template <typename T>
 kernel void sg_mm(device const T* A [[buffer(0)]], device const T* B [[buffer(1)]], device float* C [[buffer(2)]],
                   constant MmArgs& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
@@ -53,8 +47,6 @@ template [[host_name("sg_mm_half")]] kernel decltype(sg_mm<half>) sg_mm<half>;
 template [[host_name("sg_mm_float")]] kernel decltype(sg_mm<float>) sg_mm<float>;
 
 
-// the element layout of single-simdgroup matmul2d cooperative tensors (right input, left input, destination) for a
-// TM x TN x TK descriptor: out[((which * 32 + lane) * 128 + i) * 4 + (0, 1)] = the two indices, [2] = capacity
 template <int TM, int TN, int TK>
 kernel void coop_layout(device int* out [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]]) {
     constexpr auto desc = matmul2d_descriptor(TM, TN, TK, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);

@@ -17,7 +17,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 
 class LlamaSourceArchive(unittest.TestCase):
@@ -40,7 +40,6 @@ class LlamaSourceArchive(unittest.TestCase):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         stack.enter_context(mock.patch.object(setup, "ROOT", self.root))
-        # a plain path: download() copies it (file:// plus a Windows drive letter is not one)
         stack.enter_context(mock.patch.object(setup, "LLAMA_CPP_ZIP", str(self.source)))
         stack.enter_context(mock.patch.object(setup.urllib.request, "urlopen",
                                              side_effect=AssertionError("test must not use the network")))
@@ -85,14 +84,13 @@ class LlamaSourceArchive(unittest.TestCase):
         self.assert_cache_removed()
 
     def test_truncated_cached_zip_is_removed(self):
-        self.cached(self.source.read_bytes()[:-22])  # missing the end-of-central-directory record
+        self.cached(self.source.read_bytes()[:-22])
         with self.assertRaises(zipfile.BadZipFile):
             setup.get_llama_cpp()
         self.assert_cache_removed()
         self.assert_installed(setup.get_llama_cpp())
 
     def test_crc_failure_during_extraction_is_removed_and_the_next_call_recovers(self):
-        # Keep the ZIP directory intact; the second member fails its CRC after the first was extracted.
         self.cached(self.source.read_bytes().replace(b"gguf fixture", b"BAD! fixture", 1))
         self.llama.mkdir()
         user_file = self.llama / "user-file.txt"

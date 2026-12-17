@@ -38,7 +38,7 @@ using ns::queue_ptr;
 namespace detail {
 using ns::detail::get_pointer_attribute;
 using ns::detail::pointer_access_attribute;
-} // namespace detail
+}
 
 inline sycl::queue &get_default_queue() {
 #if USE_DPCT_HELPER
@@ -116,7 +116,7 @@ inline sycl::event enqueue_free(const std::vector<void *> &pointers,
 #endif
 }
 
-} // namespace cs
-} // namespace dpct
+}
+}
 
-#endif // __DPCT_COMPAT_SERVICE_HPP__
+#endif

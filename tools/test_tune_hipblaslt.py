@@ -118,7 +118,6 @@ class TuneHipblasLtTests(unittest.TestCase):
                 self.assertEqual(cm.exception.code, 2)
 
     def test_find_tuner_bin_priority_and_cmake_fallback(self):
-        # CMakeCache.txt without built binary -> dry-run reports cmake --build without executing it.
         bdir = self.root / "build-hip-exl3"
         bdir.mkdir(parents=True)
         (bdir / "CMakeCache.txt").write_text("# cache\n", encoding="utf-8")
@@ -126,13 +125,11 @@ class TuneHipblasLtTests(unittest.TestCase):
         self.assertEqual(bin_p, bdir / self.tuner_name)
         self.assertEqual(build_cmd, ["cmake", "--build", str(bdir), "--target", "tune_hipblaslt", "-j4"])
 
-        # Existing binary in later dir beats unbuilt CMakeCache.txt.
         eng_bin = self._make_exec(self.root / "engine" / self.tuner_name)
         bin_p2, build_cmd2 = tuner.find_tuner_bin(root=self.root, allow_build=False)
         self.assertEqual(bin_p2, eng_bin)
         self.assertIsNone(build_cmd2)
 
-        # Higher-priority build-qwen4-exl3-hip wins over engine.
         q4_bin = self._make_exec(self.root / "build-qwen4-exl3-hip" / self.tuner_name)
         bin_p3, _ = tuner.find_tuner_bin(root=self.root, allow_build=False)
         self.assertEqual(bin_p3, q4_bin)
@@ -170,7 +167,6 @@ class TuneHipblasLtTests(unittest.TestCase):
         self.assertAlmostEqual(summary["max_speedup"], 6.2)
         self.assertEqual(summary["max_shape"]["solution_id"], 1277)
 
-        # Shape-level lt_unsupported is parsed; per-candidate lt_unsupported (with heuristic_index) is ignored.
         self.assertIsNone(tuner.parse_lt_unsupported_line(
             "lt_unsupported dtype=f16 T=32 N=4096 K=16384 ldy=4096 heuristic_index=2 solution_id=1277 status=other(1)"
         ))
@@ -181,16 +177,13 @@ class TuneHipblasLtTests(unittest.TestCase):
         self.assertEqual(u["status"], "no_valid_heuristics")
 
     def test_merge_canonical_sort_and_end_to_end_fake_tuner(self):
-        # A fake tuner that writes a raw table and prints meta + lt_best lines.
         fake_tuner, explicit = self._fake_tuner()
         self.assertTrue(fake_tuner.is_file())
         if os.name == "nt":
-            # The .cmd wrapper starts cmd.exe, which needs the system environment this test clears.
             system_env = patch.dict(os.environ, self.system_env)
             system_env.start()
             self.addCleanup(system_env.stop)
 
-        # First run: qwen38 -> creates cache table.
         with contextlib.redirect_stdout(io.StringIO()) as out1:
             rc1 = tuner.main([*explicit, "--preset", "qwen38"], root=self.root)
         self.assertEqual(rc1, 0)
@@ -206,7 +199,6 @@ class TuneHipblasLtTests(unittest.TestCase):
             "f16 1280 2560 1280 512 1277",
         ])
 
-        # Second run: qwen4 with default --merge preserves untouched qwen38 row, replaces overlap, sorts canonically.
         with contextlib.redirect_stdout(io.StringIO()) as out2:
             rc2 = tuner.main([*explicit, "--preset", "qwen4"], root=self.root)
         self.assertEqual(rc2, 0)
@@ -221,7 +213,6 @@ class TuneHipblasLtTests(unittest.TestCase):
             "f16 1280 2560 1280 512 1278",
         ])
 
-        # Third run: --no-merge drops the old qwen38 row.
         with contextlib.redirect_stdout(io.StringIO()):
             rc3 = tuner.main([*explicit, "--preset", "qwen4", "--no-merge"], root=self.root)
         self.assertEqual(rc3, 0)

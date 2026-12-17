@@ -53,7 +53,7 @@ static void check(Exl3RoutePlan& plan, const std::vector<int32_t>& ids, int toke
 int main() {
     try {
         Exl3RoutePlan plan;
-        check(plan, {7, 1, 7, 1, 2, 7}, 2, 3, 8); // shared experts, including a duplicate within a row
+        check(plan, {7, 1, 7, 1, 2, 7}, 2, 3, 8);
         check(plan, {}, 0, 10, 512);
         std::mt19937 random(7319);
         for (int i = 0; i < 1000; ++i) {
@@ -65,7 +65,6 @@ int main() {
         std::vector<int32_t> large(32768 * 10);
         for (auto& id : large) id = (int32_t) (random() % 512);
         check(plan, large, 32768, 10, 512);
-        // Repeated references represent work, not multiple uploads of one expert.
         require(plan.experts.size() == 512 && plan.destinations.size() == large.size());
         for (int invalid : {-1, 512}) {
             bool rejected = false;

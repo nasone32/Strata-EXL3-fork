@@ -1,8 +1,3 @@
-// The resident RAM mode with a layer split: the compact copy holds the experts no stage's cache holds AND each
-// stage's LEND REGION - the experts in the cache slots the prompt path borrows - so a prompt streams the
-// borrowed experts from RAM instead of reading the model files through page faults.  Runs on a CPU-only
-// PC: the device calls are wrapped at the link (`--wrap` in CMakeLists.txt, conversation_transfer_test's
-// pattern), the memory is ordinary memory, and `pin = false` keeps the copy pageable.
 #include "strata/core/expert_source.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 
@@ -21,7 +16,6 @@
 #include <utility>
 #include <vector>
 
-// ---- the wrapped device calls: memory is ordinary memory and every operation completes at once.
 extern "C" cudaError_t __wrap_cudaMalloc(void** p, size_t n) {
     *p = std::malloc(n);
     return *p ? cudaSuccess : cudaErrorMemoryAllocation;
@@ -56,7 +50,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr int64_t kLayers = 2;      // stage 0 owns layer 0, stage 1 owns layer 1 (the split's `claimed` layers)
+constexpr int64_t kLayers = 2;
 constexpr int64_t kExperts = 4;
 
 void require(bool ok, const std::string& message) {
@@ -82,14 +76,11 @@ const uint8_t truth_byte(int64_t l, int64_t e, size_t i) {
     return (uint8_t) ((i * 131u + (size_t) (l * kExperts + e) * 37u) ^ (i >> 8));
 }
 
-// one fully-built fixture: experts.bin written, the source open, both stage caches open with their
-// own layer's experts admitted and filled (highest slot = highest expert, as the
-// cache fills from slot 0 up)
 struct Rig {
-    std::vector<std::vector<uint8_t>> truth;   // [layer * kExperts + expert]
+    std::vector<std::vector<uint8_t>> truth;
     TempDirectory dir;
     strata::core::FileExpertSource src;
-    strata::core::ExpertCache stage0, stage1;   // the two split stages' caches
+    strata::core::ExpertCache stage0, stage1;
     size_t blob = 0;
 
     explicit Rig(const char* tag) {
@@ -109,7 +100,6 @@ struct Rig {
             require((bool) out, std::string(tag) + ": fixture write failed");
         }
         require(src.open(dir.path.string(), kLayers, kExperts, err), err);
-        // kExperts slots each: every layer of the stage, and the tail the prompt path borrows
         require(stage0.open(kExperts, kLayers, kExperts, blob, err), err);
         require(stage1.open(kExperts, kLayers, kExperts, blob, err), err);
         for (int64_t e = 0; e < kExperts; ++e) {
@@ -120,7 +110,6 @@ struct Rig {
         }
     }
 
-    // every expert of stage 1's cache, the way generate hands the later stages to pin_cache_complement
     std::vector<std::pair<int32_t, int32_t>> stage1_pairs() const {
         std::vector<std::pair<int32_t, int32_t>> pairs;
         for (int64_t e = 0; e < kExperts; ++e) pairs.emplace_back(1, (int32_t) e);
@@ -128,15 +117,10 @@ struct Rig {
     }
 };
 
-// both stage caches hold everything of their layer: the complement - the experts NO cache
-// holds - is empty, so before this feature the copy kept no bytes at all and every expert a prompt borrowed
-// came back through page faults from the mapped files.
 void test_split_lend_region_served_from_ram() {
     Rig rig("split lend region");
     std::string err;
 
-    // each stage lends its two highest slots to the prompt path: pairs listed highest slot first,
-    // as the borrowing takes them
     rig.src.stage_lend_regions({{{0, 3}, {0, 2}}, {{1, 3}, {1, 2}}});
     require(rig.src.pin_cache_complement(rig.stage0, err, false, rig.stage1_pairs(), -1, 0, 0), err);
 
@@ -145,12 +129,10 @@ void test_split_lend_region_served_from_ram() {
     require(rig.src.resident_lent_slots() == 4, "the copy reports both stages' lend regions");
     for (int64_t l = 0; l < kLayers; ++l)
         for (int64_t e = 0; e < kExperts; ++e) {
-            const bool in_a_cache = true;   // every pair is held by some stage's cache: none is in the complement
+            const bool in_a_cache = true;
             require(rig.src.has_resident(l, e) == (e >= 2), "the copy holds exactly the two stages' lent experts");
         }
 
-    // the borrowed experts are served from the RAM copy: the lookup resolves into the copy, the bytes match
-    // the file's, and not one read touched the file source
     std::vector<uint8_t> dst(rig.blob);
     for (int64_t l = 0; l < kLayers; ++l)
         for (int64_t e = 2; e < kExperts; ++e) {
@@ -163,14 +145,12 @@ void test_split_lend_region_served_from_ram() {
             "the prompt path's borrowed experts came from the file source, not the RAM copy");
 }
 
-// a --resident-budget-gib smaller than the regions: the copy keeps the bytes it can - the same budget
-// caps the region walk - and the experts past it keep the file fallback that reads the same bytes
 void test_split_lend_region_budget() {
     Rig rig("split lend region budget");
     std::string err;
 
     rig.src.stage_lend_regions({{{0, 3}, {0, 2}}, {{1, 3}, {1, 2}}});
-    const uint64_t budget = 2 * (uint64_t) rig.blob;   // room for one stage's region, not both
+    const uint64_t budget = 2 * (uint64_t) rig.blob;
     require(rig.src.pin_cache_complement(rig.stage0, err, false, rig.stage1_pairs(), -1, 0, budget), err);
 
     require(rig.src.resident_bytes() == budget, "the budget did not cap the stage lend regions");
@@ -187,9 +167,6 @@ void test_split_lend_region_budget() {
             "the expert past the budget was served by the file source, exactly one blob read");
 }
 
-// the #848 shape, with no stage regions set: with the later stage's pairs handed over as
-// `additional_gpu_pairs` the copy keeps NOTHING (the complement is empty and the single lend region is off), so
-// this is the state that measured 3.7 GB of NVMe reads over one 73K-token prompt on 2026-10-06
 void test_split_without_regions_keeps_nothing() {
     Rig rig("split without regions");
     std::string err;
@@ -203,7 +180,7 @@ void test_split_without_regions_keeps_nothing() {
             require(!rig.src.has_resident(l, e), "an expert neither in a cache's complement region entered the copy");
 }
 
-}  // namespace
+}
 
 int main() {
     try {

@@ -1,20 +1,3 @@
-// tools/test_hy4_dfly_check.cpp - standalone fixture runner for the Hy4 DFly2 CPU/reference
-// drafter (src/program/hy4_dfly.*).  Not part of any build target: tools/test_hy4_dfly.py compiles
-// it directly (see that file for the full fixture).
-//
-//   test_hy4_dfly_check SIDEAR --load-only
-//       Just load (for the python fixture's checkpoint-rejection cases).
-//   test_hy4_dfly_check SIDEAR --check
-//       Load + the invariant battery (works with the synthetic sidecar and the real one): vocab
-//       bounds, determinism, input sensitivity, block widths 2..17, error paths.
-//   test_hy4_dfly_check SIDEAR --width W --count C --rounds R --data-dir DIR
-//       One episode from DIR's binary inputs (tokens.bin, pos0s.bin, hidden.bin, kv.bin - written
-//       by the python fixture): prints DRAFT lines per round for cross-implementation parity; the
-//       python oracle re-derives the same rounds independently and compares every draft token.
-//
-// The synthetic target side (embeddings and the greedy head) is a deterministic function shared
-// bit-for-bit with the python fixture's oracle: a SplitMix-style hash of (token, index) for
-// embeddings and of (vocab index, k) for the head's rank-64 projection, values in [-1, 1).
 #include "../../src/program/hy4_dfly.hpp"
 
 #include <cstdint>
@@ -29,8 +12,6 @@ using namespace strata::hy4dfly;
 
 namespace {
 
-// The shared deterministic target side.  Both sides compute in f32 from the same integer hashes,
-// so identical inputs give identical bits.
 uint64_t mix64(uint64_t x) {
     x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
     x ^= x >> 27; x *= 0x94D049BB133111EBull;
@@ -40,14 +21,13 @@ uint64_t mix64(uint64_t x) {
 
 inline float unit(uint64_t h) { return float(int(h & 0xFFFF) - 32768) / 32768.0f; }
 
-void embed_fn(void* /*ctx*/, int64_t token, float* out) {
+void embed_fn(void* , int64_t token, float* out) {
     const uint64_t t = uint64_t(token) * 0x9E3779B97F4A7C15ull;
     for (int i = 0; i < kHidden; ++i)
         out[i] = unit(mix64(t ^ (uint64_t(i) * 0xC2B2AE3D27D4EB4Full)));
 }
 
-int64_t greedy_fn(void* /*ctx*/, const float* hidden) {
-    // score_j = sum_{k<64} hidden[k * 48] * r(j, k); the lowest index wins a tie.
+int64_t greedy_fn(void* , const float* hidden) {
     float hs[64];
     for (int k = 0; k < 64; ++k) hs[k] = hidden[k * 48];
     int64_t best = 0;
@@ -72,15 +52,12 @@ TargetIO io() {
     return t;
 }
 
-// Deterministic synthetic round inputs (shared with the oracle only through the data files; the
-// --check battery uses these directly).
 std::vector<float> synth_hidden(uint64_t seed) {
     std::vector<float> h((size_t(kHidden)), 0.f);
     for (int i = 0; i < kHidden; ++i) h[size_t(i)] = unit(mix64(seed ^ (uint64_t(i) * 3ull))) * 0.05f;
     return h;
 }
 
-// The check's own rope (identical formula to the drafter's, interleaved pairs, theta 1e7).
 void rope_tail(float* tail, int64_t pos) {
     for (int j = 0; j < kRope / 2; ++j) {
         const double t = double(pos) * std::pow(1e7, -double(j) / double(kRope / 2));
@@ -92,9 +69,6 @@ void rope_tail(float* tail, int64_t pos) {
 }
 
 std::vector<float> synth_kv(int count, uint64_t seed, int64_t near_pos) {
-    // The tails are roped at the positions immediately before `near_pos` - like a real target
-    // cache around the block - so the check's position case is meaningful: shifting the block's
-    // position changes the relative angles to these rows the way it does in a real round.
     std::vector<float> v(size_t(kLayers) * size_t(count) * kLatent);
     for (size_t i = 0; i < v.size(); ++i) v[i] = unit(mix64(seed + i)) * 0.04f;
     for (int l = 0; l < kLayers; ++l)
@@ -116,7 +90,7 @@ int check_mode(const std::string& path) {
     const TargetIO cb = io();
     std::string err;
 
-    {  // bad options refuse to load
+    {
         Drafter bad(Drafter::Options{18, kMaskToken, 0});
         if (bad.load(path, err) || bad.loaded()) { std::printf("CHECK bad-block-18 not rejected\n"); return 1; }
         Drafter bad2(Drafter::Options{4, kVocab, 0});
@@ -151,11 +125,7 @@ int check_mode(const std::string& path) {
         for (int i = 0; i < width - 1; ++i) std::printf(" %lld", (long long)drafts[size_t(i)]);
         std::printf("\n");
 
-        if (width == 4) {  // sensitivity: hidden, the target KV, the position, the selection size.
-            // The perturbations are macroscopic on purpose: drafts are only observable through
-            // the greedy argmax over the whole vocabulary, and a scaled/shifted variant of the
-            // same hidden can survive it (checked against the oracle on the real weights), so
-            // the hidden case uses an independent same-scale draw instead.
+        if (width == 4) {
             auto perturbed = synth_hidden(0x5EEDull + uint64_t(width));
             DraftInputs p = in;
             p.target_hidden = perturbed.data();
@@ -171,17 +141,13 @@ int check_mode(const std::string& path) {
             DraftInputs r = in;
             r.pos0 = in.pos0 + 5000;
             if (!d.propose(r, cb, out.data(), err)) { std::printf("CHECK propose: %s\n", err.c_str()); return 1; }
-            // Informational, not an assert: with synthetic history the flip is verified below,
-            // but real weights make the greedy argmax content-dominated, and the oracle agrees
-            // with this implementation at every offset (the rope itself is covered by the
-            // parity fixture and by the target's own validated rope in hy4.cpp).
             std::printf("CHECK position %s drafts\n", out == drafts ? "keeps" : "changes");
             DraftInputs s = in;
             for (int i = 0; i < kLayers; ++i) s.kv[i].count = count / 2;
             if (!d.propose(s, cb, out.data(), err)) { std::printf("CHECK propose: %s\n", err.c_str()); return 1; }
             if (out == drafts) { std::printf("CHECK insensitive to selection size\n"); return 1; }
             DraftInputs z = in;
-            for (int i = 0; i < kLayers; ++i) z.kv[i] = {nullptr, 0};  // an empty history is legal
+            for (int i = 0; i < kLayers; ++i) z.kv[i] = {nullptr, 0};
             if (!d.propose(z, cb, out.data(), err)) { std::printf("CHECK propose: %s\n", err.c_str()); return 1; }
             std::printf("CHECK sensitivity + empty history ok\n");
             TargetIO broken = cb;
@@ -256,7 +222,7 @@ int run_mode(const std::string& path, int width, int count, int rounds, const st
     return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc < 3) {

@@ -1,22 +1,9 @@
-// metal/src/engine/msl/ple.metal - the PLE block (include/strata/kernels/ple.hpp) after its two projections, for a
-// window of T rows, on the GPU (the CUDA engine's ple.cu math; its block sums are double there, float here):
-//
-//   key   = grouped_norm(pkey, norm_key)          per stream c of 4: x * rsqrt(mean(x^2) + eps) * w
-//   query = grouped_norm(R, norm_query)
-//   gate[c] = sigmoid(sign(s) sqrt(max(|s|, 1e-6))),  s = key[c] . query[c] / sqrt(n_embd)
-//   gated = value[d] * gate[c];   normalized = grouped_norm(gated, norm_conv)
-//   conv[c] = silu(sum_k kW[k + 4c] * row(t - (3 - k) * 3)[c])   rows: the history, then the window's own
-//   R += gated + conv
-//
-// History: hist[row + 9 * channel] (row-fastest, oldest first, the committed rows); the window's normalized rows
-// are written to norm_w[t][channel] (the host appends the kept ones at commit).
-
 #include <metal_stdlib>
 using namespace metal;
 
 struct PleArgs {
-    uint n_embd;   // 2560
-    uint hc;       // 4
+    uint n_embd;
+    uint hc;
     float eps;
 };
 
@@ -30,7 +17,6 @@ static inline float tg_sum(float v, threadgroup float* part, ushort sg, ushort l
     return t;
 }
 
-// grid (hc, T), 256 threads: y[t][c] = grouped_norm(x[t][c]) with w[c]
 kernel void ple_gnorm(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]],
                       constant PleArgs& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
                       ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -46,7 +32,6 @@ kernel void ple_gnorm(device const float* x [[buffer(0)]], device const float* w
     for (uint d = tid; d < n; d += 256) yc[d] = xc[d] * scale * w[c * n + d];
 }
 
-// grid (hc, T), 256 threads: the gate, then gated = value * gate and normalized = grouped_norm(gated, norm_conv)
 kernel void ple_gate_norm(device const float* key [[buffer(0)]], device const float* query [[buffer(1)]],
                           device const float* value [[buffer(2)]], device const float* w_conv [[buffer(3)]],
                           device float* gated [[buffer(4)]], device float* norm_w [[buffer(5)]],
@@ -72,7 +57,6 @@ kernel void ple_gate_norm(device const float* key [[buffer(0)]], device const fl
     for (uint d = tid; d < n; d += 256) norm_w[row + d] = gated[row + d] * scale * w_conv[c * n + d];
 }
 
-// grid (hc * n_embd / 256, T), 256 threads: the conv over [history | the window's rows], SiLU, and the residual
 kernel void ple_conv_add(device const float* hist [[buffer(0)]], device const float* norm_w [[buffer(1)]],
                          device const half* kw [[buffer(2)]], device const float* gated [[buffer(3)]],
                          device float* R [[buffer(4)]], constant PleArgs& a [[buffer(5)]],
@@ -81,7 +65,7 @@ kernel void ple_conv_add(device const float* hist [[buffer(0)]], device const fl
     if (ch >= hcd) return;
     float acc = 0.0f;
     for (int k = 0; k < 4; ++k) {
-        const int p = int(t) - (3 - k) * 3;   // the row this tap reads: < 0 = the committed history
+        const int p = int(t) - (3 - k) * 3;
         const float v = p >= 0 ? norm_w[uint(p) * hcd + ch] : hist[uint(9 + p) + 9 * ch];
         acc += float(kw[k + 4 * ch]) * v;
     }

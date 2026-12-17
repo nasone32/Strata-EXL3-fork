@@ -1,15 +1,3 @@
-// src/kernels/ple_parity.cpp - P2.S4's test: the n-gram hash, the IQ4_NL table read, and the PLE block.
-//
-// THREE PARTS, THREE DIFFERENT ORACLES, and none of them is this project's own code:
-//
-//   A. THE HASH against `ref/ngram.py::ngram_rows`, via `ple_oracle_vectors.inc` (generated).  The properties
-//      are asserted OBSERVABLE first - XOR vs sum, `%` vs `&`, the cut DIRECTION, the NULL sentinel - because
-//      each rival reading produces a perfectly valid index in range.
-//   B. THE TABLE against numpy reading the ORIGINAL GGUF at the offset the validated `gguf_reader` reports.
-//   C. THE BLOCK against ggml's own graph, captured in `bench/micro/ple_in.bin` / `ple_out.bin` by
-//      `ple_layer_xcheck.cpp`.  That file records EVERY intermediate (key, value, gate, gated, normalized,
-//      conv_out, result), so a mismatch can be attributed to a stage instead of guessed at - and the weights
-//      in it were checked to be the artifact's real ones before this test was written.
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -39,17 +27,9 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-/// TOLERANCE CHECKS MUST BE NaN-SAFE, and `x <= t` is not.
-///
-/// `x <= t` AND `x > t` are BOTH false for NaN, so a check written either way can silently pass - round 197
-/// found `shared_expert_parity` printing a perfect score for an entirely-NaN fixture because the accumulator
-/// was `if (rel > worst) worst = rel;` and NaN is never greater.  Every comparison in this file goes through
-/// `le`/`gt`, which require the value to be FINITE first, and every compared pair is counted for non-finite
-/// entries and the count printed.  A NaN fixture is then a loud failure rather than a green line.
 bool le(double x, double t) { return std::isfinite(x) && x <= t; }
 bool gt(double x, double t) { return std::isfinite(x) && x > t; }
 
-/// How many entries of `a` are not finite.  Printed next to every comparison.
 long long nonfinite(const float* a, size_t n) {
     long long k = 0;
     for (size_t i = 0; i < n; ++i)
@@ -57,11 +37,6 @@ long long nonfinite(const float* a, size_t n) {
     return k;
 }
 
-/// Normalised L1 with the reference magnitude returned.  For the STAGE comparisons a plain |ref| denominator
-/// is right: these are dense vectors of O(1) values with no cancellation between them.
-///
-/// Returns NaN if EITHER side has a non-finite entry, so a caller that forgets `le`/`gt` still cannot read a
-/// finite-looking number out of a broken fixture.
 double rel_l1(const float* a, const float* b, size_t n, double* mag_out = nullptr,
               long long* nf_out = nullptr) {
     double d = 0, m = 0;
@@ -77,12 +52,6 @@ double rel_l1(const float* a, const float* b, size_t n, double* mag_out = nullpt
     return d / (m > 1e-30 ? m : 1e-30);
 }
 
-/// The file's size, WITHOUT reading it.
-///
-/// The first version of this test called `read_file(gguf)` - which reads the WHOLE file into a vector - three
-/// times, on a 28.8 GB GGUF.  That is 27 GB of RSS, three full passes over the file, and a 132-second ctest
-/// entry in a suite where every other test is under a second.  A test that slow stops being run, which is how
-/// a gate stops being a gate.  Everything below now reads only the bytes it actually compares.
 long long file_size(const char* path) {
     std::FILE* f = std::fopen(path, "rb");
     if (!f) return -1;
@@ -97,7 +66,6 @@ long long file_size(const char* path) {
     return n;
 }
 
-/// `n` bytes at `off`, or an empty vector.
 std::vector<uint8_t> read_at(const char* path, long long off, size_t n) {
     std::vector<uint8_t> v(n);
     std::FILE* f = std::fopen(path, "rb");
@@ -113,15 +81,12 @@ std::vector<uint8_t> read_at(const char* path, long long off, size_t n) {
     return v;
 }
 
-/// Only used for the pack, which is 5.4 GB rather than 28.8 GB - and even then the caller says which region.
 std::vector<uint8_t> read_path(const char* path) {
     const long long n = file_size(path);
     if (n <= 0) return {};
     return read_at(path, 0, (size_t) n);
 }
 
-/// Dequantize one IQ4_NL row with an INTERLEAVED nibble order, to show the correct split-half order is
-/// observable.  Deliberately shares nothing with the kernel's decoder.
 void deq_interleaved(const uint8_t* row, float* out160) {
     for (int b = 0; b < k::PLE_HEAD_DIM / 32; ++b) {
         const uint8_t* blk = row + (size_t) b * 18;
@@ -139,7 +104,6 @@ struct PleCapture {
     int n_embd = 0, hc = 0, nt = 0, kern = 0, dil = 0;
     float eps = 0.0f;
     std::vector<float> emb, hidden, w_key, w_value, w_nk, w_nq, w_nc, w_conv, hist;
-    // oracle outputs
     std::vector<float> key, value, gate, gated, normalized, conv_out, result;
 };
 
@@ -150,8 +114,6 @@ bool load_capture(const char* in_path, const char* out_path, PleCapture& c) {
     if (std::fread(h, 4, 5, fi) != 5) { std::fclose(fi); return false; }
     c.n_embd = h[0]; c.hc = h[1]; c.nt = h[2]; c.kern = h[3]; c.dil = h[4];
     if (std::fread(&c.eps, 4, 1, fi) != 1) { std::fclose(fi); return false; }
-    // Validate before deriving sizes or allocating. This bounded diagnostic
-    // format is for this model's geometry and at most 64 captured tokens.
     if (c.n_embd != k::NG_N_EMBD || c.hc != k::NG_HC || c.nt <= 0 || c.nt > 64 ||
         c.kern != k::PLE_CONV_KERNEL || c.dil != k::NGRAM_SIZE || c.eps != k::NG_RMS_EPS) {
         std::fclose(fi); return false;
@@ -199,7 +161,6 @@ int history_advance_regression() {
     float* history = history_storage + guard;
     float* norm = norm_storage + guard;
     ck(cudaMemcpy(history, expected.data(), count * sizeof(float), cudaMemcpyHostToDevice), "history initial values");
-    // the guard memsets and this upload run on the legacy stream, which the non-blocking `stream` does not wait for
     ck(cudaDeviceSynchronize(), "history setup");
     cudaStream_t stream;
     cudaGraph_t graph;
@@ -212,7 +173,7 @@ int history_advance_regression() {
     int bad = 0;
     for (int token = 0; token < 12; ++token) {
         for (size_t c = 0; c < channels; ++c) {
-            normalized[c] = float((token + 1) * 1000000 + c); // distinct exactly represented integers
+            normalized[c] = float((token + 1) * 1000000 + c);
             for (size_t r = 0; r + 1 < rows; ++r) expected[c * rows + r] = expected[c * rows + r + 1];
             expected[c * rows + rows - 1] = normalized[c];
         }
@@ -247,13 +208,12 @@ int history_advance_regression() {
     return bad;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool selftest = false;
     bool check_fixtures = false;
     std::string pack = "pack/full";
-    // --gguf, else $STRATA_PLE_GGUF, else the development layout (run from the engine root)
     std::string gguf = std::getenv("STRATA_PLE_GGUF") ? std::getenv("STRATA_PLE_GGUF")
                                                       : "../../Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf";
     std::string in_bin = "bench/micro/ple_in.bin", out_bin = "bench/micro/ple_out.bin";
@@ -272,8 +232,6 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ple_parity: --check-fixtures is CPU-only; use it separately from --selftest\n");
         return 2;
     }
-    // Required self-test fixtures are checked before the first CUDA call, so
-    // missing files cannot become an apparent pass or a misleading GPU error.
     k::PleTable table;
     std::string err;
     PleCapture cap;
@@ -308,11 +266,8 @@ int main(int argc, char** argv) {
     int bad = history_advance_regression();
     const k::PleConsts C = k::ple_artifact_consts();
 
-    // ============================ A. THE HASH ============================
     std::printf("A. the n-gram hash, against ref/ngram.py with the artifact's own constants\n");
 
-    // ---- the constants must be internally consistent BEFORE they are used: `head_offsets` is its own array
-    //      in the metadata, so deriving it from `vocab_sizes` would hide a disagreement between them.
     {
         uint64_t run = 0;
         bool ok = true;
@@ -353,14 +308,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- the rival readings, each computed and required to DIFFER from the oracle -------------------
-    //
-    // Every one of these produces a 16-element vector of valid indices.  That is the whole reason the hash is
-    // transcribed property by property: no range check, no shape check and no summing test can see any of
-    // them, only an oracle can - and only a DELIBERATELY-WRONG fixture can show that the oracle comparison
-    // has the power to catch them.
     {
-        const o::HashCase& hc = o::kHashCases[0];   // the window-direction case, 4 tokens
+        const o::HashCase& hc = o::kHashCases[0];
         const int T = hc.n_tokens, np = k::NGRAM_SIZE - 1, n_heads = k::PLE_N_HEADS;
         std::vector<uint32_t> xor_v((size_t) T * n_heads), sum_v((size_t) T * n_heads),
             mask_v((size_t) T * n_heads), back_v((size_t) T * n_heads), zero_v((size_t) T * n_heads);
@@ -369,17 +318,13 @@ int main(int argc, char** argv) {
             ctx[0] = hc.tokens[i];
             for (int s = 1; s < k::NGRAM_SIZE; ++s) ctx[s] = hc.prev[i * np + (np - s)];
             for (int n = 2; n <= k::NGRAM_SIZE; ++n) {
-                // (1) SUM instead of XOR
                 uint64_t sum = 0;
                 for (int j = 0; j < n; ++j) sum += (uint64_t) ctx[j] * C.mult[j];
-                // (2) mask instead of modulo: the vocab sizes are NOT powers of two
                 uint64_t xr = k::ngram_mixed(ctx, C.mult, n);
-                // (4) token 0 treated as "missing" the way -1 is
                 int64_t ctx0[k::NGRAM_SIZE];
                 for (int j = 0; j < k::NGRAM_SIZE; ++j)
                     ctx0[j] = (ctx[j] == k::TOKEN_NULL || ctx[j] == 0) ? k::PLE_EOS_TOKEN_ID : ctx[j];
                 uint64_t xr0 = k::ngram_mixed(ctx0, C.mult, n);
-                // (3) the window read NEWEST-first instead of oldest-first: prev index (s-1)
                 int64_t ctxb[k::NGRAM_SIZE];
                 ctxb[0] = hc.tokens[i];
                 for (int s = 1; s < k::NGRAM_SIZE; ++s) ctxb[s] = hc.prev[i * np + (s - 1)];
@@ -402,7 +347,6 @@ int main(int argc, char** argv) {
                                 {"window read newest-first, not oldest-first", &back_v},
                                 {"token id 0 treated as the NULL sentinel", &zero_v}};
         for (const Rival& r : rivals) {
-            // A rival is observable if it disagrees with the ORACLE, which is what the test above compares.
             long long d = 0;
             for (size_t i = 0; i < r.v->size(); ++i)
                 if ((*r.v)[i] != hc.rows[i]) ++d;
@@ -414,9 +358,8 @@ int main(int argc, char** argv) {
         (void) xor_v;
     }
 
-    // ---- the EOS cut DIRECTION, which needs a case where the two directions disagree ----------------
     {
-        const o::HashCase& hc = o::kHashCases[1];   // [[N,N],[7,EOS],[EOS,7]]
+        const o::HashCase& hc = o::kHashCases[1];
         const int T = hc.n_tokens, np = k::NGRAM_SIZE - 1, n_heads = k::PLE_N_HEADS;
         std::vector<uint32_t> fwd((size_t) T * n_heads), bwd((size_t) T * n_heads);
         for (int i = 0; i < T; ++i) {
@@ -427,7 +370,6 @@ int main(int argc, char** argv) {
                 const int32_t fv = hc.prev[i * np + (np - s)];
                 cf = cf || fv < 0 || fv == k::PLE_EOS_TOKEN_ID;
                 f[s] = cf ? k::PLE_EOS_TOKEN_ID : fv;
-                // the BACKWARD reading: only the position that IS EOS becomes EOS
                 const int32_t bv = hc.prev[i * np + (np - s)];
                 b[s] = (bv < 0 || bv == k::PLE_EOS_TOKEN_ID) ? k::PLE_EOS_TOKEN_ID : bv;
                 (void) cb;
@@ -451,7 +393,6 @@ int main(int argc, char** argv) {
         if (!d) ++bad;
     }
 
-    // ============================ B. THE TABLE ============================
     std::printf("\nB. the IQ4_NL table, against numpy reading the original GGUF\n");
     if (!preflight_done && !table.open(gguf, err)) {
         std::printf("  cannot open the PLE table: %s\n", err.c_str());
@@ -462,9 +403,6 @@ int main(int argc, char** argv) {
                 (unsigned long long) o::kTableRows);
     if (table.rows() != o::kTableRows) ++bad;
 
-    // The size identity is what makes the data offset FALSIFIABLE: the tensor must exactly fill the file from
-    // data_start.  Deriving the row count from the file size instead gives 320001538 rows and data_start 12,
-    // which is self-consistent and wrong.
     {
         const long long sz = file_size(gguf.c_str());
         const long long need = (long long) o::kTableDataStart + (long long) table.rows() * k::PLE_ROW_BYTES;
@@ -475,8 +413,6 @@ int main(int argc, char** argv) {
         if (!ok) ++bad;
     }
 
-    // Read the raw bytes through the mapped table by comparing against numpy's decode of the SAME offsets.
-    // 90 BYTES AT A TIME, not the whole file - see `file_size`'s note.
     {
         int probe_bad = 0;
         for (int p = 0; p < o::kProbeCount; ++p) {
@@ -489,9 +425,6 @@ int main(int argc, char** argv) {
             if (raw.size() != (size_t) k::PLE_ROW_BYTES) { std::printf("  short read at row %u\n", row); ++probe_bad; continue; }
             std::vector<float> ref(k::PLE_HEAD_DIM);
             k::iq4nl_dequant_row(raw.data(), ref.data());
-            // the sampled values from the generator (numpy), which is the oracle proper.
-            // NOT `fmax`: it DISCARDS NaN, so a NaN element would leave these at 0 and the row would report
-            // a perfect match.  A plain comparison propagates the NaN into `ok`.
             double head = 0, tail = 0, sum = 0;
             for (int i = 0; i < 8; ++i) {
                 const double dh = std::fabs((double) got[i] - (double) o::kProbeHead[p][i]);
@@ -508,14 +441,12 @@ int main(int argc, char** argv) {
                         p == 0 ? "row matches numpy's decode of the same bytes" : "  (same, another row)",
                         ok ? "yes" : "*** NO ***", row, head, tail, std::fabs(sum - o::kProbeSum[p]), nfg);
             if (!ok) ++probe_bad;
-            // and the two decoders must agree with each other bit for bit
             for (int i = 0; i < k::PLE_HEAD_DIM; ++i)
                 if (got[i] != ref[i]) { std::printf("      byte-level decode differs at %d\n", i); ++probe_bad; break; }
         }
         bad += probe_bad;
     }
 
-    // ---- the split-half nibble order must be observable ---------------------------------------------
     {
         const std::vector<uint8_t> raw =
             read_at(gguf.c_str(), (long long) o::kTableDataStart +
@@ -532,7 +463,6 @@ int main(int argc, char** argv) {
         if (!visible) ++bad;
     }
 
-    // ---- and reading at file offset 0 instead of data_start must be observable ----------------------
     {
         const std::vector<uint8_t> at_ds = read_at(gguf.c_str(), (long long) o::kTableDataStart,
                                                    (size_t) k::PLE_ROW_BYTES);
@@ -547,7 +477,6 @@ int main(int argc, char** argv) {
         if (!visible) ++bad;
     }
 
-    // ---- head-slowest flatten ----------------------------------------------------------------------
     {
         const uint32_t rows16[16] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
         std::vector<float> emb(k::NG_N_EMBD), one(k::PLE_HEAD_DIM);
@@ -558,7 +487,6 @@ int main(int argc, char** argv) {
             for (int d = 0; d < k::PLE_HEAD_DIM; ++d)
                 if (emb[h * k::PLE_HEAD_DIM + d] != one[d]) { blockwise = false; break; }
         }
-        // the rival: head-fastest, element (d,h) at d*16+h - a real transpose, not a reshape
         std::vector<float> fast(k::NG_N_EMBD);
         for (int d = 0; d < k::PLE_HEAD_DIM; ++d)
             for (int h = 0; h < k::PLE_N_HEADS; ++h) fast[d * k::PLE_N_HEADS + h] = emb[h * k::PLE_HEAD_DIM + d];
@@ -572,7 +500,6 @@ int main(int argc, char** argv) {
         if (!blockwise || !diff) ++bad;
     }
 
-    // ============================ C. THE BLOCK ============================
     std::printf("\nC. the PLE block, against ggml's own graph (ple_in.bin / ple_out.bin)\n");
     if (!preflight_done && !load_capture(in_bin.c_str(), out_bin.c_str(), cap)) {
         std::printf("  cannot load %s / %s\n", in_bin.c_str(), out_bin.c_str());
@@ -593,11 +520,6 @@ int main(int argc, char** argv) {
         return selftest || bad ? 1 : 0;
     }
 
-    // ---- the two quantized weights, from the PACK, not from the capture.
-    //      The capture holds `w_key` already dequantized to f32; the kernel needs the CODES AND SCALES, and
-    //      re-quantizing the f32 would be a different tensor.  Reading the pack is right and it was checked:
-    //      the pack's decode of row 0 reproduces the capture's w_key row 0 exactly (see the round entry).
-    //      Only the two regions are read, not all 5.4 GB of `dense.bin`.
     std::vector<uint8_t> key_codes =
         read_at((pack + "/dense.bin").c_str(), (long long) o::kKeyCodesOffset, (size_t) o::kKeyCodesBytes);
     const std::vector<uint8_t> raw_scales =
@@ -608,7 +530,6 @@ int main(int argc, char** argv) {
         std::printf("  cannot read the ple_key/ple_value regions from %s/dense.bin\n", pack.c_str());
         return 2;
     }
-    // fp16 -> f32 for the scales, which is what every S-form kernel in this project expects
     const size_t n_scales = raw_scales.size() / 2;
     std::vector<float> key_scales(n_scales);
     for (size_t i = 0; i < n_scales; ++i) {
@@ -616,22 +537,16 @@ int main(int argc, char** argv) {
         std::memcpy(&h, raw_scales.data() + i * 2, 2);
         key_scales[i] = k::f32_from_f16(h);
     }
-    // ple_value is BF16 promoted to 32 bits in the pack; take the high half, which is exact
     std::vector<uint16_t> value_bf16(raw_value.size() / 4);
     for (size_t i = 0; i < value_bf16.size(); ++i) {
         uint32_t u;
         std::memcpy(&u, raw_value.data() + i * 4, 4);
         value_bf16[i] = (uint16_t) (u >> 16);
     }
-    // ple_conv1d is F16 in the pack; the capture holds it as f32 in ggml order, and the kernel wants F16
     std::vector<uint16_t> conv1d_f16(cap.w_conv.size());
     for (size_t i = 0; i < conv1d_f16.size(); ++i) conv1d_f16[i] = k::f16_from_f32(cap.w_conv[i]);
 
-    // ---- the check that the two sources describe the SAME weights ---------------------------------
     {
-        // dequantize key row 0 with the canonical rule and compare to the capture's w_key row 0.
-        // NOT `fmax`, for the reason above: it discards NaN, so a NaN would leave `worst` at 0 and report a
-        // perfect match.
         double worst = 0;
         bool first = true;
         long long nf = 0;
@@ -650,7 +565,6 @@ int main(int argc, char** argv) {
         if (!le(worst, 0.0) || nf) ++bad;
     }
 
-    // ---- run the block for both tokens of the capture ---------------------------------------------
     const size_t hcd = (size_t) k::NG_HC_DIM, nd = (size_t) k::NG_N_EMBD;
     std::vector<float> dev_key(hcd), dev_value(nd), dev_gate(k::NG_HC), dev_gated(hcd), dev_norm(hcd),
         dev_conv(hcd), dev_res(hcd);
@@ -686,7 +600,7 @@ int main(int argc, char** argv) {
 
     k::PleWeights w{};
     w.key_codes = d_kc;
-    w.key_scales = key_scales.data();   // uploaded per call below so the pointer is a device one
+    w.key_scales = key_scales.data();
     w.value_bf16 = d_vb;
     w.norm_key = d_nk;
     w.norm_query = d_nq;
@@ -697,23 +611,10 @@ int main(int argc, char** argv) {
     ck(cudaMemcpy(d_ks, key_scales.data(), key_scales.size() * 4, cudaMemcpyHostToDevice), "cks");
     w.key_scales = d_ks;
 
-    // Per-stage comparison.  Each stage the oracle records is a separate line, so a mismatch says WHICH part
-    // of the block is wrong rather than only that the sum is.  The oracle writes each array token-major, so
-    // every slice is an explicit (offset, count) pair - deriving the offset from the stage's NAME, which the
-    // first version of this did, is a fixture that breaks the moment a name changes.
     struct Stage { const char* name; const std::vector<float>* got; const std::vector<float>* all;
                    size_t offset; size_t n; };
     double worst_all = 0;
 
-    // THE CONV HISTORY ADVANCES BETWEEN TOKENS, and getting this wrong is why token 1 compared badly at
-    // first.  The capture is a TWO-TOKEN ubatch: ggml pads `[hist(9) | normalized(0..nt-1)]` ONCE and the conv
-    // reads rows `t+0, t+3, t+6, t+9` for output position t.  So token 1's window is rows 1,4,7 of the SAME
-    // history plus row 10 - which is token 1's own normalized - i.e. the state slides by one NORMALIZED row
-    // per token.  Feeding both tokens the original history compares my block's t=0 against ggml's t=1, and
-    // both my kernel and my host reference made the same mistake, so they agreed with each other and only the
-    // oracle could see it.
-    //
-    // ggml layout for the state is `ne=(hist, hc_dim)`: flat = row + NG_HIST*channel.
     std::vector<float> hist_state = cap.hist;
     for (int t = 0; t < cap.nt; ++t) {
         ck(cudaMemcpy(d_emb, cap.emb.data() + (size_t) t * nd, nd * 4, cudaMemcpyHostToDevice), "cemb");
@@ -723,7 +624,6 @@ int main(int argc, char** argv) {
         k::PleOut out{};
         out.key = d_ck; out.value = d_cv; out.gate = d_g; out.gated = d_gd;
         out.normalized = d_nm; out.conv = d_co; out.result = d_cr;
-        // the workspace is the caller's, and the sync the block used to do is now the caller's too
     void* ple_ws = nullptr;
     ck(cudaMalloc(&ple_ws, k::ple_block_scratch_bytes()), "ple_block scratch");
     if (t == 0) {
@@ -777,28 +677,15 @@ int main(int argc, char** argv) {
             double mag = 0;
             long long nf = 0;
             const double rel = rel_l1(want.data(), s.got->data(), s.n, &mag, &nf);
-            // NaN-SAFE: `rel > worst_all` is false for NaN, so `fmax` here would silently report a perfect
-            // score for a fixture full of NaNs - round 197's exact failure.
             worst_all = (rel > worst_all) ? rel : worst_all;
             if (nf) worst_all = std::nan("");
             const bool last = (std::strncmp(s.name, "result", 6) == 0);
             std::printf("  token %d %-46s rel %.3e   (mean |ref| %.4f, non-finite %lld)%s\n", t, s.name, rel,
                         mag, nf, last && !le(rel, 1e-2) ? "   *** over 1e-2 ***" : "");
-            // TOLERANCE, and what sets it: this comparison is the GPU against a capture whose weights are
-            // F32, so ggml performed NO activation conversion while the kernel applies the CONTRACT (Q8_0
-            // for the Q2_0 weight, BF16 for the BF16 one).  The contract's per-element cost is 2^-9 = 1.95e-3
-            // for BF16 and ~0.4% for Q8_0, so the OUTPUT difference is ~2e-3 wherever there is no
-            // cancellation and larger where there is - `conv_out` cancels by ~77x and is the one stage that
-            // exceeds it.  `result` is the quantity that matters and 1e-2 is five times the contract's own
-            // per-element size, so it is a bound on "the contract and nothing else", not a judgement call.
-            // The HOST reference below uses the capture's own F32 weights and is asserted at 1e-4, which is
-            // what proves the difference here IS the contract.
             if (last && !le(rel, 1e-2)) ++bad;
         }
 
         if (t == 0) {
-            // Deliberate BF16 halfway values make the value projection's activation precision visible.
-            // The scalar reference uses the actual packed BF16 weight bits and unrounded F32 inputs.
             std::vector<float> witness(nd), reference_value(nd), native_value(nd), native_result(hcd), replay(hcd);
             for (size_t i = 0; i < nd; ++i) witness[i] = i % 7 == 0 ? 1.00390625f : -0.501953125f;
             for (size_t row = 0; row < nd; ++row) {
@@ -856,9 +743,6 @@ int main(int argc, char** argv) {
         }
 
         if (t == 0) {
-            // This checks native-projection wiring and graph lifetime, independently
-            // of the legacy CPU/F32 structural capture. Actual Q2_0 arithmetic is
-            // checked separately by native_mmvq_parity against the pinned CUDA DLL.
             const size_t blocks = n_scales, native_bytes = blocks * 18, guard = 64;
             const size_t qbytes = k::native_q8_1_bytes(k::NG_N_EMBD);
             std::vector<uint8_t> native_key(native_bytes);
@@ -882,8 +766,6 @@ int main(int argc, char** argv) {
             ck(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "native PLE key stream");
             const size_t workspace_bytes = (size_t) k::ple_block_scratch_bytes();
             ck(cudaMemset(ple_ws, 0xa5, workspace_bytes), "native PLE no-launch sentinel");
-            // the guards, the weight upload and the sentinel run on the legacy stream, which the non-blocking
-            // `stream` does not wait for
             ck(cudaDeviceSynchronize(), "native PLE key setup");
             int refused = 0;
             for (int c = 0; c < 9; ++c) {
@@ -934,7 +816,7 @@ int main(int argc, char** argv) {
                     ck(cudaStreamEndCapture(stream, &graph), "native PLE key capture end");
                     ck(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "native PLE key instantiate");
                 }
-                nw.key_native_data = nullptr; // graph selection must survive descriptor changes
+                nw.key_native_data = nullptr;
                 for (int repeat = 0; repeat < 2; ++repeat) {
                     ck(cudaGraphLaunch(executable, stream), "native PLE key replay");
                     ck(cudaStreamSynchronize(stream), "native PLE key replay sync");
@@ -965,8 +847,6 @@ int main(int argc, char** argv) {
         }
 
         if (t == 0) {
-            // The engine only needs result and normalized. Export normalized after the complete private
-            // workspace; result may overwrite hidden once its original values are no longer needed.
             const size_t workspace_bytes = (size_t) k::ple_block_scratch_bytes();
             void* compact_workspace = nullptr;
             ck(cudaMalloc(&compact_workspace, workspace_bytes + hcd * sizeof(float)), "compact PLE workspace");
@@ -986,7 +866,6 @@ int main(int argc, char** argv) {
             cudaFree(compact_workspace);
         }
 
-        // slide the conv state by one NORMALIZED row, which is what the next token's window needs
         for (size_t c = 0; c < hcd; ++c)
             for (size_t r = 0; r + 1 < (size_t) k::NG_HIST; ++r)
                 hist_state[r + (size_t) k::NG_HIST * c] = hist_state[(r + 1) + (size_t) k::NG_HIST * c];
@@ -995,10 +874,6 @@ int main(int argc, char** argv) {
         cudaFree(ple_ws);
     }
 
-    // ---- the trap that matters most: gated vs normalized as the conv input --------------------------
-    // `ref/ngram.py`'s docstring calls `terms` "the padded gated values"; the source pads `normalized`.
-    // Feeding the conv the gated values instead is a one-word change with every shape intact, so it is
-    // computed here and required to differ.
     {
         const double rel_norm_gated = rel_l1(cap.gated.data(), cap.normalized.data(), hcd);
         std::printf("  %-52s %s (%.2f%% apart)\n", "normalized vs gated as the conv input is observable",
@@ -1006,32 +881,15 @@ int main(int argc, char** argv) {
         if (!(rel_norm_gated > 0.05)) ++bad;
     }
 
-    // ---- the conv TAP ORDER: tap 0 reads the furthest back, not the current row ---------------------
     {
-        // Recompute the conv on the host with the taps reversed, from the ORACLE's own `normalized`, and
-        // require the result to differ from the oracle's conv_out.
         const size_t hcd2 = hcd;
         std::vector<float> rev(hcd2, 0.0f);
         for (size_t c = 0; c < hcd2; ++c) {
             float acc = 0;
             for (int kk = 0; kk < k::PLE_CONV_KERNEL; ++kk) {
-                // THE RIVAL READING OF THE TAP CONVENTION.  ggml's is `t - (K-1-k)*d`, i.e. tap 0 reads the
-                // FURTHEST back; the natural misreading is `t - k*d`, i.e. tap 0 reads the CURRENT row.
-                //
-                // The first version of this trap wrote `row = kk*dil` for the rival - which is ALGEBRAICALLY
-                // THE SAME as the correct `hist - (K-1-kk)*dil` whenever `hist == (K-1)*dil`, because
-                // `9-(3-kk)*3 == 3kk` identically.  It reported "0.00% apart" and was measuring nothing.
-                // The rival has to REVERSE the row order: `(K-1-kk)*dil` gives 9,6,3,0 against the correct
-                // 0,3,6,9, so tap 0 pairs the kernel's first weight with the NEWEST row instead of the oldest.
                 const int row = (k::PLE_CONV_KERNEL - 1 - kk) * k::NGRAM_SIZE;
-                // ROW-FASTEST: the capture's history is ggml's `ne=(hist, hc_dim)`, flat = row + hist*channel
                 const float v = (row == k::NG_HIST) ? cap.normalized[c]
                                                     : cap.hist[(size_t) row + (size_t) k::NG_HIST * c];
-                // GGML-NATIVE: `w_conv[k + kern*c]`, because the capture's tensor is ne=(kern, hc_dim) with
-                // ne0 = kern fast.  `w_conv[kk*hc_dim + c]` is the TRANSPOSE and is what this reference had
-                // first - it reported 115% on conv_out while the GPU kernel, which carries the layout note,
-                // was within 4.6e-02.  The oracle caught the reference, not the kernel, which is the whole
-                // reason for having one.
                 acc += cap.w_conv[(size_t) kk + (size_t) k::PLE_CONV_KERNEL * c] * v;
             }
             rev[c] = acc / (1.0f + std::exp(-acc));
@@ -1042,20 +900,6 @@ int main(int argc, char** argv) {
         if (!gt(rel, 0.05)) ++bad;
     }
 
-    // ---- THE HOST f32 REFERENCE, which is what makes the gaps above ATTRIBUTABLE rather than mysterious.
-    //
-    // `ple_layer_xcheck.cpp` builds ggml's graph with the weights as **F32 tensors** (`ggml_new_tensor_2d(...,
-    // GGML_TYPE_F32, ...)`).  `ggml_mul_mat` converts src1 to src0's `vec_dot_type`, so with an F32 weight
-    // ggml performs NO activation conversion at all - while the real `ple_key` is Q2_0 (contract Q8_0) and the
-    // real `ple_value` is BF16 (contract BF16).
-    //
-    // **The capture is therefore a valid oracle for the STRUCTURE and not for the ACTIVATION CONTRACT.**  This
-    // reference reproduces it exactly, in f32, using the capture's own weights - which proves every LAYOUT in
-    // the block (the conv kernel's `k + kern*c`, the row-fastest history, per-stream grouped norms, the
-    // head-slowest gather) independently of the GPU.  Whatever gap remains between the GPU and the capture is
-    // then exactly the contract, and nothing else.
-    // Hoisted out of the reference block below: the term-magnitude metric needs the state the LAST token
-    // used, and that block has already closed by the time it runs.
     std::vector<float> hist_last;
     {
         const size_t H = hcd, N = nd;
@@ -1066,7 +910,7 @@ int main(int argc, char** argv) {
                 double sum = 0.0;
                 for (int d = 0; d < k::NG_N_EMBD; ++d) {
                     const float xv = x[c * k::NG_N_EMBD + d];
-                    sum += (double) (xv * xv);                 // f32 product, widened - as ggml does
+                    sum += (double) (xv * xv);
                 }
                 const float mean = (float) (sum / k::NG_N_EMBD);
                 const float scale = 1.0f / std::sqrt(mean + cap.eps);
@@ -1075,12 +919,10 @@ int main(int argc, char** argv) {
             }
             (void) n;
         };
-        // The SAME history advance as the GPU loop, so the two are compared on identical inputs.
         std::vector<float> hist_ref = cap.hist;
         for (int t = 0; t < cap.nt; ++t) {
             const float* emb = cap.emb.data() + (size_t) t * N;
             const float* hid = cap.hidden.data() + (size_t) t * H;
-            // key = w_key @ emb, with the capture's F32 weight and NO activation conversion
             for (size_t o = 0; o < H; ++o) {
                 double a = 0;
                 for (size_t i = 0; i < N; ++i) a += (double) cap.w_key[o * N + i] * (double) emb[i];
@@ -1109,8 +951,6 @@ int main(int argc, char** argv) {
                 float acc = 0;
                 for (int kk = 0; kk < k::PLE_CONV_KERNEL; ++kk) {
                     const int row = k::NG_HIST - (k::PLE_CONV_KERNEL - 1 - kk) * k::NGRAM_SIZE;
-                    // capture history is ggml `ne=(hist, hc_dim)`: flat = row + hist*channel.  `hist_ref` is
-                    // the ADVANCED state, so this reference sees exactly what the GPU call saw.
                     const float vv = (row == k::NG_HIST) ? nm_ref[c]
                                                         : hist_ref[(size_t) row + (size_t) k::NG_HIST * c];
                     acc += cap.w_conv[(size_t) kk + (size_t) k::PLE_CONV_KERNEL * c] * vv;
@@ -1140,7 +980,6 @@ int main(int argc, char** argv) {
                 if (!ok) ++bad;
             }
 
-            // save the state this token used, then slide it - identical to the GPU-side advance
             if (t == cap.nt - 1) hist_last = hist_ref;
             for (size_t c = 0; c < hcd; ++c)
                 for (size_t r = 0; r + 1 < (size_t) k::NG_HIST; ++r)
@@ -1148,20 +987,9 @@ int main(int argc, char** argv) {
             for (size_t c = 0; c < hcd; ++c)
                 hist_ref[((size_t) k::NG_HIST - 1) + (size_t) k::NG_HIST * c] = nm_ref[c];
         }
-        // TOLERANCE: 1e-4.  Both sides are f32 (or f64-accumulated) sums of 2560 products, so the only
-        // difference is summation ORDER, which is ~n*eps = 2560*6e-8 = 1.5e-4 worst case and far less in
-        // practice.  A STRUCTURAL error - a transposed conv kernel, a channel-slow history, a head-fastest
-        // gather - is O(1), so the two are three orders apart and the bound is not a judgement call.
     }
 
-    // ---- `conv_out`'s error must be measured against the TERMS, not the result ----------------------
-    //
-    // The dilated conv sums four terms and the sum CANCELS: `normalized` has mean |.| around 0.70 and the
-    // result's is around 0.009, a factor of ~77.  Dividing by the result therefore reports the CONDITION
-    // NUMBER and not the arithmetic - the same metric mistake this project has made four times (rounds 169,
-    // 189, 194, 196), and it is what made `conv_out` look like the worst stage at 4.55e-02.
     {
-        // `dev_conv` holds the LAST token after the loop above, and the capture is token-major.
         const float* oc = cap.conv_out.data() + (size_t) (cap.nt - 1) * hcd;
         double num = 0, terms = 0, res = 0;
         for (size_t c = 0; c < hcd; ++c) {

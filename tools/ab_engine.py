@@ -90,7 +90,7 @@ def main() -> int:
             e = dict(env)
             if "exe" in e:
                 cfg["exe"] = e.pop("exe")
-            if "xargs" in e:                       # extra engine arguments, ';'-separated
+            if "xargs" in e:
                 cfg["args"] = list(base["args"]) + e.pop("xargs").split(";")
             cfg["port"] = a.port
             cfg["log"] = str(Path(tempfile.gettempdir()) / f"ab_{name}_r{rnd}.log")

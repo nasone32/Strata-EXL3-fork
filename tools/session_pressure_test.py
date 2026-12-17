@@ -54,7 +54,7 @@ print(f"D: prompt {len(D)} tokens, {len(outD)} generated", flush=True)
 nxt = enc("<|im_end|>\n<|im_start|>user\nNow say only the word done." + GEN)
 saved = False
 hog = None
-if os.environ.get("HOG_TARGET_MIB"):   # take the RAM so that only HOG_TARGET_MIB stay available: a SAVE needs more
+if os.environ.get("HOG_TARGET_MIB"):
     import psutil
     extra = psutil.virtual_memory().available - int(os.environ["HOG_TARGET_MIB"]) * 2**20
     if extra > 0:
@@ -69,7 +69,6 @@ try:
 except S.SessionRefused as e:
     print("SAVE: refused", e.kind, str(e)[:300], flush=True)
 if not saved and "--session-save-reclaim" in args:
-    # the server's bounded retry on the same engine
     class Svc:
         engine = eng
     from serve.session_save_retry import session_file as retry
@@ -79,14 +78,14 @@ if not saved and "--session-save-reclaim" in args:
         print("SAVE after the bounded wait: ok", r, flush=True)
     except S.SessionRefused as e:
         print("SAVE after the bounded wait: refused", e.kind, str(e)[:300], flush=True)
-hog = None   # the RAM goes back
+hog = None
 if not saved:
     print("NOSAVE")
     eng.proc.stdin.close()
     sys.exit(2)
 live_next, reused_live = run(D + outD + nxt, 20)
 print(f"D live next turn: reused {reused_live}", flush=True)
-run(chat("echo", 70), 20)   # something else takes the session
+run(chat("echo", 70), 20)
 r = eng.session_file("restore", out_file)
 print("RESTORE:", r, flush=True)
 again, reused_r = run(D + outD + nxt, 20)

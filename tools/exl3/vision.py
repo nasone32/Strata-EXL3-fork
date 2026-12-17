@@ -155,7 +155,6 @@ class QwenVision:
         return self.ops.linear(x.to(weight.dtype), weight, bias.to(weight.dtype)).to(x.dtype)
 
     def norm(self, x, name):
-        # the cast weights are cached: the same two tensors, in the same dtype, 55 times per encode
         key = (name, x.dtype)
         pair = self._norm_weights.get(key)
         if pair is None:
@@ -182,7 +181,6 @@ class QwenVision:
         with torch.inference_mode():
             pixels = torch.from_numpy(np.array(image)).to(device=self.device, dtype=torch.float32)
             pixels = (pixels.permute(2, 0, 1) / 255.0 - self.mean) / self.std
-            # For a still image the processor repeats the frame for the temporal patch.
             kernel = self.weights["patch_embed.proj.weight"].sum(dim=2, dtype=torch.float32).to(self.dtype)
             x = ops.conv2d(pixels.to(self.dtype)[None], kernel, self.weights["patch_embed.proj.bias"].to(self.dtype),
                            stride=self.patch)[0].permute(1, 2, 0)
@@ -249,7 +247,6 @@ def main():
         device = "cuda:0" if args.gpu else "cpu"
         encoder = QwenVision(args.model, device, args.max_tokens, args.min_tokens)
         if args.gpu:
-            # Cover the full token cap before the text engine sizes its expert cache from free VRAM.
             size = warmup_image_size(encoder.patch * encoder.merge, args.max_tokens)
             encoder.encode(Image.new("RGB", size), warmup=True)
             reserved = torch.cuda.memory_reserved(device) / (1024 ** 2)

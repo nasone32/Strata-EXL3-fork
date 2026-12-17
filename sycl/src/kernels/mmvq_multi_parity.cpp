@@ -1,33 +1,3 @@
-// src/kernels/mmvq_multi_parity.cpp - the multi_exact contract of native_mmvq, tested bitwise.
-//
-//     build/mmvq_multi_parity
-//
-// WHY IT EXISTS.  `include/strata/kernels/native_mmvq.hpp` says of `native_mmvq_set_multi_exact`:
-//
-//     "true (default): the ncols == 1 layout, every column bitwise equal to a single-column call"
-//
-// and `include/strata/core/verify.hpp` counts "multi-column MMVQ in exact mode" among the reasons the verify window
-// produces what greedy decode would, bit for bit.  Nothing tested that sentence: `iq_parity` calls `native_mmvq`
-// with two columns and compares against a float64 reference at 2e-2, which cannot see a difference between one
-// column and T columns.
-//
-// WHAT IT COMPARES.  The SAME Q8_1 bytes: one T-column call against T single-column calls, each reading column j
-// from the same buffer (the header: "its Q8_1 blocks at j * n_in / 32").  The quantization is shared, so the only
-// thing under test is how the columns are laid out.
-//
-// THE DATA.  The weights are random bytes, except each block's fp16 scales (`d`, and `dmin` where the format has
-// one), which are rewritten as normal fp16 values in +-[2^-10, 2^-5): random bytes there would put inf and NaN in
-// the outputs, and on the GPU every NaN comes out as the same canonical bit pattern, so a NaN output compares equal
-// whatever operations produced it and proves nothing.  With finite scales and finite normal activations (the
-// precondition the header puts on the input) every output is finite, and a non-finite one fails the test.
-//
-// THE NEGATIVE CONTROL.  The same comparison with `multi_exact` off must find differences, or the test has no power
-// and its pass means nothing.  Where it has power depends on T: in `native_mmvq.cu` the generic layout uses
-// `NW = NCOLS <= 4 ? 4 : 2` warps, and with `WARPS = 4` and `BPI = F::BPI * NW / WARPS` it coincides with the
-// exact layout at T <= 4.  So the control is ASSERTED on T > 4 for every case, and at T <= 4 its silence is
-// reported as that coincidence rather than skipped.  The control needs a row long enough for the two layouts to
-// group blocks differently: IQ4_XS takes 16 blocks per iteration with 4 warps and 8 with 2, so at n_in = 2048 (8
-// blocks of 256) each thread holds at most one block in both layouts and they coincide; its case uses n_in = 4096.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -47,55 +17,45 @@ namespace {
 
 struct Case {
     const char* name;
-    int type;          // stable GGML type id, from the list in native_mmvq.hpp
+    int type;
     int n_in;
     int n_out;
-    int block_elems;   // elements per weight block
+    int block_elems;
     int block_bytes;
-    int scale_at[2];   // byte offsets of the block's fp16 scales in native_mmvq.cu's block structs; -1 = none
+    int scale_at[2];
 };
 
-// the types a head or a projection can have in this model
 const Case CASES[] = {
-    {"Q4_0", 2, 2048, 512, 32, 18, {0, -1}},          // Q40Block: half d
-    {"Q8_0", 8, 2048, 512, 32, 34, {0, -1}},          // Q80Block: half d
-    {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},        // Q4KBlock: half2 dm
-    {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
-    {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},     // Q6KBlock: half d after ql, qh, scales
-    {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},     // IQ4XSBlock: half d; n_in 4096, see THE NEGATIVE CONTROL
+    {"Q4_0", 2, 2048, 512, 32, 18, {0, -1}},
+    {"Q8_0", 8, 2048, 512, 32, 34, {0, -1}},
+    {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},
+    {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},
+    {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},
+    {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},
     {"Q5_K wide", 13, 4096, 2048, 256, 176, {0, 2}},
 };
 
-// a normal fp16 in +-[2^-10, 2^-5): exponent field 5..9 (bias 15), any mantissa, either sign
 uint16_t sane_half(std::mt19937& rng) {
     const uint32_t r = rng();
     return (uint16_t) (((r >> 31) << 15) | ((5u + (r >> 10) % 5u) << 10) | (r & 0x3ffu));
 }
 
-// T = 4 is the last width where the two layouts coincide, T = 5 the first where they differ
 const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 8};
 constexpr int COINCIDE_MAX_T = 4;
 
 bool ck(dpct::err0 e, const char *what) {
     if (e == 0) return true;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
     std::printf("CUDA: %s: %s\n", what, dpct::get_error_string_dummy(e));
     return false;
 }
 
-// Returns the number of outputs that differ bit for bit; counts the non-finite outputs and the differences on
-// outputs that are finite in both paths.
 long long compare(const Case &c, int T, dpct::queue_ptr s, long long &nonfinite,
                   long long &diff_finite, bool &ran) try {
     ran = false;
     if (!strata::kernels::native_mmvq_supported(c.type)) return -1;
 
     const std::size_t wbytes = strata::kernels::native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
-    const std::size_t qcol = strata::kernels::native_q8_1_bytes(c.n_in, 1);   // Q8_1 bytes of ONE column
+    const std::size_t qcol = strata::kernels::native_q8_1_bytes(c.n_in, 1);
     const std::size_t qall = strata::kernels::native_q8_1_bytes(c.n_in, T);
     if (qall != qcol * (std::size_t) T) {
         std::printf("%-12s T=%d: the Q8_1 bytes of T columns (%zu) are not T times those of one (%zu): the test "
@@ -144,27 +104,14 @@ long long compare(const Case &c, int T, dpct::queue_ptr s, long long &nonfinite,
                                  ybytes, dpct::get_in_order_queue())),
             "malloc single"))
         return -1;
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     if (!ck(DPCT_CHECK_ERROR(
                 (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dw, w.data(), wbytes).wait()),
             "copy w") ||
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         !ck(DPCT_CHECK_ERROR(
                 (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dx, x.data(), x.size() * 4).wait()),
             "copy x"))
         return -1;
 
-    // ONE quantization, shared by both paths: the quantization is not under test
     strata::kernels::quantize_q8_1_rows(dx, T, c.n_in, xq, s);
     if (!ck(DPCT_CHECK_ERROR(s->wait()), "quantize")) return -1;
 
@@ -219,9 +166,9 @@ catch (sycl::exception const &exc) {
 }
 
 struct Totals {
-    long long checked = 0, diff = 0, diff_finite = 0, nonfinite = 0;   // all widths
-    long long diff_finite_wide = 0;                                     // T > COINCIDE_MAX_T only
-    int powerless_cases = 0;   // cases where the control found no difference at any T > COINCIDE_MAX_T
+    long long checked = 0, diff = 0, diff_finite = 0, nonfinite = 0;
+    long long diff_finite_wide = 0;
+    int powerless_cases = 0;
 };
 
 int sweep(bool exact, dpct::queue_ptr s, Totals &t) {
@@ -258,7 +205,7 @@ int sweep(bool exact, dpct::queue_ptr s, Totals &t) {
     return bad;
 }
 
-}  // namespace
+}
 
 int main() try {
     dpct::queue_ptr s;
@@ -268,7 +215,7 @@ int main() try {
     Totals on, off;
     const int bad = sweep(true, s, on);
     const int bad_off = sweep(false, s, off);
-    strata::kernels::native_mmvq_set_multi_exact(true);   // back to the default
+    strata::kernels::native_mmvq_set_multi_exact(true);
 
     std::printf("\nmulti_exact on:   %lld outputs compared, %lld differ bitwise, %lld non-finite\n",
                 on.checked, on.diff, on.nonfinite);
@@ -287,12 +234,7 @@ int main() try {
                     bad, bad_off);
         return 1;
     }
-    // THE NEGATIVE CONTROL, asserted where it can see something: past T = 4 the generic layout is a different one,
-    // so if it still finds no difference the comparison cannot tell the layouts apart and the pass proves nothing.
 #if defined(STRATA_HIP_GFX906)
-    // gfx906: the wave64 layout (one wavefront per row) is the same kernel for every column count, so multi_exact
-    // has nothing to switch and the control cannot see a difference.  The control with power is the CUDA layout:
-    // ctest's mmvq_multi_parity_cuda_layout runs this with STRATA_MMVQ_WAVE=0.
     if (off.powerless_cases != 0 && !(std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0")) {
         std::printf("\nmmvq_multi_parity: ok (gfx906 wave64 layout: every column count runs the same exact kernel, "
                     "so the negative control has no other layout to find; mmvq_multi_parity_cuda_layout checks it).\n");

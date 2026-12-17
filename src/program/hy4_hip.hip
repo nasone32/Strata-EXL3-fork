@@ -25,8 +25,6 @@ namespace strata::hy4 {
 namespace {
 constexpr int Wave = 32, Lanes = 8, Rows = 16;
 constexpr size_t MiB = 1u << 20;
-// Activation and output scratch. y must hold a MaxCols-wide vocab head pass
-// (8 x 120832 floats) for the batched speculative verify.
 constexpr size_t ScratchX = MiB, ScratchY = 4*MiB;
 constexpr int F = 1536, Top = 16, NB = F / 256;
 constexpr int MaxCols = 8, MaxRoutes = Top*MaxCols, MaxBundle = 8;
@@ -44,13 +42,10 @@ void check(hipError_t code, const char* op) {
 }
 
 __device__ inline int packed4(const uint8_t* p) {
-    // Q8_0 blocks have a two-byte scale and a 34-byte stride.
     const auto* s = reinterpret_cast<const uint16_t*>(p);
     return int(uint32_t(s[0]) | (uint32_t(s[1]) << 16));
 }
 
-// Type 8: Strata's two-plane packed Q8_0 weights with Q8_0 activation blocks.
-// Type 30: BF16 weights, FP32 activations. Type 0: FP32 both.
 template<int Type, int Batch>
 __global__ void dense(const uint8_t* w, const uint8_t* x, float* out, int cols, int rows, int tokens) {
     const int r = int(blockIdx.x)*Rows + int(threadIdx.x)/Lanes;
@@ -94,8 +89,6 @@ __global__ void dense(const uint8_t* w, const uint8_t* x, float* out, int cols, 
             }
         }
     }
-    // Preserve Strata's AVX2 grouping and summation order so a backend switch
-    // does not perturb the next activation quantization or the MoE routes.
     #pragma unroll
     for (int t = 0; t < Batch; ++t) if (t < tokens) {
         for (int shift = Lanes/2; shift; shift >>= 1) acc[t] += __shfl_down(acc[t], shift, Lanes);
@@ -103,8 +96,6 @@ __global__ void dense(const uint8_t* w, const uint8_t* x, float* out, int cols, 
     }
 }
 
-// gate and up stacked into one launch; row r < inter reads gate, the rest up.
-// The inner loop is the dense<Type 8, Batch 1> arithmetic verbatim.
 __global__ void ffn_gate_up(const uint8_t* gate, const uint8_t* up, const uint8_t* x, float* out,
                             int cols, int inter) {
     const int r = int(blockIdx.x)*Rows + int(threadIdx.x)/Lanes;
@@ -125,9 +116,6 @@ __global__ void ffn_gate_up(const uint8_t* gate, const uint8_t* up, const uint8_
     if (!lane) out[r] = acc;
 }
 
-// clamped/unclamped SwiGLU followed by the Q8_0 activation quantizer. The
-// rounding mirrors the host AVX2 quantizer: truncate, then round away from
-// zero on a .5 fraction, sign from signbit.
 __global__ void swiglu_quant(const float* gu, block_q8_0* out, int inter, float clamp) {
     const int b = int(blockIdx.x)*blockDim.x + int(threadIdx.x);
     if (b >= inter/32) return;
@@ -229,7 +217,6 @@ void dispatch_by_type(const GemvReq& r, uint8_t* x, float* y, hipStream_t stream
 }
 
 uint16_t f16_rn(float x) {
-    // Round-to-nearest-even converter for the self test's normal-range scales.
     uint32_t b = 0;
     std::memcpy(&b, &x, sizeof b);
     const uint32_t sign = (b >> 16) & 0x8000u;
@@ -243,7 +230,7 @@ uint16_t f16_rn(float x) {
     if (exp >= 31) return uint16_t(sign | 0x7C00u);
     return uint16_t(sign | (uint32_t(exp) << 10) | mant);
 }
-} // namespace
+}
 
 struct HipDense::Impl {
     int dev = -1;
@@ -558,7 +545,7 @@ bool hip_self_test(int device) {
         const auto bits = [&]() { seed = seed*6364136223846793005ULL + 1442695040888963407ULL; return seed >> 33; };
         const auto fill = [&](std::vector<block_q8_0>& w) {
             for (auto& b : w) {
-                b.d = uint16_t((int(bits() % 8) + 3) << 10);  // dyadic scale 2^-12 .. 2^-5
+                b.d = uint16_t((int(bits() % 8) + 3) << 10);
                 for (auto& q : b.qs) q = int8_t(bits() % 255 - 127);
             }
         };
@@ -580,11 +567,10 @@ bool hip_self_test(int device) {
                 const float scale = amax/127.f, inv = scale ? 1.f/scale : 0.f;
                 dst->d = f16_rn(scale);
                 for (int j = 0; j < 32; ++j)
-                    dst->qs[j] = int8_t(std::round(v[i+j]*inv));  // half away from zero, as the AVX2 path
+                    dst->qs[j] = int8_t(std::round(v[i+j]*inv));
             }
         };
         quantize(x.data(), C, xq.data());
-        // The bundled path must reproduce the single-matrix calls bit for bit.
         std::vector<float> g1(I), g2(I), u1(I), u2(I);
         hip.gemv(dev_gate, 8, C, I, 1, xq.data(), g1.data());
         hip.gemv(dev_up, 8, C, I, 1, xq.data(), u1.data());
@@ -592,7 +578,6 @@ bool hip_self_test(int device) {
                                    {dev_up,8,C,I,1,xq.data(),u2.data(),1}};
         hip.gemv_multi(bundle, 2);
         if (g1 != g2 || u1 != u2) throw std::runtime_error("bundled dense projections diverged");
-        // Full chain against the host SwiGLU + quantizer over the same gate/up.
         const auto chain = [&](float clamp, std::vector<float>& ref) {
             std::vector<float> act(I);
             std::vector<block_q8_0> mid(I/32);
@@ -620,7 +605,6 @@ bool hip_self_test(int device) {
             std::cout << "Hy4 HIP self-test: FFN chain clamp " << clamp << ": " << diffs << " of " << C
                       << " outputs differ (reference peak " << peak << "), max |delta| " << delta << '\n';
         }
-        // F32 dense branch sanity against a host reference dot product.
         {
             constexpr int R = 64;
             std::vector<float> fw(size_t(R)*C), xf(C), got(R), want(R);
@@ -648,4 +632,4 @@ bool hip_self_test(int device) {
     }
 }
 
-} // namespace strata::hy4
+}

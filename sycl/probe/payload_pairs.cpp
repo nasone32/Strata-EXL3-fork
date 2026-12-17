@@ -1,5 +1,3 @@
-// Test paired mapped transfers, odd tails, unaligned scalar fallback, and
-// the checksum contracts of all three publish variants over repeated rings.
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"

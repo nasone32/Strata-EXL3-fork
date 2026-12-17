@@ -1,6 +1,3 @@
-// xmx_group_parity: iq_xmx_grouped (the A770 port's fused decode + grouped XMX) against the engine's dequant +
-// oneMKL per expert, on random expert blobs of each format the native packs use.  Also times both.
-//   xmx_group_parity [mean_rows=160] [n=16]
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/sycl_queue.hpp"
 #include <sycl/sycl.hpp>
@@ -37,7 +34,6 @@ int main(int argc, char** argv) {
     for (auto& c : cnt) { c = std::max(1, (int) gd(rng)); tot += c; }
     int fails = 0;
     struct Case { int ty; bool gu; };
-    // the formats of the native packs' experts that the prompt path's fused XMX takes (prefill.cpp xmx2_fmt)
     for (Case cs : {Case{18, true}, Case{21, true}, Case{22, true}, Case{23, true}, Case{20, false}, Case{42, false}}) {
         const int64_t K = cs.gu ? 2560 : 640, N = cs.gu ? 1280 : 2560, n_ff = 640;
         const int blk_elems = cs.ty == 20 ? 32 : cs.ty == 42 ? 64 : 256;
@@ -47,7 +43,7 @@ int main(int argc, char** argv) {
         auto blob = [&]() {
             std::vector<uint8_t> b(mat_bytes);
             for (auto& x : b) x = (uint8_t) rng();
-            if (cs.ty != 29)   // d = 0.0625 at each block's start (IQ1_M keeps its scale in the scales field)
+            if (cs.ty != 29)
                 for (size_t o = 0; o + 1 < b.size(); o += blk_bytes) { b[o] = 0x00; b[o + 1] = 0x2C; }
             return b;
         };

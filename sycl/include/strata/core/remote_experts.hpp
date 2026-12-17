@@ -12,8 +12,6 @@
 
 namespace strata::core {
 
-/// A static, profile-filled expert tier on another CUDA device. CUDA0 keeps all
-/// dense weights and state; results return through the existing pinned CPU rows.
 class RemoteExperts {
 public:
     RemoteExperts() = default;
@@ -21,8 +19,6 @@ public:
     RemoteExperts(const RemoteExperts&) = delete;
     RemoteExperts& operator=(const RemoteExperts&) = delete;
 
-    /// Initialise the device before the host expert arena registers
-    /// tens of GiB of portable mapped memory with CUDA.
     static bool preflight(int device, double& free_gib, std::string& err);
     bool open(int device, int slots, int64_t layers, int64_t experts,
               const std::vector<std::pair<int32_t, int32_t>>& ranked,
@@ -30,14 +26,11 @@ public:
               std::vector<uint8_t>& claimed, std::string& err, bool auto_size = false);
     void close();
 
-    /// `kind` is the primary verifier's classification (-1 = CPU candidate),
-    /// or null on the one-token path. Entries already served on CUDA0 are excluded.
     bool begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                int64_t k, const int32_t* kind, const int32_t* primary_res,
                std::string& err);
-    /// This helper's cache holds (layer, expert): begin() will take its rows unless the plan gave them away.
     bool holds(int64_t layer, int32_t expert) const { return cache_.slot_of(layer, expert) >= 0; }
-    bool optimized_decode() const { return false; }   // SYCL port: no RemoteExpertOpt
+    bool optimized_decode() const { return false; }
     bool owns(int64_t index) const { return owned_[(size_t) index] != 0; }
     bool finish(float* out, std::string& err);
     int64_t resident() const { return cache_.resident(); }
@@ -46,7 +39,6 @@ public:
     double gib() const { return cache_.gib(); }
     uint64_t returned_bytes() const { return returned_bytes_; }
     uint64_t full_row_bytes() const { return full_row_bytes_; }
-    /// host time spent in begin() (staging + launches) and in finish() (waiting for this GPU), cumulative
     double ms_begin() const { return ms_begin_; }
     double ms_wait() const { return ms_wait_; }
 
@@ -65,14 +57,14 @@ private:
     float* h_out_ = nullptr;
     void* h_meta_ = nullptr;
     float* d_x_ = nullptr;
-    float* z_x_ = nullptr;     ///< h_x_ as the helper GPU sees it (zero-copy: no input copy per layer)
-    float* z_out_ = nullptr;   ///< h_out_ as the helper GPU sees it (zero-copy: no result copy)
+    float* z_x_ = nullptr;
+    float* z_out_ = nullptr;
     bool zero_copy_ = false;
     float* d_out_ = nullptr;
     uint8_t* d_q8_ = nullptr;
     float* d_scales_ = nullptr;
     void* d_scratch_ = nullptr;
-    void* d_meta_ = nullptr;  ///< one contiguous upload of grouped indices, instead of five small copies
+    void* d_meta_ = nullptr;
     int32_t* d_start_ = nullptr;
     int32_t* d_dst_ = nullptr;
     int32_t* d_tok_ = nullptr;
@@ -85,4 +77,4 @@ private:
     std::vector<unsigned long long> ptr_;
 };
 
-} // namespace strata::core
+}

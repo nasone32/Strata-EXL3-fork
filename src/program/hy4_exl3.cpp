@@ -1,4 +1,3 @@
-// src/program/hy4_exl3.cpp - the Hy4 Flash EXL3 checkpoint directory for the native runner (hy4_exl3.hpp).
 #include "hy4_exl3.hpp"
 #include "hy4_platform.hpp"
 
@@ -52,7 +51,6 @@ std::string shape_text(const std::vector<int64_t>& shape) {
     return out + "]";
 }
 
-// ---- JSON: enough for config.json and a safetensors header ----
 struct Json {
     enum Kind { Null, Bool, Number, String, Array, Object } kind = Null;
     bool boolean = false;
@@ -288,7 +286,6 @@ size_t trellis_bytes_of(int ki, int nj, int words) {
     return size_t(ki) * nj * words * 2 + size_t(ki + nj) * 16 * 2;
 }
 
-// One tensor of an open safetensors file, checked against the dtype and shape the runner needs.
 const uint8_t* stored(const SafetensorsFile& f, const std::string& name, const char* dtype,
                       const std::vector<int64_t>& shape) {
     const StTensor* t = f.find(name);
@@ -297,7 +294,6 @@ const uint8_t* stored(const SafetensorsFile& f, const std::string& name, const c
     return f.data(*t);
 }
 
-// Engram hash rows are isolated: readahead around a bucket only displaces useful pages.
 void advise_random(const uint8_t* data, size_t bytes) {
 #if !defined(_WIN32)
     const long page = ::sysconf(_SC_PAGESIZE);
@@ -312,7 +308,7 @@ void advise_random(const uint8_t* data, size_t bytes) {
 #endif
 }
 
-} // namespace
+}
 
 bool is_checkpoint(const std::string& path) {
     if (!hy4_platform::is_directory(path.c_str())) return false;
@@ -326,40 +322,37 @@ bool is_checkpoint(const std::string& path) {
 struct Checkpoint::Impl {
     std::string dir;
     Config cfg;
-    std::unique_ptr<Exl3Model> model;                                   // the index and the trellis linears
-    std::map<std::string, std::unique_ptr<SafetensorsFile>> files;      // the shards, for tensors as stored
-    std::deque<std::vector<uint8_t>> owned;                             // every host copy made here
+    std::unique_ptr<Exl3Model> model;
+    std::map<std::string, std::unique_ptr<SafetensorsFile>> files;
+    std::deque<std::vector<uint8_t>> owned;
     std::deque<TrellisLinear> linears;
     std::deque<Exl3Ring> rings;
     std::vector<Engram> engram;
-    std::vector<Tensor> k_b, v_b;                                       // per layer, from kv_b_proj
-    std::vector<std::vector<uint8_t>> keys, values;                       // their BF16 rows before ownership
-    std::vector<std::array<std::vector<kernels::cpu::Exl3CpuMatrix>, 3>> expert_mats;   // per layer
-    std::map<int, int> expert_cb;                                         // MoE layer -> its experts' codebook
+    std::vector<Tensor> k_b, v_b;
+    std::vector<std::vector<uint8_t>> keys, values;
+    std::vector<std::array<std::vector<kernels::cpu::Exl3CpuMatrix>, 3>> expert_mats;
+    std::map<int, int> expert_cb;
     std::vector<uint64_t> token_map;
     std::vector<Span> spans;
     std::unique_ptr<kernels::cpu::Exl3CpuMoe> tier = std::make_unique<kernels::cpu::Exl3CpuMoe>();
-    std::string timing;                                     // startup phases, for the report
-    std::map<int, std::vector<uint64_t>> engram_vocab;   // Engram layer id -> its heads' hash moduli
-    std::vector<int> no_ngram;                           // tokens that own no n-gram
+    std::string timing;
+    std::map<int, std::vector<uint64_t>> engram_vocab;
+    std::vector<int> no_ngram;
     int engram_pad = -1;
     uint64_t pad = 0;
     size_t materialized = 0, trellis = 0, dense = 0;
 
-    // The owned host arena (stage_arena): every routed expert's record, once staged.
     std::unique_ptr<uint8_t[]> arena;
     size_t arena_bytes = 0, arena_record = 0;
     bool arena_band8 = false;
     bool arena_avx2_swz2 = false;
-    std::vector<int> arena_layer;            // decoder layer -> its index among the MoE layers (-1: dense)
+    std::vector<int> arena_layer;
     std::string arena_report;
 
-    // A zeroed host copy of `count` values, owned by the checkpoint.
     template<class T>
     T* own(size_t count) {
         return reinterpret_cast<T*>(own_bytes(std::vector<uint8_t>(count * sizeof(T))));
     }
-    // Take over a filled host copy; the pointer stays valid for the checkpoint's life.
     uint8_t* own_bytes(std::vector<uint8_t>&& bytes) {
         materialized += bytes.size();
         owned.emplace_back(std::move(bytes));
@@ -375,12 +368,10 @@ struct Checkpoint::Impl {
         return *it->second;
     }
 
-    // A tensor as the pack stores it, with the dtype and shape the runner needs.
     const uint8_t* raw(const std::string& name, const char* dtype, const std::vector<int64_t>& shape) {
         return stored(file(name), name, dtype, shape);
     }
 
-    // A copy of a BF16 / F16 / F32 tensor as F32: the runner reads every small vector as F32.
     float* f32_values(const std::string& name, size_t count) {
         const SafetensorsFile& f = file(name);
         const StTensor* t = f.find(name);
@@ -405,13 +396,11 @@ struct Checkpoint::Impl {
         return tensor(reinterpret_cast<const uint8_t*>(f32_values(name, size_t(n))), n, 1, 0, size_t(n) * 4);
     }
 
-    // A tensor as stored: rows of `cols` values (the pack keeps [out, in]); one row is a vector.
     Tensor direct(const std::string& name, const char* dtype, int rows, int cols, int type) {
         const uint8_t* p = raw(name, dtype, rows == 1 ? std::vector<int64_t>{cols} : std::vector<int64_t>{rows, cols});
         return tensor(p, rows, cols, type, size_t(cols) * (type == 30 ? 2 : 4));
     }
 
-    // One trellis linear; `out` is the logical output count where the pack padded the projection.
     Tensor linear(const std::string& name, int out, int in) {
         const strata::Exl3Linear L = model->linear(name);
         need(L.layout == Exl3TrellisLayout::Native, name + ": not in the safetensors trellis order");
@@ -428,9 +417,6 @@ struct Checkpoint::Impl {
         return t;
     }
 
-    // A hyper-connection site (F32 as stored): <prefix>.hc_fn/_base/_scale for a layer's hc_pre,
-    // model.hc_head.hc_head_* for the head.  The layer sites mix pre and post weights for every
-    // stream (2*HC rows), the head only the pre weights (HC).
     Mix site(const std::string& prefix, bool head) {
         const int n = head ? HC : 2 * HC;
         Mix m;
@@ -450,8 +436,6 @@ struct Checkpoint::Impl {
 
 namespace {
 
-// Output tiles [first, first + count) of the linear: their trellis tiles gathered in the order a
-// whole [ki, count] trellis holds them, decoded by the CPU reference into part[in][count * 16].
 void reconstruct_chunk(const TrellisLinear& L, int first, int count, std::vector<uint16_t>& tiles,
                        std::vector<uint16_t>& part) {
     const int w = L.words();
@@ -478,7 +462,6 @@ using FileOffset = int64_t;
 using FileOffset = off_t;
 #endif
 
-// A whole byte range from a file descriptor at `at`, in a loop: reads may return short.
 void pread_exact(int fd, void* dst, size_t bytes, FileOffset at, const std::string& path) {
     auto* out = static_cast<uint8_t*>(dst);
     while (bytes > 0) {
@@ -495,9 +478,7 @@ void pread_exact(int fd, void* dst, size_t bytes, FileOffset at, const std::stri
     }
 }
 
-} // namespace
-
-// ---- an expert's packed record ----
+}
 
 size_t record_align(size_t n) { return (n + kRecordAlign - 1) & ~(kRecordAlign - 1); }
 
@@ -507,7 +488,6 @@ RecordParts expert_record_layout(const TrellisLinear& gate, const TrellisLinear&
     const TrellisLinear* parts[3] = {&gate, &up, &down};
     for (int i = 0; i < 3; ++i) {
         const TrellisLinear& L = *parts[i];
-        // The runner's experts share one mul1 record layout for a device's slots.
         need(L.in() == F && L.out == F && L.words() == gate.words() && L.cb == 2,
              "a routed expert is not a " + std::to_string(F) + " x " + std::to_string(F) +
                  " native mul1 trellis at one bitrate");
@@ -564,7 +544,6 @@ void copy_expert_record_for_gpu(uint8_t* dst, const uint8_t* src, const RecordPa
 void reconstruct(const TrellisLinear& L, uint16_t* out) {
     const int n = L.nj * 16;
     const int chunks = (L.nj + kReconstructChunk - 1) / kReconstructChunk;
-    // From inside another parallel region (a caller's layer loop) the chunks run on the calling thread.
 #pragma omp parallel for schedule(dynamic, 1) if (!omp_in_parallel())
     for (int c = 0; c < chunks; ++c) {
         const int first = c * kReconstructChunk, count = std::min(kReconstructChunk, L.nj - first);
@@ -578,28 +557,21 @@ void reconstruct(const TrellisLinear& L, uint16_t* out) {
 
 namespace {
 
-// kv_b_proj reconstructs to [latent, heads * (NoR + V)]: per head NoR key rows then V value rows.
-// The runner multiplies the key half transposed (attn_k_b is [NoR, Kr] per head in the GGUF), so
-// both halves are materialized once in that shape as BF16.  One chunk of output columns at a time.
 void split_kv_b_chunk(const strata::Exl3Linear& L, int first, int count, const std::vector<uint16_t>& part,
                       uint8_t* key, uint8_t* value) {
     const int heads = L.out() / (NoR + V), width = count * 16;
     auto* k = key;
     auto* v = value;
     for (int h = 0; h < heads; ++h) {
-        // This chunk's share of the head's rows: a < NoR of them are keys, the rest values.
         const int begin = std::max(first * 16, h * (NoR + V)), end = std::min(first * 16 + width, (h + 1) * (NoR + V));
         if (begin >= end) continue;
         for (int o = begin; o < end; ++o) {
             const int a = o - h * (NoR + V), column = o - first * 16;
             for (int c = 0; c < Kr; ++c) {
-                // The reconstruction is fp16; the GGUF shapes are kept in BF16, one rounding.
                 const uint16_t b = kernels::bf16_from_f32(kernels::f32_from_f16(part[size_t(c) * width + column]));
                 if (a < NoR) {
-                    // attn_k_b ne = [NoR, Kr, heads]: element (n, k, h) at (h * Kr + k) * NoR + n
                     std::memcpy(k + (size_t(h) * Kr + c) * NoR * 2 + size_t(a) * 2, &b, 2);
                 } else {
-                    // attn_v_b ne = [Kr, V, heads]: element (k, o, h) at (h * V + o) * Kr + k
                     std::memcpy(v + (size_t(h) * V + (a - NoR)) * Kr * 2 + size_t(c) * 2, &b, 2);
                 }
             }
@@ -607,7 +579,7 @@ void split_kv_b_chunk(const strata::Exl3Linear& L, int first, int count, const s
     }
 }
 
-} // namespace
+}
 
 Config Checkpoint::Impl::read_config(const Json& root) const {
     const std::string where = "config.json";
@@ -656,8 +628,6 @@ Config Checkpoint::Impl::read_config(const Json& root) const {
              tw + ": unknown layer type " + type);
         c.sparse.push_back(type != "sliding_attention");
     }
-    // mlp_layer_types names every layer's MLP; without it the reference reads one dense MLP and
-    // MoE layers after it.
     std::vector<std::string> mlp = t.find("mlp_layer_types") ? strings(t, "mlp_layer_types", tw)
                                                              : std::vector<std::string>{"dense"};
     need(mlp.size() <= size_t(c.layers), tw + ": mlp_layer_types names more layers than there are");
@@ -676,7 +646,6 @@ Config Checkpoint::Impl::read_config(const Json& root) const {
     c.theta_sparse = float(real(*sparse_rope, "rope_theta", tw));
     c.theta_sliding = float(real(*rope.find("sliding_attention"), "rope_theta", tw));
 
-    // The values the runner's arithmetic is written for.  Anything else is refused, not approximated.
     auto same = [&](int got, int want, const char* what) {
         need(got == want, tw + ": " + what + " is " + std::to_string(got) + ", this runner is written for " +
                               std::to_string(want));
@@ -710,7 +679,6 @@ Config Checkpoint::Impl::read_config(const Json& root) const {
     need(c.eps > 0 && c.hc_eps > 0 && c.hc_magnitude > 0 && c.theta_sparse > 0 && c.theta_sliding > 0 &&
              c.route_scale > 0,
          tw + ": invalid normalization, RoPE or routing parameters");
-    // Engram modules: ids are one-based (layer index + 1), each with its heads' hash moduli.
     for (const Json& id : t.at("engram_layer_ids").items) {
         need(id.kind == Json::Number && id.number == std::floor(id.number), tw + ": engram_layer_ids");
         c.engram_layers.push_back(int(id.number) - 1);
@@ -721,9 +689,6 @@ Config Checkpoint::Impl::read_config(const Json& root) const {
     return c;
 }
 
-// The Engram tables: one file per module, format exl3_ngram_trellis (word 0 of a row the fp16 scale,
-// then a tail-biting mul1 ring).  The hash multipliers, head offsets and moduli are read from the file
-// and checked against config.json's engram_layer_head_vocab_sizes.
 void Checkpoint::Impl::open_engram() {
     const int heads = (cfg.engram_max_ngram - 1) * cfg.engram_heads_per_ngram;
     need(heads == EN && cfg.engram_row_dim == EH, "config.json: the Engram modules must have " +
@@ -780,7 +745,6 @@ void Checkpoint::Impl::open_engram() {
         const auto* sizes = reinterpret_cast<const int64_t*>(stored(*f, key + ".head_vocab_sizes", "I64", {heads}));
         const auto* multipliers =
             reinterpret_cast<const int64_t*>(stored(*f, key + ".layer_multipliers", "I64", {cfg.engram_max_ngram}));
-        // The config's moduli for this layer, both n-gram sizes in order.
         const auto it = engram_vocab.find(layer_id);
         need(it != engram_vocab.end() && it->second.size() == size_t(heads),
              "config.json: engram_layer_head_vocab_sizes has no entry for layer " + std::to_string(layer_id));
@@ -817,10 +781,6 @@ void Checkpoint::Impl::open_engram() {
     }
 }
 
-// token id -> Engram vocabulary id.  The pack's lookup_table holds the base vocabulary; every id past
-// it reads as the pad token (HyV4EngramTable.row_ids).  The pad, image and video tokens keep their
-// own entries: they own no n-gram (HyV4Engram.forward adds no residual at their position) but count
-// as context like any other token.
 void Checkpoint::Impl::build_token_map() {
     need(engram_pad >= 0 && engram_pad < Vocab, "config.json: engram_pad_id");
     token_map.assign(Vocab, 0);
@@ -867,7 +827,6 @@ void Checkpoint::Impl::build_kv_b() {
             tasks.push_back({il, first, std::min(kReconstructChunk, L.nj - first)});
     }
     std::vector<std::exception_ptr> errors(tasks.size());
-    // Every chunk of every layer is one task: the whole split uses every thread throughout.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int t = 0; t < int(tasks.size()); ++t) {
         try {
@@ -885,7 +844,6 @@ void Checkpoint::Impl::build_kv_b() {
         if (error) std::rethrow_exception(error);
     for (int il = 0; il < cfg.layers; ++il) {
         const int heads = cfg.heads[size_t(il)];
-        // The GGUF shapes: attn_k_b ne [NoR, Kr, heads], attn_v_b ne [Kr, V, heads].
         k_b[size_t(il)] = tensor(own_bytes(std::move(keys[size_t(il)])), Kr * heads, NoR, 30, size_t(NoR) * 2);
         v_b[size_t(il)] = tensor(own_bytes(std::move(values[size_t(il)])), V * heads, Kr, 30, size_t(Kr) * 2);
         dense += k_b[size_t(il)].stride * size_t(k_b[size_t(il)].rows) +
@@ -962,8 +920,6 @@ Checkpoint::Checkpoint(const std::string& dir) : impl(std::make_unique<Impl>()) 
     impl->open_engram();
     impl->build_token_map();
     lap("engram");
-    // The accessor maps a shard the first time a tensor of it is asked for; that is not thread
-    // safe, so every layer's shard is opened here before the kv_b split reads them in parallel.
     for (int il = 0; il < impl->cfg.layers; ++il)
         (void)impl->model->meta("model.layers." + std::to_string(il) + ".input_layernorm.weight");
     impl->build_kv_b();
@@ -1028,18 +984,14 @@ bool Checkpoint::audited_pack() const {
 }
 const std::vector<Span>& Checkpoint::expert_file_spans() const { return impl->spans; }
 
-// With the arena staged there is nothing to fault in: the spans name the files' expert pages.
 const std::vector<Span>& Checkpoint::expert_spans() const {
     static const std::vector<Span> none;
     return impl->arena ? none : impl->spans;
 }
 
-// ---- the owned host arena ----
-
 namespace {
 
 #if !defined(_WIN32)
-// One "key: N" line of /proc/meminfo or /proc/pressure, as a raw number.
 uint64_t proc_number(const char* path, const char* key) {
     std::ifstream in(path);
     for (std::string line; std::getline(in, line);)
@@ -1049,7 +1001,6 @@ uint64_t proc_number(const char* path, const char* key) {
         }
     return 0;
 }
-// Microseconds the system spent stalled on memory (PSI's cumulative counters), for the staging report.
 uint64_t memory_pressure_us(const char* which) {
     std::ifstream in("/proc/pressure/memory");
     for (std::string line; std::getline(in, line);) {
@@ -1073,7 +1024,7 @@ uint64_t available_memory() {
 #endif
 }
 
-} // namespace
+}
 
 void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
     Impl& d = *impl;
@@ -1119,24 +1070,20 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
          "staging " + std::to_string(total >> 30) + " GiB of routed experts in system RAM needs that plus " +
               std::to_string(headroom >> 20) + " MiB of headroom (available memory is " +
              std::to_string(available >> 20) + " MiB); pass --no-expert-arena to keep routed experts file-backed");
-    d.arena.reset(new uint8_t[total]);   // not zeroed: every byte is written below, then verified
+    d.arena.reset(new uint8_t[total]);
     d.arena_bytes = total;
     d.arena_record = layout.bytes;
     d.arena_band8 = use_band8;
     d.arena_avx2_swz2 = use_avx2_swz2;
 
-    // Where the nine parts of every expert are in the files, asked of the accessor on this thread
-    // only (it opens a shard the first time a tensor of it is named, which is not thread safe).
-    // Every part's file offset is tied to the mapped address the loader uses: base + offset, the
-    // base being the shard mapping's, so a page of the mapping can be named by its file offset.
-    struct Part { int32_t file; FileOffset at[3]; };                // suh, svh, trellis
+    struct Part { int32_t file; FileOffset at[3]; };
     static const char* const projection[3] = {"gate_proj", "up_proj", "down_proj"};
     static const char* const tensor_kind[3] = {"suh", "svh", "trellis"};
     const size_t tensor_bytes[3] = {suh_n, svh_n, trellis_n};
     std::vector<Part> parts(count * 3);
     std::map<std::string, int32_t> file_index;
     std::vector<std::string> paths;
-    std::vector<const uint8_t*> bases;   // each shard's mapping base
+    std::vector<const uint8_t*> bases;
     std::vector<int> fds;
     struct Close {
         std::vector<int>& fds;
@@ -1189,9 +1136,6 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
         }
     }
 
-    // One MoE layer at a time - about 1.3 GiB - is staged from the files, verified against the
-    // mapped bytes, and (when asked) released from the page cache, so the arena and the page cache
-    // hold the same expert bytes for at most one layer at a time.
     std::vector<std::exception_ptr> errors(size_t(std::max(1, omp_get_max_threads())));
     double stage_seconds = 0, verify_seconds = 0;
     size_t differing = 0;
@@ -1252,7 +1196,7 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
             #pragma omp parallel for schedule(dynamic, 1)
             for (int e = 0; e < c.n_experts; ++e) {
                 const int thread = omp_get_thread_num();
-                if (errors[size_t(thread)]) continue;   // a failed read stops the rest; it is rethrown below
+                if (errors[size_t(thread)]) continue;
                 try {
                     const size_t i = first_expert + size_t(e);
                     uint8_t* record = d.arena.get() + i * layout.bytes;
@@ -1271,7 +1215,6 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
             for (auto& error : errors)
                 if (error) std::rethrow_exception(error);
             stage_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - layer_at).count();
-            // Every byte against the mapped file, before the tier is redirected to the arena.
             const auto verify_at = std::chrono::steady_clock::now();
             #pragma omp parallel for schedule(dynamic, 1) reduction(+:layer_differing)
             for (int e = 0; e < c.n_experts; ++e) {
@@ -1290,13 +1233,8 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
         }
 #if !defined(_WIN32)
         if (release_file_pages) {
-            // The staged tensors' page-cache pages are a second copy of the arena: ask the kernel to
-            // drop them.  A page still mapped here would survive POSIX_FADV_DONTNEED (the verification
-            // mapped them), so the mapping's pages are dropped first with MADV_DONTNEED.  Only whole
-            // pages inside an expert's tensors are named: a page that also holds bytes of another
-            // tensor stays, which leaves the partial first and last pages of the experts cached.
             const auto release_at = std::chrono::steady_clock::now();
-            std::map<int32_t, std::vector<std::pair<off_t, off_t>>> by_file;   // [first page, past last page)
+            std::map<int32_t, std::vector<std::pair<off_t, off_t>>> by_file;
             for (int e = 0; e < c.n_experts; ++e) {
                 const size_t i = first_expert + size_t(e);
                 std::array<std::pair<off_t, off_t>, 9> tensors{};
@@ -1306,9 +1244,6 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
                         tensors[size_t(p * 3 + k)] = {part.at[size_t(k)], part.at[size_t(k)] + off_t(tensor_bytes[size_t(k)])};
                     }
                 std::sort(tensors.begin(), tensors.end());
-                // The pack's own order inside a projection (suh, svh, a 4-byte codebook marker,
-                // trellis) leaves marker bytes between tensors: gaps no wider than that are part of
-                // the expert's block; a wider gap is somebody else's bytes and ends it.
                 off_t block_begin = tensors[0].first, block_end = tensors[0].second;
                 const auto release_block = [&](off_t begin, off_t end) {
                     const off_t first_page = (begin + page - 1) / page, last_page = end / page;
@@ -1342,7 +1277,6 @@ void Checkpoint::stage_arena(bool release_file_pages, bool enable_band8) {
             release_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - release_at).count();
         }
 #endif
-        // From here the tier (registered per layer afterwards) and every device fill read the arena.
         for (int e = 0; e < c.n_experts; ++e) {
             const uint8_t* record = d.arena.get() + (first_expert + size_t(e)) * layout.bytes;
             for (int p = 0; p < 3; ++p) {
@@ -1399,8 +1333,6 @@ size_t Checkpoint::arena_bytes() const { return impl->arena_bytes; }
 
 const std::string& Checkpoint::arena_report() const { return impl->arena_report; }
 
-
-
 void Checkpoint::load_layer(int il, Layer& l) {
     auto& d = *impl;
     const Config& c = d.cfg;
@@ -1409,7 +1341,7 @@ void Checkpoint::load_layer(int il, Layer& l) {
     const bool sparse = c.sparse[size_t(il)], moe = c.moe[size_t(il)];
     const int heads = c.heads[size_t(il)];
     l.heads = heads;
-    l.sliding = !sparse;   // a window layer (true) or one that reads through the compressed indexer
+    l.sliding = !sparse;
     l.clamp = c.clamp[size_t(il)];
     const auto found = std::find(c.engram_layers.begin(), c.engram_layers.end(), il);
     l.engram = found == c.engram_layers.end() ? -1 : int(found - c.engram_layers.begin());
@@ -1431,12 +1363,9 @@ void Checkpoint::load_layer(int il, Layer& l) {
     l.an_post = norm(x + "self_attn.post_proj_norm.weight", H);
 
     l.fn = norm(x + "post_attention_layernorm.weight", H);
-    if (!sparse) l.kv.resize(size_t(Window) * (Kr + R));   // the ring of latent rows a window layer attends over
+    if (!sparse) l.kv.resize(size_t(Window) * (Kr + R));
     if (sparse) {
         const std::string ix = x + "self_attn.compressed_indexer.";
-        // token_key_norm is the key norm, key_norm the pooling norm (the GGUF's indexer.k_norm
-        // and indexer_compressor_norm); the GGUF and the pack both keep the position bias as
-        // [group position][dim].
         l.ik = d.direct(ix + "token_key_projection.weight", "BF16", I, H, 30);
         l.ikn = norm(ix + "token_key_norm.weight", I);
         l.iq = d.linear(ix + "query_projection", IH * I, Qr);
@@ -1449,7 +1378,6 @@ void Checkpoint::load_layer(int il, Layer& l) {
     }
     if (l.engram >= 0) {
         const std::string ex = x + "engram_layer.";
-        // engram_kv rows 0..4H: the four key projections, one per stream; 4H..5H: the value projection.
         auto* kv = d.own<uint16_t>(size_t((HC + 1) * H) * (EN * EH));
         float* bias = d.own<float>(size_t((HC + 1) * H));
         for (int k = 0; k <= HC; ++k) {
@@ -1461,7 +1389,6 @@ void Checkpoint::load_layer(int il, Layer& l) {
         }
         l.ekv = tensor(reinterpret_cast<const uint8_t*>(kv), (HC + 1) * H, EN * EH, 30, size_t(EN * EH) * 2);
         l.ekvb = tensor(reinterpret_cast<const uint8_t*>(bias), (HC + 1) * H, 1, 0, size_t((HC + 1) * H) * 4);
-        // engram_gate [stream][dim] is the product of the stream's key and query norm weights.
         float* gate = d.own<float>(size_t(HC) * H);
         for (int k = 0; k < HC; ++k) {
             const auto* nk = reinterpret_cast<const uint16_t*>(d.raw(ex + "norm_key." + std::to_string(k) + ".weight", "BF16", {H}));
@@ -1492,7 +1419,6 @@ void Checkpoint::load_layer(int il, Layer& l) {
         l.dense = {d.linear(m + "shared_experts.gate_proj", F, H), d.linear(m + "shared_experts.up_proj", F, H),
                    d.linear(m + "shared_experts.down_proj", H, F)};
         l.fn_post = norm(m + "combine_output_norm.weight", H);
-        // The pack keeps the router in F16 [E, H]; the runner reads F32 rows.
         l.router = tensor(reinterpret_cast<const uint8_t*>(d.f32_values(m + "gate.weight", size_t(E) * H)), E, H, 0,
                           size_t(H) * 4);
         l.bias = d.direct(m + "gate.e_score_correction_bias", "F32", 1, E, 0);
@@ -1517,7 +1443,6 @@ void Checkpoint::load_head(Mix& mix, Tensor& norm, Tensor& head, Tensor& embeddi
 
 bool self_test() {
     try {
-        // The JSON reader against every form config.json and a safetensors header use.
         const Json j = parse_json(
             R"-({"a": [1, -2.5, "x\"y\u00e9", true, null], "o": {"n": 1e3, "12": [[7], [8]]}, "e": {}})-",
             "self test");
@@ -1537,8 +1462,6 @@ bool self_test() {
         }
         need(refused, "JSON must refuse a trailing comma");
 
-        // A ring table written from the format's definition: word 0 the fp16 scale, then stream bits
-        // [p*K, (p+1)*K) the low K bits of position p's symbol.
         constexpr int K = 5, Dim = EH, Heads = 3, Words = 1 + Dim * K / 16;
         std::vector<uint16_t> table(size_t(Heads) * 10 * Words);
         std::vector<float> bias(size_t(Heads) * Dim);
@@ -1564,16 +1487,12 @@ bool self_test() {
                 }
             const float scale = 0.5f + float(r) / 64.f;
             row[0] = kernels::f16_from_f32(scale);
-            // Position i's 16-bit state stacks the symbols of i, i-1, ... from bit 0: (15 + K) / K of
-            // them, the last contributing only the bits that fit (ngram_codec.unpack_rows).
             for (int i = 0; i < Dim; ++i) {
                 uint32_t state = 0;
                 for (int j = 0; j < (15 + K) / K; ++j)
                     state |= symbols[size_t((i - j + Dim) % Dim)] << (j * K);
                 state &= 0xFFFF;
                 const int head = int(std::upper_bound(offsets.begin(), offsets.end(), r) - offsets.begin()) - 1;
-                // A float multiply then a float add, each rounded once: the decoder's arithmetic, kept from
-                // being contracted into one FMA here by doing both steps in double and rounding.
                 const float v = float(double(kernels::f32_from_f16(lut[state])) * double(kernels::f32_from_f16(row[0])));
                 expected[size_t(r) * Dim + i] = float(double(v) + double(bias[size_t(head) * Dim + i]));
             }
@@ -1586,8 +1505,6 @@ bool self_test() {
                 need(got[i] == expected[size_t(r) * Dim + i], "ring row " + std::to_string(r) + " value " + std::to_string(i));
         }
 
-        // The kv_b split: per head NoR key rows then V value rows of a [Kr, heads * (NoR + V)]
-        // reconstruction, the keys transposed, both as BF16.
         for (const int heads : {1, 2}) {
             const int out = heads * (NoR + V);
             std::vector<uint16_t> trellis(size_t(Kr / 16) * (out / 16) * 80), suh(Kr), svh(out);
@@ -1607,9 +1524,7 @@ bool self_test() {
             std::vector<uint16_t> what(size_t(Kr) * out);
             kernels::cpu::exl3_reconstruct_weight(trellis.data(), L.ki, L.nj, L.bits, kernels::cpu::Exl3Codebook(L.cb),
                                                   suh.data(), svh.data(), what.data(), 0);
-            // The chunked reconstruction is the whole-matrix one, value for value.
             need(whole == what, "chunked reconstruction differs from the whole-matrix decode");
-            // Every element of both halves against the whole-matrix reconstruction, in the GGUF's order.
             const auto bf16 = [](uint16_t h) { return kernels::bf16_from_f32(kernels::f32_from_f16(h)); };
             const auto* keys16 = reinterpret_cast<const uint16_t*>(key.data());
             const auto* values16 = reinterpret_cast<const uint16_t*>(value.data());
@@ -1633,9 +1548,6 @@ bool self_test() {
                  "kv_b split sizes");
         }
 
-        // The mul1 codebook as the expert cache's device kernel decodes it (hy4_exl3_hip.hip): the
-        // byte sum of window * 0x83DCD12D with the fp16 constant 0x6400 added, one fma with h2f(0x1eee)
-        // and h2f(0xc931), rounded once to fp16.  It has to be the reference's table, window for window.
         need(kernels::f32_from_f16(0x1EEE) == 0.00676727294921875f && kernels::f32_from_f16(0xC931) == -10.3828125f,
              "the mul1 codebook's constants");
         {
@@ -1651,7 +1563,6 @@ bool self_test() {
             }
             need(bad == 0, "the mul1 codebook decode differs from the reference table");
         }
-        // Avx2Swz2 permute/unpermute bijection across K2/K3/K4/K5 and bitwise CPU parity under Isa::Avx2.
         for (const int bits : {2, 3, 4, 5}) {
             constexpr int D = 256, T = D / 16;
             const size_t words = size_t(T) * T * 16 * size_t(bits);
@@ -1700,4 +1611,4 @@ void decode_ring(const Exl3Ring& ring, size_t row, float* out) {
                                         ring.head_bias + head * size_t(ring.dim), out);
 }
 
-} // namespace strata::hy4x
+}

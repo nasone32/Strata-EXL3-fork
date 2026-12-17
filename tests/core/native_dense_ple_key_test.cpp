@@ -1,13 +1,3 @@
-// tests/core/native_dense_ple_key_test.cpp - #326: a native pack whose PLE key row is BF16 (iq_pack --compat-bf16 of
-// OrcaRouter's IQ3_XXS key) loads with that row in the arena, and NativeDense does not upload the GGUF key over it.
-//
-//   1. BF16 key row + IQ3_XXS GGUF key: served_names lists the key, keep_unquantized_ple_key takes it out of the
-//      skip set, the arena holds the BF16 bytes, and NativeDense::load attaches no native key (0.1.25-0.1.31 refused
-//      the load with "incompatible matrix blk.1.ple_key.weight").  The other matrix still gets its native upload.
-//   2. A quantized key row (the Q2_0 / UD-Q4_K_XL packs: a shape-only row) + a Q8_0 GGUF key: unchanged - the key
-//      stays skipped and is served natively.
-//   3. index_code_bits on a missing row and a missing index.
-// Synthetic files at small dimensions; needs a CUDA device for the arena (exits 77 without one).
 #include "gguf_fixture.hpp"
 
 #include "strata/core/native_dense.hpp"
@@ -58,8 +48,6 @@ std::vector<fixture::Kv> arch_keys() {
             fixture::u32("qwen4exp.attention.head_count_kv", 2)};
 }
 
-// A shape-only quantized row (what iq_pack writes for a tensor the GGUF serves) and, with `bf16_key`, the key as a
-// raw BF16 row (index kind 4) in dense.bin.
 void write_pack(const fs::path& dir, bool bf16_key) {
     fs::create_directories(dir);
     const uint64_t key_bytes = NE0 * NE1 * 2;
@@ -86,7 +74,6 @@ struct Loaded {
     ~Loaded() { if (arena) cudaFree(arena); }
 };
 
-// generate.cpp's order: served_names, keep_unquantized_ple_key (native packs), pool_bytes, load, NativeDense::load.
 void load(const fs::path& pack, const std::string& shard, Loaded& l) {
     const std::vector<std::string> shards{shard};
     if (!NativeDense::served_names(shards, true, l.skip, l.err)) return;
@@ -97,7 +84,7 @@ void load(const fs::path& pack, const std::string& shard, Loaded& l) {
     if (!l.wt.load(pack.string(), l.arena, pool ? pool : 256, l.err, &l.skip)) return;
     l.ok = l.dense.load(shards, l.wt, l.err, true);
 }
-}  // namespace
+}
 
 int main() {
     int devices = 0;

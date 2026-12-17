@@ -1,44 +1,3 @@
-// src/kernels/exl3_small_m_bench.cpp - NON-PRODUCTION diagnostic (MTP small-M verification windows).
-//
-// ISOLATES ONE QUESTION on device-RESIDENT real 3bpw expert weights: does expert trellis-decode
-// reuse across the 2..6 activation rows that share an expert beat the current per-route indexed
-// GEMV (`exl3_moe_rows_indexed`, the path every decode-window M=1..6 route uses today), INCLUDING
-// the per-call route-plan uploads and descriptor uploads - not the inner kernel alone.
-//
-//   A (current)  : the public indexed entry, one call per layer-window exactly like the engine's
-//                   hit arm (host per-ROUTE descriptors, device input_rows).
-//   B (candidate): the PROTOTYPE `exl3_moe_rows_grouped` - same route order, same buffers, same
-//                   outputs, one block per expert GROUP; the trellis window is decoded once and
-//                   applied to every row of the group.  The ggml kernel this idea comes from
-//                   (exl3_mul1_rows_body) switches to prequantized DP4A activations - a different
-//                   numeric contract than this engine's float path - so B keeps the float
-//                   arithmetic bit for bit.
-//
-// FIXTURES ARE REAL ROUTING SHAPES: every window is a VALID token-major top-10 assignment (each
-// token picks 10 DISTINCT experts), the groups are derived with the engine's own Exl3RoutePlan
-// counting sort, and the harness asserts: exactly 10 routes per token, no repeated expert within a
-// token, group rows <= window M, distinct token rows within every group, groups = contiguous
-// slices covering the routes.  Mixed histograms are CONSTRUCTED to approximate the measured prose
-// MTP fractions (M4 matches the measured 17/5/3/1 per-layer-window; M2/M3/M5 approximate the
-// measured 44/52/60% rows-in-multigroup; M6 is extrapolated) - they are NOT captured routes.
-//
-// Parity: B vs A must be BYTE-IDENTICAL on EVERY trial of every scenario (all 30 plans, outside
-// the timed region), plus finite/non-constant outputs; an independent CPU oracle (trellis
-// reconstructed on the CPU, projection in double) runs 2 probes on exactly 3 scenarios
-// (homo-M1, mix-M4, homo-M6) - that is the stated oracle coverage, no more.  Synthetic-parity
-// probes cover K4/mul1 and K3/mcg/K3/3inst (real-weight scenarios are K3/mul1 only).
-//
-// Cost boundaries (printed with every line): "e2e" - host wall around enqueue+sync, the PRIMARY
-// per-call resident-API cost; "gpu_span" - CUDA-event interval around the enqueued work (includes
-// queue-idle gaps while the host stages pageable uploads - not pure kernel time); "issue" - host
-// wall until the call returns.  "chain" is a 48-call back-to-back batch on one stream - a queue
-// DIAGNOSTIC ONLY, NOT engine cadence (the engine consumes each layer's activations before the
-// next window): no end-to-end gain may be inferred from it and it is not preferred over e2e.
-// The host route-plan build cost is measured separately (checksummed so the compiler cannot
-// elide it) and never folded into a GPU span.  Weight upload happens once at setup.  Microbench
-// evidence, NOT an engine TG claim.
-//
-// Usage: exl3_small_m_bench <model_dir> [device=0] [trials=30]
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/kernels/exl3.hpp"
 #include "strata/kernels/exl3_route_plan.hpp"
@@ -69,10 +28,10 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr int WIDTH = 2560, HIDDEN = 640;      // the real expert geometry (verified at load)
-constexpr int X_ROWS = 8;                      // the padded verify-window token buffer (worst window)
-constexpr int TOP_K = 10;                      // the model's experts per token
-constexpr int SMALL_M_MAX_ROWS = 6;           // must match the prototype entry's compiled width
+constexpr int WIDTH = 2560, HIDDEN = 640;
+constexpr int X_ROWS = 8;
+constexpr int TOP_K = 10;
+constexpr int SMALL_M_MAX_ROWS = 6;
 
 void check(cudaError_t e) { if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e)); }
 double ms_between(Clock::time_point a, Clock::time_point b) {
@@ -86,7 +45,6 @@ double median(std::vector<double> v) {
     std::sort(v.begin(), v.end());
     return v[(v.size() - 1) / 2];
 }
-// interquartile spread: (q3 - q1), the middle half of the samples
 double iqr(std::vector<double> v) {
     if (v.size() < 4) return -1;
     std::sort(v.begin(), v.end());
@@ -98,31 +56,28 @@ double iqr(std::vector<double> v) {
     throw std::runtime_error("smallm fixture invalid: " + what);
 }
 
-// One resident expert: its three projections in ONE device allocation (planes packed back to
-// back; every plane size is a multiple of 4 so the trellis stays uint32-readable), plus the
-// mmap'd host linears the CPU oracle re-reads.
 struct ResidentSlot {
     uint8_t* blob = nullptr;
     size_t bytes = 0;
     Exl3Mat g, u, d;
-    Exl3Linear hg, hu, hd;   // HOST pointers (mmap of the safetensors) for the CPU oracle
+    Exl3Linear hg, hu, hd;
 };
 struct ResidentSet {
-    std::vector<int> layers;                       // distinct REAL layers
+    std::vector<int> layers;
     int per_layer = 0;
-    std::vector<ResidentSlot> slots;               // layers.size() * per_layer
-    std::vector<std::vector<int>> expert_ids;      // expert id per (layer index, slot)
+    std::vector<ResidentSlot> slots;
+    std::vector<std::vector<int>> expert_ids;
     ~ResidentSet() { for (auto& s : slots) if (s.blob) (void) cudaFree(s.blob); }
 };
 
 void load_resident(Exl3Model& model, ResidentSet& rs, std::mt19937& rng) {
-    rs.layers = {0, 12, 24, 36};   // distinct real layers spread through the 48-layer model
-    rs.per_layer = 48;             // enough distinct experts for every scenario's group count
+    rs.layers = {0, 12, 24, 36};
+    rs.per_layer = 48;
     const size_t total = rs.layers.size() * (size_t) rs.per_layer;
     rs.slots.resize(total);
     rs.expert_ids.assign(rs.layers.size(), std::vector<int>((size_t) rs.per_layer, 0));
     for (size_t li = 0; li < rs.layers.size(); ++li) {
-        std::vector<int> ids(512);                  // deterministic distinct expert ids per layer
+        std::vector<int> ids(512);
         std::iota(ids.begin(), ids.end(), 0);
         std::shuffle(ids.begin(), ids.end(), rng);
         for (int s = 0; s < rs.per_layer; ++s) rs.expert_ids[li][(size_t) s] = ids[(size_t) s];
@@ -160,42 +115,34 @@ void load_resident(Exl3Model& model, ResidentSet& rs, std::mt19937& rng) {
     }
 }
 
-// One window's route plan, in BOTH arms' formats, derived from a VALID token-major assignment.
 struct TrialPlan {
     int layer_index = 0;
     int window_m = 0;
     int routes = 0, groups = 0;
-    std::vector<int> input_rows;                       // per route: the token row in the window's x
-    std::vector<Exl3Mat> route_g, route_u, route_d;    // per-route host descriptors (arm A)
-    std::vector<Exl3Mat> group_g, group_u, group_d;    // per-group host descriptors (arm B)
+    std::vector<int> input_rows;
+    std::vector<Exl3Mat> route_g, route_u, route_d;
+    std::vector<Exl3Mat> group_g, group_u, group_d;
     std::vector<int> group_first, group_rows;
-    std::vector<int> group_slot;                       // pool slot per group (oracle resolution)
+    std::vector<int> group_slot;
 };
 
-// CONSTRUCTED rows-per-group targets.  mix-M4 matches the measured prose histogram (91964/27953/
-// 11842/6951 groups at 1/2/3/4 rows over 110 windows => 17.4/5.3/2.25/1.3 per layer-window);
-// mix-M2/M3/M5 approximate the measured rows-in-multigroup fractions (44/52/60%) - M2 alternates
-// between the 40% and 50% arrangements, averaging ~45%; M6 is an extrapolation, no measurement.
-// `variant` alternates arrangements per trial where a measured fraction admits more than one
-// valid integer split.  All targets: every size <= M and sum == TOP_K*M (a token never repeats an
-// expert, so no group can exceed the window's token count).
 std::vector<int> target_sizes(const char* kind, int m, int variant) {
     const std::string k = kind;
     auto rep = [](int rows, int times) { return std::vector<int>((size_t) times, rows); };
     std::vector<int> p;
     auto add = [&p](std::vector<int> extra) { p.insert(p.end(), extra.begin(), extra.end()); };
-    if (k == "homo") return rep(m, TOP_K);            // 10 experts, each picked by all M tokens
+    if (k == "homo") return rep(m, TOP_K);
     switch (m) {
-        case 1: return rep(1, TOP_K);                  // M1: measured, all singletons
-        case 2: if ((variant & 1) == 0) { add(rep(1, 12)); add(rep(2, 4)); }        // 40% shared
-                else { add(rep(1, 10)); add(rep(2, 5)); }                           // 50% shared
+        case 1: return rep(1, TOP_K);
+        case 2: if ((variant & 1) == 0) { add(rep(1, 12)); add(rep(2, 4)); }
+                else { add(rep(1, 10)); add(rep(2, 5)); }
                 break;
-        case 3: if ((variant & 1) == 0) { add(rep(1, 14)); add(rep(2, 5)); add(rep(3, 2)); }  // 53%
-                else { add(rep(1, 15)); add(rep(2, 6)); add(rep(3, 1)); }                     // 50%
+        case 3: if ((variant & 1) == 0) { add(rep(1, 14)); add(rep(2, 5)); add(rep(3, 2)); }
+                else { add(rep(1, 15)); add(rep(2, 6)); add(rep(3, 1)); }
                 break;
-        case 4: add(rep(1, 17)); add(rep(2, 5)); add(rep(3, 3)); add(rep(4, 1)); break;  // measured M4 shape
-        case 5: add(rep(1, 20)); add(rep(2, 4)); add(rep(3, 3)); add(rep(4, 2)); add(rep(5, 1)); break;  // 60%
-        case 6: add(rep(1, 23)); add(rep(2, 6)); add(rep(3, 4)); add(rep(4, 2)); add(rep(5, 1)); break;  // extrapolated
+        case 4: add(rep(1, 17)); add(rep(2, 5)); add(rep(3, 3)); add(rep(4, 1)); break;
+        case 5: add(rep(1, 20)); add(rep(2, 4)); add(rep(3, 3)); add(rep(4, 2)); add(rep(5, 1)); break;
+        case 6: add(rep(1, 23)); add(rep(2, 6)); add(rep(3, 4)); add(rep(4, 2)); add(rep(5, 1)); break;
         default: fixture_fail("target_sizes: m out of range");
     }
     if ((int) std::accumulate(p.begin(), p.end(), 0) != TOP_K * m) fixture_fail("target sizes do not sum to 10*M");
@@ -203,10 +150,6 @@ std::vector<int> target_sizes(const char* kind, int m, int variant) {
     return p;
 }
 
-// Build one VALID window: assign the target group sizes to distinct pool slots, let each token
-// pick its 10 experts by largest remaining demand (so the token-major assignment realizes the
-// targets while every token holds 10 DISTINCT experts), then derive the expert-major groups with
-// the ENGINE'S OWN Exl3RoutePlan counting sort and assert the whole contract.
 void build_valid_plan(const Exl3Mat* pool_g, const Exl3Mat* pool_u, const Exl3Mat* pool_d,
                       int pool_size, int window_m, const std::vector<int>& targets,
                       std::mt19937& rng, int layer_index, TrialPlan& out) {
@@ -217,7 +160,6 @@ void build_valid_plan(const Exl3Mat* pool_g, const Exl3Mat* pool_u, const Exl3Ma
     std::shuffle(order.begin(), order.end(), rng);
     std::vector<int> demand((size_t) pool_size, 0);
     for (int g = 0; g < n_groups; ++g) demand[(size_t) order[(size_t) g]] = targets[(size_t) g];
-    // token-major picks: 10 distinct slots per token, largest remaining demand first
     std::vector<int32_t> ids((size_t) window_m * TOP_K);
     for (int t = 0; t < window_m; ++t) {
         std::set<int> used;
@@ -235,7 +177,6 @@ void build_valid_plan(const Exl3Mat* pool_g, const Exl3Mat* pool_u, const Exl3Ma
     }
     for (int s = 0; s < pool_size; ++s)
         if (demand[(size_t) s] != 0) fixture_fail("greedy assignment did not realize the targets");
-    // the engine's own plan: expert-major groups over the token-major ids
     Exl3RoutePlan plan;
     plan.build(ids.data(), window_m, TOP_K, pool_size);
     out.layer_index = layer_index;
@@ -271,16 +212,12 @@ void build_valid_plan(const Exl3Mat* pool_g, const Exl3Mat* pool_u, const Exl3Ma
         prefix += rows;
     }
     if (prefix != out.routes) fixture_fail("plan does not cover the routes");
-    // the achieved group-size multiset must equal the target multiset exactly
     std::vector<int> got(out.group_rows), want(targets);
     std::sort(got.begin(), got.end());
     std::sort(want.begin(), want.end());
     if (got != want) fixture_fail("achieved group sizes differ from the targets");
 }
 
-// Independent CPU oracle for one (expert, token) row: reconstruct the three real matrices on the
-// CPU, project in double, mirror the fp16 rounding points of the GPU path.  Same reference shape
-// as exl3_moe_multi_parity; the real K3/mul1 planes go through the same cpu decoder.
 double cpu_oracle_row(const ResidentSlot& s, const uint16_t* x_row, std::vector<float>& y) {
     const int in = s.hg.in(), ff = s.hg.out(), n = s.hd.out();
     std::vector<uint16_t> wg((size_t) in * ff), wu((size_t) in * ff), wd((size_t) ff * n);
@@ -317,7 +254,7 @@ double cpu_oracle_row(const ResidentSlot& s, const uint16_t* x_row, std::vector<
 
 struct Stats { std::vector<double> span, issue, e2e; std::vector<double> chain; };
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc < 2) { std::fprintf(stderr, "usage: %s <model_dir> [device=0] [trials=30]\n", argv[0]); return 2; }
@@ -335,7 +272,6 @@ int main(int argc, char** argv) {
         std::printf("smallm limit: resident-microbench evidence only - NOT an engine TG measurement; "
                     "commit/rollback and MTP acceptance gates are engine-side and untouched\n");
 
-        // ---- setup (outside every timed region): resident real weights, window x, workspace ----
         Exl3Model model(model_dir);
         ResidentSet rs;
         std::mt19937 rng(20261018u);
@@ -344,7 +280,7 @@ int main(int argc, char** argv) {
         const double load_ms = ms_between(load_t0, Clock::now());
         size_t resident_bytes = 0;
         for (const auto& s : rs.slots) resident_bytes += s.bytes;
-        {   // verify the geometry we claim; refuse anything else
+        {
             const ResidentSlot& s0 = rs.slots[0];
             if (s0.hg.in() != WIDTH || s0.hg.out() != HIDDEN || s0.hd.out() != WIDTH ||
                 s0.hg.bits != 3 || s0.hg.cb != 2 || s0.hd.bits != 3 || s0.hd.cb != 2)
@@ -358,11 +294,10 @@ int main(int argc, char** argv) {
                         (int) rs.layers.size(), rs.per_layer, rs.slots.size(),
                         (double) resident_bytes / 1048576.0, load_ms);
         }
-        // the padded verify-window activation buffer: deterministic varied non-zero fp16
         std::vector<uint16_t> x_host((size_t) X_ROWS * WIDTH);
         for (size_t i = 0; i < x_host.size(); ++i) {
             const float v = ((int) (rng() % 2000) - 1000) * 0.001f;
-            x_host[i] = f16((i % 16 == 0) ? v * 4.0f : v);   // a mild outlier cadence like real activations
+            x_host[i] = f16((i % 16 == 0) ? v * 4.0f : v);
         }
         uint16_t* d_x = nullptr;
         check(cudaMalloc((void**) &d_x, x_host.size() * 2));
@@ -373,7 +308,7 @@ int main(int argc, char** argv) {
         check(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking));
         check(cudaEventCreate(&ev0));
         check(cudaEventCreate(&ev1));
-        const int max_routes = TOP_K * 6;   // M6
+        const int max_routes = TOP_K * 6;
         uint16_t *d_out_a = nullptr, *d_out_b = nullptr;
         int* d_rows = nullptr;
         check(cudaMalloc((void**) &d_out_a, (size_t) max_routes * WIDTH * 2));
@@ -386,8 +321,8 @@ int main(int argc, char** argv) {
         guard{ev0, ev1, cs, d_x, d_out_a, d_out_b, d_rows};
 
         Exl3MoeWorkspace ws;
-        ws.reserve(max_routes, WIDTH, HIDDEN, WIDTH, true);       // both arms' per-route scratch
-        ws.reserve_small_m(max_routes, TOP_K * 6, WIDTH, HIDDEN, WIDTH);   // the grouped arm's plan buffers
+        ws.reserve(max_routes, WIDTH, HIDDEN, WIDTH, true);
+        ws.reserve_small_m(max_routes, TOP_K * 6, WIDTH, HIDDEN, WIDTH);
         std::printf("smallm workspace_bytes=%zu split=%s\n", ws.allocated_bytes(),
                     std::getenv("STRATA_EXL3_GEMV_SPLIT") ? std::getenv("STRATA_EXL3_GEMV_SPLIT") : "default");
 
@@ -405,7 +340,6 @@ int main(int argc, char** argv) {
                                                    p.routes, d_x, d_rows, d_out_b, (void*) cs, ws);
         };
 
-        // ---- negative precheck: the prototype must REJECT malformed plans BEFORE enqueueing ----
         {
             TrialPlan plan;
             std::mt19937 neg_rng(4242u);
@@ -431,27 +365,27 @@ int main(int argc, char** argv) {
                 } catch (const std::exception&) { threw = true; }
                 if (!threw) { std::printf("smallm negative %s: ACCEPTED FAIL\n", what); throw std::runtime_error("negative precheck"); }
                 ++rejections;
-                if (cudaStreamQuery(cs) == cudaSuccess) return;   // nothing was enqueued
+                if (cudaStreamQuery(cs) == cudaSuccess) return;
                 ++enqueues_after_reject;
             };
-            {   // a heap of malformed variants of the one VALID plan
+            {
                 const int G = plan.groups, R = plan.routes;
                 std::vector<int> gf = plan.group_first, gr = plan.group_rows;
                 std::vector<Exl3Mat> g = plan.group_g, u = plan.group_u, d = plan.group_d;
                 gf[0] = 1;                       must_throw("group_first[0]!=0", g, u, d, gf, gr, G, R);
-                gf = plan.group_first; gf[1] = gf[1] + 1;   // non-contiguous: overlaps the next group
+                gf = plan.group_first; gf[1] = gf[1] + 1;
                 must_throw("non-contiguous-slice", g, u, d, gf, gr, G, R);
-                gf = plan.group_first; gr[0] = gr[0] + 1;   // rows no longer sum to routes
+                gf = plan.group_first; gr[0] = gr[0] + 1;
                 must_throw("rows-do-not-cover-routes", g, u, d, gf, gr, G, R);
                 gr = plan.group_rows; gr[0] = 0;           must_throw("zero-row-group", g, u, d, gf, gr, G, R);
                 gr = plan.group_rows; gr[0] = SMALL_M_MAX_ROWS + 1;
                 must_throw("rows-exceed-compiled-width", g, u, d, gf, gr, G, R);
-                {   // mixed geometry: group 1's gate swapped for a down-projection descriptor
+                {
                     std::vector<Exl3Mat> bad = g;
                     bad[1] = plan.group_d[1];
                     must_throw("mixed-geometry", bad, u, d, plan.group_first, plan.group_rows, G, R);
                 }
-                {   // null route table
+                {
                     bool threw = false;
                     try {
                         strata::kernels::exl3_moe_rows_grouped(g.data(), u.data(), d.data(), nullptr,
@@ -464,7 +398,6 @@ int main(int argc, char** argv) {
                     if (cudaStreamQuery(cs) != cudaSuccess) ++enqueues_after_reject;
                 }
             }
-            // the workspace must still work after the rejections: the valid call matches arm A
             run_grouped(plan);
             check(cudaStreamSynchronize(cs));
             std::vector<uint16_t> ya((size_t) plan.routes * WIDTH), yb((size_t) plan.routes * WIDTH);
@@ -480,10 +413,6 @@ int main(int argc, char** argv) {
             if (!pass) return 1;
         }
 
-        // ---- synthetic-parity probes: the prototype API allows bits 1..8 / cb 0..2, but the real
-        // weights are K3/mul1; cover K4/mul1 and K3 mcg/3inst with synthetic planes so the claim is
-        // tested, not assumed.  Arm A is itself CPU-validated for these codebooks by
-        // exl3_moe_multi_parity; this probe checks the grouped twin is byte-identical to it.
         for (auto [bits, cb] : std::initializer_list<std::pair<int, int>>{{4, 2}, {3, 1}, {3, 0}}) {
             const int pool = 24;
             const size_t tr_words = (size_t) (WIDTH / 16) * (HIDDEN / 16) * (256 * bits / 16);
@@ -500,9 +429,6 @@ int main(int argc, char** argv) {
                 check(cudaMalloc((void**) &s.blob, bytes));
                 std::vector<uint16_t> packed(tr_words), scales_w((size_t) WIDTH), scales_h((size_t) WIDTH);
                 for (auto& v : packed) v = (uint16_t) srng();
-                // both scale vectors are WIDTH long: gate/up want 2560 suh, down wants 2560 svh.
-                // Magnitudes are small because random weights at the full geometry must stay
-                // finite in fp16 through the down projection (real weights are calibrated).
                 for (auto& v : scales_w) v = f16(((int) (srng() % 1000) - 500) * 0.001f);
                 for (auto& v : scales_h) v = f16(((int) (srng() % 1000) - 500) * 0.001f);
                 Exl3Mat* mats[3] = {&s.g, &s.u, &s.d};
@@ -551,7 +477,6 @@ int main(int argc, char** argv) {
             if (!ok) return 1;
         }
 
-        // ---- scenarios ----
         struct Scenario { const char* kind; int m; };
         const std::vector<Scenario> scenarios = {
             {"homo", 1}, {"mix", 1},
@@ -579,7 +504,7 @@ int main(int argc, char** argv) {
             const TrialPlan& p0 = plans[0];
             const int routes = p0.routes, groups = p0.groups;
             const double reuse = (double) routes / groups;
-            int shared = 0;                       // rows in multi-row groups, vs the measured profile
+            int shared = 0;
             for (int r : p0.group_rows) if (r > 1) shared += r;
             char hist[96] = {};
             {   int at = 0; bool first = true;
@@ -600,7 +525,6 @@ int main(int argc, char** argv) {
                         "hist=%s%s\n",
                         sc.kind, sc.m, routes, groups, reuse, 100.0 * shared / routes, hist, target_note);
 
-            // ---- parity on EVERY trial (outside the timed region) + the stated CPU-oracle probes ----
             const bool oracle_scenario = (sc.m == 1 && sc.kind[0] == 'h') ||
                                          (sc.m == 4 && sc.kind[0] == 'm') ||
                                          (sc.m == 6 && sc.kind[0] == 'h');
@@ -622,10 +546,8 @@ int main(int argc, char** argv) {
                         if (!std::isfinite(fp32(ya[i]))) finite = false;
                         if (i && ya[i] != ya[0]) varied = true;
                     }
-                    if (oracle_scenario && t == 0) {   // exactly 2 probes on exactly these scenarios
+                    if (oracle_scenario && t == 0) {
                         for (int probe : {0, routes / 2}) {
-                            // `probe` is a ROUTE; the group CONTAINING it is the last group whose
-                            // first is <= probe (group_first is ascending)
                             const int g = (int) (std::upper_bound(p.group_first.begin(),
                                                                   p.group_first.end(), probe) -
                                                  p.group_first.begin()) - 1;
@@ -661,13 +583,12 @@ int main(int argc, char** argv) {
                 if (!pass) return 1;
             }
 
-            // ---- interleaved per-call timing: uploads + API call, arms alternating ----
             for (int i = 0; i < 4; ++i) { run_indexed(plans[0]); run_grouped(plans[0]); }
             check(cudaStreamSynchronize(cs));
             Stats a, b;
             for (int t = 0; t < trials; ++t) {
                 const TrialPlan& p = plans[(size_t) t];
-                const bool grouped_first = (t & 1) != 0;   // order-varied to cancel drift
+                const bool grouped_first = (t & 1) != 0;
                 for (int arm = 0; arm < 2; ++arm) {
                     const bool grouped = (arm == 0) == grouped_first;
                     const Clock::time_point t0 = Clock::now();
@@ -684,10 +605,6 @@ int main(int argc, char** argv) {
                     (grouped ? b : a).e2e.push_back(ms_between(t0, t2));
                 }
             }
-            // 48-call back-to-back batches, arm order ALTERNATED AB/BA/AB... (6 per arm).  A
-            // queue diagnostic only: the engine consumes each layer's activations before the next
-            // window, so this cadence is NOT the engine's and no end-to-end number may be read
-            // from it.
             for (int rep = 0; rep < 12; ++rep) {
                 const bool grouped_first = (rep & 1) != 0;
                 for (int arm = 0; arm < 2; ++arm) {
@@ -719,9 +636,6 @@ int main(int argc, char** argv) {
                         (median(b.span) - median(a.span)) / median(a.span) * 100.0);
         }
 
-        // ---- host route-plan build cost (both arms' per-call HOST work, measured separately).
-        // A checksum over EVERY built element is folded in and printed, so the compiler cannot
-        // elide the builds and the us-scale numbers are work, not dead stores.
         {
             const int window_m = 4, routes = window_m * TOP_K;
             std::mt19937 hb_rng(4242u);
@@ -739,8 +653,7 @@ int main(int argc, char** argv) {
             double t_idx = 0, t_grp = 0;
             int last_groups = 0;
             for (int rep = 0; rep < 400; ++rep) {
-                {   // arm A: the plan (counting sort) then per-ROUTE descriptor arrays in the
-                    // plan's group-major row order - what the engine's hit arm builds per window
+                {
                     const Clock::time_point t0 = Clock::now();
                     Exl3RoutePlan plan;
                     plan.build(ids.data(), window_m, TOP_K, rs.per_layer);
@@ -756,8 +669,7 @@ int main(int argc, char** argv) {
                     last_groups = (int) plan.experts.size();
                     t_idx += ms_between(t0, Clock::now());
                 }
-                {   // arm B: the same plan, then GROUP tables (they ARE the plan's offsets) +
-                    // per-GROUP descriptor arrays - reuse-factor fewer copies
+                {
                     const Clock::time_point t0 = Clock::now();
                     Exl3RoutePlan plan;
                     plan.build(ids.data(), window_m, TOP_K, rs.per_layer);

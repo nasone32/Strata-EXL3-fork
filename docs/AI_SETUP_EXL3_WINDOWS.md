@@ -96,6 +96,17 @@ guide's figures.
 | **Hy4-Flash `3.08 bpw`** | `--expert-arena` (default) | ~52.3 GiB Band-8 arena + ~1.4 GiB host | Measured: 52 GiB staged in 64 s, served |
 | **Hy4-Flash** | `--no-expert-arena` | ~1.5–3 GiB | Measured: served |
 
+- **Setup agent check — Qwen4-35B `3.05 bpw` on a 24 GB card (`0 GiB` 100%-VRAM vs RAM-backed):**
+  Measured on Linux `1× RX 7900 XTX` (`qwen4-35B-exl3-3bpw`): automatic 100%-VRAM (`0 GiB` RAM
+  arena) saves ~`18 GiB` of host RAM and decodes ~`14%` faster (`130.3` greedy / `177.1 tok/s`
+  thinking, `231.0 tok/s` with DFlash2), whereas RAM-backed direct DMA gives ~`11%` faster 8k
+  prefill (`~4,645–4,692 tok/s` vs `~4,190 tok/s`) at the cost of pinning host RAM and slightly
+  slower decode (`114.5–119.1` greedy / `153.1 tok/s` thinking).
+  **When configuring Qwen4 `3.05 bpw` on a 24 GB card, benchmark both modes** (default 100%-VRAM
+  `0 GiB` arena vs RAM-backed — for example via a higher `--reserve` — comparing 8k prefill and
+  decode) **and show the user the measured performance and RAM compromise** so they can pick their
+  preferred mode.
+
 - **The n-gram (PLE) table stays on the SSD** (`--ple-io direct`, the default).
   The EXL3 table's mapped modes are Linux-only, so do not pass `--ple-io mmap`
   or `--ple-io ram` on Windows. The engine warns when direct reads measure
@@ -120,9 +131,14 @@ guide's figures.
 
 - **`--reserve MIB`**: free VRAM to leave on GPU 0 (`--peer-reserve` for the
   peer). The launcher's default is `2048` and every Windows run here used it.
-  The Linux figures (`512` headless, `1700` for a card that drives a screen)
-  were measured on Linux. On Windows the engine works inside the WDDM budget
-  and prints it: `strata: Windows budgets 23748 of this card's 24560 MiB ...`.
+  The Linux figures (`512` headless on Qwen4, `640` headless on Qwen3.8 — on
+  Linux `2× RX 7900 XTX` with Qwen3.8 `4.05 bpw`, `512` left only `131 MiB` free
+  on GPU 0 during an 8k prompt and triggered `#2065` driver-paging warnings,
+  whereas `640` cleared the warning on 1 GPU with no speed loss; `1024` on tight
+  2-GPU Qwen3.8 or with `--peer-prefill-pipe` on Qwen4; and `1700` for a card
+  that drives a screen) were measured on Linux. On Windows the engine works
+  inside the WDDM budget and prints it: `strata: Windows budgets 23748 of this
+  card's 24560 MiB ...`.
 - **Long context:** above `32768` tokens the engine streams KV from RAM by
   itself when the context would leave too little VRAM for the expert cache;
   `--kv-resident N` pins a VRAM window (`131072`, `65536`, `32768`). Measured:
@@ -130,8 +146,12 @@ guide's figures.
   not run.
 - **`--kv`:** `q8_0` (default, Hadamard-rotated 8-bit) was used in every run.
   `fp16`, `k8v4` and `q4_0` exist in the engine but were not run on Windows.
-- **8–16 GB cards:** not tested on Windows. Leave `--expert-cache auto` and
-  lower `--max-context` and `--prefill`; compare `--cpu on` and `--cpu off`.
+- **8–16 GB cards and AVX2-only CPUs:** not tested on Windows. Leave
+  `--expert-cache auto` and lower `--max-context` and `--prefill`. On any
+  **AVX2-only (non-AVX-512BW) PC**, benchmark both `--cpu on` (automatic
+  `Avx2Swz2`) and `--cpu off` (pure GPU SDMA) on the user's actual PCIe bus and
+  RAM speed, and show the user the prefill/decode compromise before locking in
+  the launcher (see Step 6 for Linux simulated-AVX2 measurements).
 
 ### 4. Several requests at once (`--parallel N`)
 
@@ -240,11 +260,12 @@ python tools/tune_hipblaslt.py --preset qwen4 --gpu 0
 - **Qwen4-35B-A3B:** nothing to download. The checkpoint bundles the MTP
   weights; the launcher extracts them into `<model>\mtp-rt` on first start and
   passes `--spec 3` (change it with `--spec N`). Measured with MTP on.
-  `--no-mtp` does **not** start through the launcher: it passes `--spec 1`
-  and `--serve` needs at least 2. That is a launcher limitation on Linux too.
-- **Qwen3.8-Flash-Next:** pass `--mtp-dir <path>` or
-  `--draft dflash2 --dflash2-dir <path>`. Neither was run on Windows; the
-  Windows run above had no drafter.
+  **`--no-mtp` is refused in server mode** (both on Windows and Linux); choose
+  `--draft mtp` (default), `--draft dflash2`, or `--draft auto-df2`.
+- **Qwen3.8-Flash-Next:** choose `--draft mtp` (default, with
+  `--mtp-dir <path>`), `--draft dflash2` (`--dflash2-dir <path>`), or
+  `--draft auto-df2` (`--no-mtp` is refused in server mode). Neither MTP nor
+  DFlash2 was run on Windows; the Windows smoke test above had no drafter.
 - **Hy4-Flash:** the DFly2 drafter is inside the model directory and loads by
   itself. Measured.
 
@@ -253,7 +274,23 @@ python tools/tune_hipblaslt.py --preset qwen4 --gpu 0
 The engines inspect the CPU at startup and permute the experts in RAM; nothing
 is written to disk. Measured on the test CPU (AVX-512): the Band-8 layout for
 Qwen4's arena (`isa tier 4`) and for Hy4's arena. The AVX2 order
-(`Avx2Swz2`) for AVX2-only CPUs was not run on Windows.
+(`Avx2Swz2`, `STRATA_QWEN_AVX2_SWZ2=memory`) for AVX2-only CPUs was not run on
+Windows.
+
+- **Setup agent check — AVX2-only CPUs (no AVX-512BW): `--cpu on` (`Avx2Swz2`) vs `--cpu off`:**
+  Measured on Linux with simulated AVX2 (`STRATA_EXL3_CPU_MAX_ISA=avx2` on
+  `1× RX 7900 XTX`): `STRATA_QWEN_AVX2_SWZ2=memory` ran cleanly with zero
+  crashes across Qwen4 `3.05 bpw`, Qwen4 `4.5 bpw`, and Qwen3.8 `4.05 bpw`,
+  **but** an `Avx2Swz2` arena cannot use direct GPU DMA during prefill (`−22%`
+  prefill on Qwen3.8 1-GPU: `1,640` vs `2,101 tok/s`), and on a fast PCIe 4.0
+  x16 24 GB card pure GPU SDMA (`--cpu off`: `47.8` greedy / `43.9 tok/s`
+  thinking) beat AVX2 CPU help (`40.9 / 40.9 tok/s`) on Qwen3.8. On a tighter
+  simulated 16 GB card (`--reserve 8700`) running Qwen4 `3.05 bpw`, AVX2
+  `--cpu on` (`116.1 tok/s` greedy) slightly beat `--cpu off` (`114.5 tok/s`).
+  **On an AVX2-only (non-AVX-512BW) PC, benchmark both `--cpu on` (auto
+  `Avx2Swz2`) and `--cpu off` (pure GPU SDMA) on the user's actual PCIe bus and
+  RAM speed, and show the user the prefill/decode compromise before locking in
+  the launcher.**
 
 ## Step 7: Start & Verify the Server
 

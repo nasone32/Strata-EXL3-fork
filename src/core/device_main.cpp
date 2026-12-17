@@ -1,8 +1,3 @@
-// src/core/device_main.cpp - `strata-device`: report the GPU, the plan, and exercise the arena.
-//
-// This is P2.S1's "startup prints the memory plan vs actual cudaMemGetInfo" bullet, on its own so it can run
-// without the model.  It is also the run-time half of the sm_120 policy: CMake refuses to COMPILE for another
-// architecture, and this refuses to RUN on one.
 #include "strata/core/device.hpp"
 #include "strata/plan/plan.hpp"
 
@@ -40,12 +35,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // The runtime's numbering, which setup needs on Windows: there an integrated Radeon is HIP device 0 and pushes the
-    // discrete card to 1, while setup finds the cards in the display-adapter order (#325).  No arch check here - the
-    // cards this binary has no code for are part of the answer.  Format (setup.py's hip_devices parses it):
-    //   device N: <name>
-    //     arch gfx1201, 15.9 GiB, wave32          (CUDA: compute capability 12.0, 11.9 GiB)
-    //     cannot run: <why>                       (only for a card this binary cannot run)
     if (list_devices) {
         const int count = strata::core::device_count();
         if (count == 0) std::printf("(no GPU device)\n");
@@ -75,15 +64,12 @@ int main(int argc, char** argv) {
         std::printf("  VRAM total / free   %s / %s\n", human(d.total_bytes).c_str(), human(d.free_bytes).c_str());
         std::printf("  driver / runtime    %d / %d\n", d.driver_version, d.runtime_version);
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-        // #468 #461: which HIP runtime this process loaded - the one beside the exe, or an AMD driver's System32 copy
         if (HMODULE h = GetModuleHandleA("amdhip64_7.dll")) {
             char path[MAX_PATH] = {};
             if (GetModuleFileNameA(h, path, MAX_PATH) > 0) std::printf("  HIP runtime         %s\n", path);
         }
 #endif
 
-        // The planner's view against the card's.  A plan that does not fit in what is actually FREE is the
-        // failure this print exists to make visible at startup rather than at token 4000.
         const auto plan = strata::plan::make_plan(20480, strata::plan::Geometry{}, strata::plan::Costs{});
         std::printf("\n%s", strata::plan::to_string(plan).c_str());
         std::printf("  card free           %s\n", human(d.free_bytes).c_str());
@@ -91,11 +77,8 @@ int main(int argc, char** argv) {
                     plan.vram_budget <= d.free_bytes ? "FITS" : "*** DOES NOT FIT ***");
 
         if (selftest) {
-            // Exercise the arena for real: allocate, write from the host, read back, and check the poison
-            // path leaves NaNs rather than zeros.  A GPU test that only asks the driver for its name does not
-            // test the runtime this file exists to provide.
-            const uint64_t bytes = 64ull << 20;      // 64 MiB, small enough to be safe on any card
-            strata::core::DeviceArena arena(bytes, 0, /*poison=*/true);
+            const uint64_t bytes = 64ull << 20;
+            strata::core::DeviceArena arena(bytes, 0, true);
             void* a = arena.alloc(1 << 20, 256);
             void* b = arena.alloc(1 << 20, 4096);
             if (((uintptr_t) a % 256) || ((uintptr_t) b % 4096)) {
@@ -104,7 +87,6 @@ int main(int argc, char** argv) {
             }
             std::printf("\nselftest: arena %s, used %s after two 1 MiB allocations\n", human(arena.capacity()).c_str(),
                         human(arena.used()).c_str());
-            // and the arena must REFUSE rather than wrap
             try {
                 arena.alloc(bytes * 2);
                 std::fprintf(stderr, "selftest: over-allocation did NOT throw\n");

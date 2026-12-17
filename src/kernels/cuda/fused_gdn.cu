@@ -1,4 +1,3 @@
-// src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/core/geometry.hpp"
 
@@ -11,13 +10,11 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int S = 128;          // state size (rows = cols = 128)
+constexpr int S = 128;
 static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "fused_gdn is compiled for core/geometry.hpp");
-constexpr int RG = 4;           // row groups
-constexpr int RPG = S / RG;     // 32 rows per thread
+constexpr int RG = 4;
+constexpr int RPG = S / RG;
 
-// SILU: the output gate is SiLU(z) (Qwen3.6, qwen35moe) instead of sigmoid(z) (Flash-Next); a compile-time flag, so
-// the sigmoid instantiation is the kernel it was.
 template <bool SILU>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict__ state, const float* __restrict__ q,
                                                                const float* __restrict__ k, const float* __restrict__ v,
@@ -32,8 +29,8 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
     __shared__ float red_o[RG][S];
     __shared__ float wsum[S * RG / 32];
     const int head = blockIdx.x;
-    const int col = threadIdx.x;          // 0..127
-    const int rg = threadIdx.y;           // 0..3
+    const int col = threadIdx.x;
+    const int rg = threadIdx.y;
     const int tid = rg * S + col;
     const int qh = head % h_k;
     if (tid < S) { sk[tid] = k[qh * S + tid]; sq[tid] = q[qh * S + tid]; }
@@ -68,7 +65,6 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_kernel(float* __restrict
         oc = (red_o[0][col] + red_o[1][col] + red_o[2][col] + red_o[3][col]) * rsqrtf((float) S);
         sq_part = oc * oc;
     }
-    // RMS over the head's 128 outputs: warps of row group 0 are threads 0..127.
     for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
     if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
     __syncthreads();
@@ -133,7 +129,7 @@ __global__ void __launch_bounds__(256) gdn_ab_kernel(const float* __restrict__ x
     }
 }
 
-}  // namespace
+}
 
 void fused_gdn_conv_l2(float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, void* stream) {
@@ -178,7 +174,7 @@ void step_norm(float* state, const float* q, const float* k, const float* v, con
         std::exit(1);
     }
 }
-}  // namespace
+}
 
 void fused_gdn_step_norm(float* state, const float* q, const float* k, const float* v, const float* gate,
                          const float* beta, const float* z, const float* gamma, float eps, float* y, int h_k, int h_v,
@@ -192,4 +188,4 @@ void fused_gdn_step_norm_silu(float* state, const float* q, const float* k, cons
     step_norm<true>(state, q, k, v, gate, beta, z, gamma, eps, y, h_k, h_v, stream);
 }
 
-}  // namespace strata::kernels
+}

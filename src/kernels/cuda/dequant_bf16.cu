@@ -20,10 +20,8 @@ __device__ __forceinline__ float h2f(const uint8_t* p) {
 }
 __device__ __forceinline__ uint16_t f2bf(float f) {
     uint32_t u = __float_as_uint(f);
-    // a NaN (a NaN scale in the block) stays a quiet NaN, as in ggml_compute_fp32_to_bf16 and `bf16_from_f32`:
-    // the rounding add below would carry it into -0 or inf
     if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64u);
-    u += 0x7fffu + ((u >> 16) & 1u);          // round to nearest even
+    u += 0x7fffu + ((u >> 16) & 1u);
     return (uint16_t) (u >> 16);
 }
 __device__ __forceinline__ void put(uint16_t* o, int i, float v) { o[i] = f2bf(v); }
@@ -38,10 +36,9 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, in
     else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
 }
 
-// One 32-element group `g` (row-major over the whole slice); `out` points at that group's 32 outputs.
 template <int TYPE, typename T>
 __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row, T* out) {
-    if constexpr (TYPE == 42) {                                   // Q2_0: 64 per block of 18 B
+    if constexpr (TYPE == 42) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 18;
         const float d = h2f(b);
         const int e0 = (gi_in_row % 2) * 32;
@@ -51,14 +48,14 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             const int q = (b[2 + e / 4] >> ((e % 4) * 2)) & 3;
             put(out, j, (float) (q - 1) * d);
         }
-    } else if constexpr (TYPE == 2) {                              // Q4_0
+    } else if constexpr (TYPE == 2) {
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 18;
         const float d = h2f(b);
         for (int j = 0; j < 16; ++j) {
             put(out, j, (float) ((b[2 + j] & 0x0F) - 8) * d);
             put(out, j + 16, (float) ((b[2 + j] >> 4) - 8) * d);
         }
-    } else if constexpr (TYPE == 6) {                              // Q5_0
+    } else if constexpr (TYPE == 6) {
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 22;
         const float d = h2f(b);
         const uint32_t qh = (uint32_t) b[2] | ((uint32_t) b[3] << 8) | ((uint32_t) b[4] << 16) | ((uint32_t) b[5] << 24);
@@ -68,7 +65,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, (float) (((b[6 + j] & 0x0F) | xh0) - 16) * d);
             put(out, j + 16, (float) (((b[6 + j] >> 4) | xh1) - 16) * d);
         }
-    } else if constexpr (TYPE == 7) {                              // Q5_1
+    } else if constexpr (TYPE == 7) {
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 24;
         const float d = h2f(b), m = h2f(b + 2);
         const uint32_t qh = (uint32_t) b[4] | ((uint32_t) b[5] << 8) |
@@ -79,18 +76,18 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             put(out, j, (float) ((b[8 + j] & 15) | xh0) * d + m);
             put(out, j + 16, (float) ((b[8 + j] >> 4) | xh1) * d + m);
         }
-    } else if constexpr (TYPE == 8) {                              // Q8_0
+    } else if constexpr (TYPE == 8) {
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 34;
         const float d = h2f(b);
         for (int j = 0; j < 32; ++j) put(out, j, (float) (int8_t) b[2 + j] * d);
-    } else if constexpr (TYPE == 20) {                             // IQ4_NL
+    } else if constexpr (TYPE == 20) {
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 18;
         const float d = h2f(b);
         for (int j = 0; j < 16; ++j) {
             put(out, j, d * (float) kv_iq4nl[b[2 + j] & 0xf]);
             put(out, j + 16, d * (float) kv_iq4nl[b[2 + j] >> 4]);
         }
-    } else if constexpr (TYPE == 11) {                             // Q3_K: hmask[32] qs[64] scales[12] d
+    } else if constexpr (TYPE == 11) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 110;
         const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;
         const uint8_t* hm = b;
@@ -112,7 +109,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             const float dl = d_all * (float) (scales[is] - 32);
             put(out, t, dl * (float) ((int) ((q[t] >> shift) & 3) - ((hm[t] & m) ? 0 : 4)));
         }
-    } else if constexpr (TYPE == 12) {                             // Q4_K: d dmin scales[12] qs[128]
+    } else if constexpr (TYPE == 12) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -121,7 +118,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
         const float d1 = d * (float) sc, m1 = dmin * (float) m;
         const uint8_t* q = b + 16 + 32 * j64;
         for (int l = 0; l < 32; ++l) put(out, l, d1 * (float) (hi ? (q[l] >> 4) : (q[l] & 0xF)) - m1);
-    } else if constexpr (TYPE == 13) {                             // Q5_K: d dmin scales[12] qh[32] qs[128]
+    } else if constexpr (TYPE == 13) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 176;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -135,7 +132,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             const int nib = hi ? (ql[l] >> 4) : (ql[l] & 0xF);
             put(out, l, d1 * (float) (nib + ((qh[l] & u) ? 16 : 0)) - m1);
         }
-    } else if constexpr (TYPE == 14) {                             // Q6_K: ql[128] qh[64] scales[16] d
+    } else if constexpr (TYPE == 14) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 210;
         const int gi = gi_in_row % 8, n = gi / 4, qu = gi % 4;
         const uint8_t* ql = b + 64 * n;
@@ -151,7 +148,7 @@ __device__ __forceinline__ void group32(const uint8_t* row_blocks, int gi_in_row
             else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
             put(out, l, d * (float) sc[is + 2 * qu] * (float) (q - 32));
         }
-    } else if constexpr (TYPE == 23) {                             // IQ4_XS: d scales_h scales_l[4] qs[128]
+    } else if constexpr (TYPE == 23) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 136;
         const int ib = gi_in_row % 8;
         const float d = h2f(b);
@@ -175,25 +172,14 @@ __global__ void dequant_kernel(const uint8_t* __restrict__ blocks, int64_t row_b
     group32<TYPE>(blocks + (row0 + r) * row_bytes, (int) gi, out + r * ld + gi * 32);
 }
 
-// ---- the wide kernels: a thread per 8 values (Pascal, sm_61) --------------------------------------------------------
-// dequant_kernel's thread reads its 32-value group a byte at a time and writes 32 two-byte values one by one, 64 bytes
-// from its neighbour's.  On a Tesla P40 (sm_61) that is 7.2 ms for a 10240 x 2560 Q6_K weight (10 GB/s), and the IQ3_S
-// pack's dense weights cost every prompt chunk ~0.5 s of it, whatever the chunk's length (a fifth of a 560-token prompt).
-// Here a thread takes 8 consecutive values: its code bytes as 16-bit loads (the GGUF blocks are 2-byte aligned) and
-// one 16-byte store (two for FP32), so a warp writes 512 consecutive bytes.  The arithmetic per value is group32's -
-// the same expression on the same operands - so the output is bitwise the same (dequant_wide_parity).  On the P40:
-// Q6_K 7.2 -> 0.33 ms (227 GB/s), Q4_K 1.67 -> 0.32 ms, Q5_K 1.24 -> 0.33 ms, IQ4_XS 1.21 -> 0.34 ms for that shape.
-// Q4_K, Q5_K, Q6_K and IQ4_XS.  On by default on compute capability 6.1, where it was measured;
-// STRATA_DEQUANT_WIDE=0 / =1 turns it off / on for every card.
-__device__ __forceinline__ uint64_t ld8(const uint8_t* p) {   // 8 bytes at a 2-byte aligned address
+__device__ __forceinline__ uint64_t ld8(const uint8_t* p) {
     const uint16_t* q = reinterpret_cast<const uint16_t*>(p);
     return (uint64_t) q[0] | ((uint64_t) q[1] << 16) | ((uint64_t) q[2] << 32) | ((uint64_t) q[3] << 48);
 }
-// values [8 piece, 8 piece + 8) of the 32-element group `gi_in_row`, as group32 computes them
 template <int TYPE, typename T>
 __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, int piece, T* v) {
     const int l0 = 8 * piece;
-    if constexpr (TYPE == 12) {                                    // Q4_K: d dmin scales[12] qs[128]
+    if constexpr (TYPE == 12) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -206,7 +192,7 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
             const int lb = (int) (q >> (8 * k)) & 0xFF;
             put(v, k, d1 * (float) (hi ? (lb >> 4) : (lb & 0xF)) - m1);
         }
-    } else if constexpr (TYPE == 13) {                             // Q5_K: d dmin scales[12] qh[32] qs[128]
+    } else if constexpr (TYPE == 13) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 176;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -221,7 +207,7 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
             const int nib = hi ? (lb >> 4) : (lb & 0xF);
             put(v, k, d1 * (float) (nib + (((hb >> ub) & 1) ? 16 : 0)) - m1);
         }
-    } else if constexpr (TYPE == 14) {                             // Q6_K: ql[128] qh[64] scales[16] d
+    } else if constexpr (TYPE == 14) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 210;
         const int gi = gi_in_row % 8, n = gi / 4, qu = gi % 4;
         const uint64_t ql = ld8(b + 64 * n + ((qu & 1) ? 32 : 0) + l0);
@@ -235,14 +221,14 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
             const int q = ((qu >= 2) ? (lb >> 4) : (lb & 0xF)) | (((hb >> (2 * qu)) & 3) << 4);
             put(v, k, ds * (float) (q - 32));
         }
-    } else if constexpr (TYPE == 23) {                             // IQ4_XS: d scales_h scales_l[4] qs[128]
+    } else if constexpr (TYPE == 23) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 136;
         const int ib = gi_in_row % 8;
         const float d = h2f(b);
         const uint16_t scales_h = (uint16_t) (b[2] | (b[3] << 8));
         const int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xf) | (((scales_h >> (2 * ib)) & 3) << 4);
         const float dl = d * (float) (ls - 32);
-        const uint64_t qs = ld8(b + 8 + 16 * ib + 8 * (piece & 1));   // pieces 0, 1: the low nibbles; 2, 3: the high ones
+        const uint64_t qs = ld8(b + 8 + 16 * ib + 8 * (piece & 1));
 #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const int lb = (int) (qs >> (8 * k)) & 0xFF;
@@ -253,7 +239,7 @@ __device__ __forceinline__ void wide8(const uint8_t* row_blocks, int gi_in_row, 
 template <int TYPE, typename T>
 __global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, uint32_t rows,
                                     uint32_t groups_per_row, int64_t ld, T* __restrict__ out) {
-    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;   // launch(): 4 * rows * groups_per_row < 2^31
+    const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     const uint32_t g = i >> 2, r = g / groups_per_row, gi = g - r * groups_per_row;
     if (r >= rows) return;
     const int piece = (int) (i & 3);
@@ -264,12 +250,12 @@ __global__ void dequant_wide_kernel(const uint8_t* __restrict__ blocks, int64_t 
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
 bool wide_type(int type) { return type == 12 || type == 13 || type == 14 || type == 23; }
-int g_dequant_wide = -1;   // dequant_set_wide (the parity test); -1 = STRATA_DEQUANT_WIDE, else the card's default
+int g_dequant_wide = -1;
 bool dequant_wide_on() {
     static const int env = [] { const char* v = std::getenv("STRATA_DEQUANT_WIDE"); return v != nullptr && v[0] != '\0' ? (std::atoi(v) != 0 ? 1 : 0) : -1; }();
     if (g_dequant_wide >= 0) return g_dequant_wide != 0;
     if (env >= 0) return env != 0;
-    static int per_dev[64];   // 0 unknown, 1 no, 2 yes: sm_61, measured on a Tesla P40
+    static int per_dev[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
     if (!per_dev[dev]) {
@@ -281,9 +267,6 @@ bool dequant_wide_on() {
     return per_dev[dev] == 2;
 }
 
-// Q8_0 with four threads per block, 8 values each: the warp reads 8 consecutive blocks and writes 512 consecutive
-// bytes (or 8-value 16-byte-aligned pieces per row when `ld > cols`, such as `STRATA_PF_PAD`'s `K + 64` stride).
-// On RDNA3/RDNA4, FP16 output uses rmtile's branchless `v_perm_b32` + `0x64646464` bias unpack (exact IEEE FP16).
 template <typename T>
 __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t row_bytes, int64_t row0, int64_t rows,
                                     int64_t groups_per_row, int64_t ld, T* __restrict__ out) {
@@ -292,7 +275,7 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
     const int64_t g = i >> 2, r = g / groups_per_row, gi = g % groups_per_row;
     const int piece = (int) (i & 3);
     const uint8_t* b = blocks + (row0 + r) * row_bytes + gi * 34;
-    const uint16_t* q = (const uint16_t*) (b + 2 + 8 * piece);   // blocks are 2-byte aligned
+    const uint16_t* q = (const uint16_t*) (b + 2 + 8 * piece);
     uint4* o = (uint4*) (out + r * ld + gi * 32 + 8 * piece);
 #if defined(__HIP_DEVICE_COMPILE__) && (defined(__GFX11__) || defined(__GFX12__)) && __has_builtin(__builtin_amdgcn_perm)
     if constexpr (sizeof(T) == 2 && __is_same(T, H16)) {
@@ -367,7 +350,6 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
         if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
     }
-    // the wide kernels: even block addresses, 16-byte stores at every row (contiguous or a stride of whole stores)
     if (wide_type(type) && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 && (reinterpret_cast<uintptr_t>(out) & 15) == 0 &&
         ((size_t) ld * sizeof(T)) % 16 == 0 && 4 * total < (1ll << 31) && dequant_wide_on()) {
         const unsigned wgrid = (unsigned) ((4 * total + 255) / 256);
@@ -402,7 +384,7 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
-}  // namespace
+}
 
 void dequant_set_wide(int mode) { g_dequant_wide = mode; }
 
@@ -412,9 +394,8 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
 }
 
 namespace {
-// plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
 bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
-}  // namespace
+}
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                   void* stream) {
@@ -449,4 +430,4 @@ void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
     launch<float>(ggml_type, blocks, row0, rows, cols, out, stream);
 }
 
-}  // namespace strata::kernels
+}

@@ -1,15 +1,3 @@
-// src/kernels/bf16_gemv_parity.cpp - P2.S5's test for the BF16 GEMV.
-//
-// THREE THINGS ARE CHECKED, and the third is the one the engine's correctness rests on:
-//
-//   1. both kernels against a host reference that reads the SAME bf16 bits - so what is under test is the
-//      reduction, not the conversion, and the tolerance is set by summation order and nothing else;
-//   2. the naive and the split kernel agree with each other, because the naive one is the reference the
-//      split one exists to be checked against and a disagreement there means one of them is wrong;
-//   3. **THE ACTIVATION CONTRACT IS OBSERVABLE.**  A BF16 weight sees a BF16 activation; feeding it fp16 or
-//      f32 instead is a 2^-9 = 1.95e-03 relative change, which is above any 1e-3 tolerance.  An fp16
-//      activation is the rival reading, computed and required to differ, because it is what the engine did
-//      before `docs/activation-contract.md` settled the question and it produces perfectly plausible output.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -41,7 +29,6 @@ double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
     return d / (m > 1e-30 ? m : 1e-30);
 }
 
-/// The host reference, in DOUBLE, over the same bf16 bits.
 void reference(const std::vector<uint16_t>& x, const std::vector<uint16_t>& w, long long n_in, long long n_out,
                std::vector<float>& y) {
     y.assign((size_t) n_out, 0.0f);
@@ -53,7 +40,7 @@ void reference(const std::vector<uint16_t>& x, const std::vector<uint16_t>& w, l
     }
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool selftest = false;
@@ -63,8 +50,6 @@ int main(int argc, char** argv) {
     }
     int bad = 0;
 
-    // THE REAL SHAPES, because a kernel that only works on a square toy is not a kernel this engine can use.
-    // `ssm_alpha` is [2560, 48] - a wide reduction and 48 outputs - and `indexer.k_proj` is [2560, 128].
     struct Shape { long long n_in, n_out; const char* what; };
     const Shape shapes[] = {
         {2560, 48, "ssm_alpha.weight  [2560, 48]"},
@@ -78,11 +63,8 @@ int main(int argc, char** argv) {
         std::normal_distribution<float> g(0.0f, 1.0f);
         std::vector<float> fx((size_t) s.n_in), fw((size_t) (s.n_in * s.n_out));
         for (auto& v : fx) v = g(rng);
-        // a realistic weight scale: these are projections, not embeddings
         for (auto& v : fw) v = g(rng) * 0.05f;
 
-        // THE ACTIVATION IS ROUNDED TO BF16 FIRST, which is the contract, and the WEIGHT is already bf16 in
-        // the pack - the loaded bytes ARE the high 16 bits of an f32.
         std::vector<uint16_t> x((size_t) s.n_in), w((size_t) (s.n_in * s.n_out));
         for (size_t i = 0; i < fx.size(); ++i) x[i] = bf16_from_f32(fx[i]);
         for (size_t i = 0; i < fw.size(); ++i) w[i] = bf16_from_f32(fw[i]);
@@ -102,21 +84,9 @@ int main(int argc, char** argv) {
                   d_y = (float *)sycl::malloc_device(
                       (size_t)s.n_out * 4, dpct::get_in_order_queue())),
               "y");
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_x, x.data(),
                                                                  x.size() * 2).wait()),
               "cx");
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_w, w.data(),
                                                                  w.size() * 2).wait()),
               "cw");
@@ -140,13 +110,8 @@ int main(int argc, char** argv) {
 
         const double rn = rel_l1(want, naive), rw = rel_l1(want, warp), rs = rel_l1(want, split);
         std::printf("  %-34s naive %.2e  warp %.2e  split256 %.2e\n", s.what, rn, rw, rs);
-        // The products are EXACT - both sides are bf16-valued, so f32 represents each product exactly - and
-        // the only difference is the order the 2560 terms are added.  A tight bound is therefore meaningful.
         if (!(rn <= 1e-5 && rw <= 1e-5 && rs <= 1e-5)) { std::printf("    *** over 1e-5 ***\n"); ++bad; }
 
-        // ---- 3. THE ACTIVATION CONTRACT.  The rival: an fp16 activation instead of bf16, which is what the
-        // engine did before the contract was settled.  It must be observable, or check 1 above would pass
-        // against either and the contract would be untested.
         {
             std::vector<float> fp16_as_f32((size_t) s.n_in);
             std::vector<uint16_t> x16((size_t) s.n_in);
@@ -154,15 +119,7 @@ int main(int argc, char** argv) {
                 x16[i] = strata::kernels::f16_from_f32(fx[i]);
                 fp16_as_f32[i] = strata::kernels::f32_from_f16(x16[i]);
             }
-            // Round the fp16 value to bf16 - i.e. give the kernel a bf16 activation whose VALUES came through
-            // fp16.  That is the whole difference between the two contracts at this call site.
             for (size_t i = 0; i < fp16_as_f32.size(); ++i) x[i] = bf16_from_f32(fp16_as_f32[i]);
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                       d_x, x.data(), x.size() * 2).wait()),
                   "cx2");

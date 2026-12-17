@@ -40,7 +40,6 @@ public:
   }
 
   void begin_recording(sycl::queue *queue_ptr) {
-    // Calling begin_recording on an already recording queue is a no-op in SYCL
     if (queue_graph_map.find(queue_ptr) != queue_graph_map.end()) {
       return;
     }
@@ -103,35 +102,17 @@ private:
                      std::vector<sycl::ext::oneapi::experimental::node>>
       root_nodes_map;
 };
-} // namespace detail
+}
 
-/// Begins recording commands into a command graph for a specific SYCL queue.
-/// \param [in] queue_ptr A pointer to the SYCL queue on which the commands
-/// will be recorded.
 static inline void begin_recording(sycl::queue *queue_ptr) {
   detail::graph_mgr::instance().begin_recording(queue_ptr);
 }
 
-/// Ends the recording of commands into a command graph for a specific SYCL
-/// queue.
-/// \param [in] queue_ptr A pointer to the SYCL queue on which the commands
-/// were recorded.
-/// \param [out] graph A pointer to a command_graph_ptr pointer where the
-/// command graph will be assigned.
 static inline void end_recording(sycl::queue *queue_ptr,
                                  dpct::experimental::command_graph_ptr *graph) {
   detail::graph_mgr::instance().end_recording(queue_ptr, graph);
 }
 
-/// Adds an empty node to the command graph with optional
-/// dependencies.
-/// \param [out] newNode A pointer to the node_ptr that will be
-/// added to the graph.
-/// \param [in] graph A pointer to the command graph.
-/// \param [in] dependenciesArray An array of node pointers
-/// representing the dependencies of the new node.
-/// \param [in] numberOfDependencies The number of dependencies in
-/// the dependenciesArray.
 static void
 add_empty_node(dpct::experimental::node_ptr *newNode,
                dpct::experimental::command_graph_ptr graph,
@@ -151,14 +132,6 @@ add_empty_node(dpct::experimental::node_ptr *newNode,
               dependencies)}));
 }
 
-/// Adds dependencies between nodes in the command graph.
-/// \param [in] graph A pointer to the command graph.
-/// \param [in] fromNodes An array of node pointers representing
-/// the source nodes.
-/// \param [in] toNodes An array of node pointers representing
-/// the destination nodes.
-/// \param [in] numberOfDependencies The number of dependencies
-/// to be added.
 static void add_dependencies(dpct::experimental::command_graph_ptr graph,
                              const dpct::experimental::node_ptr *fromNodes,
                              const dpct::experimental::node_ptr *toNodes,
@@ -168,22 +141,12 @@ static void add_dependencies(dpct::experimental::command_graph_ptr graph,
   }
 }
 
-/// Gets the nodes in the command graph.
-/// \param [in] graph A pointer to the command graph.
-/// \param [out] nodesArray An array of node pointers where the
-/// nodes will be assigned.
-/// \param [out] numberOfNodes The number of nodes in the graph.
 static void get_nodes(dpct::experimental::command_graph_ptr graph,
                       dpct::experimental::node_ptr *nodesArray,
                       std::size_t *numberOfNodes) {
   detail::graph_mgr::instance().get_nodes(graph, nodesArray, numberOfNodes);
 }
 
-/// Gets the root nodes in the command graph.
-/// \param [in] graph A pointer to the command graph.
-/// \param [out] nodesArray An array of node pointers where the
-/// root nodes will be assigned.
-/// \param [out] numberOfNodes The number of root nodes in the graph.
 static void get_root_nodes(dpct::experimental::command_graph_ptr graph,
                            dpct::experimental::node_ptr *nodesArray,
                            std::size_t *numberOfNodes) {
@@ -191,5 +154,5 @@ static void get_root_nodes(dpct::experimental::command_graph_ptr graph,
                                                numberOfNodes);
 }
 
-} // namespace experimental
-} // namespace dpct
+}
+}

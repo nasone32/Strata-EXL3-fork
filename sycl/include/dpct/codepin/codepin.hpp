@@ -26,20 +26,14 @@
 #include <iostream>
 #include <stdlib.h>
 
-// Random seed for data sampling.
 #ifndef CODEPIN_RAND_SEED
 #define CODEPIN_RAND_SEED 0
 #endif
 
-// Data size threshold to trigger data sampling.
-// array/pointer size larger than the threshold will be sampled.
 #ifndef CODEPIN_SAMPLING_THRESHOLD
 #define CODEPIN_SAMPLING_THRESHOLD 20
 #endif
 
-// Sampling percent, interval: [0, 100]
-// 0: No data will be logged.  
-// 100: all data will be logged.
 #ifndef CODEPIN_SAMPLING_PERCENT
 #define CODEPIN_SAMPLING_PERCENT 1
 #endif
@@ -275,7 +269,7 @@ void gen_log_API_CP(const std::string &cp_id, std::string device_name,
   log.print_CP(cp_id, device_name, free_byte, total_byte, elapse_time, queue,
                args...);
 }
-} // namespace detail
+}
 
 #ifdef __NVCC__
 inline void synchronize(cudaStream_t stream) { cudaStreamSynchronize(stream); }
@@ -283,10 +277,6 @@ inline void synchronize(cudaStream_t stream) { cudaStreamSynchronize(stream); }
 inline void synchronize(sycl::queue *q) { q->wait(); }
 #endif
 
-/// Generate API check point prolog.
-/// \param cp_id The UID of the function call.
-/// \param queue The sycl queue to synchronize the command execution.
-/// \param args The var name string and variable value pair list.
 template <class... Args>
 void gen_prolog_API_CP(const std::string &cp_id,
                        queue_t queue, Args&&... args) {
@@ -317,17 +307,13 @@ void gen_prolog_API_CP(const std::string &cp_id,
 #ifdef DPCT_PROFILING_ENABLED
   sycl::event event = queue->ext_oneapi_submit_barrier();
   event_map[event_id] = event;
-#endif //DPCT_PROFILING_ENABLED
+#endif
 #endif
 
   detail::gen_log_API_CP(prolog_tag, device_name, free_byte, total_byte, 0.0f,
                          queue, args...);
 }
 
-/// Generate API check point epilog.
-/// \param cp_id The UID of the function call.
-/// \param stream The sycl queue to synchronize the command execution.
-/// \param args The var name string and variable value pair list.
 template <class... Args>
 void gen_epilog_API_CP(const std::string &cp_id,
                        queue_t queue, Args&&... args) {
@@ -362,7 +348,7 @@ void gen_epilog_API_CP(const std::string &cp_id,
        pre_event
            .get_profiling_info<sycl::info::event_profiling::command_start>()) /
       1000000.0f;
-#endif //DPCT_PROFILING_ENABLED
+#endif
   std::string device_name = dpct::get_current_device().get_info<sycl::info::device::name>();
   dpct::get_current_device().get_memory_info(free_byte, total_byte);
 #endif
@@ -373,11 +359,11 @@ void gen_epilog_API_CP(const std::string &cp_id,
 inline std::map<void *, uint32_t> &get_ptr_size_map() {
   return detail::get_ptr_size_map();
 }
-} // namespace codepin
-} // namespace experimental
-} // namespace dpct
+}
+}
+}
 
 namespace dpctexp = dpct::experimental;
 
 
-#endif // End of __DPCT_CODEPIN_HPP__
+#endif

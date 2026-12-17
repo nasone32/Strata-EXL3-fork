@@ -1,4 +1,3 @@
-// src/platform/memory_test.cpp - plan v0.3 P0.1: lock_resident on a 256 MiB region (CPU only, no GPU, no model).
 #include "strata/platform/memory.hpp"
 
 #include <cstdio>
@@ -16,20 +15,16 @@
 namespace {
 uint64_t gib(double g) { return (uint64_t) (g * 1073741824.0); }
 
-// #577: the file tier's unbuffered choice (true = the file cache keeps its reads, so they stay buffered)
 int file_cache_keeps_cases() {
     using strata::platform::file_cache_keeps;
     struct Case { const char* what; double avail, arena, read; bool keeps; };
-    const double experts = 71.7;   // UD-Q4_K_XL's routed experts
+    const double experts = 71.7;
     const Case cases[] = {
-        // the reporter's 96 GB PC (83.0 GiB available at start): 0.1.38 passed the budget asked for and every
-        // shard's bytes (103.7 GiB) and went unbuffered
         {"96 GB, 0.1.38's inputs (budget 72, all shards)", 83.0, 72.0, 103.7, false},
         {"96 GB, budget 72, before the copy (arena = all experts)", 83.0, experts, 0.0, true},
         {"96 GB, budget 72, copy built (48.94 resident)", 83.0 - 48.94, 0.0, experts - 48.94, true},
         {"96 GB, budget 40, before the copy", 83.0, 40.0, experts - 40.0, true},
         {"96 GB, budget 40, copy built", 83.0 - 40.0, 0.0, experts - 40.0, true},
-        // #357/#362's low-RAM PCs stay unbuffered
         {"64 GB, budget 40, before the copy", 55.0, 40.0, experts - 40.0, false},
         {"64 GB, budget 40, copy built", 15.0, 0.0, experts - 40.0, false},
         {"32 GB, budget 16, before the copy", 26.0, 16.0, experts - 16.0, false},
@@ -45,7 +40,6 @@ int file_cache_keeps_cases() {
                     got == c.keeps ? "" : "   <-- WRONG");
         fail |= got != c.keeps;
     }
-    // #1194, the Linux file tier: a skewed read set, so a twentieth of it (at least 1.5 GiB) is room enough
     const Case linux_cases[] = {
         {"#1194: 31 GB + 12 GB GPU, budget 18 built (6.4 avail, 13.6 read)", 6.4, 0.0, 13.6, true},
         {"#1194: before the copy (avail 25, arena 18, read 13.6)", 25.0, 18.0, 13.6, true},
@@ -71,7 +65,7 @@ int file_cache_keeps_cases() {
     }
     return fail;
 }
-}  // namespace
+}
 
 int main() {
     int fail_keeps = file_cache_keeps_cases();

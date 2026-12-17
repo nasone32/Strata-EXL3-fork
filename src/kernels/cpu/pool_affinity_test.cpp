@@ -25,8 +25,6 @@ static bool selected_is(std::vector<ULONG> expected) {
     return actual == expected;
 }
 
-// Establish reachability before the round trip: CPU Sets are soft affinity and cannot override an
-// existing job/hard-affinity restriction. Afterwards, require the same observable reachability.
 static bool observe(int core) {
     for (int i = 0; i < 200; ++i) {
         Sleep(1);
@@ -53,8 +51,6 @@ static bool host_round_trips(const std::vector<int>& cores, const std::vector<UL
         if (!check(pinned && selected_is({}), "restore empty thread assignment")) return false;
     }
 
-    // GetThreadGroupAffinity alone misses a lost implicit all-group state. Selecting each CPU Set
-    // again must still permit execution there, without ever setting a hard group affinity.
     for (size_t i = 0; i < cores.size(); ++i) {
         if (!check(select({ids[i]}), "select CPU Set after restore")) return false;
         if (reachable[i]) {
@@ -65,7 +61,6 @@ static bool host_round_trips(const std::vector<int>& cores, const std::vector<UL
         }
     }
 
-    // A nonempty selection may span groups. Nested host selections must restore the entire set.
     if (!check(select(ids), "set existing multi-CPU selection")) return false;
     const auto outer = cpu::pin_current_thread(cores.front());
     const auto inner = cpu::pin_current_thread(cores.back());
@@ -120,7 +115,6 @@ int main() {
     if (!check(!cores.empty(), "no usable CPU Sets")) return 1;
     if (!check(cores.size() == GetActiveProcessorGroupCount(), "CPU Sets do not cover all active groups")) return 1;
 
-    // Hard pins belong on pool-owned threads; never contaminate the caller under test with one.
     for (size_t i = 0; i < cores.size(); ++i) {
         bool ok = false;
         std::thread worker([&] {
@@ -128,7 +122,6 @@ int main() {
             GROUP_AFFINITY pinned{};
             if (!GetThreadGroupAffinity(GetCurrentThread(), &pinned)) return;
             ok = pinned.Group == cores[i] / 64 && pinned.Mask == (KAFFINITY(1) << (cores[i] & 63));
-            // Host placement must also preserve an existing restrictive hard affinity.
             const auto previous = cpu::pin_current_thread(cores.back());
             cpu::restore_thread_affinity(previous);
             GROUP_AFFINITY after{};

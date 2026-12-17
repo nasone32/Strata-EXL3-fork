@@ -1,5 +1,3 @@
-// src/kernels/cuda/q8_1_il.cuh - the interleaved copy of 2..8 q8_1 activation columns (native_mmvq.hpp) as the
-// multi-column dot products read it, for native_mmvq.cu and iq_kernels.cu.
 #pragma once
 
 #include "strata/kernels/native_mmvq.hpp"
@@ -13,13 +11,11 @@
 namespace strata::kernels {
 namespace {
 
-// NC columns of the block-major (PM false) or position-major copy: u(b, p, o) = int p of q8_1 block b of every column,
-// scales(b, o) = their scales
 template <int NC, bool PM> struct Q81Il {
     static constexpr int CP = native_q8_1_il_cp(NC);
     const int* __restrict__ q;
     const float* __restrict__ d;
-    int nb;   // blocks a column
+    int nb;
     __device__ __forceinline__ void u(int b, int p, int (&o)[NC]) const {
         const int* s = q + std::size_t(PM ? p * nb + b : b * 8 + p) * CP;
         if constexpr (CP == 2) {
@@ -64,7 +60,6 @@ template <int NC, bool PM> struct Q81Il {
     }
 };
 
-// One column's plain q8_1 blocks (36 bytes: the half2 scale and sum, then 32 codes) behind Q81Il's interface
 struct Q81One {
     const uint8_t* __restrict__ x;
     __device__ __forceinline__ void u(int b, int p, int (&o)[1]) const {
@@ -75,15 +70,12 @@ struct Q81One {
     }
 };
 
-// The activations a kernel for NC columns reads: one column's q8_1 blocks, 2+ columns' interleaved copy (nb blocks a
-// column)
 template <int NC, bool PM>
 __device__ __forceinline__ auto q8_1_cols(const void* xq, const float* xd, int nb) {
     if constexpr (NC == 1) return Q81One{static_cast<const uint8_t*>(xq)};
     else return Q81Il<NC, PM>{static_cast<const int*>(xq), xd, nb};
 }
 
-// The copy's parts inside the buffer native_q8_1_il_bytes sizes: bm, pm (int32) and d (float).
 struct Q81IlParts {
     const int* bm;
     const int* pm;
@@ -95,5 +87,5 @@ inline Q81IlParts q8_1_il_parts(const void* x_il, int n_in, int ncols) {
     return {bm, bm + words, reinterpret_cast<const float*>(bm + 2 * words)};
 }
 
-}  // namespace
-}  // namespace strata::kernels
+}
+}

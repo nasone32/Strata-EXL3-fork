@@ -11,7 +11,6 @@
 
 namespace dpct::ccl::detail {
 
-/// Get stored kvs with specified kvs address.
 inline std::shared_ptr<oneapi::ccl::kvs> &
 get_kvs(const oneapi::ccl::kvs::address_type &addr) {
   struct hash {
@@ -26,12 +25,11 @@ get_kvs(const oneapi::ccl::kvs::address_type &addr) {
   return kvs_map[addr];
 }
 
-/// Help class to init ccl environment.
 class ccl_init_helper {
 public:
   ccl_init_helper() { oneapi::ccl::init(); }
 };
 
-} // namespace dpct::ccl::detail
+}
 
-#endif // __DPCT_CCL_UTILS_DETAIL_HPP__
+#endif

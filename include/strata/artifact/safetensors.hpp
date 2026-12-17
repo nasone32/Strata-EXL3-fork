@@ -1,15 +1,3 @@
-// include/strata/artifact/safetensors.hpp - safetensors reader for EXL3 models (docs/EXL3.md).
-//
-// The EXL3 format lives in safetensors, not GGUF, so this is the container the engine needs next to
-// gguf_reader.  The format is: 8-byte little-endian header length N, N bytes of JSON, then the tensor
-// data buffer; every tensor records `dtype`, `shape` and `data_offsets` (relative to the data buffer).
-//
-// LIKE gguf_reader: mmap, no ggml dependency, and a small header parser.  The JSON here is the
-// safetensors header only (a flat object of tensor descriptors plus an optional __metadata__), so a
-// full JSON library would be dead weight; the parser below handles exactly that grammar.
-//
-// Scope: POSIX (mmap) for now.  A Windows path (CreateFileMapping) is a follow-up; nothing in the
-// engine includes this header yet.
 #pragma once
 
 #include <cstdint>
@@ -41,9 +29,9 @@ namespace strata {
 
 struct StTensor {
     std::string name;
-    std::string dtype;                 // "I16", "F16", "F32", "I32", ...
+    std::string dtype;
     std::vector<int64_t> shape;
-    size_t begin = 0;                  // byte offsets into the data buffer
+    size_t begin = 0;
     size_t end = 0;
     size_t nbytes() const { return end - begin; }
     size_t nelem() const {
@@ -55,9 +43,6 @@ struct StTensor {
 
 namespace safetensors_detail {
 
-// A minimal recursive-descent parser for the safetensors header grammar.  It reads tensor
-// descriptors and skips everything else (notably __metadata__), so it never has to build a general
-// JSON value tree for a multi-megabyte header.
 class HeaderParser {
 public:
     HeaderParser(const char* p, const char* end) : p_(p), end_(end) {}
@@ -108,7 +93,7 @@ private:
                     case '"': s.push_back('"'); break;
                     case '\\': s.push_back('\\'); break;
                     case '/': s.push_back('/'); break;
-                    case 'u': {                       // keep it simple: decode BMP code point to UTF-8
+                    case 'u': {
                         unsigned cp = 0;
                         for (int i = 0; i < 4; ++i) cp = (cp << 4) | hex();
                         if (cp < 0x80) s.push_back((char)cp);
@@ -216,14 +201,13 @@ private:
     }
 };
 
-}  // namespace safetensors_detail
+}
 
-// One safetensors file, mmap'd.  Tensor data is a raw pointer into the mapping (zero copy).
 class SafetensorsFile {
 public:
     explicit SafetensorsFile(const std::string& path) : path_(path) {
 #if defined(_WIN32)
-        {   // a read-only view of the whole file, as gguf_reader.hpp maps a GGUF; the view outlives the two handles
+        {
             const HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                                          FILE_ATTRIBUTE_NORMAL, nullptr);
             if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("safetensors: cannot open " + path);
@@ -266,7 +250,6 @@ public:
                         throw std::runtime_error("safetensors: invalid tensor shape: " + t.name);
                     count *= (size_t) dim;
                 }
-                // Byte widths used by this loader, including codebook markers and PLE metadata.
                 const size_t width = t.dtype == "F64" || t.dtype == "I64" || t.dtype == "U64" ? 8 :
                     t.dtype == "F32" || t.dtype == "I32" || t.dtype == "U32" ? 4 :
                     t.dtype == "F16" || t.dtype == "BF16" || t.dtype == "I16" || t.dtype == "U16" ? 2 :
@@ -305,9 +288,6 @@ public:
     const std::map<std::string, StTensor>& tensors() const { return tensors_; }
     const std::string& path() const { return path_; }
     size_t size() const { return size_; }
-    /// Where the tensor's bytes are in the FILE: `path()` + this + `t.begin` is a pread offset.  A caller
-    /// that reads with pread avoids the mmap's per-page faults, which cost ~33x on a page-cached read
-    /// (measured: 0.3 GB/s through the mmap against 10.4 GB/s with preadv on the same 60 expert tensors).
     size_t data_offset() const { return data_offset_; }
 
 private:
@@ -319,4 +299,4 @@ private:
     std::map<std::string, StTensor> tensors_;
 };
 
-}  // namespace strata
+}

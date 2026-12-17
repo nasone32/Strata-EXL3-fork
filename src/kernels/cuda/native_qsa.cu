@@ -56,8 +56,6 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
     partial = warp_sum(partial);
     const int lane = tid % 32;
     if (lane == 0) sums[tid / 32] = partial;
-    // All reads of input for the reduction precede this barrier. Afterwards,
-    // each thread reads/writes only its own elements, allowing exact in-place use.
     __syncthreads();
     partial = lane < BlockSize / 32 ? sums[lane] : 0.0f;
     partial = warp_sum(partial);
@@ -66,7 +64,6 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
         output[col] = scale * input[col] * gamma[col];
 }
-// As norm, with gamma[groups * n_cols]: row r is group r % groups and reads its own slice of gamma.
 template<int BlockSize>
 __global__ void norm_grouped(const float* input, const float* __restrict__ gamma, float* output,
                              int n_cols, int groups, float epsilon) {
@@ -125,7 +122,7 @@ void check_launch() {
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("native QSA launch: ") + cudaGetErrorString(result));
 }
-} // namespace
+}
 
 void native_qsa_set_enabled(bool value) { enabled.store(value, std::memory_order_relaxed); }
 bool native_qsa_enabled() { return enabled.load(std::memory_order_relaxed); }
@@ -164,4 +161,4 @@ void native_qsa_gate_apply(const float* attn, const float* q_full, float* output
     gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
     check_launch();
 }
-} // namespace strata::kernels
+}

@@ -7,7 +7,6 @@ strata:live_tok_s, totals.decode_ms -> strata:totals_decode_seconds_total, hardw
 the two formats say the same thing and a panel can be moved from the Monitor tab to Grafana by its key."""
 import threading
 
-# vLLM's buckets for the request latencies (seconds)
 BUCKETS = (0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1.0, 2.5, 5.0, 7.5, 10.0, 20.0, 40.0,
            80.0, 160.0, 640.0, 2560.0)
 CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
@@ -46,7 +45,6 @@ class Latencies:
         with self.lock:
             self.ttft.observe(ttft_s)
             if output_tokens and output_tokens > 1 and decode_s:
-                # the mean gap, once per gap: the engine reports the decode time, not each token's
                 self.itl.observe(decode_s / (output_tokens - 1), output_tokens - 1)
             self.e2e.observe(total_s)
 
@@ -73,7 +71,6 @@ def render(m: dict, lat: dict) -> str:
     busy = live.get("state") in ("reading", "generating")
     ctx = _num((m.get("engine") or {}).get("max_context"), 0)
     used = _num(live.get("prompt_tokens")) + _num(live.get("generated")) if busy else 0
-    # "parallel": live.running / live.waiting count the requests together (waiting: for a slot or the control lines)
     metric("vllm:num_requests_running", "gauge", "Requests reading their prompt or generating.",
            _num(live.get("running"), int(busy)))
     metric("vllm:num_requests_waiting", "gauge", "Requests waiting for their turn.",
@@ -116,8 +113,8 @@ def strata(m: dict, out: list, lab: str):
 
     def metric(name, kind, help_, value, labels=""):
         if not isinstance(value, (int, float)) or isinstance(value, bool):
-            return                                       # unknown here (no GPU telemetry, an older engine): no sample
-        if name not in typed:                            # one HELP / TYPE per family, before its first sample
+            return
+        if name not in typed:
             typed.add(name)
             out.append(f"# HELP strata:{name} {help_}\n# TYPE strata:{name} {kind}")
         out.append(f"strata:{name}{{{lab}{labels}}} {value}")
@@ -153,7 +150,7 @@ def strata(m: dict, out: list, lab: str):
                              ("gpu_mem_total_bytes", "mem_total", "GPU memory (hardware.gpu_mem_total)."),
                              ("gpu_temp_celsius", "temp", "GPU temperature (hardware.gpu_temp)."),
                              ("gpu_power_watts", "power", "GPU power draw (hardware.gpu_power).")):
-        for g in gpus:                                   # a family's samples together, one per card
+        for g in gpus:
             metric(name, "gauge", help_, g.get(key), f',gpu="{g.get("index")}"')
     metric("cpu", "gauge", "CPU busy, percent (hardware.cpu).", hw.get("cpu"))
     metric("ram_used_bytes", "gauge", "RAM in use (hardware.ram_used).", hw.get("ram_used"))

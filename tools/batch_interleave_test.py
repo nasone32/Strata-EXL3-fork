@@ -24,7 +24,7 @@ import argparse, json, os, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from batch_test import Engine, tokenizer  # noqa: E402
+from batch_test import Engine, tokenizer
 
 LONG = ("The history of mathematics is long and full of surprising turns. Early civilizations counted with tally marks, "
         "then with symbols, and later with place-value systems that made arithmetic far easier. ")
@@ -75,13 +75,10 @@ def main():
     ids = lambda v: ",".join(map(str, v))
     M = a.max_new
 
-    # 1. solo
     sA, _ = run(eng, out, f"GEN {M} {ids(A)}")
     A2 = A + sA + chat("Now do the same in Rust.")
     sA2, _ = run(eng, out, f"GEN {M} {ids(A2)}")
-    # F: A's history as a client sends it back WITHOUT the reply's thinking - it shares A only up to A's last turn
-    # boundary (the checkpoint there); solo it continues from that checkpoint of the live chain
-    turn_at = max(i for i, t in enumerate(A) if t == A[0])          # A[0] is <|im_start|>
+    turn_at = max(i for i, t in enumerate(A) if t == A[0])
     F = A[:turn_at] + tok.encode("<|im_start|>assistant\nA short answer.<|im_end|>\n", parse_special=True) + \
         chat("Now in Go.")
     sF, _ = run(eng, out, f"GEN {M} {ids(F)}")
@@ -91,7 +88,6 @@ def main():
     sE, _ = run(eng, out, f"GEN {M} {ids(E)}")
     print(f"solo: A {len(sA)}, A2 {len(sA2)}, B {len(sB)}, C {len(sC)}, D {len(sD)}, E {len(sE)} tokens", flush=True)
 
-    # 2. the slots: A, B, then the long C while they decode
     got = {0: [], 1: [], 2: []}
     done = {}
     t0 = time.time()
@@ -101,7 +97,7 @@ def main():
         if not cont:
             done[s] = True
     t_admit = time.time() - t0
-    during_c = sum(1 for l in eng.pending if l.startswith("BT "))   # windows the slots ran while C was admitted
+    during_c = sum(1 for l in eng.pending if l.startswith("BT "))
 
     def drain():
         while eng.pending or len(done) < 3:
@@ -124,7 +120,6 @@ def main():
         print(f"slot {s} ({name}): {len(got[s])} tokens, solo {len(ref)}: "
               f"{'IDENTICAL' if same else f'DIFFERS at {d}'}", flush=True)
 
-    # 3. A's next turn from slot 0 (the engine's log says "slot 0 gave back ...")
     first, cont = run(eng, out, f"BGEN 0 {M} {ids(A2)}", slot=0)
     got2, done = first, {}
     if cont:
@@ -139,7 +134,6 @@ def main():
     d = next((k for k in range(min(len(got2), len(sA2))) if got2[k] != sA2[k]), None)
     print(f"A's next turn from its slot: {len(got2)} tokens, solo {len(sA2)}: "
           f"{'IDENTICAL' if same else f'DIFFERS at {d}'}", flush=True)
-    # 4. a long prompt D gives way (BYIELD) to a short E at its first chunk boundary, then goes on from its slot
     eng.send(f"BGEN 2 {M} {ids(D)}")
     eng.send("BYIELD 2")
     yielded = None
@@ -174,8 +168,6 @@ def main():
         d = next((k for k in range(min(len(got4[s]), len(ref))) if got4[s][k] != ref[k]), None)
         print(f"slot {s} {name}: {len(got4[s])} tokens, solo {len(ref)}: "
               f"{'IDENTICAL' if same else f'DIFFERS at {d}'}", flush=True)
-    # 6. back to the solo path (what the server does with a request left alone in a slot): A in slot 1, BSTOP after
-    # 50 tokens, then GEN of A + what it produced - the engine continues from the slot with MTP drafts again
     first, cont = run(eng, out, f"BGEN 1 {M} {ids(A)}", slot=1)
     got6, sent = list(first), False
     while cont:
@@ -195,9 +187,6 @@ def main():
     print(f"A in a slot, then solo again after {len(got6)} tokens: {len(both)} tokens, solo {len(sA)}: "
           f"{'IDENTICAL' if same else f'DIFFERS at {d}'}", flush=True)
 
-    # 5. (a measurement, not a check) a SOLO next turn continued from slot 0: its tokens are exact either way, but the
-    # draft layer's own K/V was built for another conversation, so fewer drafts may be accepted than in a solo next
-    # turn whose drafter read the conversation (A2 in step 1)
     A3 = A2 + got2 + chat("Now in Go.")
     eng.send(f"GEN {M} {ids(A3)}")
     for l in out:
@@ -208,7 +197,6 @@ def main():
             print(f"solo next turn from a slot: drafts accepted {f[6]} of {f[7]} ({f[1]} tokens in {f[4]} ms)",
                   flush=True)
             break
-    # 7. F from slot 1's turn checkpoint (slot 1 holds A since step 6): the engine log says "(its turn checkpoint)"
     first, cont = run(eng, out, f"BGEN 2 {M} {ids(F)}", slot=2)
     got7 = list(first)
     while cont:

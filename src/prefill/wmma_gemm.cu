@@ -1,21 +1,3 @@
-// src/prefill/wmma_gemm.cu - RDNA3 WMMA FP16 & BF16 GEMM for Strata prefill (gfx1100).
-//
-// Computes Y[t, n] = beta * Y[t, n] + sum_k W[n, k] * X[t, k] using RDNA3 WMMA intrinsics:
-//   * X is T x K row-major (leading dim K), fp16 or bf16
-//   * W is N x K row-major (leading dim K), fp16 or bf16
-//   * Y is T x N row-major with leading dimension ldy >= N, fp32
-//
-// Hardware: AMD RDNA3 (gfx1100, e.g. RX 7900 XTX)
-//   * v_wmma_f32_16x16x16_f16_w32 intrinsic (__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
-//   * v_wmma_f32_16x16x16_bf16_w32 intrinsic (__builtin_amdgcn_wmma_f32_16x16x16_bf16_w32)
-//   * Wave32 doubled input fragment: lane t (lane_lo = t & 15) holds row lane_lo of A (16 elements along K)
-//     and column lane_lo of B (16 elements along K). Lanes 16..31 duplicate lanes 0..15.
-//   * Wave32 C output mapping: lane t holds column lane_lo of 16x16 output tile,
-//     with 8 elements alternating rows: row m = 2*i + lane_hi (lane_hi = t >> 4).
-//   * Tile variants:
-//       1. gemm_wmma_64x64_4w: 4 waves (128 threads), 64T x 64N x 16K tile, double-buffered LDS for W.
-//       2. gemm_wmma_16x16_1w: 1 wave (32 threads), 16T x 16N x 16K tile, zero LDS/barriers, for small T/N.
-
 #include "wmma_gemm.h"
 
 #include <hip/hip_runtime.h>
@@ -28,22 +10,12 @@
 #include <atomic>
 #include <cstring>
 
-// STRATA_WMMA_GFX11 is defined by the BUILD (CMakeLists.txt, from CMAKE_HIP_ARCHITECTURES), not inferred
-// from compiler macros: measured on this toolchain the HOST pass of a HIP compile does not define
-// __gfx1100__ but does define __HIP_DEVICE_COMPILE__, so a compiler-macro guard here silently selected the
-// "return false" stub at the bottom of this file for the very symbol the engine links - the WMMA path then
-// never ran, while the same file compiled with hipcc (as the probes do) took the real branch.  One
-// build-defined macro is uniform across the host and device passes.
 #if defined(STRATA_WMMA_GFX11)
 
 using v8fp32 = float __attribute__((ext_vector_type(8)));
 
-// Does the CURRENT device run the gfx11 WMMA kernels of this file?  Exactly the targets whose intrinsics are selected
-// below (gfx1100 / 1101 / 1102 / 1103 / 1150 / 1151): a gfx11 part outside the list (gfx1152) has no device code
-// here, so it takes the hipBLASLt / hipBLAS paths instead of running a kernel that is not there.  Cached per device
-// (hipGetDeviceProperties is not cheap, and a mixed-GPU box has more than one answer).
 static bool strata_wmma_gfx11_device() {
-    static std::atomic<int> cache[64];   // 0 unknown, 1 yes, 2 no
+    static std::atomic<int> cache[64];
     int dev = 0;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) return false;
     int c = cache[dev].load(std::memory_order_acquire);
@@ -79,7 +51,7 @@ struct WmmaTraits<_Float16> {
         return __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, c);
 #else
         (void) a; (void) b; (void) c;
-        __builtin_trap();   // a device pass without the WMMA intrinsic: the runtime gate never launches it
+        __builtin_trap();
 #endif
     }
 };
@@ -102,15 +74,11 @@ struct WmmaTraits<__bf16> {
         return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a, b, c);
 #else
         (void) a; (void) b; (void) c;
-        __builtin_trap();   // see above
+        __builtin_trap();
 #endif
     }
 };
 
-// ===========================================================================
-// Variant 1: 16x16_1w - Single-wave kernel for small T / N.
-// Zero LDS, zero barrier synchronization, full register residency.
-// ===========================================================================
 template <typename ElemT>
 __global__ void gemm_wmma_16x16_1w(
     const uint16_t* __restrict__ X,
@@ -123,9 +91,9 @@ __global__ void gemm_wmma_16x16_1w(
     const int n_tile = blockIdx.x * 16;
     if (m_tile >= T || n_tile >= N) return;
 
-    const int lane = threadIdx.x;   // 0..31
-    const int lane_lo = lane & 15;  // 0..15
-    const int lane_hi = lane >> 4;  // 0 or 1
+    const int lane = threadIdx.x;
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
 
     v8fp32 c_acc = {0, 0, 0, 0, 0, 0, 0, 0};
 
@@ -169,10 +137,6 @@ __global__ void gemm_wmma_16x16_1w(
     }
 }
 
-// ===========================================================================
-// Variant 2: 64x64_4w - 4 waves per block (128 threads), 64T x 64N tile.
-// Double-buffered LDS tile for W (4 KB LDS total), cooperative 128-bit global loads.
-// ===========================================================================
 template <typename ElemT>
 __global__ void gemm_wmma_64x64_4w(
     const uint16_t* __restrict__ X,
@@ -185,25 +149,21 @@ __global__ void gemm_wmma_64x64_4w(
     const int n_tile = blockIdx.x * 64;
     if (m_tile >= T || n_tile >= N) return;
 
-    const int tid = threadIdx.x;   // 0..127
-    const int wave_id = tid >> 5;  // 0..3
-    const int lane = tid & 31;     // 0..31
-    const int lane_lo = lane & 15; // 0..15
-    const int lane_hi = lane >> 4; // 0 or 1
+    const int tid = threadIdx.x;
+    const int wave_id = tid >> 5;
+    const int lane = tid & 31;
+    const int lane_lo = lane & 15;
+    const int lane_hi = lane >> 4;
 
-    // 4 accumulators per wave covering 4 x 16 N-subtiles
     v8fp32 c_acc0 = {0, 0, 0, 0, 0, 0, 0, 0};
     v8fp32 c_acc1 = {0, 0, 0, 0, 0, 0, 0, 0};
     v8fp32 c_acc2 = {0, 0, 0, 0, 0, 0, 0, 0};
     v8fp32 c_acc3 = {0, 0, 0, 0, 0, 0, 0, 0};
 
-    // Double-buffered LDS tile: 64 rows of N x 16 elements of K (2 KB per buffer)
-    alignas(16) __shared__ ElemT b_lds[2][64][16];
+    alignas(16) __shared__ ElemT b_lds[2][64][24];
 
-    // Thread mapping for cooperative loading of W into LDS (128 threads load 64x16 elements)
-    // Each thread loads 8 halfs (16 bytes = uint4)
-    const int row_in_tile = tid >> 1;     // 0..63
-    const int k_sub = (tid & 1) << 3;     // 0 or 8
+    const int row_in_tile = tid >> 1;
+    const int k_sub = (tid & 1) << 3;
     const int actual_n = n_tile + row_in_tile;
 
     auto load_w_into_lds = [&](int buf, int k_tile) {
@@ -216,7 +176,6 @@ __global__ void gemm_wmma_64x64_4w(
         *reinterpret_cast<uint4*>(&b_lds[buf][row_in_tile][k_sub]) = val;
     };
 
-    // Pre-fill buffer 0
     load_w_into_lds(0, 0);
     __syncthreads();
 
@@ -227,12 +186,10 @@ __global__ void gemm_wmma_64x64_4w(
         const int next_buf = 1 - cur_buf;
         const int k_next = k_tile + 16;
 
-        // Prefetch next K-tile of W into LDS
         if (k_next < K) {
             load_w_into_lds(next_buf, k_next);
         }
 
-        // Load A fragment from X for current wave's 16 M-rows
         vec_t a_frag;
         if (m_row < T) {
             __builtin_memcpy(&a_frag, X + (int64_t)m_row * K + k_tile, sizeof(a_frag));
@@ -241,23 +198,27 @@ __global__ void gemm_wmma_64x64_4w(
             for (int i = 0; i < 16; ++i) a_frag[i] = 0;
         }
 
-        // Read B fragments from LDS and compute WMMA
         vec_t b_frag0, b_frag1, b_frag2, b_frag3;
         __builtin_memcpy(&b_frag0, &b_lds[cur_buf][0 + lane_lo][0], sizeof(vec_t));
         __builtin_memcpy(&b_frag1, &b_lds[cur_buf][16 + lane_lo][0], sizeof(vec_t));
         __builtin_memcpy(&b_frag2, &b_lds[cur_buf][32 + lane_lo][0], sizeof(vec_t));
         __builtin_memcpy(&b_frag3, &b_lds[cur_buf][48 + lane_lo][0], sizeof(vec_t));
 
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_amdgcn_s_setprio(1);
+#endif
         c_acc0 = WmmaTraits<ElemT>::mma(a_frag, b_frag0, c_acc0);
         c_acc1 = WmmaTraits<ElemT>::mma(a_frag, b_frag1, c_acc1);
         c_acc2 = WmmaTraits<ElemT>::mma(a_frag, b_frag2, c_acc2);
         c_acc3 = WmmaTraits<ElemT>::mma(a_frag, b_frag3, c_acc3);
+#if defined(__HIP_PLATFORM_AMD__)
+        __builtin_amdgcn_s_setprio(0);
+#endif
 
         __syncthreads();
         cur_buf = next_buf;
     }
 
-    // Store C to Y (coalesced 64-byte writes per wave half)
     const int m_tile_wave = m_tile + wave_id * 16;
     auto store_acc = [&](const v8fp32& acc, int n_base) {
         const int out_n = n_base + lane_lo;
@@ -289,8 +250,6 @@ static inline bool strata_wmma_gemm_dispatch(const uint16_t* X, const uint16_t* 
                                              void* stream) {
     if (!X || !W || !Y) return false;
     if (T <= 0 || N <= 0 || K <= 0) return false;
-    // Runtime gate (review): run only on gfx11 devices, whatever this build compiled for.  The build-time
-    // STRATA_WMMA_GFX11 macro controls whether the intrinsics compile; this check controls whether they run.
     if (!strata_wmma_gfx11_device()) return false;
     if (K % 16 != 0) return false;
     if (beta != 0.0f && beta != 1.0f) return false;
@@ -323,13 +282,6 @@ bool strata_wmma_gemm_bf16(const uint16_t* X, const uint16_t* W, float* Y,
     return strata_wmma_gemm_dispatch<__bf16>(X, W, Y, T, N, K, ldy, beta, stream);
 }
 
-// ===========================================================================
-// S23 (opt-in STRATA_PF_GEMM=1): the prompt projections' FP16 GEMM on gfx11 (gfx1151: 30-33 TFLOPS on the 16K-row
-// projection shapes where the tuned hipBLASLt reaches 25-27; s23/gemm_probe4.hip).  Block 128 x BN (BN 256 or 128),
-// BK 32, 8 waves of 64 x BN/4, LDS double buffer with the next stage prefetched into named registers (arrays there
-// went to scratch), grouped tile order (8 row tiles sweep all column tiles: the weights stream from DRAM once per
-// group).  FP32 accumulation, K in another order than hipBLASLt: rounding-level, quality-gated.
-// ===========================================================================
 namespace pfg {
 typedef _Float16 h16 __attribute__((ext_vector_type(16)));
 typedef float f8 __attribute__((ext_vector_type(8)));
@@ -381,10 +333,16 @@ __global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, co
             for (int i = 0; i < 4; ++i) a[i] = frag(&sA[buf][64 * wm + 16 * i + l16][ks]);
 #pragma unroll
             for (int j = 0; j < TN; ++j) bb[j] = frag(&sB[buf][WN * wn + 16 * j + l16][ks]);
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_amdgcn_s_setprio(1);
+#endif
 #pragma unroll
             for (int i = 0; i < 4; ++i)
 #pragma unroll
                 for (int j = 0; j < TN; ++j) acc[i][j] = WmmaTraits<_Float16>::mma(a[i], bb[j], acc[i][j]);
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_amdgcn_s_setprio(0);
+#endif
         }
         if (more) {
             const int nb = buf ^ 1;
@@ -412,11 +370,6 @@ __global__ void __launch_bounds__(256) kernel(const _Float16* __restrict__ X, co
         }
 #endif
 }
-// The 128 x 256 kernel with a 64-k LDS tile (single buffer, the next tile in 12 named staging registers, 2 barriers
-// per tile: half the loop trips and barriers per k of the BK 32 double buffer). Each accumulator takes the same
-// WMMAs in the same k order as `kernel`: the same bits (s23/gemm_probe11.hip, memcmp). gfx1151, M 16384, both
-// operands padded: 38.0 -> 41.3 TFLOPS (N 2560 K 6144), 38.9 -> 40.9 (N 12288 K 2560), 40.3 -> 40.4 (N 10240).
-// K a multiple of 64.
 __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ X, const _Float16* __restrict__ W,
                                                    float* __restrict__ Y, int M, int N, int K, int ldy, int accumulate,
                                                    int ldx, int ldw) {
@@ -429,7 +382,7 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
     const int num_m = (M + BM - 1) / BM, num_n = (N + BN - 1) / BN, b = blockIdx.x;
     const int group = b / (GM * num_n), first_m = group * GM, gsize = min(GM, num_m - first_m);
     const int m0 = (first_m + (b % (GM * num_n)) % gsize) * BM, n0 = ((b % (GM * num_n)) / gsize) * BN;
-    const int sr = tid >> 3, sq = tid & 7;            // 32 rows per pass, 8 x 8 halves per row
+    const int sr = tid >> 3, sq = tid & 7;
     auto ldA = [&](int k0, int r) -> uint4 {
         return *reinterpret_cast<const uint4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * sq);
     };
@@ -468,6 +421,9 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
                       a3 = frag(&sA[ar + 48][ks]);
             const h16 b0 = frag(&sB[br][ks]), b1 = frag(&sB[br + 16][ks]), b2 = frag(&sB[br + 32][ks]),
                       b3 = frag(&sB[br + 48][ks]);
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_amdgcn_s_setprio(1);
+#endif
 #define PFG_ROW(i, a)                                                                                                 \
     acc[i][0] = WmmaTraits<_Float16>::mma(a, b0, acc[i][0]);                                                          \
     acc[i][1] = WmmaTraits<_Float16>::mma(a, b1, acc[i][1]);                                                          \
@@ -475,9 +431,12 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
     acc[i][3] = WmmaTraits<_Float16>::mma(a, b3, acc[i][3]);
             PFG_ROW(0, a0) PFG_ROW(1, a1) PFG_ROW(2, a2) PFG_ROW(3, a3)
 #undef PFG_ROW
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_amdgcn_s_setprio(0);
+#endif
         }
         if (more) {
-            __syncthreads();   // every wave is done reading the tile
+            __syncthreads();
             store();
             __syncthreads();
         }
@@ -499,12 +458,6 @@ __global__ void __launch_bounds__(256) kernel_bk64(const _Float16* __restrict__ 
         }
 #endif
 }
-// S23 (STRATA_PF_HCDOWN=1): the hyper-connection read's down (N nd = 320) and inject (N ni = 4) projections of xn16
-// (BF16, T x 10240, token stride ldx: 10240 + 64 avoids the 4 KB-multiple stride) as ONE GEMM - weight rows
-// [w_down; w_inject] read from the two tensors, the epilogue splitting the columns into lo (T x nd) and inj (T x ni),
-// so xn16 is read once.  128 x 128 blocks, the BK 64 single-buffer scheme of kernel_bk64.  s23/hcdown_probe.hip,
-// 16K tokens: 3.60 / 3.77 ms (hipBLASLt in the engine: down 6.78 + inject 1.81).  FP32 accumulation in another k
-// order than hipBLASLt: rounding-level.
 typedef __bf16 hb16 __attribute__((ext_vector_type(16)));
 __device__ __forceinline__ hb16 bfrag(const uint16_t* p) {
     const uint4 a = *reinterpret_cast<const uint4*>(p), b = *reinterpret_cast<const uint4*>(p + 8);
@@ -562,6 +515,9 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
             const hb16 a0 = bfrag(&sA[ar][ks]), a1 = bfrag(&sA[ar + 16][ks]), a2 = bfrag(&sA[ar + 32][ks]),
                        a3 = bfrag(&sA[ar + 48][ks]);
             const hb16 b0 = bfrag(&sB[br][ks]), b1 = bfrag(&sB[br + 16][ks]);
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_amdgcn_s_setprio(1);
+#endif
             acc[0][0] = WmmaTraits<__bf16>::mma(a0, b0, acc[0][0]);
             acc[1][0] = WmmaTraits<__bf16>::mma(a1, b0, acc[1][0]);
             acc[2][0] = WmmaTraits<__bf16>::mma(a2, b0, acc[2][0]);
@@ -570,6 +526,9 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
             acc[1][1] = WmmaTraits<__bf16>::mma(a1, b1, acc[1][1]);
             acc[2][1] = WmmaTraits<__bf16>::mma(a2, b1, acc[2][1]);
             acc[3][1] = WmmaTraits<__bf16>::mma(a3, b1, acc[3][1]);
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_amdgcn_s_setprio(0);
+#endif
         }
         if (more) {
             __syncthreads();
@@ -595,10 +554,6 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
 #endif
 }
 
-// S23/S (STRATA_HCD_EXACT=1): the HC down projection (N 320, K 10240, BF16 in, FP32 out) bitwise equal to hipBLASLt
-// solution 1176 / 1177 (MT32x96 / MT96x96, StaggerU 32, stride 256 B): every output is the k tiles of 32 accumulated in
-// order, 16 per WMMA, starting at k tile 4 * (token tile of 96 % 32) and wrapping (hcd_bit / hcd_perm probes: 0 of
-// 5.2 M outputs differ at T 16384).  96 x 160 blocks (two per token tile), 6 waves of 32 x 80.
 typedef uint32_t hx_u4 __attribute__((ext_vector_type(4)));
 constexpr int HX_N = 320, HX_BN = 160, HX_BM = 96, HX_BK = 64, HX_LDK = HX_BK + 8, HX_NT = 192, HX_K = 10240;
 __device__ __forceinline__ hb16 hx_frag(const uint16_t* p) {
@@ -616,7 +571,7 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
     const int wm = wave % 3, wn = wave / 3, nbase = BN * (blockIdx.x & 1);
     const int tt = blockIdx.x >> 1, m0 = tt * BMT;
     constexpr int nslab = K / BK;
-    const int rot = (2 * (tt & 31)) % nslab;   // 4 k tiles of 32 = 2 slabs of 64
+    const int rot = (2 * (tt & 31)) % nslab;
     hx_u4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6;
 #define HX_LDA(v, i) { const int idx = tid + NT * (i), r = idx >> 3, q = idx & 7; v = *reinterpret_cast<const hx_u4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * q); }
 #define HX_LDB(v, i) { const int idx = min(tid + NT * (i), BN * 8 - 1), r = idx >> 3, q = idx & 7; v = *reinterpret_cast<const hx_u4*>(W + (size_t) (nbase + r) * K + k0 + 8 * q); }
@@ -641,9 +596,15 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
             const hb16 a0 = hx_frag(&sA[ar][ks]), a1 = hx_frag(&sA[ar + 16][ks]);
             const hb16 b0 = hx_frag(&sB[br][ks]), b1 = hx_frag(&sB[br + 16][ks]), b2 = hx_frag(&sB[br + 32][ks]),
                        b3 = hx_frag(&sB[br + 48][ks]), b4 = hx_frag(&sB[br + 64][ks]);
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_amdgcn_s_setprio(1);
+#endif
 #define HX_W2(j, bj) acc[0][j] = WmmaTraits<__bf16>::mma(a0, bj, acc[0][j]); acc[1][j] = WmmaTraits<__bf16>::mma(a1, bj, acc[1][j]);
             HX_W2(0, b0) HX_W2(1, b1) HX_W2(2, b2) HX_W2(3, b3) HX_W2(4, b4)
 #undef HX_W2
+#if defined(__HIP_PLATFORM_AMD__)
+            __builtin_amdgcn_s_setprio(0);
+#endif
         }
         if (more) {
             __syncthreads();
@@ -670,7 +631,7 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
         }
 #endif
 }
-}  // namespace pfg
+}
 
 bool strata_pf_wmma_available() { return strata_wmma_gfx11_device(); }
 
@@ -713,7 +674,6 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
     hipStream_t s = static_cast<hipStream_t>(stream);
     const int acc = beta == 1.0f ? 1 : 0;
     const int64_t mt = (T + pfg::BM - 1) / pfg::BM;
-    // STRATA_PF_BK64=0: the BK 32 kernel for the wide shapes too (the A/B; the same bits)
     static const bool bk64 = [] { const char* v = std::getenv("STRATA_PF_BK64"); return !v || v[0] != '0'; }();
     if (N >= 1024 && bk64 && K % 64 == 0) {
         const unsigned grid = (unsigned) (mt * ((N + 255) / 256));
@@ -732,7 +692,6 @@ bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, in
 }
 
 #else
-// Non-HIP / Non-GFX11 compilation fallback
 bool strata_pf_wmma_available() { return false; }
 bool strata_pf_gemm_f16(const uint16_t*, const uint16_t*, float*, int64_t, int64_t, int64_t, int64_t, float, void*) {
     return false;

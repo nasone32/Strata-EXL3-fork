@@ -1,5 +1,3 @@
-// src/program/hy4_prefill.hip - Stage 5 high-speed batched prefill engine & self-tests for Hy4 Flash EXL3.
-
 #include "hy4_prefill.hpp"
 
 #include "hy4_dfly.hpp"
@@ -36,7 +34,7 @@ namespace {
 
 using namespace detail;
 
-constexpr int kPeerRowsCap = 16384; // > 50% of 32,768 routes (multi-pass if exceeded)
+constexpr int kPeerRowsCap = 16384;
 constexpr int kScoreBatchQueries = 256;
 
 void check_hip(hipError_t code, const char* op) {
@@ -64,19 +62,14 @@ hy4x::RecordParts k3_record_layout(bool frac = false) {
 
 struct MainWorkspacePlan {
     size_t total_bytes = 0;
-    // Persistent
     size_t off_x = 0, off_rope = 0, off_rope_pooled = 0, off_engram = 0, off_engram_act = 0, off_dfly_sel = 0;
     std::array<size_t, kNumColdBufs> off_moe_cold{};
-    // Sub-Phase A: Engram
     size_t off_eng_x16 = 0, off_eng_w = 0, off_eng_out = 0;
-    // Sub-Phase B: Attention + Sparse Indexer
     size_t off_att_post = 0, off_att_w = 0, off_att_gate = 0, off_att_q = 0;
     size_t off_att_cur = 0, off_att_x16 = 0, off_att_qr = 0, off_att_kv = 0;
     size_t off_swa_qa = 0;
     size_t off_sp_ik = 0, off_sp_widx = 0, off_sp_qidx = 0, off_sp_vg = 0, off_sp_sel = 0, off_sp_scores = 0, off_sp_qa = 0;
-    // Sub-Phase C: Dense MLP (Layer 0)
     size_t off_mlp_post = 0, off_mlp_w = 0, off_mlp_cur = 0, off_mlp_x16 = 0, off_mlp_a0 = 0, off_mlp_b0 = 0, off_mlp_a16 = 0, off_mlp_y = 0;
-    // Sub-Phase D: MoE Layers 1..41
     size_t off_moe_post = 0, off_moe_w = 0, off_moe_sh_out = 0;
     size_t off_moe_rt_logits = 0, off_moe_xr = 0, off_moe_xr16 = 0, off_moe_ids = 0, off_moe_wrt = 0, off_moe_mask = 0;
     size_t off_moe_sh_cur = 0, off_moe_sh_x16 = 0, off_moe_sh_a = 0, off_moe_sh_b = 0, off_moe_sh_a16 = 0;
@@ -93,8 +86,6 @@ struct MainWorkspacePlan {
             cur += align256(bytes);
         };
 
-        // Persistent across all 42 layers of chunk (including 3 x 32 cold VRAM buffers so pre-staging
-        // can DMA into cold[0..2] concurrently while GPU 0 executes Engram & Attention!)
         push(p.off_x, size_t(M) * HC * H * sizeof(float));
         push(p.off_rope, size_t(M) * 2 * R * sizeof(float));
         push(p.off_rope_pooled, size_t(M) * R * sizeof(float));
@@ -106,15 +97,12 @@ struct MainWorkspacePlan {
         const size_t base = cur;
         size_t peak = base;
 
-        // Sub-Phase A: Engram (off_engram is already padded FP16!)
         cur = base;
         p.off_eng_x16 = p.off_engram;
         push(p.off_eng_w, size_t((HC + 1) * H) * padded_ld(F) * sizeof(uint16_t));
         push(p.off_eng_out, size_t(M) * (HC + 1) * H * sizeof(float));
         peak = std::max(peak, cur);
 
-        // Sub-Phase B: Attention + Sparse Indexer
-        // Layout: [post, gate_bf16 (64 MiB), q (128 MiB)] -> [b1: cur, x16, qr, kv] -> [sp_proj: ik, widx, qidx] -> [att_w (97 MiB)].
         cur = base;
         push(p.off_att_post, size_t(M) * HC * sizeof(float));
         push(p.off_att_gate, size_t(M) * 64 * V * sizeof(uint16_t));
@@ -129,15 +117,13 @@ struct MainWorkspacePlan {
         push(p.off_sp_qidx, size_t(M) * IH * I * sizeof(float));
         const size_t sp_proj_end = cur;
 
-        push(p.off_att_w, size_t(64 * V) * padded_ld(H) * sizeof(uint16_t)); // ~97.0 MiB, live only in projections + L.out
+        push(p.off_att_w, size_t(64 * V) * padded_ld(H) * sizeof(uint16_t));
         peak = std::max(peak, cur);
 
-        // SWA attention phase: after kv_norm_rope, cur/x16/qr/kv/att_w are dead -> swa_qa starts at b1_start
         cur = b1_start;
         push(p.off_swa_qa, size_t(M) * 64 * Kr * sizeof(float));
         peak = std::max(peak, cur);
 
-        // Sparse attention phase: after iq, att_w is dead while b1 + sp_proj stay live -> sp_vg..sp_qa start at sp_proj_end
         cur = sp_proj_end;
         push(p.off_sp_vg, size_t(M + 4) * 2 * I * sizeof(float));
         push(p.off_sp_sel, size_t(M) * hy4g::kMaxSelected * sizeof(int32_t));
@@ -145,7 +131,6 @@ struct MainWorkspacePlan {
         push(p.off_sp_qa, size_t(M) * 32 * Kr * sizeof(float));
         peak = std::max(peak, cur);
 
-        // Sub-Phase C: Layer 0 Dense MLP (width = 13824; mlp_cur is dead once mlp_x16 is written, so mlp_y aliases mlp_cur)
         constexpr int kDenseW = 13824;
         cur = base;
         push(p.off_mlp_post, size_t(M) * HC * sizeof(float));
@@ -158,7 +143,6 @@ struct MainWorkspacePlan {
         p.off_mlp_y = p.off_mlp_cur;
         peak = std::max(peak, cur);
 
-        // Sub-Phase D: MoE Layers 1..41
         cur = base;
         push(p.off_moe_post, size_t(M) * HC * sizeof(float));
         push(p.off_moe_w, size_t(H) * padded_ld(H) * sizeof(uint16_t));
@@ -170,7 +154,6 @@ struct MainWorkspacePlan {
         push(p.off_moe_wrt, size_t(M) * Top * sizeof(float));
         push(p.off_moe_mask, size_t(M) * Top * sizeof(uint8_t));
 
-        // Shared-expert temporaries (cur, x16, a_sh, b_sh, a_sh16) are dead before MoE writes parts_d!
         const size_t sh_tmp_base = cur;
         push(p.off_moe_sh_cur, size_t(M) * H * sizeof(float));
         push(p.off_moe_sh_x16, size_t(M) * padded_ld(H) * sizeof(uint16_t));
@@ -188,7 +171,6 @@ struct MainWorkspacePlan {
         push(p.off_moe_dst_slots, size_t(M) * Top * sizeof(int32_t));
         push(p.off_moe_route_grp, size_t(M) * Top * sizeof(int16_t));
 
-        // Alias Step 4/6 MoE pass scratch with Step 7 Combine/LatentUp buffers (both run sequentially on main_st)
         const size_t moe_pass_base = cur;
         push(p.off_wmma_x, size_t(kWmmaBatchCap) * F * sizeof(uint16_t));
         const size_t z_small_bytes = 2 * size_t(kSmallRoutesCap) * kK3Parts * F * sizeof(float);
@@ -221,14 +203,11 @@ struct MainWorkspacePlan {
 
 struct ActiveExpertGroup {
     int expert = 0;
-    int first = 0; // offset in CSR
+    int first = 0;
     int rows = 0;
     hy4x::DeviceExpert dev{};
 };
 
-// Enqueues a list of expert groups onto `st`, sorting by `rows` ascending so `routed_wmma`
-// (`ROW_TILES in {1, 2, 4}`, up to 64 homogeneously-sized experts per launch) and `rdna_k3_grouped`
-// (`MAX_ROWS in {1, 2, 4, 8, 16}`) execute with minimal empty tiles and minimal kernel launches.
 template <bool SCALED_F16>
 void enqueue_expert_groups(
         const ActiveExpertGroup* groups_in, int n_groups,
@@ -258,7 +237,6 @@ void enqueue_expert_groups(
         return groups_in[a].expert < groups_in[b].expert;
     });
 
-    // 1. Compact sorted WMMA groups (rows >= 16) into immutable slice [grp_cursor..], [route_cursor_io..]
     PfGroup* h_grp_w = h_grp_base + grp_cursor;
     PfGroup* d_grp_w = d_grp_base + grp_cursor;
     int32_t* h_tok_w = h_tok_base + route_cursor_io;
@@ -295,7 +273,7 @@ void enqueue_expert_groups(
                wmma_rt_of(h_grp_w[j].rows) == rt0 &&
                ((h_grp_w[j].rows + 16 * rt0 - 1) / (16 * rt0)) == tiles0 &&
                sum_r + h_grp_w[j].rows <= kWmmaBatchCap) {
-            h_grp_w[j].first = sum_r; // within-batch prefix
+            h_grp_w[j].first = sum_r;
             max_r = std::max(max_r, h_grp_w[j].rows);
             sum_r += h_grp_w[j].rows;
             ++j;
@@ -325,7 +303,6 @@ void enqueue_expert_groups(
         }
     }
 
-    // 2. Sorted small groups (1 <= rows < 16) bucketed by {1, 2, 4, 8, 16} so tiny groups never pad to 16!
     auto small_bucket_of = [](int rows) {
         if (rows <= 1) return 1;
         if (rows <= 2) return 2;
@@ -388,11 +365,7 @@ void enqueue_expert_groups(
     }
 }
 
-} // namespace
-
-// =====================================================================================================
-//  supported() and workspace_bytes()
-// =====================================================================================================
+}
 
 bool supported(int device) {
     if (device < 0) return false;
@@ -410,10 +383,6 @@ size_t PrefillEngine::workspace_bytes(int max_chunk, size_t max_sparse_rows, boo
     return MainWorkspacePlan::build(M, scores_stride, k3_record_layout(fractional_experts).bytes).total_bytes;
 }
 
-// =====================================================================================================
-//  PrefillEngine::Impl
-// =====================================================================================================
-
 struct PrefillEngine::Impl {
     hy4g::Engine& engine;
     hy4g::Engine::PrefillBind bind{};
@@ -426,7 +395,6 @@ struct PrefillEngine::Impl {
     size_t scores_stride = 16384;
     MainWorkspacePlan plan{};
 
-    // Main GPU 0 buffers & streams
     uint8_t* ws_main = nullptr;
     uint8_t* own_main = nullptr;
     size_t own_main_bytes = 0;
@@ -443,12 +411,10 @@ struct PrefillEngine::Impl {
     std::array<bool, kNumColdBufs> wave_in_use{};
     int next_cold_buf = 0;
 
-    // Persistent background non-temporal cold-expert stager (80-slot NonCoherent pinned ring)
     PrefillStager stager;
     std::array<std::array<uint32_t, E>, NL> cold_freq{};
     std::array<bool, NL> cold_freq_ready{};
 
-    // Consolidated pinned host slab for Main GPU 0
     uint8_t* h_main_slab = nullptr;
     float* h_tok_in = nullptr;
     uint16_t* h_eng_in = nullptr;
@@ -465,12 +431,10 @@ struct PrefillEngine::Impl {
     int32_t* h_main_dst = nullptr;
     int16_t* h_main_rgrp = nullptr;
 
-    // Cacheable host CSR & CPU tail scratch (never uncached hipHostMalloc!)
     std::vector<float> h_xr_cpu;
     std::vector<float> cpu_out_rows;
     std::vector<int> cpu_ids, cpu_toks, cpu_out_idx;
 
-    // Peer GPU 1 workspace (0 peer ranks lent!)
     uint8_t* own_peer = nullptr;
     size_t own_peer_bytes = 0;
     hipStream_t peer_st = nullptr;
@@ -489,7 +453,6 @@ struct PrefillEngine::Impl {
     float* p_d_weights = nullptr;
     uint32_t* p_d_pulse_sink = nullptr;
     MoePassScratch peer_sc{};
-    // Consolidated pinned host slab for Peer GPU 1
     uint8_t* h_peer_slab = nullptr;
     uint16_t* h_peer_sum = nullptr;
     PfGroup* h_peer_grp = nullptr;
@@ -501,7 +464,6 @@ struct PrefillEngine::Impl {
     uint32_t* d_peer_pulse_stop = nullptr;
     bool peer_pulse_running = false;
 
-    // DFly2 tap mapping: decoder layer -> tap slot 0..4 (-1 if not a tap)
     std::array<int, NL> dfly_tap_of{};
 
     Impl(hy4g::Engine& eng, int mc, size_t total_rows,
@@ -603,7 +565,6 @@ struct PrefillEngine::Impl {
             for (int i = 0; i < 2; ++i)
                 check_hip(hipEventCreateWithFlags(&peer_done_ev[size_t(i)], hipEventDisableTiming), "create peer_done event");
 
-            // Layout Peer GPU 1 workspace (~240 MiB, 0 peer ranks lent!)
             for (int pass = 0; pass < 2; ++pass) {
                 size_t pcur = 0;
                 auto pplace = [&](void*& field, size_t bytes) {
@@ -631,7 +592,6 @@ struct PrefillEngine::Impl {
                 PBUF(peer_sc.wmma_x, size_t(kWmmaBatchCap) * F, uint16_t);
                 const size_t z_elems = std::max(2 * size_t(kSmallRoutesCap) * kK3Parts * F, size_t(kWmmaBatchCap) * F);
                 PBUF(peer_sc.z_small, z_elems, float);
-                // Alias wmma_g/u/h (36 MiB, used only in WMMA batch) with z_down (36 MiB, used only in rdna_k3_grouped)
                 const size_t wmma_guh_base = pcur;
                 PBUF(peer_sc.wmma_g, size_t(kWmmaBatchCap) * F, uint16_t);
                 PBUF(peer_sc.wmma_u, size_t(kWmmaBatchCap) * F, uint16_t);
@@ -745,8 +705,6 @@ struct PrefillEngine::Impl {
         return de;
     }
 
-    // Launches speculative background non-temporal pre-staging of Layer `il`'s cold experts
-    // at the very start of Layer `il` so host copies and H2D DMAs overlap with GPU 0's Engram + Attention!
     bool start_layer_prestage(int il, int m, const PrefillCallbacks& cb,
                               std::array<int16_t, E>& prestage_idx, int& n_pre_dma) {
         prestage_idx.fill(-1);
@@ -802,7 +760,6 @@ struct PrefillEngine::Impl {
         return stager.pump_auto_dma(copy_st, wave_in_use, wave_consumed_ev, wave_copied_ev, limit_job, blocking);
     }
 
-    // Streams unprestaged cold groups across `cold[0..2]` in triple-buffered waves using `PrefillStager`.
     void stream_unprestaged_waves(
             int il, ActiveExpertGroup* groups, int n_groups,
             const int32_t* csr_tok, const int32_t* csr_pair,
@@ -812,7 +769,7 @@ struct PrefillEngine::Impl {
             const MoePassScratch& main_sc, float* d_parts,
             const PrefillCallbacks& cb) {
         if (n_groups <= 0) return;
-        constexpr int kSuperCap = kNumColdBufs * kColdWaveSlots; // 96 experts per 3-wave cycle
+        constexpr int kSuperCap = kNumColdBufs * kColdWaveSlots;
         std::array<const uint8_t*, kMaxStagerBatch> srcs{};
 
         for (int base = 0; base < n_groups; base += kSuperCap) {
@@ -843,7 +800,7 @@ struct PrefillEngine::Impl {
                 const int w_cnt = std::min(kColdWaveSlots, batch_n - w_off);
                 const int w_end = w_off + w_cnt;
 
-                stager.pump_auto_dma(copy_st, in_use_rot, cons_rot, copy_rot, w_end, /*blocking=*/true);
+                stager.pump_auto_dma(copy_st, in_use_rot, cons_rot, copy_rot, w_end, true);
 
                 for (int j = 0; j < w_cnt; ++j)
                     groups[base + w_off + j].dev = wave_slot_expert(phys, j);
@@ -929,7 +886,6 @@ struct PrefillEngine::Impl {
                 compact_rows += g.rows;
                 ++g_idx;
             }
-            // Build compact csr_tok for sub_groups
             std::vector<int32_t> pass_tok(static_cast<size_t>(compact_rows));
             int cur_off = 0;
             for (int k = g_begin; k < g_idx; ++k) {
@@ -991,7 +947,6 @@ struct PrefillEngine::Impl {
             while (hipEventQuery(input_copied_ev) == hipErrorNotReady) _mm_pause();
             check_hip(hipEventQuery(input_copied_ev), "wait previous chunk input H2D");
         }
-        // Stage chunk inputs through pinned host memory -> async H2D
         std::memcpy(h_tok_in, in.tok_rows, size_t(m) * H * sizeof(float));
         std::memcpy(h_rope_in, in.rope, size_t(m) * 2 * R * sizeof(float));
         std::memcpy(h_rope_pl_in, in.rope_pooled, size_t(m) * R * sizeof(float));
@@ -1023,7 +978,6 @@ struct PrefillEngine::Impl {
             }
         }
 
-        // Upload tok_rows temporarily into off_att_cur (m * H floats) to initialize d_x
         float* d_tok_tmp = ptr<float>(plan.off_att_cur);
         check_hip(hipMemcpyAsync(d_tok_tmp, h_tok_in, size_t(m) * H * sizeof(float), hipMemcpyHostToDevice, main_st), "upload tok_rows");
         check_hip(hipMemcpyAsync(d_rope, h_rope_in, size_t(m) * 2 * R * sizeof(float), hipMemcpyHostToDevice, main_st), "upload rope");
@@ -1075,7 +1029,6 @@ struct PrefillEngine::Impl {
             int n_pre_dma = 0;
             const bool prestage_active = L.moe && start_layer_prestage(il, m, cb, prestage_idx, n_pre_dma);
 
-            // ---------------- Sub-Phase A: Engram ----------------
             if (L.engram >= 0) {
                 uint16_t* eng_x16 = d_eng16 + size_t(L.engram) * m * ld_f_eng;
                 uint16_t* eng_w = ptr<uint16_t>(plan.off_eng_w);
@@ -1087,10 +1040,9 @@ struct PrefillEngine::Impl {
                 pf_engram_gate_add_kernel<<<unsigned(m), 256, 0, main_st>>>(
                     eng_out, L.ekvb, L.epg, L.eg, L.ehs, d_eng_act + size_t(L.engram) * m, d_x);
                 check_hip(hipGetLastError(), "launch Engram prefill");
-                if (prestage_active) (void)pump_prestage(n_pre_dma, /*blocking=*/false);
+                if (prestage_active) (void)pump_prestage(n_pre_dma, false);
             }
 
-            // ---------------- Sub-Phase B: Attention + Sparse Indexer ----------------
             float* d_post = ptr<float>(plan.off_att_post);
             uint16_t* w_slab = ptr<uint16_t>(plan.off_att_w);
             uint16_t* d_gate16 = ptr<uint16_t>(plan.off_att_gate);
@@ -1110,7 +1062,7 @@ struct PrefillEngine::Impl {
             launch_trellis_bk64_bf16_out(L.gate, d_x16, ld_h, w_slab, d_gate16, hv, m, main_st);
             launch_trellis_bk64(L.q_a, d_x16, ld_h, w_slab, d_qr, Qr, m, main_st);
             launch_trellis_bk64(L.kv_a, d_x16, ld_h, w_slab, d_kv, Kr + R, m, main_st);
-            if (prestage_active) (void)pump_prestage(n_pre_dma, /*blocking=*/false);
+            if (prestage_active) (void)pump_prestage(n_pre_dma, false);
 
             const bool gather_any = !L.sliding && (((pos0 + m - 1) >> 2) > bind.max_groups);
             float* d_ik = ptr<float>(plan.off_sp_ik);
@@ -1119,7 +1071,6 @@ struct PrefillEngine::Impl {
             int32_t* d_sel = ptr<int32_t>(plan.off_sp_sel);
 
             if (!L.sliding) {
-                // Convert d_cur to BF16 in d_x16 for BF16 ik and iw projections
                 pf_f32_to_16_pad_kernel<true><<<dim3(unsigned((H / 4 + 255) / 256), unsigned(m)), 256, 0, main_st>>>(
                     d_cur, H, d_x16, ld_h, m, H);
                 launch_gemm_bk64_bf16(d_x16, ld_h, L.ik, H, d_ik, I, m, I, H, 1.0f, main_st);
@@ -1129,16 +1080,14 @@ struct PrefillEngine::Impl {
                 }
             }
 
-            // Norm qr and convert directly to FP16 in d_x16
             const int ld_qr = padded_ld(Qr);
             pf_norm_qr_to_f16_kernel<<<unsigned(m), 256, 0, main_st>>>(d_qr, L.q_n, bind.eps, d_x16, ld_qr);
             launch_trellis_bk64(L.q_b, d_x16, ld_qr, w_slab, d_q, hq, m, main_st);
             if (gather_any) {
                 launch_trellis_bk64(L.iq, d_x16, ld_qr, w_slab, d_qidx, IH * I, m, main_st);
             }
-            if (prestage_active) (void)pump_prestage(n_pre_dma, /*blocking=*/false);
+            if (prestage_active) (void)pump_prestage(n_pre_dma, false);
 
-            // KV RMSNorm + RoPE + cache writeout + Query RoPE
             const float* rope_layer = d_rope + (L.sliding ? R : 0);
             if (bind.kv_q8)
                 pf_kv_norm_rope_kernel<true><<<unsigned(m), 256, 0, main_st>>>(
@@ -1149,13 +1098,11 @@ struct PrefillEngine::Impl {
                     d_kv, Kr + R, L.kv_n, bind.eps, rope_layer, 2 * R,
                     bind.swa, bind.sparse, bind.sparse_cap, L.swa_index, L.sparse_index, pos0, d_q, heads, hq);
 
-            // k_b per-head planar Q8_0 -> qa (in off_swa_qa or off_sp_qa)
             float* d_qa = ptr<float>(L.sliding ? plan.off_swa_qa : plan.off_sp_qa);
             q8_batched_wmma_64x64_4w<false, false, float>
                 <<<dim3(unsigned(Kr / 64), unsigned((m + 63) / 64), unsigned(heads)), 128, 0, main_st>>>(
                     L.k_b.base, Kr, NoR, d_q, hq, NoR + R, static_cast<const float*>(nullptr), 0, d_qa, nullptr, hk, m);
 
-            // Parallel sparse indexer + WMMA group scorer + radix top-511 selection
             if (!L.sliding) {
                 float* eng_vg = bind.index_vg + size_t(L.sparse_index) * 16 * 2 * I;
                 float* pl = bind.pooled + size_t(L.sparse_index) * (bind.sparse_cap / Group) * I;
@@ -1188,9 +1135,8 @@ struct PrefillEngine::Impl {
                     }
                 }
             }
-            if (prestage_active) (void)pump_prestage(n_pre_dma, /*blocking=*/false);
+            if (prestage_active) (void)pump_prestage(n_pre_dma, false);
 
-            // Unified 16-head x 32-key causal WMMA Flash-MLA (in-place d_qa -> d_accum!)
             float* d_accum = d_qa;
             if (bind.kv_q8) {
                 hy4g::kv8::rotate_heads<false><<<dim3(unsigned(heads), unsigned(m)), 256, 0, main_st>>>(d_qa, hk);
@@ -1215,22 +1161,19 @@ struct PrefillEngine::Impl {
                     d_q, hq, d_qa, hk, sp_cache, gather_any ? d_sel : nullptr, L.sinks, pos0, bind.max_groups, heads, d_accum, hk);
             }
 
-            // v_b per-head planar Q8_0 with fused * sigmoid(gate) -> FP16 v16 (reusing dead d_q!)
             const int ld_v = padded_ld(hv);
             uint16_t* d_v16 = reinterpret_cast<uint16_t*>(d_q);
             q8_batched_wmma_64x64_4w<true, true, uint16_t>
                 <<<dim3(unsigned(V / 64), unsigned((m + 63) / 64), unsigned(heads)), 128, 0, main_st>>>(
                     L.v_b.base, V, Kr, d_accum, hk, Kr, d_gate16, hv, nullptr, d_v16, ld_v, m);
 
-            // o_proj -> att (reusing dead 64 MiB d_gate16 >= 24 MiB!) + norm_ihc_add into d_x
             float* d_att = reinterpret_cast<float*>(d_gate16);
             launch_trellis_bk64(L.out, d_v16, ld_v, w_slab, d_att, H, m, main_st);
             pf_norm_ihc_add_kernel<<<unsigned(m), 256, 0, main_st>>>(d_att, L.an_post, bind.eps, d_x, d_post);
             check_hip(hipEventRecord(attn_done_ev, main_st), "record attn_done");
             check_hip(hipGetLastError(), "launch Attention prefill");
-            if (prestage_active) (void)pump_prestage(n_pre_dma, /*blocking=*/false);
+            if (prestage_active) (void)pump_prestage(n_pre_dma, false);
 
-            // ---------------- Sub-Phase C/D: FFN ----------------
             if (!L.moe) {
                 const int width = L.dense_down.ki * 16;
                 float* m_post = ptr<float>(plan.off_mlp_post);
@@ -1271,7 +1214,6 @@ struct PrefillEngine::Impl {
                 float* d_sh_b = ptr<float>(plan.off_moe_sh_b);
                 uint16_t* d_sh_a16 = ptr<uint16_t>(plan.off_moe_sh_a16);
 
-                // 1. FFN norm -> router + latent_down + router_post + async D2H BEFORE shared expert!
                 pf_ihc_reduce_norm_kernel<<<unsigned(m), 256, 0, main_st>>>(
                     d_x, L.ffn_fn, L.ffn_base, L.ffn_scale, bind.eps, bind.hc_eps, bind.hc_mag, L.fn, d_sh_cur, m_post);
                 pf_f32_to_16_pad_kernel<false><<<dim3(unsigned((H / 4 + 255) / 256), unsigned(m)), 256, 0, main_st>>>(
@@ -1308,7 +1250,6 @@ struct PrefillEngine::Impl {
                     check_hip(hipMemcpyAsync(h_xr16, d_xr16, size_t(m) * F * sizeof(uint16_t), hipMemcpyDeviceToHost, d2h_st), "download xr16");
                 check_hip(hipEventRecord(router_done_ev, d2h_st), "record router_done");
 
-                // 2. Enqueue Shared Expert on main_st so GPU 0 stays busy while host builds CSR & launches Peer/CPU!
                 const int ld_f = padded_ld(F);
                 launch_trellis_bk64(L.dense_gate, d_sh_x16, ld_h, m_w, d_sh_a, F, m, main_st);
                 launch_trellis_bk64(L.dense_up, d_sh_x16, ld_h, m_w, d_sh_b, F, m, main_st);
@@ -1316,14 +1257,13 @@ struct PrefillEngine::Impl {
                     d_sh_a, d_sh_b, d_sh_a16, ld_f, m, F);
                 launch_trellis_bk64(L.dense_down, d_sh_a16, ld_f, m_w, d_sh_out, H, m, main_st);
 
-                // 3. Wait for router_done_ev while pumping background pre-stage micro-DMAs onto copy_st!
                 const auto pr0 = PClock::now();
                 while (hipEventQuery(router_done_ev) == hipErrorNotReady) {
-                    if (!prestage_active || !pump_prestage(n_pre_dma, /*blocking=*/false)) _mm_pause();
+                    if (!prestage_active || !pump_prestage(n_pre_dma, false)) _mm_pause();
                 }
                 check_hip(hipEventQuery(router_done_ev), "sync router_done");
-                stop_peer_pulse(false); // let Peer's 4-CU warm pulse exit (<4 us) while host builds CSR!
-                if (prestage_active) (void)pump_prestage(n_pre_dma, /*blocking=*/false);
+                stop_peer_pulse(false);
+                if (prestage_active) (void)pump_prestage(n_pre_dma, false);
                 const auto pr1 = PClock::now();
                 t_router_wait += ms_since(pr0, pr1);
 
@@ -1342,7 +1282,6 @@ struct PrefillEngine::Impl {
                     csr_pair[size_t(at)] = r;
                 }
 
-                // Partition active experts across Main (1), Peer (2), Pre-staged GPU Cold, CPU tail, and Cold Overflow
                 main_hits.clear();
                 peer_hits.clear();
                 cold_cpu.clear();
@@ -1419,8 +1358,6 @@ struct PrefillEngine::Impl {
                     }
                 }
 
-                // 4. Launch Peer GPU 1 async MoE FIRST (GPU 0 is already busy running Shared Expert!),
-                //    then enqueue Main GPU 0 Wave 0 + resident hits + CPU background tail!
                 const int peer_ev_slot = il & 1;
                 const bool peer_active = !peer_hits.empty();
                 if (peer_active) {
@@ -1448,12 +1385,10 @@ struct PrefillEngine::Impl {
                 int m_grp_cur = 0, m_route_cur = 0, m_rgrp_cur = 0;
                 check_hip(hipMemcpyAsync(d_mask, h_gpu0_mask, size_t(total_routes), hipMemcpyHostToDevice, main_st),
                           "upload gpu0 route mask");
-                // Enqueue Pre-staged Wave 0 BEFORE main_hits so `cold[0]` is freed ~4.2 ms earlier,
-                // allowing `ov_pinned` (Wave 2) to DMA into `cold[0]` completely hidden behind `main_hits + Wave 1`!
                 int pre_wave_start = 0;
                 if (prestage_active && n_pre_dma > 0) {
                     const int w0_end = std::min(n_pre_dma, kColdWaveSlots);
-                    (void)pump_prestage(w0_end, /*blocking=*/true);
+                    (void)pump_prestage(w0_end, true);
                     if (!pre_wave_hits[0].empty()) {
                         check_hip(hipStreamWaitEvent(main_st, wave_copied_ev[0], 0), "wait prestage wave0_copied");
                         enqueue_expert_groups<false>(
@@ -1506,7 +1441,6 @@ struct PrefillEngine::Impl {
                                   cpu_out_idx.data(), cpu_total_rows, cpu_out_rows.data());
                 }
 
-                // 6. Enqueue remaining Attention-prestaged GPU cold waves + any pinned/unprestaged overflow waves
                 const auto pc0 = PClock::now();
                 t_csr_plan += ms_since(pr1, pc0);
                 tot_main_e += main_hits.size();
@@ -1519,7 +1453,7 @@ struct PrefillEngine::Impl {
                     const int num_pre_waves = (n_pre_dma + kColdWaveSlots - 1) / kColdWaveSlots;
                     for (int b = pre_wave_start; b < num_pre_waves; ++b) {
                         const int w_end = std::min(n_pre_dma, (b + 1) * kColdWaveSlots);
-                        (void)pump_prestage(w_end, /*blocking=*/true);
+                        (void)pump_prestage(w_end, true);
                         if (!pre_wave_hits[size_t(b)].empty()) {
                             check_hip(hipStreamWaitEvent(main_st, wave_copied_ev[size_t(b)], 0), "wait prestage wave_copied");
                             enqueue_expert_groups<false>(
@@ -1582,7 +1516,6 @@ struct PrefillEngine::Impl {
                         main_sc, d_parts, cb);
                 }
 
-                // 7. Join CPU tail + Peer GPU 1 and combine in exact rank order
                 const auto pj0 = PClock::now();
                 t_cold_stage += ms_since(pc0, pj0);
                 float* d_cpu_sum = nullptr;
@@ -1676,10 +1609,6 @@ void PrefillEngine::run_chunk(const ChunkInput& in, const PrefillCallbacks& cb,
 size_t PrefillEngine::main_extra_bytes() const { return impl->own_main_bytes; }
 size_t PrefillEngine::peer_bytes() const { return impl->own_peer_bytes; }
 
-// =====================================================================================================
-//  --self-test-hip: Synthetic verification of all Stage 5 prefill kernels
-// =====================================================================================================
-
 bool self_test(int device) {
     if (!supported(device)) {
         std::cout << "Hy4 Prefill HIP self-test: skipped (device " << device << " is not RDNA3/RDNA4 WMMA)\n";
@@ -1713,7 +1642,6 @@ bool self_test(int device) {
             return std::sqrt(diff / std::max(norm, 1e-30));
         };
 
-        // 1. Dense EXL3 K5 & K3 recon_tile + kernel_bk64 (with padded K=2048 -> ldw=2112 & sliced N=576 of 640, m=67)
         double max_dense_err = 0.0;
         for (int bits : {3, 5}) {
             const int M = 67, K = 2048, N_stored = 640, N_out = 576;
@@ -1725,7 +1653,6 @@ bool self_test(int device) {
             std::vector<float> x(size_t(M) * K), ref(size_t(M) * N_out, 0.0f), got(size_t(M) * N_out, 0.0f);
             for (auto& v : x) v = rf();
 
-            // CPU reference via exl3_reconstruct_weight [K, N_stored]
             std::vector<uint16_t> w_ref(size_t(K) * N_stored);
             kernels::cpu::exl3_reconstruct_weight(
                 tr.data(), ki, nj, bits, kernels::cpu::Exl3Codebook::Mul1, suh.data(), svh.data(), w_ref.data());
@@ -1769,7 +1696,6 @@ bool self_test(int device) {
             if (!(err < 1e-3)) throw std::runtime_error("dense recon+BK64 error too high: " + std::to_string(err));
         }
 
-        // 2. Batched strided planar Q8_0 WMMA (gated FP16 v_b shape [4 heads, 256, 512], M = 73)
         double q8_err = 0.0;
         {
             const int M = 73, heads = 4, N = 256, K = 512;
@@ -1831,7 +1757,6 @@ bool self_test(int device) {
             if (!(q8_err < 2e-3)) throw std::runtime_error("batched Q8_0 WMMA error too high: " + std::to_string(q8_err));
         }
 
-        // 3. Causal 16-head x 32-key WMMA Flash-MLA (32 heads = 2 CTAs/tok, M = 40, pos0 = 20, with sinks)
         double mla_err = 0.0;
         {
             const int M = 40, pos0 = 20, heads = 32, total_kv = pos0 + M;
@@ -1884,7 +1809,6 @@ bool self_test(int device) {
             check_hip(hipMemcpy(d_qa, h_qa.data(), h_qa.size() * 4, hipMemcpyHostToDevice), "up qa");
             check_hip(hipMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * 4, hipMemcpyHostToDevice), "up sinks");
 
-            // Test in-place d_qa -> d_qa overwrite!
             hy4_mla_wmma_kernel<false><<<dim3(unsigned(M), unsigned(heads / 16)), 256, 0, st>>>(
                 d_q, heads * (NoR + R), d_qa, heads * Kr, d_kv, nullptr, d_sinks, pos0, 511, heads, d_qa, heads * Kr);
             check_hip(hipMemcpyAsync(got.data(), d_qa, got.size() * 4, hipMemcpyDeviceToHost, st), "dl mla");
@@ -1895,11 +1819,10 @@ bool self_test(int device) {
             if (!(mla_err < 2e-3)) throw std::runtime_error("WMMA Flash-MLA error too high: " + std::to_string(mla_err));
         }
 
-        // 4. Clamped K3 mul1 routed_wmma (20+22 rt=1 batch, 28+30 rt=2 batch) + rdna_k3_grouped (11 rows) in Native AND Band-8!
         double moe_native_err = 0.0, moe_band8_err = 0.0, moe_frac_err = 0.0;
         for (const int frac : {0, 1}) {
             constexpr int n_exp = 7;
-            const int exp_rows[n_exp] = {56, 20, 22, 28, 30, 11, 3}; // rt=4, rt=1, rt=2, mr=16 & mr=4 small buckets!
+            const int exp_rows[n_exp] = {56, 20, 22, 28, 30, 11, 3};
             const int total_routes = 56 + 20 + 22 + 28 + 30 + 11 + 3;
             const int M = 64;
             const float clamp = 7.0f;
@@ -1932,7 +1855,6 @@ bool self_test(int device) {
                 csr_dst[size_t(r)] = r;
             }
 
-            // Scalar reference via exl3_reconstruct_weight
             std::vector<float> ref(size_t(total_routes) * F, 0.0f);
             int r_base = 0;
             for (int e = 0; e < n_exp; ++e) {
@@ -2065,7 +1987,6 @@ bool self_test(int device) {
                 throw std::runtime_error("routed_wmma Band-8 vs Native is not bitwise identical!");
         }
 
-        // 5. WMMA sparse indexer group scorer (M = 40 queries at pos0 = 2048 -> 512..521 groups)
         double scorer_err = 0.0;
         {
             const int M = 40, pos0 = 2048, n_groups = (pos0 + M) >> 2;
@@ -2124,4 +2045,4 @@ bool self_test(int device) {
     }
 }
 
-} // namespace strata::hy4p
+}

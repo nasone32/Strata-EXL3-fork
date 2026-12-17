@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))   # runnable from the repo root too
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _paths import add_gguf_py
 add_gguf_py()
@@ -22,7 +22,7 @@ import iq_pack
 def write_gguf(path, tensors, split=None, arch=True):
     """`split` = (no, count, tensors): llama.cpp's gguf-split keys (0-based split.no)."""
     writer = GGUFWriter(path, "qwen4exp")
-    if not arch:                                   # a later shard of a split: no model metadata
+    if not arch:
         writer.kv_data[0].pop("general.architecture", None)
     if split is not None:
         writer.add_uint16("split.no", split[0])
@@ -66,8 +66,6 @@ class CompatibilityTests(unittest.TestCase):
                 self.assertEqual(iq_pack.index_standalone(source, root, model, True), 0)
             _, rows = iq_pack.read_index(root / "index.txt")
             dense = (root / "dense.bin").read_bytes()
-            # A scalar oracle independent of the BF16 encoder: choose the nearest BF16 value,
-            # using the even representation at exact ties.
             decoded = quants.dequantize(quants.quantize(values, Q.Q8_0), Q.Q8_0).ravel()
             def rounded(x):
                 bits = int(np.float32(x).view(np.uint32))
@@ -79,7 +77,7 @@ class CompatibilityTests(unittest.TestCase):
                 self.assertEqual(row[2], "4")
                 offset, size = int(row[3]), int(row[4])
                 np.testing.assert_array_equal(np.frombuffer(dense[offset:offset + size], dtype=np.uint16), expected)
-            for name in ["blk.0.attn_qkv.weight", "blk.1.ple_key.weight"]:   # a Q8_0 PLE key stays native
+            for name in ["blk.0.attn_qkv.weight", "blk.1.ple_key.weight"]:
                 native = rows[name]
                 self.assertEqual(native[2], "0")
                 self.assertEqual(native[4], "0")
@@ -181,8 +179,6 @@ class CompatibilityTests(unittest.TestCase):
             written = (out / "experts.bin").read_bytes()
             self.assertIn("not rewritten", pack(first))
             self.assertEqual((out / "experts.bin").read_bytes(), written)
-            # the same geometry with other weights under the same file name: the size and the sidecar (shard names
-            # and sizes, native_experts.txt) match, the contents do not
             second = model("a.gguf", -1)
             self.assertIn("not this GGUF's expert blobs", pack(second))
             rewritten = (out / "experts.bin").read_bytes()
@@ -205,7 +201,7 @@ class CompatibilityTests(unittest.TestCase):
                                        for r in ("gate", "up", "down")], split=(1, 2, 5), arch=False)
             try:
                 first.symlink_to(root / "blob1")
-            except OSError:                              # Windows without Developer Mode or admin rights
+            except OSError:
                 self.skipTest("symlinks are not available here")
             with self.assertRaisesRegex(FileNotFoundError, "missing model shards"):
                 iq_pack.Model(first)
@@ -223,8 +219,6 @@ class CompatibilityTests(unittest.TestCase):
             (root / "blob2").write_bytes((root / "blob2").read_bytes()[:-64])
             with self.assertRaisesRegex(ValueError, "truncated tensor"):
                 iq_pack.Model(first)
-
-
 
 def bits(u32):
     return np.array(u32, dtype=np.uint32).view(np.float32)
@@ -255,7 +249,7 @@ class ConversionTests(unittest.TestCase):
 
     def test_exact_f32_to_bf16_by_default(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            x = bits(np.arange(64, dtype=np.uint32).reshape(2, 32) << 16 | 0x3F000000)   # BF16 values held as F32
+            x = bits(np.arange(64, dtype=np.uint32).reshape(2, 32) << 16 | 0x3F000000)
             rc, log, rows, dense, conv = pack_one(Path(tmp), [("blk.0.hc_attn_inject.weight", x, Q.F32),
                                                               ("blk.0.ssm_beta.weight", x, Q.F32),
                                                               ("blk.0.ssm_norm.weight", x, Q.F32)])
@@ -263,7 +257,7 @@ class ConversionTests(unittest.TestCase):
             for name in ["blk.0.hc_attn_inject.weight", "blk.0.ssm_beta.weight"]:
                 self.assertEqual(rows[name][2], "4")
                 np.testing.assert_array_equal(stored(rows, dense, name, "<u2"), (x.view(np.uint32) >> 16).ravel())
-            self.assertEqual(rows["blk.0.ssm_norm.weight"][2], "2")               # F32 form: as stored
+            self.assertEqual(rows["blk.0.ssm_norm.weight"][2], "2")
             recs = {r["name"]: r for r in conv["tensors"]}
             self.assertEqual(set(recs), {"blk.0.hc_attn_inject.weight", "blk.0.ssm_beta.weight"})
             r = recs["blk.0.ssm_beta.weight"]
@@ -293,7 +287,7 @@ class ConversionTests(unittest.TestCase):
             self.assertIn("--compat-bf16", r["method"])
 
     def test_non_finite_is_refused(self):
-        for bad in (0x7FC00000, 0x7F800000, 0xFF800000):          # NaN and +-Inf: their low 16 bits are zero too
+        for bad in (0x7FC00000, 0x7F800000, 0xFF800000):
             with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 x = bits([[0x3F800000] * 31 + [bad]] * 2)
                 (Path(tmp) / "dense.bin").write_bytes(b"previous pack")
@@ -311,7 +305,7 @@ class ConversionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             conv1d = np.random.default_rng(3).normal(0, 0.0062, (32, 4)).astype(np.float32)
             rc, log, rows, dense, conv = pack_one(Path(tmp), [("blk.1.ple_conv1d.weight", conv1d, Q.F32)])
-            self.assertEqual(rc, 0, log)                                          # no --compat-bf16 needed
+            self.assertEqual(rc, 0, log)
             row = rows["blk.1.ple_conv1d.weight"]
             self.assertEqual((row[2], row[4], row[6]), ("3", str(conv1d.nbytes), str(conv1d.nbytes // 2)))
             np.testing.assert_array_equal(stored(rows, dense, "blk.1.ple_conv1d.weight", "<f4"), conv1d.ravel())
@@ -322,10 +316,8 @@ class ConversionTests(unittest.TestCase):
             self.assertEqual(r["exact"], bool(np.array_equal(h, conv1d)))
             self.assertAlmostEqual(r["max_abs_err"], float(np.max(np.abs(h - conv1d))))
             self.assertIn("narrowed to F16 by the loader", log)
-            # an F16 conv (the GSQ-RCO files) stays as it is: index kind 5, nothing recorded
             rc, log, rows, dense, conv = pack_one(Path(tmp), [("blk.1.ple_conv1d.weight", conv1d, Q.F16)])
             self.assertEqual((rows["blk.1.ple_conv1d.weight"][2], conv["tensors"]), ("5", []))
-            # beyond F16's range: refused, not saturated
             rc, log, *_ = pack_one(Path(tmp), [("blk.1.ple_conv1d.weight", conv1d * 1e7, Q.F32)])
             self.assertEqual(rc, 1)
             self.assertIn("beyond F16", log)
@@ -338,7 +330,7 @@ class ConversionTests(unittest.TestCase):
             rc, log, *_ = pack_one(Path(tmp), tensors)
             self.assertEqual(rc, 1)
             self.assertIn("use --compat-bf16", log)
-            self.assertNotIn("ple_key", log)                                      # the Q8_0 key stays native
+            self.assertNotIn("ple_key", log)
             rc, log, rows, dense, conv = pack_one(Path(tmp), tensors, True)
             self.assertEqual(rc, 0, log)
             self.assertEqual(rows["blk.1.ple_key.weight"][2], "0")
@@ -352,9 +344,6 @@ class ConversionTests(unittest.TestCase):
             self.assertEqual(conv["compat_bf16"], True)
 
 
-# ---- split artifacts: Unsloth's UD-Q4_K_XL in miniature.  Shard 1 holds the metadata and no tensor; shard 2 the
-# routers, layer 0 and layer 1's down; shard 3 layer 1's gate and up (a shard boundary inside a layer, like its
-# layer 11); shard 4 one float tensor.  4 experts of 32 x 32, Q8_0 and F32.
 N_EXPERT = 4
 
 
@@ -419,7 +408,6 @@ class SplitArtifactTests(unittest.TestCase):
             s2, s3 = paths[1].name, paths[2].name
             self.assertEqual(line0.split()[8:], [s2])
             self.assertEqual(line1.split()[8:], [f"{s3},{s3},{s2}"])
-            # every role's offset is absolute in ITS shard: shard 3's data_start for gate/up, shard 2's for down
             m = iq_pack.Model(paths[0])
             for line, l in ((line0, 0), (line1, 1)):
                 f = line.split()
@@ -432,7 +420,6 @@ class SplitArtifactTests(unittest.TestCase):
             side = json.loads((root / "pack" / "experts.bin.src.json").read_text())
             self.assertEqual([s["name"] for s in side["shards"]], [p.name for p in paths])
             self.assertFalse(list((root / "pack").glob("*.tmp")))
-            # the index: routers as BF16, nothing of the experts
             _, rows = iq_pack.read_index(root / "pack" / "index.txt")
             self.assertNotIn("blk.1.ffn_gate_exps.weight", rows)
             self.assertEqual(rows["blk.1.ffn_gate_inp.weight"][2], "4")
@@ -477,7 +464,7 @@ class SplitArtifactTests(unittest.TestCase):
     def test_wrong_type_or_shape_leaves_the_pack_alone(self):
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             root = Path(tmp)
-            paths = split_model(root, gate1=Q.F32)            # layer 1: gate F32, up Q8_0
+            paths = split_model(root, gate1=Q.F32)
             pack = root / "pack"
             pack.mkdir()
             (pack / "native_experts.txt").write_text("previous pack")
@@ -505,7 +492,6 @@ class SplitArtifactTests(unittest.TestCase):
                     run_pack(paths[0], pack, "--experts-bin")
             self.assertFalse((pack / "experts.bin").exists())
             self.assertFalse((pack / "experts.bin.src.json").exists())
-            # the index stops part-way too: the old pack's files stay as they were
             before = {n: (pack / n).read_bytes() for n in ("index.txt", "dense.bin", "native_experts.txt")}
             with patch.object(iq_pack, "write_index", side_effect=KeyboardInterrupt("stopped")):
                 with self.assertRaises(KeyboardInterrupt):
@@ -523,25 +509,21 @@ class SplitArtifactTests(unittest.TestCase):
             other = split_model(root / "a", name="other", seed=100)
             paths = split_model(root / "b")
             pack = root / "pack"
-            rc, log = run_pack(other[0], pack, "--experts-bin")    # another model, the same geometry
+            rc, log = run_pack(other[0], pack, "--experts-bin")
             self.assertEqual(rc, 0, log)
             stale = (pack / "experts.bin").read_bytes()
             want = expected_experts(iq_pack.Model(paths[0]))
             self.assertEqual(len(stale), len(want))
             self.assertNotEqual(stale, want)
-            # without --experts-bin the engine would read it: refused, nothing rewritten
             rc, log = run_pack(paths[0], pack)
             self.assertEqual(rc, 1)
             self.assertIn("another source", log)
             self.assertEqual((pack / "experts.bin").read_bytes(), stale)
-            # with it: rewritten, not reused by its size
             rc, log = run_pack(paths[0], pack, "--experts-bin")
             self.assertEqual(rc, 0, log)
             self.assertEqual((pack / "experts.bin").read_bytes(), want)
-            # and now reused
             rc, log = run_pack(paths[0], pack, "--experts-bin")
             self.assertIn("not rewritten", log)
-            # an experts.bin without its sidecar (an older packer) is rewritten too
             (pack / "experts.bin.src.json").unlink()
             (pack / "experts.bin").write_bytes(stale)
             rc, log = run_pack(paths[0], pack, "--experts-bin")

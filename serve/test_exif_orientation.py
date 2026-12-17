@@ -6,7 +6,7 @@ from serve.server import Vision
 
 try:
     from PIL import Image
-except ImportError:                 # Pillow is optional: the image then goes through as it was
+except ImportError:
     Image = None
 
 

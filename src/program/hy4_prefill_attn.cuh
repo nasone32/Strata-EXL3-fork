@@ -1,5 +1,3 @@
-// src/program/hy4_prefill_attn.cuh - KV norm+RoPE, parallel sparse indexer pooling,
-// WMMA group scorer + radix top-511 selection, and 16-head x 32-key causal WMMA Flash-MLA.
 #pragma once
 
 #include "hy4_prefill_dense.cuh"
@@ -8,10 +6,6 @@
 #include <climits>
 
 namespace strata::hy4p::detail {
-
-// =====================================================================================================
-//  KV RMSNorm + RoPE + FP16 cache writeout (SWA ring 2560 or Sparse block) + Query RoPE
-// =====================================================================================================
 
 template<bool Q8>
 __global__ void __launch_bounds__(256) pf_kv_norm_rope_kernel(
@@ -59,10 +53,6 @@ __global__ void __launch_bounds__(256) pf_kv_norm_rope_kernel(
     }
 }
 
-// =====================================================================================================
-//  Parallel Sparse Indexer: proj_vg<<<m + 1, 128>>> + pool_groups<<<n_groups, 128>>> + tail_save<<<1, 128>>>
-// =====================================================================================================
-
 __global__ void __launch_bounds__(128) pf_indexer_proj_vg_kernel(
         const float* __restrict__ ik_raw, const float* __restrict__ ikn, float eps,
         const float* __restrict__ iv, const float* __restrict__ ig,
@@ -71,7 +61,7 @@ __global__ void __launch_bounds__(128) pf_indexer_proj_vg_kernel(
     __shared__ float xn[I], red[4];
     const int t = int(threadIdx.x);
     const int base_pos = pos0 & ~3;
-    const int prefix = pos0 - base_pos; // 0..3 prior tokens in partial group
+    const int prefix = pos0 - base_pos;
 
     if (blockIdx.x == 0) {
         for (int c = 0; c < prefix; ++c) {
@@ -182,11 +172,6 @@ inline void launch_parallel_indexer_post(
     pf_indexer_tail_save_kernel<<<1, 128, 0, st>>>(vg_chunk, engine_index_vg, pos0, m);
 }
 
-// =====================================================================================================
-//  WMMA Group Scorer (pos >= 2048) + Radix Top-511 Selection
-//  16 queries x 256 pooled groups per CTA (256 threads = 8 waves, 2 passes of 8 indexer heads)
-// =====================================================================================================
-
 __global__ void __launch_bounds__(256) pf_q_idx_rope_kernel(
         float* __restrict__ q_idx, const float* __restrict__ rope_sparse,
         int rope_row_stride, int pos0, int max_groups, int m) {
@@ -209,7 +194,7 @@ __global__ void __launch_bounds__(256) hy4_indexer_scores_wmma_kernel(
         const float* __restrict__ w_idx, int pos0, int batch_q0, int batch_end,
         size_t scores_stride, float* __restrict__ scores_batch) {
     constexpr int WQT = 16;
-    constexpr int QLD = I + 8; // 136 halves = 272 bytes (16-byte aligned, bank-conflict-free)
+    constexpr int QLD = I + 8;
     __shared__ __align__(16) uint16_t sq[8][WQT][QLD];
     __shared__ float s_wq[WQT][IH];
     __shared__ float s_qup[WQT][IH];
@@ -229,7 +214,6 @@ __global__ void __launch_bounds__(256) hy4_indexer_scores_wmma_kernel(
         s_g[tid] = (q0 + tid < batch_end) ? ((pos0 + q0 + tid) >> 2) : 0;
     }
 
-    // 256 (qr, h) pairs: compute power-of-2 exponent scale per (qr, h) across 8 waves x 32 steps
     for (int pair_base = 0; pair_base < WQT * IH; pair_base += 8) {
         const int pair_idx = pair_base + wave;
         const int qr = pair_idx >> 4, h = pair_idx & 15;
@@ -257,9 +241,7 @@ __global__ void __launch_bounds__(256) hy4_indexer_scores_wmma_kernel(
 #pragma unroll
         for (int e = 0; e < 8; ++e) score[nt][e] = 0.0f;
 
-    // Two 8-head passes (heads 0..7, then 8..15) keep sq at 34 KiB LDS and VGPRs low.
     for (int h_blk = 0; h_blk < IH; h_blk += 8) {
-        // Cooperatively stage 8 heads x 16 queries x 128 floats -> sq[8][16][136]
         for (int idx = tid; idx < 8 * WQT * (I / 4); idx += 256) {
             const int c4 = (idx & 31) << 2;
             const int rem = idx >> 5;
@@ -285,7 +267,6 @@ __global__ void __launch_bounds__(256) hy4_indexer_scores_wmma_kernel(
             const int grp = grp0 + l16;
             const bool gv = grp < max_g_cta;
 
-            // Load pooled[grp, 0..127] once into 8 B-fragments with power-of-2 exponent scaling
             float kx[I];
             float km = 0.0f;
             if (gv) {
@@ -337,7 +318,6 @@ __global__ void __launch_bounds__(256) hy4_indexer_scores_wmma_kernel(
         __syncthreads();
     }
 
-    // Write completed group scores for this CTA's 16 queries x 256 groups
 #pragma unroll
     for (int nt = 0; nt < 2; ++nt) {
         const int grp = b_cta + wave * 32 + nt * 16 + l16;
@@ -356,7 +336,6 @@ __device__ __forceinline__ uint32_t pf_score_key(float s) {
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
-// Radix top-511 selection + ordered compaction + bitonic sort + group expansion from precomputed scores.
 __global__ void __launch_bounds__(1024) pf_sparse_select_from_scores_kernel(
         const float* __restrict__ scores_batch, size_t scores_stride,
         int pos0, int batch_q0, int max_groups, int32_t* __restrict__ sel_ids) {
@@ -469,18 +448,11 @@ __global__ void __launch_bounds__(1024) pf_sparse_select_from_scores_kernel(
     }
 }
 
-// =====================================================================================================
-//  Unified Causal 16-Head x 32-Key WMMA Flash-MLA (SWA 64 heads = 4 CTAs/tok, Sparse 32 heads = 2 CTAs/tok)
-//  Stages c_kv[32 keys, 576] into S.kv[8][32][72] + S.kr[4][32][24] ONCE per chunk, runs 576-dim Q*K^T,
-//  online softmax, and 512-dim P*V re-reading S.kv directly in LDS (zero extra global V reads!),
-//  folding sinks[h] at writeout. Safe for in-place qa -> accum overwrite!
-// =====================================================================================================
-
 struct alignas(16) MlaWmmaSmem {
-    uint16_t kv[8][32][72];  // 8 waves x 32 keys x (64 + 8 pad) fp16 = 36,864 B (16-B aligned)
-    uint16_t kr[4][32][24];  // 4 waves x 32 keys x (16 + 8 pad) fp16 =  6,144 B (16-B aligned)
-    float part[8][16][33];   // 8 waves x 16 heads x 32 keys (+1 pad) = 16,896 B
-    uint16_t p16[16][40];    // 16 heads x (32 + 8 pad) fp16          =  1,280 B (16-B aligned)
+    uint16_t kv[8][32][72];
+    uint16_t kr[4][32][24];
+    float part[8][16][33];
+    uint16_t p16[16][40];
     float s_qup[16];
     float s_qdown[16];
     float mrow[16];
@@ -517,10 +489,9 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
     }
     const int32_t* sel_row = (!SWA && gather) ? (sel_ids + size_t(qi) * hy4g::kMaxSelected) : nullptr;
 
-    // Per-head power-of-2 exponent normalization across the 16 heads (16 threads per head)
     {
-        const int lh = tid >> 4;  // 0..15
-        const int sub = tid & 15; // 0..15
+        const int lh = tid >> 4;
+        const int sub = tid & 15;
         const float* a_h = qa + size_t(qi) * qa_stride + size_t(h0 + lh) * Kr;
         const float* r_h = q + size_t(qi) * q_stride + size_t(h0 + lh) * (NoR + R) + NoR;
         float qm = 0.0f;
@@ -546,7 +517,6 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
     }
     __syncthreads();
 
-    // Load A fragments for Q*K^T into wave registers (qa is never read again -> safe for in-place accum!)
     const float qup_my = S.s_qup[l16];
     h16_vec qn_frag[4];
     {
@@ -590,14 +560,13 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
     for (int ci = 0; ci < n_chunks; ++ci) {
         const int c0 = ci * 32;
 
-        // 1. Coalesced stage of c_kv[32 keys, 576] -> S.kv[8][32][72] + S.kr[4][32][24] ONCE
 #pragma unroll
         for (int pass = 0; pass < 8; ++pass) {
-            const int idx = tid + 256 * pass; // 0..2047 uint4s = 32 keys x 64 uint4s (512 halves)
-            const int key = idx >> 6;         // 0..31
-            const int u4 = idx & 63;          // 0..63
-            const int w_dst = u4 >> 3;        // 0..7
-            const int off_w = (u4 & 7) << 3;  // 0..56
+            const int idx = tid + 256 * pass;
+            const int key = idx >> 6;
+            const int u4 = idx & 63;
+            const int w_dst = u4 >> 3;
+            const int off_w = (u4 & 7) << 3;
             uint4 val = make_uint4(0, 0, 0, 0);
             if (c0 + key < n_keys) {
                 int k_row;
@@ -620,11 +589,10 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
             *reinterpret_cast<uint4*>(&S.kv[w_dst][key][off_w]) = val;
         }
         {
-            // 256 threads load 32 keys x 8 uint4s (64 rope halves)
-            const int key = tid >> 3;          // 0..31
-            const int u4 = tid & 7;            // 0..7
-            const int w_dst = u4 >> 1;         // 0..3
-            const int off_w = (u4 & 1) << 3;   // 0 or 8
+            const int key = tid >> 3;
+            const int u4 = tid & 7;
+            const int w_dst = u4 >> 1;
+            const int off_w = (u4 & 1) << 3;
             uint4 val = make_uint4(0, 0, 0, 0);
             if (c0 + key < n_keys) {
                 int k_row;
@@ -641,7 +609,6 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
         }
         __syncthreads();
 
-        // 2. 576-dim Q * K^T via WMMA across two 16-key tiles
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt) {
             f8_vec s{0, 0, 0, 0, 0, 0, 0, 0};
@@ -662,10 +629,9 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
         }
         __syncthreads();
 
-        // 3. Online softmax across 16 heads x 32 keys (16 threads per head, 2 keys per thread)
         {
-            const int lh = tid >> 4;  // 0..15
-            const int sub = tid & 15; // 0..15
+            const int lh = tid >> 4;
+            const int sub = tid & 15;
             const float qdown = S.s_qdown[lh];
             float sc[2];
             float mx = -INFINITY;
@@ -706,7 +672,6 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
         }
         __syncthreads();
 
-        // 4. 512-dim P * V via WMMA re-reading S.kv already in LDS (zero extra global V reads!)
         {
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
@@ -731,7 +696,6 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
         __syncthreads();
     }
 
-    // 5. Fold attention sink sinks[h0 + lh] and write accum[qi, h0 + lh, wave * 64 + d]
     float out_scale[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -758,4 +722,4 @@ __global__ void __launch_bounds__(256) hy4_mla_wmma_kernel(
     }
 }
 
-} // namespace strata::hy4p::detail
+}

@@ -54,7 +54,7 @@ def read_trace(path, n_expert=N_EXPERT):
         for e in struct.unpack_from("<%di" % k, blob, off):
             if 0 <= layer < N_LAYER and 0 <= e < n_expert:
                 freq[(layer, e)] += 1
-        off += 8 * k                                    # the ids and the weights
+        off += 8 * k
     return freq
 
 

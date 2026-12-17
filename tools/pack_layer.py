@@ -31,20 +31,20 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from gguf_reader import GGUFFile  # noqa: E402
+from gguf_reader import GGUFFile
 
 REPO = pathlib.Path(__file__).resolve().parents[1]
-STRATA = REPO.parents[min(1, len(REPO.parents) - 1)]   # the dev layout's default shards (setup.py passes --gguf)
+STRATA = REPO.parents[min(1, len(REPO.parents) - 1)]
 SHARD1 = STRATA / "Q2_0" / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
 
 H, FF, NE = 2560, 640, 512
-QK, BLOCK_BYTES = 64, 18          # Q2_0
-ROW_BYTES_GU = H * 2 // 8         # 640 B of codes for one 2,560-wide row
-ROW_BYTES_D = FF * 2 // 8         # 160 B of codes for one 640-wide row
-SCALES_GU = H // QK               # 40 blocks per gate/up row
-SCALES_D = FF // QK               # 10 blocks per down row
-ROLE_BYTES = H * FF * BLOCK_BYTES // QK     # 460,800 B per role per expert
-BLOB_BYTES = 3 * ROLE_BYTES                 # 1,382,400
+QK, BLOCK_BYTES = 64, 18
+ROW_BYTES_GU = H * 2 // 8
+ROW_BYTES_D = FF * 2 // 8
+SCALES_GU = H // QK
+SCALES_D = FF // QK
+ROLE_BYTES = H * FF * BLOCK_BYTES // QK
+BLOB_BYTES = 3 * ROLE_BYTES
 
 assert BLOB_BYTES == 1_382_400, BLOB_BYTES
 assert 2 * 640 * ROW_BYTES_GU + 2560 * ROW_BYTES_D + 2 * 640 * SCALES_GU * 2 \
@@ -80,12 +80,9 @@ def build(n_layers: int, out_path: pathlib.Path) -> dict:
                 t = by_name[f"blk.{layer}.ffn_{role}_exps.weight"]
                 roles[role] = t
                 assert t.type_name == "Q2_0", t.type_name
-                # expert e is a contiguous run inside the role tensor
                 per_expert = t.elements // NE
                 assert per_expert * BLOCK_BYTES // QK == ROLE_BYTES, per_expert
             layer_off = out.tell()
-            # vectorized over the layer's 512 experts (the same bytes the per-block loop wrote; tools/strata_pack.py
-            # verify checks them): each role is (512 experts, rows, blocks per row, 18 bytes)
             def role_blocks(role, rows, per_row):
                 t = roles[role]
                 n = NE * ROLE_BYTES
@@ -96,12 +93,12 @@ def build(n_layers: int, out_path: pathlib.Path) -> dict:
             gate = role_blocks("gate", FF, SCALES_GU)
             up = role_blocks("up", FF, SCALES_GU)
             down = role_blocks("down", H, SCALES_D)
-            gu = np.stack([gate, up], axis=2).reshape(NE, 2 * FF, SCALES_GU, BLOCK_BYTES)   # rows g0,u0,g1,u1,...
+            gu = np.stack([gate, up], axis=2).reshape(NE, 2 * FF, SCALES_GU, BLOCK_BYTES)
             blobs = np.concatenate([
-                gu[:, :, :, 2:].reshape(NE, -1),        # gate/up codes
-                down[:, :, :, 2:].reshape(NE, -1),      # down codes
-                gu[:, :, :, :2].reshape(NE, -1),        # gate/up fp16 scales
-                down[:, :, :, :2].reshape(NE, -1),      # down fp16 scales
+                gu[:, :, :, 2:].reshape(NE, -1),
+                down[:, :, :, 2:].reshape(NE, -1),
+                gu[:, :, :, :2].reshape(NE, -1),
+                down[:, :, :, :2].reshape(NE, -1),
             ], axis=1)
             assert blobs.shape == (NE, BLOB_BYTES), blobs.shape
             out.write(blobs.tobytes())

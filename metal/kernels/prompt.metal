@@ -1,14 +1,3 @@
-// metal/kernels/prompt.metal - the elementwise steps of a prompt chunk around the GEMMs (after quant/units.metal):
-//
-//   route_topk     per token: softmax over the 512 logits, top 10 (ties: the lower expert), weights renormalised
-//                  over the selected with a 2^-14 floor - moe_route's rule; one simdgroup a token
-//   gr_epi_down    after the HC down GEMM (V = xn . [w_down; w_inject], T x (hc_lr + hc)): lo_h = half(silu(v / hc)),
-//                  inject = v
-//   gr_epi_up      after the HC up GEMM (G = lo . w_up, T x hc*n): mixed = mean_c xn[c] * sigmoid(G[c]) -> float and
-//                  half (the next GEMMs' operand)
-//   swiglu_h       h = half(silu(g) * u)
-//   moe_out        bo = y_routed + sigmoid(sg) * y_shared
-
 kernel void route_topk(device const float* logits [[buffer(0)]], device int* ids [[buffer(1)]],
                        device float* w [[buffer(2)]], constant uint& n_tok [[buffer(3)]],
                        uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -57,12 +46,11 @@ kernel void route_topk(device const float* logits [[buffer(0)]], device int* ids
 
 struct EpiArgs {
     uint n_tok;
-    uint n_embd;   // 2560
-    uint hc;       // 4
-    uint hc_lr;    // 320
+    uint n_embd;
+    uint hc;
+    uint hc_lr;
 };
 
-// grid (T * (hc_lr + hc) / 256)
 kernel void gr_epi_down(device const float* V [[buffer(0)]], device half* lo_h [[buffer(1)]],
                         device float* inject [[buffer(2)]], constant EpiArgs& a [[buffer(3)]],
                         uint gid [[thread_position_in_grid]]) {
@@ -77,7 +65,6 @@ kernel void gr_epi_down(device const float* V [[buffer(0)]], device half* lo_h [
     }
 }
 
-// grid (T * n_embd / 256)
 kernel void gr_epi_up(device const float* G [[buffer(0)]], device const float* xn [[buffer(1)]],
                       device float* mixed [[buffer(2)]], device half* mixed_h [[buffer(3)]],
                       constant EpiArgs& a [[buffer(4)]], uint gid [[thread_position_in_grid]]) {
@@ -100,7 +87,6 @@ kernel void swiglu_h(device const float* g [[buffer(0)]], device const float* u 
     h[gid] = half(gv / (1.0f + exp(-gv)) * u[gid]);
 }
 
-// grid (T * n_embd / 256); sg: T values
 kernel void moe_out(device const float* yr [[buffer(0)]], device const float* ys [[buffer(1)]],
                     device const float* sg [[buffer(2)]], device float* bo [[buffer(3)]], constant uint2& a [[buffer(4)]],
                     uint gid [[thread_position_in_grid]]) {
@@ -109,9 +95,6 @@ kernel void moe_out(device const float* yr [[buffer(0)]], device const float* ys
     bo[gid] = fma(1.0f / (1.0f + exp(-sg[t])), ys[gid], yr[gid]);
 }
 
-// ---- the HC read with fewer passes (after dense_mm.metal: GemmArgs, MetalPerformancePrimitives) ---------------------
-// gr_norm_h: gr_norm with xn written as fp16 only (the GEMM operand; gemm_hc_up's epilogue reads it too).
-// one threadgroup per (stream c, token t), 256 threads; args as gr_norm's (GrArgs, gr.metal)
 kernel void gr_norm_h(device float* R [[buffer(0)]], device const float* bo [[buffer(1)]],
                       device const float* inj [[buffer(2)]], device const float* w_norm [[buffer(3)]],
                       device half* xnh [[buffer(4)]], constant GrArgs& a [[buffer(5)]],
@@ -141,9 +124,6 @@ kernel void gr_norm_h(device float* R [[buffer(0)]], device const float* bo [[bu
     for (uint d = tid; d < n; d += 256) o[d] = half(r[d] * w[d] * rs);
 }
 
-// gemm_hc_up: G = lo . w_up^T with w_up's rows interleaved by dq_f16 (perm = hc: row d * hc + c), so a TN-column
-// tile holds TN / hc outputs d with all their streams; the epilogue mixed[t][d] = mean_c xn[t][c][d] *
-// sigmoid(G[t][d * hc + c]) -> fp32 and fp16.  G is never written.  grid (hc * n / TN, ceil(T / TM)), 32 * SG threads.
 template <int TM, int TN, int SG>
 kernel void gemm_hc_up(device half* A [[buffer(0)]], device half* B [[buffer(1)]], device const half* xnh [[buffer(2)]],
                        device float* mixed [[buffer(3)]], device half* mixh [[buffer(4)]], constant GemmArgs& g [[buffer(5)]],

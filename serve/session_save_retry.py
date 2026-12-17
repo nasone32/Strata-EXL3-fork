@@ -17,7 +17,6 @@ POLL_SECONDS = 0.5
 def required_mib(error) -> int | None:
     match = re.search(r'^not enough RAM to save the session '
                       r'\((\d+) MiB plus a floor of (\d+) MiB needed,', str(error))
-    # Each diagnostic term rounds bytes down; two MiB preserve admission headroom.
     return sum(map(int, match.groups())) + 2 if match else None
 
 
@@ -69,7 +68,6 @@ def session_file(service, action, path, refused_type):
                 if available >= needed:
                     break
                 time.sleep(max(0.0, min(POLL_SECONDS, deadline - time.monotonic())))
-            # No replacement, restart, or blind retry when telemetry is unknown.
             if not same_process():
                 raise last_error
             try:

@@ -1,16 +1,3 @@
-// metal/kernels/moe.metal - routed experts of one layer for a verify window of 1..8 tokens, grouped by expert:
-//
-//   moe_plan    one threadgroup: the window's top-k ids -> groups (distinct experts, by id) with their entries
-//               (token, weight), each (token, k)'s entry index, and the indirect grid sizes of the next two kernels.
-//               Deterministic (no atomics).
-//   moe_gu      per group, a block of FFN rows: gate and up rows read once, applied to every entry of the group
-//               (the shared input x is read from cache), h = silu(gate) * up per entry.
-//   moe_down    per group, a block of output rows: ye[entry] = weight * (down . h[entry]).
-//   moe_combine y[token] = sum over k of ye[entry(token, k)], in k order.
-//
-// The plan is one int buffer (see P_* below).  Expert addressing: MoeArgs (a pack blob or the GGUF tensors):
-// [gate rows | up rows | down rows] in GGUF blocks (tools/iq_pack.py's experts.bin layout).
-
 #define P_NG 0
 #define P_IGU 4
 #define P_IDN 8
@@ -22,29 +9,24 @@
 #define P_TOKENT (P_EW + P_MAXE)
 #define P_INTS (P_TOKENT + P_MAXE)
 
-// Expert e's matrices: gate at W + gate_off + e * gu_stride, up at W + up_off + e * gu_stride, down at
-// W + down_off + e * d_stride (a pack's blobs: gate_off 0, strides = the blob; a GGUF: the three tensors).
 struct MoeArgs {
     ulong gate_off;
     ulong up_off;
     ulong down_off;
     ulong gu_stride;
     ulong d_stride;
-    uint gu_row;     // bytes per gate/up row
-    uint d_row;      // bytes per down row
+    uint gu_row;
+    uint d_row;
     uint n_embd;
     uint n_ff;
     uint n_tok;
     uint topk;
     uint n_expert;
-    uint gx_gu;      // threadgroups along the rows for moe_gu (n_ff / rows per threadgroup)
-    uint gx_dn;      // ... for moe_down (n_embd / rows per threadgroup)
+    uint gx_gu;
+    uint gx_dn;
     uint pad;
 };
 
-// The SSD-streaming arena (metal/src/engine/stream.cpp): with function constant 20 set, expert e of the layer lies in
-// an arena slot, smap[e] = (chunk << 28) | its 16 KiB page in that chunk; the chunks are W (buffer 0) and buffers 7..9
-// (gate_off / up_off / down_off are then offsets inside the slot).  The same block is in moe_mm.metal.
 #ifndef STRATA_ARENA_METAL
 #define STRATA_ARENA_METAL
 constant bool kArenaFc [[function_constant(20)]];
@@ -61,7 +43,6 @@ static inline void plan_body(device const int* ids, device const float* w, devic
                              ushort tid, ushort nth, ushort sg, ushort lane, threadgroup int* s_grp,
                              threadgroup int* s_ent) {
     const int ne = int(a.n_tok * a.topk);
-    // one thread per expert id (nth == n_expert, at most 1024)
     const int e = tid;
     int cnt = 0;
     if (e < int(a.n_expert))
@@ -109,10 +90,6 @@ kernel void moe_plan(device const int* ids [[buffer(0)]], device const float* w 
     plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent);
 }
 
-// The router's tail for the window, then the plan, in one threadgroup of n_expert (512) threads: simdgroup t routes
-// token t exactly as native_router.cu (pinned llama.cpp topk-moe): softmax over the 512 logits, top 10 by
-// probability (equal values: the lower expert index), weights = p / max(sum of the selected, 2^-14), the sum taken
-// by winning lane in selection order and reduced with the same xor tree.
 kernel void moe_route(device const float* logits [[buffer(0)]], device int* ids [[buffer(1)]],
                       device float* w [[buffer(2)]], device int* plan [[buffer(3)]], constant MoeArgs& a [[buffer(4)]],
                       ushort tid [[thread_position_in_threadgroup]], ushort nth [[threads_per_threadgroup]],
@@ -163,9 +140,6 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device int* ids 
     plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent);
 }
 
-// ---- gate + up + SwiGLU -------------------------------------------------------------------------------------------
-// One pass over a group's rows for all its NE entries (1..8: an expert appears once per token); NE is uniform per
-// threadgroup, so the kernel switches once into a body specialised for it.
 template <int F, int LPR, int NR, int NE>
 static inline void gu_body(device const uchar* g0, device const uchar* u0, device const float* x,
                            device const float* xs16, device float* h, device const int* etok, int c, int row0, int li,
@@ -199,7 +173,6 @@ static inline void gu_body(device const uchar* g0, device const uchar* u0, devic
         }
 }
 
-// bench probe (function constant 22): 1 = no table load (wrong values for the i-quants)
 constant int MOE_PROBE [[function_constant(22)]];
 constant int moe_probe = is_function_constant_defined(MOE_PROBE) ? MOE_PROBE : 0;
 
@@ -243,7 +216,6 @@ kernel void moe_gu(device const uchar* W [[buffer(0)]], device const float* x [[
     }
 }
 
-// ---- down ---------------------------------------------------------------------------------------------------------
 template <int F, int LPR, int NR, int NE>
 static inline void dn_body(device const uchar* d0, device const float* h, device const float* hs16, device float* ye,
                            device const int* plan, int c, int row0, int li, constant MoeArgs& a,
@@ -315,7 +287,6 @@ kernel void moe_combine(device const float* ye [[buffer(0)]], device float* y [[
     y[gid] = s;
 }
 
-// ---- instantiations: moe_gu_<type>_<LPR>_<NR>_<SG>, moe_down_<type>_<LPR>_<NR>_<SG> -------------------------------
 #define GU(F, L, R, S) template [[host_name("moe_gu_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_gu<F, L, R, S>) moe_gu<F, L, R, S>;
 #define DN(F, L, R, S) template [[host_name("moe_down_" #F "_" #L "_" #R "_" #S)]] kernel decltype(moe_down<F, L, R, S>) moe_down<F, L, R, S>;
 #define GU_SET(F) GU(F, 32, 1, 4) GU(F, 32, 2, 4) GU(F, 32, 4, 4) GU(F, 32, 2, 2) GU(F, 32, 2, 8) GU(F, 32, 1, 8) \
@@ -328,8 +299,8 @@ GU_SET(T_IQ2_XXS)
 GU_SET(T_IQ2_XS)
 GU_SET(T_IQ2_S)
 GU_SET(T_IQ3_S)
-GU_SET(T_IQ4_XS)   // the IQ3_S pack's gate/up in one layer
-GU_SET(T_Q4_K) GU_SET(T_Q5_K) GU_SET(T_Q6_K) GU_SET(T_Q8_0)   // the UD-Q4/5/6_K_XL packs
+GU_SET(T_IQ4_XS)
+GU_SET(T_Q4_K) GU_SET(T_Q5_K) GU_SET(T_Q6_K) GU_SET(T_Q8_0)
 DN_SET(T_Q5_1) DN_SET(T_Q8_0)
 DN_SET(T_Q2_0)
 DN_SET(T_Q2_0R)

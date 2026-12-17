@@ -31,7 +31,6 @@ __global__ void reduce_experts(const float* parts, const ReduceMeta* meta, float
     sum[(int64_t) t * H + c] = v;
 }
 
-// Like the upstream mapped-row copy, also skip rows returned in the remote sum.
 __global__ void copy_cpu_rows(float4* dst, const volatile float4* src, const int32_t* mask,
                               const int32_t* hit_rows, const int32_t* count) {
     const int row = blockIdx.x;
@@ -46,7 +45,7 @@ __global__ void copy_cpu_rows(float4* dst, const volatile float4* src, const int
     for (int i = threadIdx.x; i < H / 4; i += blockDim.x)
         dst[start + i] = skip ? make_float4(0, 0, 0, 0) : const_cast<const float4*>(src)[start + i];
 }
-} // namespace
+}
 
 void RemoteExpertOpt::attach(RemoteExperts& remote) {
     remote.remote_opt_ = this;
@@ -120,7 +119,6 @@ void RemoteExpertOpt::combine(float* dst, float* scratch, int token_begin, int t
                        const uint32_t* skip, uint32_t ring, void* stream) const {
     const float* sum = m_sum_ + token_begin * H;
     if (skip) {
-        // An all-primary device-planned group bypasses the host: ignore its stale sum.
         strata::kernels::copy_or_zero_from_mapped(scratch, sum, tokens * H, skip, ring, stream);
         sum = scratch;
     }
@@ -182,7 +180,7 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
             const uint8_t* in_blob = source.blob(s.layer, s.in);
             if (!r.cache_.fill_slot(r.cache_.slot_of(s.layer, s.out), in_blob,
                                     r.stream_, err, (int64_t) lay.blob_bytes(s.layer))) return false;
-            source.note_async_read(in_blob, r.stream_);   // #1237
+            source.note_async_read(in_blob, r.stream_);
         }
         if (!check(cudaStreamSynchronize(r.stream_), err)) return false;
         for (const auto& s : swaps) {
@@ -194,4 +192,4 @@ bool RemoteExpertOpt::adapt(const std::vector<float>& usage, const std::vector<i
     }
     return true;
 }
-} // namespace strata::core
+}

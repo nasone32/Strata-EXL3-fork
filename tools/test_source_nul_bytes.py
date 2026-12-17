@@ -22,7 +22,7 @@ def source_files() -> list[Path]:
                              cwd=ROOT, capture_output=True, check=True).stdout
         names = [n.decode("utf-8", "surrogateescape") for n in out.split(b"\0") if n]
         paths = [ROOT / n for n in names]
-    except (OSError, subprocess.CalledProcessError):   # not a git checkout (a release zip): walk the tree instead
+    except (OSError, subprocess.CalledProcessError):
         paths = [p for d in SOURCE_DIRS if (ROOT / d).is_dir() for p in (ROOT / d).rglob("*")]
         paths += [p for p in ROOT.iterdir() if p.is_file()]
     return sorted({p for p in paths if p.is_file() and p.suffix.lower() in SOURCE_SUFFIXES})

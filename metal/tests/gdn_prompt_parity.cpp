@@ -1,8 +1,3 @@
-// metal/tests/gdn_prompt_parity.cpp - the prompt GDN passes (gdn_prompt.metal: gdn_pre -> gdn_scan -> gdn_post)
-// against the decode step run over the same T tokens in order (gdn.metal's gdn_step, GDN_NTOK = T, itself checked
-// against the CPU reference by gdn_parity): y, the final state and the conv history.  The scan reassociates
-// o = S_new^T q as g S^T q + delta (k . q), so the match is to rounding, not bitwise.  Then the speed for T = 2048.
-//   gdn_prompt_parity [--bench]
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -18,7 +13,7 @@ constexpr int HK = 16, HV = 48, CH = 10240, S = 128;
 struct GdnArgs { uint32_t h_k, h_v, channels, commit; float eps; uint32_t plane; };
 struct GdnPArgs { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -57,7 +52,7 @@ int main(int argc, char** argv) {
         d1.grid[1] = T;
         d1.tg[0] = 256;
         ds.push_back(d1);
-        if (cb == -100) {   // the chunked form: gdn_cprep, gdn_cstate, gdn_cout
+        if (cb == -100) {
             const uint32_t nc = (T + 31) / 32;
             static mtl::Pipeline pcp = cx.pipeline(lib, "gdn_cprep"), pcs = cx.pipeline(lib, "gdn_cstate"),
                                  pco = cx.pipeline(lib, "gdn_cout");
@@ -77,7 +72,6 @@ int main(int argc, char** argv) {
         d2.p = &scan;
         d2.args = {mtl::Arg::B(stB), mtl::Arg::B(qn), mtl::Arg::B(kn), mtl::Arg::B(vc), mtl::Arg::B(gb), mtl::Arg::B(kq),
                    mtl::Arg::B(o), mtl::Arg::V(a)};
-        // cb > 0: gdn_scan_<cb> (cb column blocks of 32 a threadgroup); cb < 0: gdn_scanr_<-cb> (-cb row blocks)
         d2.grid[0] = cb > 0 ? HV * 4 / cb : HV * 4;
         d2.tg[0] = 32 * (cb > 0 ? cb : -cb);
         ds.push_back(d2);
@@ -139,7 +133,6 @@ int main(int argc, char** argv) {
         std::printf("%s\n", fails ? "SOME FAILED" : "ALL PASS");
         return fails ? 1 : 0;
     }
-    // speed, T = 2048: the decode step over the chunk vs the three passes (each scan width)
     const int T = 2048;
     mtl::Pipeline step = cx.pipeline(lib, "gdn_step", mtl::Constants().i(2, T));
     GdnArgs da{HK, HV, CH, 1, 1e-6f, 0};

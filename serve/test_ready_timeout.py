@@ -11,16 +11,14 @@ import json
 import urllib.request
 from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import serve.server as server                                            # noqa: E402
-from serve.server import StrataEngine, Service, ChatTemplate, ByteTokenizer, serve  # noqa: E402
+import serve.server as server
+from serve.server import StrataEngine, Service, ChatTemplate, ByteTokenizer, serve
 
-# never prints READY: the READY read times out and the process is killed
 SILENT = r'''
 import time
 time.sleep(3600)
 '''
 
-# first run answers READY + one request; after --hang is touched a restart stays silent forever
 HANG_ON_RESTART = r'''
 import sys, time
 from pathlib import Path
@@ -81,7 +79,6 @@ class ReadyTimeout(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 60)
 
     def test_ready_timeout_on_lazy_load_answers_the_request(self):
-        # lazy start: restart()'s own bookkeeping must not crash on the missing slot_cv either (#1527)
         svc = self.service(self.make_script('silent', SILENT))
         httpd = serve(svc, port=0)
         self.addCleanup(httpd.shutdown); self.addCleanup(httpd.server_close)
@@ -90,16 +87,15 @@ class ReadyTimeout(unittest.TestCase):
         self.assertFalse(svc.engine.starting)
 
     def test_ready_timeout_on_restart_answers_the_request(self):
-        # the reporter's case: the engine had answered once, then a restart hangs on the READY read
         hang = self.root / 'hang'
         svc = self.service(self.make_script('hang_on_restart', HANG_ON_RESTART), ('--hang', str(hang)))
         httpd = serve(svc, port=0)
         self.addCleanup(httpd.shutdown); self.addCleanup(httpd.server_close)
         base = f'http://127.0.0.1:{httpd.server_address[1]}'
-        status, _ = self.post(base)                              # first request: the engine works
+        status, _ = self.post(base)
         self.assertEqual(status, 200)
-        svc.engine.proc.kill(); svc.engine.proc.wait(10)         # it dies between requests
-        hang.touch()                                             # and its restart never reports READY
+        svc.engine.proc.kill(); svc.engine.proc.wait(10)
+        hang.touch()
         self.assert503(base)
         self.assertFalse(svc.engine.starting)
 

@@ -1,22 +1,3 @@
-// Is a hipHostGetDevicePointer alias usable on this stack? (#325)
-//
-// tests/hip/handoff.cpp fails on gfx1201/Windows with "separate copy/ring timeout": it does a
-// hipMemcpyAsync(..., hipMemcpyDeviceToDevice) into a hipHostGetDevicePointer alias, then waits for
-// a doorbell that copy should have published. This test pins down the properties that decide it.
-//
-// On Linux the alias is a device address of the pinned host memory, a D2D copy lands, the host sees
-// it, and a kernel reads it. On Windows (#325, RX 9070 XT) the runtime hands back the HOST pointer
-// itself (unified addressing; this test prints both addresses), and a D2D copy into it does not
-// publish - hip_handoff's timeout there. The engine itself runs on Windows (the reporter's serving
-// run gave correct answers), so kernels reading mapped memory through that address work; only the
-// copy-engine path does not. src/core/native_head.cpp keeps the token embedding in VRAM when the
-// alias is refused outright.
-//
-// Reporting, not gating: a Windows host is EXPECTED to fail some checks below, so this test exits 0
-// whenever it ran at all, and 77 (skipped) without a device. When the alias IS the host pointer the
-// D2D copy is not attempted (it may fault rather than report); the kernel read is, since that is
-// what the engine relies on.
-
 #include "strata/kernels/elementwise.hpp"
 
 #include <hip/hip_runtime.h>
@@ -33,7 +14,6 @@ void report(const char* what, bool holds) {
     if (!holds) ++not_held;
 }
 
-// A kernel reads `n` floats through `alias` into VRAM; the result is copied back and compared.
 bool kernel_reads(const float* alias, const std::vector<float>& want) {
     const int64_t n = (int64_t) want.size();
     float* out = nullptr;
@@ -47,7 +27,7 @@ bool kernel_reads(const float* alias, const std::vector<float>& want) {
     return ran && got == want;
 }
 
-}  // namespace
+}
 
 int main() {
     int runtime = 0;
@@ -55,11 +35,11 @@ int main() {
     int count = 0;
     if (hipGetDeviceCount(&count) != hipSuccess || count < 1) {
         std::printf("no HIP device\n");
-        return 77;  // ctest "skipped"
+        return 77;
     }
     std::printf("HIP runtime %d, %d device(s)\n", runtime, count);
 
-    const int64_t n = 4096;                       // enough elements for copy_from_mapped's float4 path
+    const int64_t n = 4096;
     const size_t bytes = size_t(n) * sizeof(float);
     std::vector<float> pattern(size_t(n), 0.0f);
     for (int64_t i = 0; i < n; ++i) pattern[size_t(i)] = float(i + 1);
@@ -78,11 +58,9 @@ int main() {
                 distinct ? "a distinct device address" : "the host pointer itself (unified addressing)");
     report("the alias is a distinct device address", distinct);
 
-    // What the engine relies on: a kernel reading mapped host memory through the alias.
     for (int64_t i = 0; i < n; ++i) host[i] = pattern[size_t(i)];
     report("a kernel reads the alias correctly", kernel_reads(reinterpret_cast<const float*>(alias), pattern));
 
-    // What tests/hip/handoff.cpp attempts: a DeviceToDevice copy INTO the alias, seen by the host.
     if (distinct) {
         float* device = nullptr;
         std::vector<float> twice(pattern);

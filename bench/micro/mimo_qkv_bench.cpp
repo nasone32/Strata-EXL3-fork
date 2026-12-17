@@ -1,20 +1,3 @@
-// bench/micro/mimo_qkv_bench.cpp - the P1/P2 dense-QKV decisions on REAL MiMo shapes, same input
-// bytes for every variant (2026-11-05 design: notes/MIMO-DENSE-QKV-PREFILL-2026-11-05.md).
-//
-//     build-hip-exl3/mimo_qkv_bench [--reps R] [--warmup W] [--tsv]
-//
-// WHAT IT TIMES.  The engine's own loop shapes, nothing idealized: per T (a prompt chunk's rows) the
-// exact launch sequence mimo_engine.cu would issue for one layer's projections -
-//   old    : per <= 8-row tile, q|k|v: 3x (native_quantize_q8_1 + native_q8_0_mmvq)   (today's path)
-//   p1     : per <= 8-row tile, 1x native_quantize_q8_1 + 1x native_mmvq_bunch        (P1, cols 8)
-//   p2-16/.: wide tiles (native_quantize_q8_1_wide + 3x native_q8_0_mmvq_wide) + the <= 8 tail as old
-//   p12-16/: wide tiles (1x wide quantize + 1x native_mmvq_bunch_wide) + the tail as p1
-//   o-*    : the o_proj (n_in 8192 -> n_out 4096) single-matrix forms: old (native_q8_0_f32 per tile)
-//            vs p2 (native_q8_0_f32_wide per wide tile + tail)
-// Same weights, same activation bytes for every variant.  Reps ALTERNATE variants (A B C A B C...),
-// warm and odd by default; the median is reported.  Launch counts are printed from the same loop
-// arithmetic the engine runs.  Actual compiled VGPR/shared usage comes from
-// native_q8_0_wide_resources (cudaFuncGetAttributes on the loaded code object), not a prediction.
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -43,14 +26,14 @@ bool ck(cudaError_t e, const char* what) {
     return false;
 }
 
-struct Buf {   // one shape's weights (random Q8_0 blocks, finite fp16 scales) + activation rows
+struct Buf {
     void* w[3] = {nullptr, nullptr, nullptr};
-    float* x = nullptr;          // [T][n_in]
+    float* x = nullptr;
     float* y[3] = {nullptr, nullptr, nullptr};
-    void* q8 = nullptr;          // the <= 8-column image
-    void* qw = nullptr;          // the wide image (32 columns)
+    void* q8 = nullptr;
+    void* qw = nullptr;
     int n_in = 0, n_out[3] = {0, 0, 0}, m = 0, T = 0;
-    long long launches = 0;      // counted per variant run
+    long long launches = 0;
 
     void alloc(int n_in_, const int* n_out_, int m_, int T_) {
         n_in = n_in_; m = m_; T = T_;
@@ -79,9 +62,7 @@ struct Buf {   // one shape's weights (random Q8_0 blocks, finite fp16 scales) +
     }
 };
 
-// the engine's loop shapes, verbatim -----------------------------------------------------------
-
-void run_old(Buf& b, cudaStream_t s) {   // today: per projection per <= 8 tile, quantize + mmvq
+void run_old(Buf& b, cudaStream_t s) {
     for (int r = 0; r < b.T; r += 8) {
         const int nc = std::min(8, b.T - r);
         for (int i = 0; i < b.m; ++i) {
@@ -92,7 +73,7 @@ void run_old(Buf& b, cudaStream_t s) {   // today: per projection per <= 8 tile,
     }
 }
 
-void run_p1(Buf& b, cudaStream_t s) {   // P1: shared quantize + bunch per <= 8 tile
+void run_p1(Buf& b, cudaStream_t s) {
     for (int r = 0; r < b.T; r += 8) {
         const int nc = std::min(8, b.T - r);
         K::native_quantize_q8_1(b.x + (int64_t) r * b.n_in, b.q8, b.n_in, nc, s);
@@ -109,7 +90,7 @@ void run_p1(Buf& b, cudaStream_t s) {   // P1: shared quantize + bunch per <= 8 
     }
 }
 
-void run_wide(Buf& b, cudaStream_t s, int cols, bool with_p1) {   // P2 (and P1+P2) wide tiles + tail
+void run_wide(Buf& b, cudaStream_t s, int cols, bool with_p1) {
     int r = 0;
     for (; r + cols <= b.T;) {
         K::native_quantize_q8_1_wide(b.x + (int64_t) r * b.n_in, b.qw, b.n_in, cols, s);
@@ -127,7 +108,7 @@ void run_wide(Buf& b, cudaStream_t s, int cols, bool with_p1) {   // P2 (and P1+
                       all;
             done = all;
         }
-        if (!done) break;   // refused: the tail loop below recomputes this range (as the engine does)
+        if (!done) break;
         b.launches += with_p1 && b.m == 3 ? 2 : 1 + b.m;
         r += cols;
     }
@@ -177,7 +158,7 @@ float time_variant(Buf& b, cudaStream_t s, const char* which) {
     return ms;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     int reps = 5, warmup = 3;
@@ -187,7 +168,7 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) warmup = std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--tsv") == 0) tsv = true;
     }
-    if (reps % 2 == 0) ++reps;   // odd: a true median
+    if (reps % 2 == 0) ++reps;
     cudaStream_t s;
     if (!ck(cudaStreamCreate(&s), "stream")) return 1;
 
@@ -221,7 +202,7 @@ int main(int argc, char** argv) {
             std::vector<long long> counts(nv, 0);
             for (int w = 0; w < warmup; ++w)
                 for (int v = 0; v < nv; ++v) (void) time_variant(b, s, vars[v]);
-            for (int rep = 0; rep < reps; ++rep)   // alternate within every rep: drift cancels
+            for (int rep = 0; rep < reps; ++rep)
                 for (int v = 0; v < nv; ++v) {
                     ms[v][rep] = time_variant(b, s, vars[v]);
                     if (rep == reps / 2) counts[v] = b.launches;

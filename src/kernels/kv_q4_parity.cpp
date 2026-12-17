@@ -1,11 +1,3 @@
-// src/kernels/kv_q4_parity.cpp - Parity test for Q4_0 KV cache with orthonormal Walsh-Hadamard rotation.
-// Validates:
-// 1. FWHT 256 CUDA kernel vs exact mathematical orthonormal Walsh-Hadamard transform.
-//    (H * H * x == x, H is symmetric and orthonormal with scale 1/sqrt(256) = 1/16).
-// 2. Q4_0 quantization and packing (32 values per block, 18 bytes) bitwise vs host reference.
-// 3. kv_append_q4_step and kv_gather_q4_step through paged pool against host reference.
-// 4. Invariance of dot products under Walsh-Hadamard rotation: (H*q) . (H*k) == q . k.
-
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/qsa.hpp"
@@ -41,8 +33,6 @@ T* dalloc(size_t n) {
     return p;
 }
 
-// Exact CPU reference for Fast Walsh-Hadamard Transform (D = 256)
-// Sylvester construction matching llama.cpp's ggml_gen_hadamard
 void fwht256_host_reference(float* x) {
     constexpr int n = 256;
     for (int s = 1; s < n; s *= 2) {
@@ -55,13 +45,12 @@ void fwht256_host_reference(float* x) {
             }
         }
     }
-    const float scale = 1.0f / 16.0f; // 1 / sqrt(256)
+    const float scale = 1.0f / 16.0f;
     for (int i = 0; i < n; ++i) {
         x[i] *= scale;
     }
 }
 
-// Host reference for Q4_0 quantization of 32 elements (1 block)
 void quantize_block_q4_0_host(const float* x, k::block_q4_0& blk) {
     float amax = 0.0f;
     float max_val = 0.0f;
@@ -87,16 +76,13 @@ void quantize_block_q4_0_host(const float* x, k::block_q4_0& blk) {
     }
 }
 
-} // namespace
+}
 
 int main() {
     std::printf("=== Running kv_q4_parity test ===\n");
     std::mt19937 rng(42);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    // -------------------------------------------------------------
-    // Test 1: Orthonormal Fast Walsh-Hadamard Transform (D=256)
-    // -------------------------------------------------------------
     std::printf("[1/4] Verifying FWHT-256 CUDA kernel vs exact mathematical reference...\n");
     constexpr int n_vectors = 64;
     std::vector<float> h_in(n_vectors * 256);
@@ -106,12 +92,10 @@ int main() {
     }
     h_ref = h_in;
 
-    // Run CPU reference on each row
     for (int r = 0; r < n_vectors; ++r) {
         fwht256_host_reference(h_ref.data() + r * 256);
     }
 
-    // Run GPU kernel
     float* d_src = dalloc<float>(n_vectors * 256);
     float* d_dst = dalloc<float>(n_vectors * 256);
     ck(cudaMemcpy(d_src, h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice), "memcpy H2D");
@@ -134,7 +118,6 @@ int main() {
         std::printf("  -> FWHT-256 bitwise match with host reference (max diff = %e, OK)\n", max_fwht_diff);
     }
 
-    // Self-inverse property: H * (H * x) == x
     k::fwht256_inplace_cuda(d_dst, n_vectors, nullptr);
     ck(cudaDeviceSynchronize(), "fwht256_inplace_cuda");
     ck(cudaMemcpy(h_out.data(), d_dst, h_out.size() * sizeof(float), cudaMemcpyDeviceToHost), "memcpy D2H");
@@ -151,9 +134,6 @@ int main() {
         std::printf("  -> FWHT-256 self-inverse property verified H*H*x == x (max diff = %e, OK)\n", max_inv_diff);
     }
 
-    // -------------------------------------------------------------
-    // Test 2: Invariance of Attention Scores under Hadamard Rotation
-    // -------------------------------------------------------------
     std::printf("[2/4] Verifying Attention Score Invariance: <H*q, H*k> == <q, k>...\n");
     double max_dot_diff = 0.0;
     for (int r = 0; r < n_vectors; r += 2) {
@@ -178,20 +158,17 @@ int main() {
         std::printf("  -> Dot product invariant under rotation: |<Hq,Hk> - <q,k>| = %e (OK)\n", max_dot_diff);
     }
 
-    // -------------------------------------------------------------
-    // Test 3: Q4_0 Paged KV Append & Gather against Host Reference
-    // -------------------------------------------------------------
     std::printf("[3/4] Verifying Q4_0 KV append and gather against host reference...\n");
     k::QsaShapes s = k::qsa_real_shapes();
     s.page_size = 64;
-    const int H = (int) s.n_head_kv; // 2
-    const int D = (int) s.head_dim;   // 256
-    const int P = (int) s.page_size;  // 64
+    const int H = (int) s.n_head_kv;
+    const int D = (int) s.head_dim;
+    const int P = (int) s.page_size;
     const int pages = 8;
     const int cells = pages * P;
 
     std::vector<int32_t> table(pages);
-    for (int i = 0; i < pages; ++i) table[i] = (i * 3 + 5) % pages; // permutation
+    for (int i = 0; i < pages; ++i) table[i] = (i * 3 + 5) % pages;
     int32_t* d_table = dalloc<int32_t>(pages);
     ck(cudaMemcpy(d_table, table.data(), pages * sizeof(int32_t), cudaMemcpyHostToDevice), "memcpy table");
 
@@ -207,14 +184,13 @@ int main() {
     for (int i = 0; i < cells; ++i) positions[i] = i;
     std::shuffle(positions.begin(), positions.end(), rng);
 
-    const int n_fill = cells - 25; // leave some cells empty
+    const int n_fill = cells - 25;
     for (int n = 0; n < n_fill; ++n) {
         const int pos = positions[n];
         std::vector<float> kv(H * D), vv(H * D);
         for (auto& x : kv) x = nd(rng) * 2.0f;
         for (auto& x : vv) x = nd(rng) * 2.0f;
 
-        // Apply FWHT before append
         for (int h = 0; h < H; ++h) {
             fwht256_host_reference(kv.data() + h * D);
             fwht256_host_reference(vv.data() + h * D);
@@ -231,14 +207,13 @@ int main() {
         ck(cudaDeviceSynchronize(), "kv_append_q4_step");
     }
 
-    // Verify written Q4_0 blocks bitwise against host quantizer
     std::vector<uint8_t> h_k_q4(pool_bytes), h_v_q4(pool_bytes);
     ck(cudaMemcpy(h_k_q4.data(), d_k_q4, pool_bytes, cudaMemcpyDeviceToHost), "memcpy d2h k_q4");
     ck(cudaMemcpy(h_v_q4.data(), d_v_q4, pool_bytes, cudaMemcpyDeviceToHost), "memcpy d2h v_q4");
 
     long bad_blocks = 0;
-    const int blocks_per_head = D / k::QK4_0; // 8
-    const int bytes_per_head = blocks_per_head * sizeof(k::block_q4_0); // 144
+    const int blocks_per_head = D / k::QK4_0;
+    const int bytes_per_head = blocks_per_head * sizeof(k::block_q4_0);
 
     for (int n = 0; n < n_fill; ++n) {
         const int pos = positions[n];
@@ -279,9 +254,6 @@ int main() {
         std::printf("  -> All Q4_0 pool blocks bitwise equal to host quantizer (OK)\n");
     }
 
-    // -------------------------------------------------------------
-    // Test 4: Gather Q4_0 into FP16 Scratch and verify accuracy
-    // -------------------------------------------------------------
     std::printf("[4/4] Verifying Q4_0 gather unpacking and dequantization...\n");
     const int max_ids = 128;
     int32_t* d_ids = dalloc<int32_t>(max_ids);

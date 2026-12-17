@@ -1,6 +1,3 @@
-// src/kernels/exl3_gemv_parity.cpp - GPU fused EXL3 decode-GEMV against the CPU reference (docs/EXL3.md).
-//
-// y = H(x . suh) @ W_hat . H . svh, without materializing W.  Reference: x @ reconstruct_weight(...).
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -41,7 +38,6 @@ int run(int ki, int nj, int bits, int cb, uint32_t seed) {
     for (auto& v : svh) v = to_h(sc(rng) * 0.5f);
     for (auto& v : x) v = to_h(sc(rng) * 0.3f);
 
-    // reference: x @ reconstruct_weight
     std::vector<uint16_t> w((size_t)k * n);
     strata::kernels::cpu::exl3_reconstruct_weight(trellis.data(), ki, nj, bits,
                                                  (strata::kernels::cpu::Exl3Codebook)cb,
@@ -79,19 +75,17 @@ int run(int ki, int nj, int bits, int cb, uint32_t seed) {
     return rel < 1e-2 ? 0 : 1;
 }
 
-}  // namespace
+}
 
 int main() {
     int fails = 0;
     fails += run(8, 8, 3, 2, 11);
-    fails += run(40, 160, 3, 2, 12);     // real expert shape
-    fails += run(16, 24, 4, 1, 13);      // mcg
-    fails += run(16, 16, 2, 0, 14);      // 3inst
-    // Every released EXL3 branch uses integer K only (2.05: K=2/4, 3.05: 3/5, 4.05: 4/6, 5.05: 5/6/7,
-    // 6.05: 6/8).  Cover every integer bitrate, and the real expert / attention shapes at those K.
-    for (int K = 1; K <= 8; ++K) fails += run(8, 8, K, 2, 100 + K);          // mul1, every integer bitrate
-    for (int K = 2; K <= 6; ++K) fails += run(40, 160, K, 2, 200 + K);       // expert down (640x2560)
-    fails += run(160, 640, 5, 2, 305);                                       // attn in_proj_qkv (2560x10240), one K
+    fails += run(40, 160, 3, 2, 12);
+    fails += run(16, 24, 4, 1, 13);
+    fails += run(16, 16, 2, 0, 14);
+    for (int K = 1; K <= 8; ++K) fails += run(8, 8, K, 2, 100 + K);
+    for (int K = 2; K <= 6; ++K) fails += run(40, 160, K, 2, 200 + K);
+    fails += run(160, 640, 5, 2, 305);
     std::printf("%s\n", fails ? "FAIL" : "OK");
     return fails ? 1 : 0;
 }

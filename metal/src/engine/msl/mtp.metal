@@ -1,18 +1,8 @@
-// metal/src/engine/msl/mtp.metal - the small steps of the MTP draft layer's input branches (include/strata/core/mtp.hpp)
-// around mac-kern's kernels (GEMVs, the hyper-connection read, QSA, MoE, the head):
-//
-//   mtp_rms      y[r] = x[r] * rsqrt(mean(x[r]^2) + eps) * w        rows of width n (w: (1 + w) folded by the host)
-//   mtp_xprep    xprep (units.metal) of rows read with a stride: the prepared activation of one stream of rows
-//   mtp_combine  R[t][c][d] = h[c][t][d] + e[t][d]                  the streams of fc_hidden plus fc_embedding
-//
-// Prepared activations: [4 kinds][n_tok][n] then S16 [n_tok][n / 16] (units.metal's xprep layout).
-
 #include <metal_stdlib>
 using namespace metal;
 
 struct RmsArgs { uint n; float eps; };
 
-// grid (rows), 256 threads
 kernel void mtp_rms(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]],
                     constant RmsArgs& a [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]],
                     ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -33,7 +23,6 @@ kernel void mtp_rms(device const float* x [[buffer(0)]], device const float* w [
 
 struct XpArgs { uint n; uint n_tok; uint plane_tok; uint stride; };
 
-// one thread per 16 values of one row: row t at x + t * stride; out planes of plane_tok rows
 kernel void mtp_xprep(device const float* x [[buffer(0)]], device float* xp [[buffer(1)]], constant XpArgs& a [[buffer(2)]],
                       uint gid [[thread_position_in_grid]]) {
     const uint per = a.n / 16;
@@ -57,7 +46,7 @@ kernel void mtp_xprep(device const float* x [[buffer(0)]], device float* xp [[bu
     xp[4 * plane + t * per + i] = s0 + s1;
 }
 
-struct CombArgs { uint n; uint hc; uint n_tok; uint h_stride; };   // h: stream c's rows at h + c * h_stride
+struct CombArgs { uint n; uint hc; uint n_tok; uint h_stride; };
 
 kernel void mtp_combine(device const float* h [[buffer(0)]], device const float* e [[buffer(1)]], device float* R [[buffer(2)]],
                         constant CombArgs& a [[buffer(3)]], uint gid [[thread_position_in_grid]]) {

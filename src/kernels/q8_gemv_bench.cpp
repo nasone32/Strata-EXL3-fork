@@ -1,9 +1,3 @@
-// src/kernels/q8_gemv_bench.cpp - MODEL-UPDATE: the dense Q8_0 GEMVs of Unsloth's files (attention, SSM, shared expert,
-// hyper-connections, head: all Q8_0 there) at the engine's shapes, 1..6 columns (a verify window's tokens), through
-// native_mmvq - the call the engine makes - against the card's memory bandwidth.  Enough copies of each matrix are
-// cycled to miss the GPU's last-level cache, as a layer's call does.
-//
-//     build/q8_gemv_bench [--cols 1,2,3,4,6] [--iters 50] [--bw GB/s]
 #include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
@@ -41,7 +35,7 @@ std::vector<int> ints(const std::string& s) {
     }
     return v;
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::vector<int> cols = {1, 2, 3, 4, 6};
@@ -61,7 +55,7 @@ int main(int argc, char** argv) {
         const size_t bytes = (size_t) s.n_out * (s.n_in / 32) * 34;
         const int copies = (int) std::max<size_t>(1, std::min<size_t>(16, ((size_t) 512 << 20) / bytes));
         std::vector<uint8_t> host(bytes);
-        for (size_t b = 0; b < bytes; b += 34) {   // fp16 scale 0.01 (0x211f), then random int8 weights
+        for (size_t b = 0; b < bytes; b += 34) {
             host[b] = 0x1f;
             host[b + 1] = 0x21;
             for (int k = 0; k < 32; ++k) host[b + 2 + k] = (uint8_t) (rng() & 0xff);

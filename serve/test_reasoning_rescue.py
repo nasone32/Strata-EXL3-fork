@@ -21,9 +21,9 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate, OutputParser  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
-from serve.test_server import CTX  # noqa: E402
+from serve.frontend import ChatTemplate, OutputParser
+from serve.server import ByteTokenizer, MockEngine, Service, serve
+from serve.test_server import CTX
 
 ROOT = Path(__file__).resolve().parents[1]
 SPECIMENS = json.loads((ROOT / "serve/fixtures/rcall_specimens.json").read_text(encoding="utf-8"))["specimens"]
@@ -66,7 +66,7 @@ class Corpus(unittest.TestCase):
                         evs = parse(sp["input"], width, tools, sp["finish"], st)
                         self.assertEqual(calls(evs), sp["calls"])
                         seen.add((reasoning(evs), tuple(e.call.name for e in evs if e.kind == "tool_call")))
-            self.assertEqual(len(seen), 1, sp["name"])        # streamed and whole agree
+            self.assertEqual(len(seen), 1, sp["name"])
 
     def test_the_corpus_has_the_reported_split(self):
         self.assertEqual((len(SPECIMENS), sum(bool(s["calls"]) for s in SPECIMENS)), (37, 16))
@@ -79,12 +79,12 @@ class Gates(unittest.TestCase):
                 evs = parse(text, width, tools, finish)
                 self.assertEqual(len(calls(evs)), expect)
                 if not expect:
-                    self.assertEqual(reasoning(evs), text)       # nothing lost, nothing turned into content
+                    self.assertEqual(reasoning(evs), text)
 
     def test_a_stranded_call_is_recovered(self):
         self.check("I will write it now.\n\n" + CALL, 1)
         self.check(CALL, 1)
-        self.check("Hmm.\n  " + CALL + "\n", 1)                    # indented opener and trailing blank lines
+        self.check("Hmm.\n  " + CALL + "\n", 1)
         self.check("Two steps.\n" + CALL + "\n\n" + CALL, 2)
         self.check("Two steps.\n" + CALL + "\n</think>\n\ndone", 1)
 
@@ -94,12 +94,12 @@ class Gates(unittest.TestCase):
 
     def test_the_reporters_negative_controls(self):
         self.check("I could run\n" + RM + "\nbut first let me check what build holds...", 0)
-        self.check("I could run\n" + RM, 0, finish="length")             # cut by max tokens: the destructive one
+        self.check("I could run\n" + RM, 0, finish="length")
         self.check("Example:\n```xml\n" + RM + "\n```\nok", 0)
         self.check("Example:\n~~~\n" + RM + "\n~~~\nok", 0)
         self.check("The format is " + RM + " ok.", 0)
         self.check("I must emit `<tool_call>` then more", 0)
-        self.check("Use `\n" + RM, 0)                                       # inside inline code spanning a line
+        self.check("Use `\n" + RM, 0)
         self.check("> " + RM, 0)
         self.check("Plan: " + RM, 0)
 
@@ -141,7 +141,7 @@ class Gates(unittest.TestCase):
 
     def test_the_end_of_the_turn_splits_a_held_tail(self):
         p = OutputParser(thinking=True, tools=SCHEMA)
-        evs = p.feed("ok\n" + CALL + "\n<tool_c")           # a half opener after the call: it was prose
+        evs = p.feed("ok\n" + CALL + "\n<tool_c")
         evs += p.finish("stop")
         self.assertEqual(calls(evs), [])
         self.assertEqual(reasoning(evs), "ok\n" + CALL + "\n<tool_c")
@@ -149,7 +149,7 @@ class Gates(unittest.TestCase):
     def test_a_call_waits_and_is_not_streamed_early(self):
         p = OutputParser(thinking=True, tools=SCHEMA)
         evs = p.feed("go\n" + CALL + "\n")
-        self.assertEqual(calls(evs), [])                    # not yet: the turn could still say it was a quote
+        self.assertEqual(calls(evs), [])
         self.assertEqual(calls(p.finish("stop")), ["write"])
 
     def test_no_tools_declared_is_unchanged(self):
@@ -182,7 +182,7 @@ class VisibleAnswer(unittest.TestCase):
         for width in WIDTHS:
             evs = parse(text, width, SCHEMA, finish)
             res.add((tuple(calls(evs)), "".join(e.text for e in evs if e.kind == "content")))
-        self.assertEqual(len(res), 1, res)               # every chunking agrees
+        self.assertEqual(len(res), 1, res)
         return res.pop()
 
     def test_quoted_calls_stay_text(self):
@@ -192,7 +192,7 @@ class VisibleAnswer(unittest.TestCase):
             with self.subTest(body=body[:30]):
                 got, text = self.run_all(self.HEAD + body)
                 self.assertEqual(got, ())
-                self.assertEqual(text, body)             # nothing lost
+                self.assertEqual(text, body)
 
     def test_real_calls_still_fire(self):
         for body in (CALL, "Let me do it.\n\n" + CALL, "Let me do it. " + CALL, "```\ncode\n```\n" + CALL,

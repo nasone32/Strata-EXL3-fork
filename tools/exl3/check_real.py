@@ -13,8 +13,8 @@ import numpy as np
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
-import exl3                                                             # noqa: E402
-from exl3.codebook import CB_3INST, CB_MCG, CB_MUL1                    # noqa: E402
+import exl3
+from exl3.codebook import CB_3INST, CB_MCG, CB_MUL1
 
 
 def fnv1a(b: bytes) -> int:

@@ -1,4 +1,3 @@
-// Real-model graph seam: dynamic residency, replay, all-hit no-host progress and miss-slot safety.
 #include "strata/kernels/exl3_experts.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include <cuda_runtime.h>
@@ -35,7 +34,6 @@ template <class T> struct Mapped {
 
 bool exercise(const char* model, int slots) {
     constexpr int n = 2560, k = 10, max_t = 8, max_routes = max_t * k;
-    // Reference never evicts, isolating graph slot reuse from the oracle's cache policy.
     Exl3ExpertStream oracle(model, n, 1, 512, nullptr, 0, 0, 0, 1);
     Exl3ExpertStream graph_stream(model, n, 1, slots, nullptr, 0, 0, 0, 1);
     std::vector<float> x(max_t * n), expected(max_routes * n), warm(max_routes * n);
@@ -54,7 +52,6 @@ bool exercise(const char* model, int slots) {
     Mapped<int32_t> mi(ids.size());
     Mapped<uint32_t> seq(1), flag(1);
     bool ok = true;
-    // Capture each shape once, then change expert IDs/residency and inputs under the SAME graph.
     for (int t : {1, 4, 8}) {
         cudaGraph_t graph = nullptr;
         cudaGraphExec_t exec = nullptr;
@@ -66,8 +63,6 @@ bool exercise(const char* model, int slots) {
         check(cudaStreamEndCapture(cs, &graph));
         check(cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0));
         for (int mode : {0, 1, 2, 0, 0}) {
-            // 0: repeat warm routes; 1: mixed hits/misses with duplicates and scrambled tokens;
-            // 2: entirely new experts; returning to 0 also tests changed slot membership.
             for (int r = 0; r < t * k; ++r)
                 ids[r] = mode == 0 ? r : mode == 1 ? (r % 2 ? 90 + r % 9 : r % 8) : 200 + r;
             for (size_t i = 0; i < x.size(); ++i) x[i] += .0001f;
@@ -94,7 +89,6 @@ bool exercise(const char* model, int slots) {
                 if (!graph_stream.run_multi(0, mx.h, mi.h, t, k, my.h, nullptr))
                     throw std::runtime_error("miss callback failed");
             } else {
-                // An all-hit graph must finish with flag still ZERO and leave host input untouched.
                 cudaError_t q;
                 do {
                     q = cudaStreamQuery(cs);
@@ -139,7 +133,7 @@ bool exercise(const char* model, int slots) {
     check(cudaStreamDestroy(cs));
     return ok;
 }
-} // namespace
+}
 
 int main(int argc, char** argv) {
     const char* model = argc > 1 ? argv[1] : std::getenv("STRATA_EXL3_TEST_MODEL");
@@ -147,7 +141,7 @@ int main(int argc, char** argv) {
     if (!model || cudaGetDeviceCount(&devices) != cudaSuccess || devices < 1) return 77;
     try {
         const bool normal = exercise(model, 80);
-        const bool small = exercise(model, 2); // too-small active cache: host waves, no graph hits
+        const bool small = exercise(model, 2);
         return normal && small ? 0 : 1;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "exl3_verify_graph_test: %s\n", e.what());

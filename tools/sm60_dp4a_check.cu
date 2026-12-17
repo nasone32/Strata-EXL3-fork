@@ -1,26 +1,15 @@
-// tools/sm60_dp4a_check.cu - proves the sm_60 STRATA_DP4A fallback in include/strata/kernels/dp4a.hpp is
-// bit-exact with a plain signed byte-wise dot product, and times it against that byte loop.
-//
-// It includes the committed header, so the check covers the code the kernels compile, not a copy.  On sm_61+
-// STRATA_DP4A is the hardware __dp4a and the check still applies.  No CMake target; build by hand:
-//
-//   nvcc -O3 -arch=sm_60 -Iinclude tools/sm60_dp4a_check.cu -o sm60_dp4a_check && ./sm60_dp4a_check
-//
-// Exit status 0 = no mismatches and no CUDA error.
 #include <cstdint>
 #include <cstdio>
 #include <cuda_runtime.h>
 
 #include "strata/kernels/dp4a.hpp"
 
-// Reference: the signed-byte semantics __dp4a(int, int, int) has for these operands.
 __device__ __forceinline__ int byte_dp4a(const int a, const int b, const int c) {
     const int8_t* a8 = (const int8_t*) &a;
     const int8_t* b8 = (const int8_t*) &b;
     return c + a8[0] * b8[0] + a8[1] * b8[1] + a8[2] * b8[2] + a8[3] * b8[3];
 }
 
-// splitmix32: every output byte depends on the whole state, so all byte lanes see all byte pairs.
 __device__ uint32_t rnd(uint32_t& s) {
     uint32_t z = (s += 0x9e3779b9u);
     z = (z ^ (z >> 16)) * 0x85ebca6bu;
@@ -28,11 +17,8 @@ __device__ uint32_t rnd(uint32_t& s) {
     return z ^ (z >> 16);
 }
 
-constexpr int BLOCKS = 1024, THREADS = 256, ITERS = 4096;  // 1024 * 256 * 4096 = ~1.07e9 cases
+constexpr int BLOCKS = 1024, THREADS = 256, ITERS = 4096;
 
-// Per thread: iterations 0-15 pair every edge byte (0x7f, 0x80, 0xff, 0x00) in a with every edge byte in b.
-// Iteration 16 is exhaustive across the grid: the 262,144 threads are exactly 4 lanes x 256 x 256, so every
-// (lane, a byte, b byte) combination is tested once, with random bytes in the other lanes.  The rest is random.
 __global__ void check(unsigned long long* mismatches, int iters) {
     const int edge[4] = {0x7f7f7f7f, (int) 0x80808080u, (int) 0xffffffffu, 0};
     const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
@@ -64,7 +50,7 @@ __global__ void bench(int* out, int iters) {
 template <bool STRATA>
 float time_it(int* out) {
     cudaEvent_t t0, t1; cudaEventCreate(&t0); cudaEventCreate(&t1);
-    bench<STRATA><<<BLOCKS, THREADS>>>(out, 1 << 12);  // warm-up
+    bench<STRATA><<<BLOCKS, THREADS>>>(out, 1 << 12);
     cudaEventRecord(t0);
     bench<STRATA><<<BLOCKS, THREADS>>>(out, 1 << 16);
     cudaEventRecord(t1); cudaEventSynchronize(t1);

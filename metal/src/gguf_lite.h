@@ -1,5 +1,3 @@
-// metal/src/gguf_lite.h - a minimal GGUF v3 reader for the Metal test programs: tensor names, shapes, types and
-// file offsets, the file mmapped read-only (no copy; wrapped as one MTLBuffer by the caller).
 #pragma once
 
 #include <cstddef>
@@ -12,16 +10,16 @@ namespace gguf {
 
 struct Tensor {
     std::string name;
-    std::vector<uint64_t> shape;   // ggml order: shape[0] is the contiguous (row) dimension
+    std::vector<uint64_t> shape;
     int type = -1;
-    uint64_t offset = 0;           // from the start of the FILE (data start + tensor offset)
+    uint64_t offset = 0;
     uint64_t bytes = 0;
 };
 
 struct File {
     std::string path;
-    void* map = nullptr;           // page-aligned mapping of the whole file
-    size_t map_bytes = 0;          // rounded up to the page size
+    void* map = nullptr;
+    size_t map_bytes = 0;
     size_t file_bytes = 0;
     std::map<std::string, Tensor> tensors;
     std::map<std::string, std::string> meta_str;
@@ -34,4 +32,4 @@ struct File {
     ~File();
 };
 
-}  // namespace gguf
+}

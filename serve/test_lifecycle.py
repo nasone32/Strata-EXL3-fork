@@ -53,8 +53,8 @@ class Lifecycle(unittest.TestCase):
                 read_fd, write_fd = os.pipe()
                 stdin = os.fdopen(write_fd, "w")
                 self.addCleanup(stdin.close)
-                os.close(read_fd)                       # the engine's end of the pipe is already gone
-                stdin.write("pending")                  # buffered: flush() and close() will hit the broken pipe
+                os.close(read_fd)
+                stdin.write("pending")
                 proc = mock.Mock(stdin=stdin, stdout=io.StringIO())
                 self.addCleanup(proc.stdout.close)
                 proc.poll.side_effect = [None if running else 0, 0]
@@ -79,7 +79,7 @@ class Lifecycle(unittest.TestCase):
                     proc.terminate.assert_not_called()
                     proc.wait.assert_not_called()
                 proc.kill.assert_not_called()
-                engine.close()                          # repeated cleanup is harmless
+                engine.close()
 
     def test_close_sends_eof_before_waiting_for_windows_reader(self):
         engine = StrataEngine("missing-executable", [], lazy=True)
@@ -106,7 +106,6 @@ class Lifecycle(unittest.TestCase):
         proc.kill.assert_called_once()
 
     def test_close_terminates_before_it_kills(self):
-        # an engine that does not end on QUIT is terminated first (as the unload always did); kill is the last resort
         engine = StrataEngine("missing-executable", [], lazy=True)
         proc = mock.Mock()
         proc.stdin, proc.stdout = io.StringIO(), io.StringIO()
@@ -178,7 +177,6 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(self.request("/v1/unload", {}, {"Authorization": "Bearer local-secret"})[0], 200)
 
     def test_an_engine_that_died_on_load_is_reported_as_such(self):
-        # EngineDied is a RuntimeError: it keeps its own answer ("the next request restarts it")
         def died():
             raise EngineDied("the engine ended while it started")
         self.engine.restart = died

@@ -1,19 +1,3 @@
-// src/core/spec_prob_test.cpp - probabilistic draft acceptance (include/strata/core/spec_prob.hpp), no GPU.
-//
-// A reference rejection sampler on synthetic target distributions p and drafter distributions q over a 16-token
-// vocabulary; 2,000,000 trials per case.  Each trial draws a draft d from q, judges it with spec_verify_row and
-// records the token the row emits; a chi-square test (99.9% bound) compares the emitted histogram with p.  If
-// min(1, p/q) plus the residual preserved p only approximately the test would fail; two controls with a deliberately
-// wrong rule must fail it, which shows the test can tell.
-//
-// The cases: q = p; q = a point mass (the argmax draft, no list); q disjoint from p; q's support wider than p's; the
-// draft head's argmax outside p's support (p(d) = 0); a perturbed q.  The chains: top_k 1, 5, 64; top_p 0.5, 0.95;
-// min_p 0.1; temperature 0.3, 1.0, 1.5 - p and q each cut by their OWN chain (q never borrows p's cut), the sampler's
-// own arithmetic (top_p's cut in double over the top_k list, min_p in logit space, temperature after).
-// Then a two-token WINDOW over a tiny Markov model checks the JOINT of the first two tokens (a wrong residual shows
-// up in the pairs first), with a draft of depth 2 whose second row is conditioned on the first draft.
-// Truncation regressions: a point-mass row inside a window that also has q rows (a lookup chain's tail) behaves as
-// exact match (accept probability p(d)), and "no list" is never "q = 0".
 #include "strata/core/spec_prob.hpp"
 
 #include <algorithm>
@@ -40,11 +24,9 @@ struct Chain {
 struct List {
     std::vector<int32_t> id;
     std::vector<double> p;
-    std::vector<float> q;   // the same probabilities as float, a drafter's list
+    std::vector<float> q;
 };
 
-// the sampler's chain over logits (no penalties): top_k list in selection order, top_p cut in double on the raw
-// logits, min_p in logit space, temperature, normalise (sampled_probs_warp)
 List chain_list(const std::vector<float>& logit, const Chain& c) {
     std::vector<int> ord(V);
     for (int i = 0; i < V; ++i) ord[i] = i;
@@ -86,7 +68,7 @@ List chain_list(const std::vector<float>& logit, const Chain& c) {
 
 float uni(std::mt19937_64& g) { return (float) (g() >> 40) * (1.0f / 16777216.0f); }
 
-int32_t draw(const List& L, float u) {   // the sampler's inverse-CDF pick
+int32_t draw(const List& L, float u) {
     double cum = 0.0;
     int32_t pick = L.id.back();
     for (size_t i = 0; i < L.id.size(); ++i) {
@@ -96,8 +78,6 @@ int32_t draw(const List& L, float u) {   // the sampler's inverse-CDF pick
     return pick;
 }
 
-// chi-square statistic of `count` against probabilities `prob` (cells with expectation < 5 are pooled), and the 99.9%
-// critical value for its degrees of freedom (Wilson-Hilferty)
 struct Chi { double stat; int df; double crit; };
 Chi chi_square(const std::vector<double>& count, const std::vector<double>& prob, double n) {
     double stat = 0.0, pool_o = 0.0, pool_e = 0.0;
@@ -109,9 +89,9 @@ Chi chi_square(const std::vector<double>& count, const std::vector<double>& prob
         ++cells;
     }
     if (pool_e >= 5.0) { stat += (pool_o - pool_e) * (pool_o - pool_e) / pool_e; ++cells; }
-    else if (pool_o > pool_e + 6.0 * std::sqrt(pool_e) + 10.0) stat += 1e9;   // far more hits than the thin tail's expectation
+    else if (pool_o > pool_e + 6.0 * std::sqrt(pool_e) + 10.0) stat += 1e9;
     const int df = std::max(1, cells - 1);
-    const double z = 3.0902;   // 99.9%
+    const double z = 3.0902;
     const double a = 2.0 / (9.0 * df);
     const double crit = df * std::pow(1.0 - a + z * std::sqrt(a), 3.0);
     return {stat, df, crit};
@@ -128,7 +108,6 @@ void report(const char* name, const Chi& c, bool expect_fail = false) {
 
 enum class Rule { Standard, AlwaysAccept, NoListMeansZeroQ };
 
-// one row: draw d from q, judge it
 int32_t one_trial(std::mt19937_64& g, const List& P, const List* Q, int32_t point_d, Rule rule, bool* accepted) {
     const SpecP sp{P.id.data(), P.p.data(), (int) P.id.size()};
     int32_t d;
@@ -142,7 +121,7 @@ int32_t one_trial(std::mt19937_64& g, const List& P, const List* Q, int32_t poin
     const float ua = uni(g), ur = uni(g);
     SpecResult r = spec_verify_row(sp, d, sq, ua, ur);
     if (rule == Rule::AlwaysAccept) r = {d, 1};
-    if (rule == Rule::NoListMeansZeroQ && Q == nullptr) r = {d, 0};   // "no q: q = 0": reject; (the residual is then p)
+    if (rule == Rule::NoListMeansZeroQ && Q == nullptr) r = {d, 0};
     if (rule == Rule::NoListMeansZeroQ && Q == nullptr) r.token = draw(P, ur);
     *accepted = r.accepted != 0;
     return r.token;
@@ -152,7 +131,7 @@ struct Setup {
     const char* name;
     List P;
     List Q;
-    bool point;     // q is a point mass at its argmax: no list
+    bool point;
     int32_t d_point;
 };
 
@@ -166,7 +145,6 @@ void run_case(const Setup& S, int trials, std::mt19937_64& g, Rule rule, bool ex
         cnt[(size_t) tok] += 1.0;
         acc += a;
     }
-    // a token outside p's support must never be emitted
     double outside = 0.0;
     for (int i = 0; i < V; ++i)
         if (prob[(size_t) i] == 0.0) outside += cnt[(size_t) i];
@@ -185,7 +163,7 @@ std::vector<float> rand_logits(std::mt19937_64& g, float spread) {
     return l;
 }
 
-}  // namespace
+}
 
 int main() {
     std::mt19937_64 g(20261006);
@@ -199,39 +177,32 @@ int main() {
         std::printf("chain top_k %d top_p %.2f min_p %.2f temp %.1f\n", c.top_k, c.top_p, c.min_p, c.temp);
         const std::vector<float> lp = rand_logits(g, 2.0f);
         const List P = chain_list(lp, c);
-        // q = p
         run_case({"q = p", P, P, false, 0}, N, g, Rule::Standard, false, nullptr);
-        // a perturbed q (the typical drafter), cut by its own chain
         std::vector<float> lq = lp;
         std::normal_distribution<float> nd(0.0f, 0.8f);
         for (float& x : lq) x += nd(g);
         run_case({"perturbed q", P, chain_list(lq, c), false, 0}, N, g, Rule::Standard, false, nullptr);
-        // q a point mass at its argmax (no list: the argmax draft)
         {
             const List Qp = chain_list(lq, Chain{1, 1.0f, 0.0f, 1.0f});
             run_case({"q = point mass (argmax draft, no list)", P, Qp, true, Qp.id[0]}, N, g, Rule::Standard, false,
                      nullptr);
         }
-        // q disjoint from p: the drafter's top tokens are the target's tail
         {
             std::vector<float> ld(V);
             for (int i = 0; i < V; ++i) ld[i] = -lp[i];
             run_case({"q disjoint from p (inverted logits)", P, chain_list(ld, c), false, 0}, N, g, Rule::Standard,
                      false, nullptr);
         }
-        // q's support wider than p's: p cut hard, q uncut
         run_case({"q support wider than p's", P, chain_list(lq, Chain{64, 1.0f, 0.0f, 1.0f}), false, 0}, N, g,
                  Rule::Standard, false, nullptr);
-        // the drafter's argmax is outside p's support: p(d) = 0 for the point-mass draft
         {
             const List Qp = chain_list(lq, Chain{1, 1.0f, 0.0f, 1.0f});
             std::vector<float> lo = lp;
-            lo[(size_t) Qp.id[0]] = -50.0f;   // the target gives the drafter's favourite no mass
+            lo[(size_t) Qp.id[0]] = -50.0f;
             const List Po = chain_list(lo, c);
             run_case({"p(argmax draft) = 0, point mass", Po, Qp, true, Qp.id[0]}, N, g, Rule::Standard, false, nullptr);
         }
     }
-    // controls: wrong rules must fail the test
     {
         std::printf("controls\n");
         const Chain c{64, 0.95f, 0.0f, 1.0f};
@@ -255,10 +226,6 @@ int main() {
                     acc_std, pd, acc_zero);
     }
 
-    // ---- the JOINT of the first two tokens over a Markov model, drafts of depth 2.
-    // p0 over x0, p1(. | x0) over x1; the drafter q0, q1(. | d0) are perturbations; window = [d0, d1] verified by two
-    // rows, then the continuation: after an accepted row the next row's pick; after a reject the row's own residual
-    // token is x0 and the NEXT window starts from it (a plain sample of x1 from p1(. | x0)).
     for (const Chain& c : std::vector<Chain>{{64, 1.0f, 0.0f, 1.0f}, {20, 0.95f, 0.05f, 0.7f}, {5, 0.5f, 0.0f, 1.5f}}) {
         std::printf("joint (x0, x1) over a Markov model: top_k %d top_p %.2f min_p %.2f temp %.1f\n", c.top_k, c.top_p,
                     c.min_p, c.temp);
@@ -283,7 +250,6 @@ int main() {
         for (int t = 0; t < N; ++t) {
             const int32_t d0 = draw(Q0, uni(g));
             const int32_t d1 = draw(Q1[(size_t) d0], uni(g));
-            // row 0 judges d0 against p0
             const SpecP s0{P0.id.data(), P0.p.data(), (int) P0.id.size()};
             const SpecQ q0{Q0.id.data(), Q0.q.data(), (int) Q0.id.size()};
             const float a0 = uni(g), r0 = uni(g);
@@ -291,7 +257,6 @@ int main() {
             const int32_t x0 = r.token;
             int32_t x1;
             if (r.accepted) {
-                // row 1 (conditioned on the window's d0 == x0) judges d1 against p1(. | d0)
                 const List& P = P1[(size_t) x0];
                 const SpecP s1{P.id.data(), P.p.data(), (int) P.id.size()};
                 const List& Q = Q1[(size_t) d0];
@@ -300,7 +265,7 @@ int main() {
                 x1 = spec_verify_row(s1, d1, q1, a1, r1).token;
                 ++acc_tokens;
             } else {
-                x1 = draw(P1[(size_t) x0], uni(g));   // the next window: row 0 of a fresh window, plain
+                x1 = draw(P1[(size_t) x0], uni(g));
             }
             cnt[(size_t) x0 * V + (size_t) x1] += 1.0;
         }
@@ -309,12 +274,8 @@ int main() {
         report(nm, chi_square(cnt, prob, (double) N));
     }
 
-    // ---- truncation regressions
     {
         std::printf("truncation regressions\n");
-        // a window of 3 drafts: rows 0 and 1 carry q lists, row 2 is a lookup chain's point-mass tail.  Row 2 must
-        // accept with probability p(d) (exact match), whatever the lists are, and a shortened draft (n_q smaller than
-        // the number of drafts: the tail now starts earlier) must not inherit an empty list as q = 0.
         const Chain c{20, 0.95f, 0.0f, 0.7f};
         const List P = chain_list(rand_logits(g, 2.0f), c);
         const SpecP sp{P.id.data(), P.p.data(), (int) P.id.size()};
@@ -332,7 +293,6 @@ int main() {
             std::printf("  %-4s point-mass row: accept %.4f vs p(d) %.4f (4.5 se %.4f)\n", ok ? "ok" : "FAIL", rate, pd,
                         4.5 * se);
         }
-        // a draft outside p's support (cut by top_p / top_k / min_p) is rejected and the replacement is in p's support
         const int32_t outside = [&] {
             for (int v = 0; v < V; ++v) {
                 bool in = false;
@@ -350,7 +310,6 @@ int main() {
         if (bad != 0 || outside < 0) ++g_fail;
         std::printf("  %-4s a draft outside top_k/top_p/min_p support is always rejected, replaced inside p (%lld bad)\n",
                     (bad == 0 && outside >= 0) ? "ok" : "FAIL", bad);
-        // p == q everywhere: always accepted (min(1, p/q) = 1), never a 0 / 0
         long long rej = 0;
         const List Q = P;
         const SpecQ sq{Q.id.data(), Q.q.data(), (int) Q.id.size()};

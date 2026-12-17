@@ -40,18 +40,8 @@ constexpr auto __inclusive_scan_over_group(_Args... __args) {
   return sycl::inclusive_scan_over_group(__args...);
 }
 
-} // end namespace detail
+}
 
-/// Perform an exclusive scan over the values of inputs from all work-items in
-/// the group using the operator binary_op, which must be one of the SYCL 2020
-/// group algorithms library function objects.
-///
-/// \param item A work-item in a group.
-/// \param inputs Pointer to the input data for the scan operation.
-/// \param outputs Pointer to the location where scan results will be stored.
-/// \param init initial value of the scan result.
-/// \param binary_op functor that implements the binary operation used to
-/// perform the scan.
 template <typename Item, typename T, class BinaryOperation,
           int VALUES_PER_THREAD>
 __dpct_inline__ void
@@ -83,17 +73,6 @@ exclusive_scan(const Item &item, T (&inputs)[VALUES_PER_THREAD],
   }
 }
 
-/// Perform an exclusive scan over the values of input from all work-items in
-/// the group using the operator binary_op, which must be one of the SYCL 2020
-/// group algorithms library function objects.
-///
-/// \param item A work-item in a group.
-/// \param input Input data for the scan operation.
-/// \param init initial value of the scan result.
-/// \param binary_op functor that implements the binary operation used to
-/// perform the scan. \param group_aggregate group-wide aggregate of all inputs
-/// in the work-items of the group. \returns exclusive scan of the first i
-/// work-items where item is the i-th work item.
 template <typename Item, typename T, class BinaryOperation>
 __dpct_inline__ T
 exclusive_scan(const Item &item, T input, T init, BinaryOperation binary_op,
@@ -109,18 +88,6 @@ exclusive_scan(const Item &item, T input, T init, BinaryOperation binary_op,
   return output;
 }
 
-/// Perform an exclusive scan over the values of input from all work-items in
-/// the group using the operator binary_op, which must be one of the SYCL 2020
-/// group algorithms library function objects.
-///
-/// \param item A work-item in a group.
-/// \param input Input data for the scan operation.
-/// \param binary_op functor that implements the binary operation used to
-/// perform the scan. \param prefix_callback_op functor invoked by the first
-/// work-item in the group that returns the
-///        initial value in the resulting scan of the work-items in the group.
-/// \returns exclusive scan of the input elements assigned to work-items in the
-/// group.
 template <typename Item, typename T, class BinaryOperation,
           class GroupPrefixCallbackOperation>
 __dpct_inline__ T
@@ -147,13 +114,6 @@ exclusive_scan(const Item &item, T input, BinaryOperation binary_op,
   return output;
 }
 
-/// Perform a reduction of the data elements assigned to all threads in the
-/// group.
-///
-/// \param item A work-item in a group.
-/// \param inputs Pointer to the input data for the reduce operation.
-/// \param binary_op functor that implements the binary operation used to
-/// perform the scan. \returns value of the reduction using binary_op
 template <typename Item, typename T, class BinaryOperation,
           int VALUES_PER_THREAD>
 __dpct_inline__ T
@@ -167,13 +127,6 @@ reduce(Item item, T (&inputs)[VALUES_PER_THREAD], BinaryOperation binary_op) {
   return detail::__reduce_over_group(item.get_group(), result, binary_op);
 }
 
-/// Perform a reduction on a limited number of the work items in a subgroup
-///
-/// \param item A work-item in a group.
-/// \param value value per work item which is to be reduced
-/// \param items_to_reduce num work items at the start of the subgroup to reduce
-/// \param binary_op functor that implements the binary operation used to
-/// perform the scan. \returns value of the reduction using binary_op
 template <typename Item, typename T, class BinaryOperation>
 __dpct_inline__
 typename ::std::enable_if_t<sycl::has_known_identity_v<BinaryOperation, T>, T>
@@ -187,16 +140,6 @@ reduce_over_partial_group(const Item &item, const T &value,
                                      binary_op);
 }
 
-/// Perform an inclusive scan over the values of inputs from all work-items in
-/// the group using the operator binary_op, which must be one of the SYCL 2020
-/// group algorithms library function objects.
-///
-/// \param item A work-item in a group.
-/// \param inputs Pointer to the input data for the scan operation.
-/// \param outputs Pointer to the location where scan results will be stored.
-/// \param binary_op functor that implements the binary operation used to
-/// perform the scan. \returns inclusive scan of the input elements assigned to
-/// work-items in the group.
 template <typename Item, typename T, class BinaryOperation,
           int VALUES_PER_THREAD>
 __dpct_inline__ void
@@ -224,16 +167,6 @@ inclusive_scan(const Item &item, T (&inputs)[VALUES_PER_THREAD],
   }
 }
 
-/// Perform an inclusive scan over the values of inputs from all work-items in
-/// the group using the operator binary_op, which must be one of the SYCL 2020
-/// group algorithms library function objects.
-///
-/// \param item A work-item in a group.
-/// \param input Pointer to the input data for the scan operation.
-/// \param binary_op functor that implements the binary operation used to
-/// perform the scan. \param group_aggregate group-wide aggregate of all inputs
-/// in the work-items of the group. \returns inclusive scan of the input
-/// elements assigned to work-items in the group.
 template <typename Item, typename T, class BinaryOperation>
 __dpct_inline__ T inclusive_scan(const Item &item, T input,
                                                 BinaryOperation binary_op,
@@ -249,18 +182,6 @@ __dpct_inline__ T inclusive_scan(const Item &item, T input,
   return output;
 }
 
-/// Perform an inclusive scan over the values of input from all work-items in
-/// the group using the operator binary_op, which must be one of the SYCL 2020
-/// group algorithms library function objects.
-///
-/// \param item A work-item in a group.
-/// \param input Input data for the scan operation.
-/// \param binary_op functor that implements the binary operation used to
-/// perform the scan. \param prefix_callback_op functor invoked by the first
-/// work-item in the group that returns the
-///        initial value in the resulting scan of the work-items in the group.
-/// \returns inclusive scan of the input elements assigned to work-items in the
-/// group.
 template <typename Item, typename T, class BinaryOperation,
           class GroupPrefixCallbackOperation>
 __dpct_inline__ T
@@ -274,7 +195,7 @@ inclusive_scan(const Item &item, T input, BinaryOperation binary_op,
   return binary_op(group_prefix, output);
 }
 
-} // namespace group
+}
 
 namespace device {
 
@@ -284,20 +205,8 @@ template <typename... _Args> constexpr auto __joint_reduce(_Args... __args) {
   return sycl::joint_reduce(__args...);
 }
 
-} // namespace detail
+}
 
-/// Perform a reduce on each of the segments specified within data stored on
-/// the device.
-///
-/// \param queue Command queue used to access device used for reduction
-/// \param inputs Pointer to the data elements on the device to be reduced
-/// \param outputs Pointer to the storage where the reduced value for each
-/// segment will be stored \param segment_count number of segments to be reduced
-/// \param begin_offsets Pointer to the set of indices that are the first
-/// element in each segment \param end_offsets Pointer to the set of indices
-/// that are one past the last element in each segment \param binary_op functor
-/// that implements the binary operation used to perform the scan. \param init
-/// initial value of the reduction for each segment.
 template <int GROUP_SIZE, typename T, typename OffsetT, class BinaryOperation>
 void segmented_reduce(sycl::queue queue, T *inputs, T *outputs,
                       size_t segment_count, OffsetT *begin_offsets,
@@ -353,21 +262,8 @@ template <typename _Tp, typename _Bp> struct __is_native_op {
                                 __in_native_op_list<void, _Bp>::value;
 };
 
-} // namespace detail
+}
 
-/// Perform a reduce on each of the segments specified within data stored on
-/// the device. Compared with dpct::device::segmented_reduce, this experimental
-/// feature support user define reductions.
-///
-/// \param queue Command queue used to access device used for reduction
-/// \param inputs Pointer to the data elements on the device to be reduced
-/// \param outputs Pointer to the storage where the reduced value for each
-/// segment will be stored \param segment_count number of segments to be reduced
-/// \param begin_offsets Pointer to the set of indices that are the first
-/// element in each segment \param end_offsets Pointer to the set of indices
-/// that are one past the last element in each segment \param binary_op functor
-/// that implements the binary operation used to perform the scan. \param init
-/// initial value of the reduction for each segment.
 template <int GROUP_SIZE, typename T, typename OffsetT, class BinaryOperation>
 void segmented_reduce(sycl::queue queue, T *inputs, T *outputs,
                       size_t segment_count, OffsetT *begin_offsets,
@@ -391,8 +287,6 @@ void segmented_reduce(sycl::queue queue, T *inputs, T *outputs,
               }
               return;
             }
-            // Create a handle that associates the group with an allocation it
-            // can use
             auto handle =
                 sycl::ext::oneapi::experimental::group_with_scratchpad(
                     item.get_group(),
@@ -411,12 +305,12 @@ void segmented_reduce(sycl::queue queue, T *inputs, T *outputs,
                                                end_offsets, binary_op, init);
   }
 }
-} // namespace experimental
+}
 
-#endif // SYCL_EXT_ONEAPI_USER_DEFINED_REDUCTIONS
+#endif
 
 
-} // namespace device
-} // namespace dpct
+}
+}
 
 #endif

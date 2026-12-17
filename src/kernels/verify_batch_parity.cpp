@@ -1,13 +1,3 @@
-// src/kernels/verify_batch_parity.cpp - the verify window's one-launch forms (the hyper-connection write, the PLE post-ops) against the per-token launches they
-// replace, bitwise.
-//
-//     build/verify_batch_parity
-//
-// 1. native_gr_post_multi against n native_gr_post calls (the hyper-connection write before the PLE block).
-// 2. native_ple_postops_batch_snap (STRATA_DF_PLE) against the per-token loop of the verify window: per token
-//    native_ple_postops, ple_history_advance and a copy of the history (the commit's snapshot); the results, the final
-//    history and every snapshot, for windows of 2..8 tokens.
-// GPU, synthetic, no model.
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -39,9 +29,6 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-// The set-up copies and fills run on the legacy default stream, which does NOT order work on the non-blocking stream
-// the kernels run on (and cudaMemset / a pageable cudaMemcpy may return before the device has finished them): each
-// one is completed here, or a kernel could read its inputs - or have its outputs overwritten - while they land.
 template <typename T>
 T* dalloc(size_t n, int fill = 0) {
     T* p = nullptr;
@@ -71,7 +58,6 @@ void report(const char* what, bool ok) {
     if (!ok) ++g_fail;
 }
 
-// ---- 1. the hyper-connection write
 void gr_post(cudaStream_t s) {
     const int N = 2560, HC = 4;
     std::mt19937 rng(12);
@@ -97,7 +83,6 @@ void gr_post(cudaStream_t s) {
     }
 }
 
-// ---- 2. the PLE post-ops of a window, with the commit's history snapshots
 void ple(cudaStream_t s) {
     constexpr int N = k::NG_N_EMBD, D = k::NG_HC_DIM, HS = k::NG_HIST * k::NG_HC_DIM;
     std::mt19937 rng(13);
@@ -119,8 +104,6 @@ void ple(cudaStream_t s) {
         for (auto& x : key) x = 4.f * nd(rng);
         for (auto& x : hid) x = nd(rng);
         for (auto& x : val) x = nd(rng);
-        // per token, as the verify window's loop: native_ple_postops (ple_block_projected's buffers), the history
-        // advance and the snapshot copy
         float* key0 = upload(key);
         float* hid0 = upload(hid);
         float* val0 = upload(val);
@@ -134,7 +117,6 @@ void ple(cudaStream_t s) {
             k::ple_history_advance(hist_a, nrm, s);
             ck(cudaMemcpyAsync(snap_a + (size_t) t * HS, hist_a, (size_t) HS * 4, cudaMemcpyDeviceToDevice, s), "snap");
         }
-        // the window's one pass
         float* key1 = upload(key);
         float* hid1 = upload(hid);
         float* val1 = upload(val);
@@ -156,7 +138,7 @@ void ple(cudaStream_t s) {
     }
 }
 
-}  // namespace
+}
 
 int main() {
     cudaDeviceProp prop{};

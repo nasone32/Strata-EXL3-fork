@@ -1,10 +1,3 @@
-// src/kernels/cvec_parity.cpp - the control vector kernel (strata/kernels/cvec.hpp) against a host reference.
-//   1. project: h - s (h.v) v per stream and token, against double precision; the steered component is gone.
-//   2. add: h + d.
-//   3. switched off: R unchanged without a pending write; with one, R is BITWISE the write the fused read folds
-//      (fused_gr_read with apply), which is what keeps a loaded-but-off vector identical to the stock engine.
-//   4. a layer without a direction is untouched.
-
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/fused_gr.hpp"
 
@@ -51,15 +44,14 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 
-}  // namespace
+}
 
 int main() {
     constexpr int64_t L = 48, N = 2560, HC = 4, LR = 320, T = 5, D = HC * N;
-    constexpr int64_t kLayer = 7, kOff = 3;   // steered / not steered
+    constexpr int64_t kLayer = 7, kOff = 3;
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.0f, 1.0f);
 
-    // a unit direction at kLayer with a norm-2 scaled one's s = 2; nothing at kOff
     std::vector<float> dir((size_t) (L * N), 0.0f), s((size_t) L, 0.0f);
     {
         double nrm = 0.0;
@@ -70,7 +62,7 @@ int main() {
         s[(size_t) kLayer] = 2.0f;
     }
     std::string err;
-    if (!k::cvec_upload(dir, s, /*project*/ 0, 4, 44, N, HC, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
+    if (!k::cvec_upload(dir, s,  0, 4, 44, N, HC, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 2; }
     check(k::cvec().covers(kLayer) && !k::cvec().covers(kOff) && !k::cvec().covers(45), "covers(): steered layers only");
 
     std::vector<float> R((size_t) (T * D)), bo((size_t) (T * N)), inj((size_t) (T * HC));
@@ -83,7 +75,6 @@ int main() {
     up(dbo, bo);
     up(dinj, inj);
 
-    // ---- 1. project, no pending write
     std::printf("project\n");
     up(dR, R);
     k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
@@ -104,14 +95,12 @@ int main() {
                     worst = std::fmax(worst, std::fabs(g - want));
                     after += g * v[j];
                 }
-                // s = 2 reflects the component: h.v -> -h.v
                 worst_dot = std::fmax(worst_dot, std::fabs(after + dot));
             }
         std::printf("    max |err| %.3g, max |h'.v + h.v| %.3g\n", worst, worst_dot);
         check(worst < 1e-4, "project matches h - s (h.v) v (s = 2)");
         check(worst_dot < 1e-3, "the component along v is reflected (s = 2)");
     }
-    // s = 1 removes it
     s[(size_t) kLayer] = 1.0f;
     if (!k::cvec_upload(dir, s, 0, 4, 44, N, HC, err)) return 2;
     up(dR, R);
@@ -130,13 +119,11 @@ int main() {
         check(worst < 1e-3, "s = 1 projects the direction out");
     }
 
-    // ---- 4. a layer without a direction
     up(dR, R);
     k::cvec_apply(dR, kOff, T, D, nullptr, 0, nullptr, 0, false, nullptr);
     ck(cudaDeviceSynchronize(), "off layer");
     check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0, "a layer without a direction is untouched");
 
-    // ---- 3. switched off
     std::printf("switched off\n");
     k::cvec_set_enabled(false);
     check(!k::cvec_enabled(), "cvec_enabled() follows the switch");
@@ -145,7 +132,6 @@ int main() {
     ck(cudaDeviceSynchronize(), "off");
     check(std::memcmp(down(dR, R.size()).data(), R.data(), R.size() * 4) == 0, "off, no pending write: R unchanged");
     {
-        // the fused read's folded write, one token at a time, against the kernel's write-only pass
         std::vector<uint16_t> wd((size_t) (LR * D)), wu((size_t) (D * LR)), wi((size_t) (HC * D));
         std::vector<float> wn((size_t) D);
         auto bf = [&](float x) { uint32_t u; std::memcpy(&u, &x, 4); return (uint16_t) (u >> 16); };
@@ -179,7 +165,6 @@ int main() {
         check(std::memcmp(fused.data(), mine.data(), R.size() * 4) == 0,
               "off, pending write: bitwise the fused read's folded write");
         k::cvec_set_enabled(true);
-        // on, with the write: the write, then the projection (reference from the fused result)
         up(dR, R);
         k::cvec_apply(dR, kLayer, T, D, dbo, N, dinj, HC, true, nullptr);
         ck(cudaDeviceSynchronize(), "write+project");
@@ -198,11 +183,10 @@ int main() {
         check(worst < 1e-4, "on, pending write: the write, then the projection");
     }
 
-    // ---- 2. add
     std::printf("add\n");
-    for (int64_t j = 0; j < N; ++j) dir[(size_t) (kLayer * N + j)] *= 0.1f;   // d = 0.1 v, s = 1
+    for (int64_t j = 0; j < N; ++j) dir[(size_t) (kLayer * N + j)] *= 0.1f;
     s[(size_t) kLayer] = 1.0f;
-    if (!k::cvec_upload(dir, s, /*add*/ 1, 4, 44, N, HC, err)) return 2;
+    if (!k::cvec_upload(dir, s,  1, 4, 44, N, HC, err)) return 2;
     up(dR, R);
     k::cvec_apply(dR, kLayer, T, D, nullptr, 0, nullptr, 0, false, nullptr);
     ck(cudaDeviceSynchronize(), "add");

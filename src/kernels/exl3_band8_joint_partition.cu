@@ -1,45 +1,3 @@
-// src/kernels/exl3_band8_joint_partition.cu - the JOINT CPU + 2-GPU offload service-unit bench.
-//
-// PROTOTYPE, isolated like exl3_band8_gpu_parity: includes the production CUDA/HIP TU
-// (cuda/exl3.cu) for the grouped GEMV kernels and links the REAL CPU service TU
-// (src/kernels/cpu/exl3_moe.cpp, freshly compiled against the 48-byte Exl3CpuMatrix ABI).
-// No engine, loader, cache, routing or default changes; this file is built only inside the
-// STRATA_EXPERIMENTAL_BAND8_TEST focused branch (EXCLUDE_FROM_ALL).
-//
-// What one "service unit" measures (model-independent, representative window shapes only):
-//   - ONE host canonical corpus in ONE trellis layout for its whole lifetime (packed band8 by
-//     default, native with --layout native): 32 experts x MiMo 4096/2048 at a REAL layer rate
-//     (K2 or K2.5 - layers are uniform per the safetensors header survey). The native plane
-//     used for packing is freed immediately after each expert packs; there is never a full
-//     native host shadow. Scales ride a separate vec, uploaded once.
-//   - TWO GPUs with DISJOINT expert ownership (e % 2): each device pre-reserves one
-//     corpus-sized buffer plus its own stream + Exl3MoeWorkspace; only the owned half of each
-//     buffer ever holds bytes (no expert is resident on both cards). GPU0 = primary, GPU1 = peer.
-//   - Windows: T1 k8 (8 unique experts, 1 row each) and DFlash T4 k8 (32 routes over 24
-//     unique experts: 8 two-row + 16 one-row groups), rotating over the corpus with a fixed
-//     plan; t4worst (4 rows of one expert) is the K2 4-row subset probe. A group is a WHOLE
-//     expert: the CPU never duplicates GPU compute.
-//   - Cold/staging: the first `--cold` GPU0-OWNED experts of a window are treated as misses.
-//     The joint arms stage them EVERY iteration with REAL cudaMemcpyAsync (pageable host
-//     canonical -> GPU0 packed slot) INSIDE the timed region, before GPU0 compute. The device
-//     slot may already hold correct bytes: the copy is forced to count the bytes, so this arm
-//     is labeled SYNTHETIC STAGING, not a cache policy. Scales stay resident (copied once);
-//     staging bytes = trellis planes only. `--cpu S` moves the first S of those cold groups to
-//     the CPU tier and avoids those copies (S <= cold; never GPU1-peer-owned experts).
-//     `--steal` is the optional separate label where the CPU takes RESIDENT GPU0 experts.
-//   - Orchestration order (timed): GPU1 enqueue -> CPU run_rows_bg submit -> GPU0 staging H2D
-//     + grouped FFN -> F16 widen of GPU0 rows -> CPU join -> peer result D2H(pinned)/H2D +
-//     widen -> CPU F32 rows H2D directly into their parts rows -> deterministic
-//     route-ordered 1/k token sum -> stream sync. Overlap is ACTUAL: wall is compared against
-//     the per-arm event spans (each timed on its own stream, non-additive).
-//   - Numerics: GPU-kept rows must be BIT-EXACT against an all-GPU resident baseline run with
-//     the SAME forced parts; CPU rows must be byte-exact against a standalone blocking CPU job
-//     with the identical participants; CPU (int8) vs GPU (half) rows are held to the EXISTING
-//     real-model parity gate (rel RMS < 3%, rel max < 12%; that reference measures ~0.9% RMS).
-//     The band8-vs-native CPU byte proof is the existing 39-check battery, not re-run here.
-//
-// Scope guard: --smoke is the audited checkpoint ONLY. The full matrix (2 layouts x T1/T4 x
-// cold 0/2/4 x CPU 0/1/2/4 x W 8/12) runs only after the personal audit.
 #include "cuda/exl3.cu"
 #include "strata/kernels/cpu/exl3_moe.hpp"
 #include "kernels/cpu/exl3_moe_fixture.hpp"
@@ -82,7 +40,6 @@ double jpct(std::vector<double> v, double p) {
     return v[(size_t) std::min<double>((double) (v.size() - 1), std::ceil(p * (v.size() - 1)))];
 }
 
-// Device-tagged buffer: every operation runs with `dev` current, so two cards never alias.
 template <class T> struct JDevBuf {
     int dev = 0; T* p = nullptr; size_t count = 0;
     JDevBuf() = default;
@@ -110,15 +67,13 @@ template <class T> struct JPinBuf {
     JPinBuf(const JPinBuf&) = delete; JPinBuf& operator=(const JPinBuf&) = delete;
 };
 
-// Benchmark-only merge helpers, bounds-checked: widen F16 rows into F32 parts at mapped rows,
-// and the deterministic route-ordered 1/k token sum (ascending j, one multiply at the end).
 __global__ void jw_widen_scatter(const uint16_t* __restrict__ src, const int* __restrict__ row_map,
                                  int rows, int n, float* __restrict__ parts, int parts_rows) {
     const int idx = blockIdx.x * (int) blockDim.x + threadIdx.x;
     if (idx >= rows * n) return;
     const int r = idx / n, c = idx - r * n;
     const int dst = row_map[r];
-    if (dst < 0 || dst >= parts_rows) return;             // bounded: a bad map row never writes
+    if (dst < 0 || dst >= parts_rows) return;
     parts[(size_t) dst * n + c] = __half2float(__ushort_as_half(src[(size_t) r * n + c]));
 }
 __global__ void jw_row_sum(const float* __restrict__ parts, const int* __restrict__ token_route_row,
@@ -127,7 +82,7 @@ __global__ void jw_row_sum(const float* __restrict__ parts, const int* __restric
     if (idx >= tokens * n) return;
     const int t = idx / n;
     float acc = 0.f;
-    for (int j = 0; j < k; ++j) {                          // deterministic ascending route order
+    for (int j = 0; j < k; ++j) {
         const int rr = token_route_row[t * k + j];
         if (rr < 0 || rr >= routes_cap) continue;
         acc += parts[(size_t) rr * n + (idx - t * n)];
@@ -135,34 +90,30 @@ __global__ void jw_row_sum(const float* __restrict__ parts, const int* __restric
     out[idx] = w * acc;
 }
 
-struct JGeo { const char* name; int k, ff, bits, hb; };    // UNIFORM trio (real MiMo layers are uniform)
+struct JGeo { const char* name; int k, ff, bits, hb; };
 const JGeo kJGeos[] = { {"k2", 4096, 2048, 2, 0}, {"k25", 4096, 2048, 2, 1} };
 
-// One window over the corpus: group-major route order, token map, token-major sum table.
 struct JWin {
     const char* pattern = "";
     int first_expert = 0, groups = 0, routes = 0, widest = 1, tokens = 1, k_top = 1;
-    std::vector<int> experts, rows, first;      // per group
-    std::vector<int> input_rows;                // route -> token
-    std::vector<int> token_route_row;           // [t * k_top + j] -> route
+    std::vector<int> experts, rows, first;
+    std::vector<int> input_rows;
+    std::vector<int> token_route_row;
 };
 
-struct JCorpus {                               // ONE host canonical layout, whole lifetime
+struct JCorpus {
     const JGeo* G = nullptr; int experts = 0; bool packed = false;
-    size_t wg = 0, wu = 0, wd = 0, per_expert = 0;   // u16 words
-    std::vector<uint16_t> tre;                 // PAGEABLE host canonical (the RAM source)
+    size_t wg = 0, wu = 0, wd = 0, per_expert = 0;
+    std::vector<uint16_t> tre;
     std::vector<uint16_t> scales;
     double pack_ms = 0;
-    size_t plane_off(int e, int plane) const { // 0 gate 1 up 2 down
+    size_t plane_off(int e, int plane) const {
         const size_t base = (size_t) e * per_expert;
         return plane == 2 ? base + wg + wu : plane == 1 ? base + wg : base;
     }
     size_t scale_off(int e, int plane) const { return ((size_t) e * 3 + plane) * (size_t) (G->k + G->ff); }
 };
 
-// GPU-proto fixture order (BenchCorpus): per expert gate/up/down trellis words from
-// mt19937(20261106 + geo), then all scales +- (0.10 + rng%32*0.001). The native plane used by
-// the packer is a per-expert temporary, freed right after its pack - never a corpus shadow.
 void jcorpus_build(JCorpus& c, const JGeo& g, int experts, bool packed, int geo_idx) {
     c.G = &g; c.experts = experts; c.packed = packed;
     const int pw = 16 * g.bits + 8 * g.hb;
@@ -186,7 +137,7 @@ void jcorpus_build(JCorpus& c, const JGeo& g, int experts, bool packed, int geo_
                                                                  dk[plane], dn[plane], g.bits, g.hb);
             else
                 std::memcpy(dst, native.data(), words * 2);
-            native.clear();                                  // temporary native plane freed at once
+            native.clear();
             native.shrink_to_fit();
         }
     c.pack_ms = jms(pack0);
@@ -194,7 +145,6 @@ void jcorpus_build(JCorpus& c, const JGeo& g, int experts, bool packed, int geo_
     for (auto& v : c.scales) v = jhalf((0.10f + (rng() % 32) * 0.001f) * (rng() % 2 ? 1 : -1));
 }
 
-// Fixed window plans over the corpus.
 JWin jmake_t1(const JCorpus& c, int first) {
     JWin w; w.pattern = "t1"; w.first_expert = first; w.groups = 8; w.routes = 8; w.widest = 1;
     w.tokens = 1; w.k_top = 8;
@@ -210,12 +160,11 @@ JWin jmake_t4(const JCorpus& c, int first, std::mt19937& rr) {
     for (int i = 0; i < 24; ++i) w.experts[(size_t) i] = (first + i) % c.experts;
     std::vector<int> idx(24); for (int i = 0; i < 24; ++i) idx[(size_t) i] = i;
     std::shuffle(idx.begin(), idx.end(), rr);
-    for (int i = 0; i < 8; ++i) w.rows[(size_t) idx[(size_t) i]] = 2;   // 8 two-row + 16 one-row
+    for (int i = 0; i < 8; ++i) w.rows[(size_t) idx[(size_t) i]] = 2;
     w.routes = 32; w.widest = 2; w.tokens = 4; w.k_top = 8;
     int prefix = 0; w.first.clear();
     for (int g = 0; g < 24; ++g) { w.first.push_back(prefix); prefix += w.rows[(size_t) g]; }
     w.input_rows.resize(32); for (int r = 0; r < 32; ++r) w.input_rows[(size_t) r] = r % 4;
-    // token-major table: token t owns routes r with r % 4 == t, ascending (deterministic order)
     std::vector<std::vector<int>> by_token(4);
     for (int r = 0; r < 32; ++r) by_token[(size_t) (r % 4)].push_back(r);
     w.token_route_row.clear();
@@ -230,33 +179,27 @@ JWin jmake_worst(const JCorpus& c, int expert) {
     return w;
 }
 
-// One device's descriptor subset for a window variant. Host mirrors stay alive for the run.
 struct JDevPlan {
     std::vector<Exl3Mat> hg, hu, hd;
-    std::vector<int> first, rows, input_rows, route_row;   // route_row: local route -> GLOBAL route
+    std::vector<int> first, rows, input_rows, route_row;
     int groups = 0, routes = 0, rates[3] = {0,0,0}, parts[3] = {0,0,0};
     std::unique_ptr<JDevBuf<Exl3Mat>> dg, du, dd;
     std::unique_ptr<JDevBuf<int>> dfirst, drows, dinput, droute;
 };
 
-struct JGpu {                                   // per-device context: stream + workspace + buffers
+struct JGpu {
     int dev = 0; bool band8 = true; cudaStream_t st = nullptr;
     std::unique_ptr<Exl3MoeWorkspace> ws;
     std::unique_ptr<JDevBuf<uint16_t>> corpus, scales, x16, out16, stage16;
-    std::unique_ptr<JDevBuf<float>> parts, sum;             // GPU0 only
-    // GPU0 only, PER-WINDOW merge maps (a shared buffer uploaded once would serve window 1's
-    // map to window 0 - the t4 windows genuinely differ):
-    //   sum_map[w]:  token-major route table of window w for the 1/k sum
-    //   peer_map[w]: the PEER plan's local->global route map of window w, mirrored on dev0
-    //                (a dev1 pointer is unreadable from a dev0 kernel without peer mapping)
+    std::unique_ptr<JDevBuf<float>> parts, sum;
     std::vector<std::unique_ptr<JDevBuf<int>>> sum_map, peer_map;
     ~JGpu() {
         if (!st) return;
         int prev = -1; if (cudaGetDevice(&prev) == cudaSuccess) {
             (void) cudaSetDevice(dev);
-            (void) cudaStreamSynchronize(st);   // drain before destroy: the fault-injection
-            (void) cudaStreamDestroy(st);       // unwind frees pinned staging while the peer's
-            (void) cudaSetDevice(prev);         // D2H may still reference it
+            (void) cudaStreamSynchronize(st);
+            (void) cudaStreamDestroy(st);
+            (void) cudaSetDevice(prev);
         }
     }
 };
@@ -276,8 +219,6 @@ Exl3Mat jmat(const JCorpus& c, const JGpu& g, int e, int plane) {
     return m;
 }
 
-// Build + upload one device subset; forced parts validated against the LDS budget (the same
-// check win_plan_upload applies) so every arm of a comparison launches the SAME kernel shape.
 void jplan_build(JDevPlan& p, const JCorpus& c, const JGpu& g, const JWin& w,
                  const std::vector<int>& group_subset, int forced, bool fused) {
     p.groups = (int) group_subset.size();
@@ -300,8 +241,8 @@ void jplan_build(JDevPlan& p, const JCorpus& c, const JGpu& g, const JWin& w,
         }
     }
     p.routes = prefix;
-    if (prefix == 0) {                       // an EMPTY subset (e.g. t4worst's idle peer) is
-        p.dg.reset(); p.du.reset(); p.dd.reset();   // legal: no plan, no buffers, nothing launched
+    if (prefix == 0) {
+        p.dg.reset(); p.du.reset(); p.dd.reset();
         p.dfirst.reset(); p.drows.reset(); p.dinput.reset(); p.droute.reset();
         return;
     }
@@ -336,13 +277,12 @@ struct JCellCfg {
     bool steal = false, packed = true;
 };
 
-// Partition metadata for one window - the ownership proof that runs BEFORE any GPU work.
 struct JPartition {
-    std::vector<int> g0_groups, g1_groups, cpu_groups;       // window group indices per role
-    std::vector<int> cold_groups;                            // GPU0-owned miss groups, window order
-    std::vector<int> staged_groups;                          // cold minus CPU-taken
-    std::vector<int> served_by;                              // route -> 0 G0 / 1 G1 / 2 CPU
-    std::vector<int> g0_joint;                               // GPU0's joint compute set
+    std::vector<int> g0_groups, g1_groups, cpu_groups;
+    std::vector<int> cold_groups;
+    std::vector<int> staged_groups;
+    std::vector<int> served_by;
+    std::vector<int> g0_joint;
     int cpu_routes = 0;
 };
 JPartition jpartition(const JWin& w, const JCellCfg& cfg) {
@@ -354,7 +294,6 @@ JPartition jpartition(const JWin& w, const JCellCfg& cfg) {
     jreq((int) p.g0_groups.size() >= cfg.cold, "cold exceeds GPU0-owned groups in window");
     for (int i = 0; i < cfg.cold; ++i) p.cold_groups.push_back(p.g0_groups[(size_t) i]);
     if (cfg.steal) {
-        // resident-steal label: CPU takes GPU0 RESIDENT experts (never the cold ones)
         std::vector<int> resident;
         for (int g : p.g0_groups)
             if (std::find(p.cold_groups.begin(), p.cold_groups.end(), g) == p.cold_groups.end())
@@ -385,39 +324,17 @@ JPartition jpartition(const JWin& w, const JCellCfg& cfg) {
     return p;
 }
 
-// Per-iteration metrics. `cpu_us` is SUBMISSION-TO-JOIN latency (completion OBSERVED by the
-// caller), measured from just after run_rows_bg returns (i.e. AFTER the GPU1 enqueue block) to
-// the join's return: it spans the host's own GPU0 staging/FFN/widen enqueues - including any
-// pageable-H2D host blocking - plus the residual CPU wait, and the job may have finished
-// before the join was reached. It is an UPPER BOUND on CPU service, never CPU-hardware
-// compute time; policy budgeting should use the join residual and the end wall.
-// `join_us` is the residual wait inside run_rows_join itself.
 struct JIter { double wall_ms = 0, submit_us = 0, join_us = 0, cpu_us = 0, g0_ms = 0, g1_ms = 0; };
 
-// RAII drain for a background CPU job: if anything between run_rows_bg and run_rows_join
-// throws (a GPU enqueue/copy error unwinding this stack), the selection tables ids/t/r and the
-// pinned in/out buffers MUST stay alive until the pool has stopped writing them. Declare this
-// guard AFTER those locals: it unwinds first, joins the job while they are still alive, and
-// never swallows the in-flight exception (the join itself is best-effort in the destructor).
 struct JBgpDrain {
     Exl3CpuMoe* svc = nullptr; bool pending = false;
     ~JBgpDrain() {
         if (pending) {
             pending = false;
-            try { svc->run_rows_join(); } catch (...) {}   // keep the original exception
+            try { svc->run_rows_join(); } catch (...) {}
         }
     }
 };
-// Scoped GPU drain: declared FIRST in jrun_unit (destroyed LAST, after JBgpDrain has joined
-// the CPU job and after the selection tables freed), so an exception anywhere in the unit
-// still synchronizes BOTH device-owned streams BEFORE control returns to jrun_cell/caller,
-// where pinned staging (g1's queued D2H target) and device buffers would be freed during
-// outer unwinding. The bench has no device-side spin kernels, and the CPU job is joined
-// FIRST, so these host stream syncs cannot deadlock on the pool. Disabled on the normal path
-// right after the final g0 stream sync (the g1 done event was already host-confirmed), so a
-// normal iteration pays NO extra synchronization. A LOST GPU context is not recovery-tested:
-// the guarantee is unwind safety up to process exit, not context repair. Best-effort only -
-// the original exception is preserved.
 struct JStreamDrain {
     JGpu* g0 = nullptr; JGpu* g1 = nullptr; bool enabled = false;
     ~JStreamDrain() {
@@ -432,23 +349,17 @@ struct JStreamDrain {
         }
     }
 };
-// Bench-only fault injection (PARFAULT=after_peer_enqueue | after_submit): throws on the host
-// at the named point, so the RAII drain paths can be verified (join ran, both streams drained,
-// no use after free, process exits with this known error instead of hanging). Never in sweeps.
 bool jfault_is(const char* which) {
     const char* f = std::getenv("PARFAULT");
     return f && !std::strcmp(f, which);
 }
 
-struct JResult {                                // host copies when validating
+struct JResult {
     bool have = false;
     std::vector<float> parts, sum;
-    std::vector<float> cpu_rows;                // pinned CPU rows snapshot
+    std::vector<float> cpu_rows;
 };
 
-// The whole joint service unit. baseline=true runs the all-GPU resident reference instead
-// (no staging, no CPU; GPU0 computes every owned group; the peer merge path is identical).
-// validate=true prefills parts with a 0x7f byte sentinel and proves every row was written.
 JResult jrun_unit(const JWin& w, const JPartition& part, JGpu& g0, JGpu& g1,
                   const JDevPlan& p0, const JDevPlan& p1, const JCorpus& c, Exl3CpuMoe* svc,
                   float* cpu_x, JPinBuf<float>* cpu_out, JPinBuf<uint16_t>* g1_stage,
@@ -458,13 +369,8 @@ JResult jrun_unit(const JWin& w, const JPartition& part, JGpu& g0, JGpu& g1,
     const int H = c.G->k, FF = c.G->ff, N = c.G->k;
     const JDevFn dev = g0.band8 ? moe_run_experts_grouped_dev<true> : moe_run_experts_grouped_dev<false>;
     JResult res;
-    // FIRST-declared local: on unwind this drains both GPU streams AFTER JBgpDrain has joined
-    // the CPU job and BEFORE any outer scope frees the pinned staging or device buffers.
     JStreamDrain sd{&g0, &g1, true};
     const auto t0 = Clock::now();
-    // ---- GPU1 (peer) first: grouped FFN + D2H into pinned staging + done event ----
-    // (an empty peer plan - a one-expert window like t4worst - launches nothing and the
-    //  done event records immediately, so the merge path below is unchanged)
     if (p1.routes > 0) {
         jck(cudaSetDevice(g1.dev));
         JTR("g1 begin");
@@ -482,16 +388,15 @@ JResult jrun_unit(const JWin& w, const JPartition& part, JGpu& g0, JGpu& g1,
         JTR("g1 d2h+event enqueued");
     } else {
         jck(cudaSetDevice(g1.dev));
-        jck(cudaEventRecord(ev_g1_done, g1.st));   // nothing to wait for; keep the flow uniform
+        jck(cudaEventRecord(ev_g1_done, g1.st));
         if (it) jck(cudaEventRecord(ev_g1_compute[0], g1.st)), jck(cudaEventRecord(ev_g1_compute[1], g1.st));
     }
     if (jfault_is("after_peer_enqueue"))
         throw std::runtime_error("PARFAULT(after_peer_enqueue): bench-only injected fault");
-    // ---- CPU submit (bg; the ids/t/r tables live until the join below) ----
     Clock::time_point ts0{}, ts1{}, tj0{}, tj1{};
     const bool cpu_job = !baseline && part.cpu_routes > 0;
     std::vector<int> ids, tt, rr;
-    JBgpDrain bgp{svc};          // declared after ids/tt/rr: unwinds first, drains on throw
+    JBgpDrain bgp{svc};
     if (cpu_job) {
         for (int g : part.cpu_groups)
             for (int j = 0; j < w.rows[(size_t) g]; ++j) {
@@ -508,7 +413,6 @@ JResult jrun_unit(const JWin& w, const JPartition& part, JGpu& g0, JGpu& g1,
         if (jfault_is("after_submit"))
             throw std::runtime_error("PARFAULT(after_cpu_submit): bench-only injected fault");
     }
-    // ---- GPU0: SYNTHETIC STAGING (forced copy each iteration) + grouped FFN + widen ----
     jck(cudaSetDevice(g0.dev));
     JTR("g0 begin");
     if (validate)
@@ -523,9 +427,6 @@ JResult jrun_unit(const JWin& w, const JPartition& part, JGpu& g0, JGpu& g1,
                                 c.per_expert * 2, cudaMemcpyHostToDevice, g0.st));
         }
     JTR("g0 staging enqueued");
-    // An EMPTY primary plan (every GPU0-owned group taken by the CPU, e.g. t1 cold4 cpu4 or
-    // t4worst cold1 cpu1) launches nothing; the span events still record back-to-back (~0) and
-    // the merge below reads only peer/CPU rows - never GPU0's out16.
     if (p0.routes > 0) {
         jreq(dev(p0.dg->p, p0.du->p, p0.dd->p, p0.dfirst->p, p0.drows->p, p0.groups, p0.routes,
                  w.widest, g0.x16->p, g0.st, *g0.ws, H, p0.dinput->p, H, FF, N, 2, true,
@@ -542,7 +443,6 @@ JResult jrun_unit(const JWin& w, const JPartition& part, JGpu& g0, JGpu& g1,
         jck(cudaGetLastError());
     }
     JTR("g0 widen enqueued");
-    // ---- CPU join, then peer transfer + widen, then CPU F32 rows, then the 1/k sum ----
     if (cpu_job) {
         tj0 = Clock::now();
         svc->run_rows_join();
@@ -578,8 +478,7 @@ JResult jrun_unit(const JWin& w, const JPartition& part, JGpu& g0, JGpu& g1,
         jck(cudaGetLastError());
     }
     jck(cudaStreamSynchronize(g0.st));
-    sd.enabled = false;   // g0 drained; g1's done event was host-confirmed above - normal path
-                          // pays no extra sync, and the guard goes quiet for this return
+    sd.enabled = false;
     JTR("g0 stream synced");
     if (it) {
         it->wall_ms = jms(t0);
@@ -617,19 +516,16 @@ JResult jrun_unit(const JWin& w, const JPartition& part, JGpu& g0, JGpu& g1,
 
 struct JCellReport {
     double wall_p50 = 0, wall_p95 = 0, submit_p50 = 0, join_p50 = 0, cpu_p50 = 0, g0_p50 = 0, g1_p50 = 0;
-    double tail_p50 = 0;                       // wall - max(g0 span, g1 span): the non-hidden
-                                               // merge/transfer/sync tail (NOT a utilization proof)
+    double tail_p50 = 0;
     double staging_mib = 0, avoided_mib = 0, xfer_kib = 0;
     size_t gpu_bitdiff = 0, cpu_bitdiff = 0, sum_bitdiff = 0;
     double cpu_gpu_rms = 0, cpu_gpu_max = 0;
     bool finite = true, coverage = true, bg_ok = true;
     int joins = 0, bg_workers = 0;
     long long fills = 0, cache_bytes = 0;
-    std::vector<double> it_wall, it_g0, it_g1, it_cpu, it_submit, it_join;   // per-iteration
+    std::vector<double> it_wall, it_g0, it_g1, it_cpu, it_submit, it_join;
 };
 
-// One cell: per-window plans (joint + all-GPU baseline), warmup with full validation on the
-// first window, then the timed loop rotating windows over the corpus.
 JCellReport jrun_cell(const JCellCfg& cfg, const JCorpus& c, JGpu& g0, JGpu& g1,
                       std::vector<JWin>& wins, Exl3CpuMoe* svc, float* cpu_x,
                       JPinBuf<float>* cpu_out, JPinBuf<uint16_t>* g1_stage,
@@ -637,9 +533,6 @@ JCellReport jrun_cell(const JCellCfg& cfg, const JCorpus& c, JGpu& g0, JGpu& g1,
                       const char* label) {
     const int H = c.G->k, N = c.G->k;
     JCellReport rep;
-    // The merge maps are PER-CELL state on the shared JGpu: drop any a previous cell left
-    // (all its GPU work is synced), or this cell would widen through the stale window maps -
-    // the matrix exposed exactly that after t1 cells ran before t4 in one process.
     g0.sum_map.clear();
     g0.peer_map.clear();
     std::vector<std::unique_ptr<JDevPlan>> p1(wins.size()), p0j(wins.size()), p0b(wins.size());
@@ -653,9 +546,6 @@ JCellReport jrun_cell(const JCellCfg& cfg, const JCorpus& c, JGpu& g0, JGpu& g1,
         jplan_build(*p0j[wi], c, g0, w, parts[wi].g0_joint, cfg.parts, true);
         p0b[wi].reset(new JDevPlan());
         jplan_build(*p0b[wi], c, g0, w, parts[wi].g0_groups, cfg.parts, true);
-        // PER-WINDOW GPU0 merge maps: the token-major sum table and the peer plan's local ->
-        // global route map (mirrored on dev0; uploaded once per window, outside all timing).
-        // An empty peer plan (t4worst) gets a 1-int placeholder that is never dereferenced.
         g0.sum_map.emplace_back(new JDevBuf<int>(g0.dev, std::max<size_t>(1, w.token_route_row.size())));
         if (!w.token_route_row.empty()) g0.sum_map.back()->put(w.token_route_row);
         g0.peer_map.emplace_back(new JDevBuf<int>(g0.dev, std::max<size_t>(1, p1[wi]->route_row.size())));
@@ -666,16 +556,12 @@ JCellReport jrun_cell(const JCellCfg& cfg, const JCorpus& c, JGpu& g0, JGpu& g1,
     rep.staging_mib = 0; rep.avoided_mib = 0; rep.xfer_kib = 0;
     for (size_t wi = 0; wi < wins.size(); ++wi) {
         rep.staging_mib += parts[wi].staged_groups.size() * per_expert_mib;
-        // H2D bytes AVOIDED by the CPU tier = cold experts NOT staged. This is the CPU row
-        // count only in the miss-offload arms; a resident-steal group was never a miss, so
-        // cold0 steal avoids ZERO copies (its earlier cpu_groups.size() reporting was wrong).
         rep.avoided_mib += (parts[wi].cold_groups.size() - parts[wi].staged_groups.size())
                            * per_expert_mib;
         rep.xfer_kib += (p1[wi]->routes * N * 2 * 2 + parts[wi].cpu_routes * N * 4) / 1024.0;
     }
     rep.staging_mib /= wins.size(); rep.avoided_mib /= wins.size(); rep.xfer_kib /= wins.size();
     svc->set_threads(cfg.workers);
-    // warmup; the first iteration validates against the all-GPU baseline of its window
     for (int i = 0; i < cfg.warmup; ++i) {
         const size_t wi = (size_t) i % wins.size();
         JIter dummy;
@@ -689,7 +575,7 @@ JCellReport jrun_cell(const JCellCfg& cfg, const JCorpus& c, JGpu& g0, JGpu& g1,
                                      *g0.sum_map[wi], *g0.peer_map[wi], true, true, nullptr);
             const JWin& w = wins[wi];
             const JPartition& pp = parts[wi];
-            for (float v : jr.parts) {                    // coverage: 0x7f7f7f7f sentinel gone
+            for (float v : jr.parts) {
                 uint32_t u; std::memcpy(&u, &v, 4);
                 if (u == 0x7f7f7f7fu) rep.coverage = false;
                 if (!std::isfinite(v)) rep.finite = false;
@@ -713,14 +599,11 @@ JCellReport jrun_cell(const JCellCfg& cfg, const JCorpus& c, JGpu& g0, JGpu& g1,
                 std::fflush(stdout);
             }
             for (float v : jr.sum) if (!std::isfinite(v)) rep.finite = false;
-            for (int r = 0; r < w.routes; ++r)            // GPU-kept rows BIT EXACT vs baseline
+            for (int r = 0; r < w.routes; ++r)
                 if (pp.served_by[(size_t) r] != 2)
                     rep.gpu_bitdiff += std::memcmp(jr.parts.data() + (size_t) r * N,
                                                    base.parts.data() + (size_t) r * N, N * 4) != 0;
             if (pp.cpu_routes > 0) {
-                // CPU rows byte-exact vs a standalone blocking job, identical participants.
-                // solo is indexed by GLOBAL route id (run_rows writes at r[i]*out_stride),
-                // so it must span the whole window's route capacity, not the CPU row count.
                 std::vector<int> ids, tt, rr;
                 for (int g : pp.cpu_groups)
                     for (int j = 0; j < w.rows[(size_t) g]; ++j) {
@@ -740,7 +623,6 @@ JCellReport jrun_cell(const JCellCfg& cfg, const JCorpus& c, JGpu& g0, JGpu& g1,
                                                        jr.cpu_rows.data() + (size_t) i2 * N, N * 4) != 0;
                         ++i2;
                     }
-                // CPU (int8) vs GPU baseline rows: the EXISTING real-model gate, 3% RMS / 12% max
                 double worst_rms = 0, worst_max = 0;
                 int i3 = 0;
                 for (int g : pp.cpu_groups)
@@ -760,7 +642,6 @@ JCellReport jrun_cell(const JCellCfg& cfg, const JCorpus& c, JGpu& g0, JGpu& g1,
                     }
                 rep.cpu_gpu_rms = worst_rms; rep.cpu_gpu_max = worst_max;
             }
-            // final sum: host recompute in the same deterministic order (bit-equal expected)
             for (int t = 0; t < w.tokens; ++t)
                 for (int q = 0; q < N; ++q) {
                     float acc = 0.f;
@@ -771,7 +652,6 @@ JCellReport jrun_cell(const JCellCfg& cfg, const JCorpus& c, JGpu& g0, JGpu& g1,
                 }
         }
     }
-    // timed loop (windows rotate; the fixed plan decides who is cold/CPU each window)
     std::vector<double> wall, submit, join, cpus, g0s, g1s;
     rep.joins = 0;
     for (int i = 0; i < cfg.iters; ++i) {
@@ -831,7 +711,7 @@ void jsetup_gpu(const JCorpus& c, JGpu& g, int dev, bool primary, const std::vec
     g.ws->reserve_small_m(32, 24, c.G->k, c.G->ff, c.G->k);
     g.corpus.reset(new JDevBuf<uint16_t>(dev, (size_t) c.experts * c.per_expert));
     g.scales.reset(new JDevBuf<uint16_t>(dev, c.scales.size()));
-    g.scales->put(c.scales);                       // scales resident once, whole run
+    g.scales->put(c.scales);
     g.x16.reset(new JDevBuf<uint16_t>(dev, hx16.size()));
     g.x16->put(hx16);
     g.out16.reset(new JDevBuf<uint16_t>(dev, (size_t) 32 * c.G->k));
@@ -840,7 +720,6 @@ void jsetup_gpu(const JCorpus& c, JGpu& g, int dev, bool primary, const std::vec
         g.parts.reset(new JDevBuf<float>(dev, (size_t) 32 * c.G->k));
         g.sum.reset(new JDevBuf<float>(dev, (size_t) 4 * c.G->k));
     }
-    // only the OWNED half of the corpus buffer is written (disjoint residency: e % 2 == dev)
     for (int e = dev; e < c.experts; e += 2)
         jck(cudaMemcpy(g.corpus->p + (size_t) e * c.per_expert, c.tre.data() + (size_t) e * c.per_expert,
                        c.per_expert * 2, cudaMemcpyHostToDevice));
@@ -860,7 +739,6 @@ struct JEvents {
     }
 };
 
-// CPU service registered on the SAME canonical host bytes (layout follows the corpus).
 void jregister_cpu(Exl3CpuMoe& svc, const JCorpus& c) {
     const JGeo& G = *c.G;
     const int dk[3] = { G.k, G.k, G.ff }, dn[3] = { G.ff, G.ff, G.k };
@@ -933,7 +811,6 @@ int joint_main(int argc, char** argv) {
         return nullptr;
     };
 
-    // half-exact activations: the GPU proto f16 pattern; the CPU consumes the SAME values as f32
     const int H = kJGeos[0].k;
     std::vector<uint16_t> hx16((size_t) 4 * H);
     for (size_t i = 0; i < hx16.size(); ++i) hx16[i] = jhalf(((int) (i % 97) - 48) * 0.001f);
@@ -956,19 +833,16 @@ int joint_main(int argc, char** argv) {
                 cfg.packed ? "Band8(cache0,swizzle0)" : "Native");
 
     if (smoke) {
-        // The audited smoke set ONLY - STOP before the full matrix. Includes the EMPTY-PRIMARY
-        // (t1 cold4 cpu4), EMPTY-PEER (t4worst) and FULL-CPU (t4worst cold1 cpu1: both empty)
-        // cells, each in both layouts.
         struct Smoke { const char* geo; const char* pat; int cold, cpu, W; bool packed; bool steal; };
         const Smoke cells[] = {
             {"k2", "t1", 2, 0, 8, true, false}, {"k2", "t1", 2, 1, 8, true, false},
             {"k2", "t1", 2, 2, 8, true, false},
             {"k25", "t4", 2, 0, 12, true, false}, {"k25", "t4", 2, 1, 12, true, false},
-            {"k2", "t1", 4, 4, 8, true, false},       // all four primary groups on CPU
-            {"k2", "t4worst", 1, 1, 12, true, false}, // full CPU: primary AND peer both empty
-            {"k2", "t1", 4, 4, 8, false, false},      // native-layout counterparts
+            {"k2", "t1", 4, 4, 8, true, false},
+            {"k2", "t4worst", 1, 1, 12, true, false},
+            {"k2", "t1", 4, 4, 8, false, false},
             {"k2", "t4worst", 1, 1, 12, false, false},
-            {"k2", "t1", 0, 1, 8, true, true},        // hot steal: must report avoided_MiB=0.00
+            {"k2", "t1", 0, 1, 8, true, true},
         };
         const char* cur_geo = "";
         bool cur_packed = true;
@@ -977,7 +851,6 @@ int joint_main(int argc, char** argv) {
         int failures = 0;
         for (const Smoke& s : cells) {
             if (std::strcmp(cur_geo, s.geo) != 0 || cur_packed != s.packed) {
-                // per (geo, layout) corpus + GPU residency, reused by its cells
                 cur_geo = s.geo; cur_packed = s.packed;
                 const JGeo* G = find_geo(s.geo);
                 jreq(G != nullptr, "unknown geo");
@@ -1011,12 +884,6 @@ int joint_main(int argc, char** argv) {
         return 0;
     }
     if (matrix) {
-        // ---- the bounded full matrix, ONE persistent process ----
-        // Groups are (geo, layout); each group materializes its OWN corpus (packed cells never
-        // see a native shadow and vice versa), sets up both GPUs once, and runs every cell with
-        // a fresh CPU service. Sweep 0 runs groups and cells in build order; sweep 1 runs BOTH
-        // reversed, so first-position effects cannot alias onto a layout/rate. Every cell logs a
-        // PARMXCSV summary plus one PARITCSV line per timed iteration; nothing is dropped.
         struct Mx { const char* geo; const char* pat; int cold, cpu, W; bool steal; };
         auto build_cells = [](const char* geo) {
             std::vector<Mx> v;
@@ -1025,7 +892,7 @@ int joint_main(int argc, char** argv) {
                     v.push_back({geo, pat, 0, 0, W, false});
                     for (int cold : {2, 4})
                         for (int cpu = 0; cpu <= cold; ++cpu) v.push_back({geo, pat, cold, cpu, W, false});
-                    v.push_back({geo, pat, 0, 1, W, true});   // resident-steal label (0 miss)
+                    v.push_back({geo, pat, 0, 1, W, true});
                     v.push_back({geo, pat, 0, 2, W, true});
                 }
                 v.push_back({geo, "t4worst", 1, 0, W, false});
@@ -1100,7 +967,6 @@ int joint_main(int argc, char** argv) {
                     "complete; STOP for audit)\n", cfg.sweeps, cfg.iters, build_cells("k2").size());
         return 0;
     }
-    // single-cell mode (the post-audit matrix driver)
     const JGeo* G = find_geo(cfg.geo);
     jreq(G != nullptr, "unknown geo");
     JCorpus corpus;
@@ -1120,7 +986,7 @@ int joint_main(int argc, char** argv) {
     return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     try {
@@ -1131,4 +997,4 @@ int main(int argc, char** argv) {
     }
 }
 
-#endif  // STRATA_WMMA_GFX11
+#endif

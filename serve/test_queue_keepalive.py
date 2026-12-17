@@ -30,7 +30,7 @@ class QueueKeepAlive(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def test_a_queued_stream_gets_keep_alives_then_its_answer(self):
-        self.svc.fifo.acquire()                           # another request holds the turn
+        self.svc.fifo.acquire()
         c = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
         self.addCleanup(c.close)
         body = {"stream": True, "messages": [{"role": "user", "content": "hi"}]}
@@ -45,7 +45,7 @@ class QueueKeepAlive(unittest.TestCase):
         self.svc.fifo.release()
         rest = r.read()
         self.assertIn(b"[DONE]", rest)
-        self.assertIn(b'"finish_reason": "stop"', rest)     # the answer ran once the turn was free
+        self.assertIn(b'"finish_reason": "stop"', rest)
         self.assertEqual(self.svc.status["queued"], 0)
 
     def test_a_request_cancelled_while_queued_never_takes_the_turn(self):
@@ -62,7 +62,7 @@ class QueueKeepAlive(unittest.TestCase):
         self.assertEqual([k for k, _ in rest], ["done"])
         self.assertEqual(rest[0][1]["finish"], "cancel")
         self.assertEqual(self.svc.status["queued"], 0)
-        self.assertTrue(self.svc.fifo.locked())            # still the other request's: we never held it
+        self.assertTrue(self.svc.fifo.locked())
 
     def test_closing_a_queued_request_is_no_longer_queued(self):
         self.svc.fifo.acquire()

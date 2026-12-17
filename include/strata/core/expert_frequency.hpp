@@ -4,10 +4,6 @@
 #include <stdexcept>
 
 namespace strata::core {
-// Bounded, aging frequency history. Count once per routed row; age once per service
-// window, not per expert. Prefill callers average counts over their token rows so
-// a large chunk does not dominate hundreds of subsequent decode tokens.
-// No device storage and no allocation in the hot path.
 struct ExpertFrequency {
     std::array<float, 512> count{};
     uint32_t windows = 0;
@@ -17,4 +13,4 @@ struct ExpertFrequency {
         for (int i = 0; i < n; ++i) if (ids[i] >= 0 && ids[i] < (int) count.size()) count[ids[i]] += weight;
     }
 };
-} // namespace strata::core
+}

@@ -1,8 +1,3 @@
-// metal/src/engine/missing.cpp - what a kernel entry point that has no Metal implementation yet does when called.
-//
-// Default: say which one and stop (exit code 86), so a run never continues on outputs nobody wrote.
-// STRATA_METAL_STUBS=log: say it once per entry point and return (outputs untouched) - for listing which entry points a
-// code path reaches, never for answers.
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -27,20 +22,16 @@ void missing(const char* name) {
     if (seen.insert(name).second) std::fprintf(stderr, "strata metal: STUB %s\n", name);
 }
 
-}  // namespace strata::metal_engine
+}
 
-// ---- entry points the shared host loop asks every request, with nothing to do on Metal yet
 #include "strata/kernels/cvec.hpp"
 namespace strata::kernels {
-// no control vector on Metal (--control-vector-scaled is not ported): the empty one, `loaded()` false
 const Cvec& cvec() {
     static const Cvec none{};
     return none;
 }
-}  // namespace strata::kernels
+}
 
-// an uncaught exception or abort on the Metal build prints where it came from (macOS gives no core dump by default and
-// lldb needs a debugging permission a user's session may not have)
 #include <csignal>
 #include <signal.h>
 #include <execinfo.h>
@@ -56,7 +47,6 @@ namespace {
     std::abort();
 }
 const bool g_terminate_set = (std::set_terminate(metal_terminate), true);
-// a crash (SIGSEGV / SIGBUS) prints its call stack too: macOS keeps no report for a command-line process by default
 void metal_crash(int sig, siginfo_t* si, void*) {
     void* fr[64];
     const int n = backtrace(fr, 64);
@@ -77,4 +67,4 @@ bool set_crash() {
     return true;
 }
 const bool g_crash_set = set_crash();
-}  // namespace
+}

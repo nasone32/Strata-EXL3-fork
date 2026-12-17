@@ -6,8 +6,6 @@
 
 namespace strata::kernels {
 
-// GGUF Q8_0 as two contiguous planes: signed codes, then FP16 scales.
-// Same byte count, no re-quantization. cols is a multiple of 32.
 inline void pack_q8_0_planes(const void* gguf, void* packed, int cols, int rows) {
     const auto* blocks = static_cast<const uint8_t*>(gguf);
     auto* codes = static_cast<uint8_t*>(packed);
@@ -19,4 +17,4 @@ inline void pack_q8_0_planes(const void* gguf, void* packed, int cols, int rows)
     }
 }
 
-} // namespace strata::kernels
+}

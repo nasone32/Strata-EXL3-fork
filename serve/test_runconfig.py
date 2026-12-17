@@ -38,7 +38,7 @@ class Apply(unittest.TestCase):
         self.assertEqual(new["aliases"], ["qwen", "local"])
         for k in ("exe", "model_name", "port", "host", "api_key", "mcp_servers", "cors_origins"):
             self.assertEqual(new[k], CFG[k], k)
-        self.assertEqual(CFG["sampling"], {"temperature": 0.7, "presence_penalty": 1.5})   # the input is left alone
+        self.assertEqual(CFG["sampling"], {"temperature": 0.7, "presence_penalty": 1.5})
 
     def test_null_is_the_default_again(self):
         cfg, _ = runconfig.apply(CFG, {"vram_reserve_mib": 2048, "fit_max_tokens": True})
@@ -49,7 +49,7 @@ class Apply(unittest.TestCase):
         self.assertNotIn("fit_max_tokens", new)
         self.assertEqual(new["sampling"], {"presence_penalty": 1.5})
         new, _ = runconfig.apply({"sampling": {"top_k": 20}}, {"sampling.top_k": None})
-        self.assertNotIn("sampling", new)                                 # an empty block goes
+        self.assertNotIn("sampling", new)
 
     def test_refused(self):
         for changes in ({"api_key": "x"}, {"host": "0.0.0.0"}, {"mcp_servers": {}}, {"before_load": "calc.exe"},
@@ -60,7 +60,7 @@ class Apply(unittest.TestCase):
                         {"aliases": [1]}, {}, None, ["x"]):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 runconfig.apply(CFG, changes)
-        with self.assertRaises(ValueError):                              # one bad value: nothing is applied
+        with self.assertRaises(ValueError):
             runconfig.apply(CFG, {"fit_max_tokens": True, "sampling.top_k": 0})
         with self.assertRaises(ValueError):
             runconfig.apply({**CFG, "vision": {"gpu": True}}, {"lazy_load": True})
@@ -123,7 +123,7 @@ class Http(unittest.TestCase):
         for k in ("mcp_servers", "cors_origins", "host", "args", "exe"):
             self.assertEqual(cfg[k], CFG[k], k)
         self.assertEqual(json.loads((self.path.parent / "strata-q2_0.json.bak").read_text(encoding="utf-8")), CFG)
-        status, v = self.call("POST", {"set": {"open_browser": False}})   # no Origin (a script on this PC): allowed
+        status, v = self.call("POST", {"set": {"open_browser": False}})
         self.assertEqual((status, v["changed"]), (200, []))
 
     def test_only_from_strata_s_own_page(self):
@@ -136,7 +136,7 @@ class Http(unittest.TestCase):
                      {"set": {"sampling.top_k": 0}}, {"nothing": 1}, b"not json"):
             status, b = self.call("POST", body, {"Origin": f"http://{self.host}"})
             self.assertEqual(status, 400, (body, b))
-        self.assertEqual(self.path.read_bytes(), before)                 # nothing was written
+        self.assertEqual(self.path.read_bytes(), before)
         self.assertFalse((self.path.parent / "strata-q2_0.json.bak").exists())
 
     def test_the_api_key(self):

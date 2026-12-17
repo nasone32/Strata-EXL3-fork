@@ -1,5 +1,3 @@
-// Q2_0 dequant must preserve signed zero when a negative scale meets code 1.
-// This caught HIP 5.7/gfx1012 folding the half product to positive zero.
 #include "strata/kernels/iq_kernels.hpp"
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -13,7 +11,6 @@
     std::fprintf(stderr, "%s: %s\n", #call, hipGetErrorString(e)); std::exit(2); } } while (0)
 
 int main() {
-    // GGUF Q2_0: one half scale followed by sixteen packed 2-bit bytes.
     struct Block { uint16_t d; uint8_t qs[16]; };
     static_assert(sizeof(Block) == 18);
     constexpr int blocks = 16, values = blocks * 64;
@@ -23,7 +20,7 @@ int main() {
         const float scale = (b & 1) ? -0.5f : 0.5f;
         const __half half_scale = __float2half(scale);
         std::memcpy(&input[b].d, &half_scale, 2);
-        for (int i = 0; i < 16; ++i) input[b].qs[i] = 0xe4;  // codes 0,1,2,3
+        for (int i = 0; i < 16; ++i) input[b].qs[i] = 0xe4;
         for (int i = 0; i < 64; ++i) {
             const __half value = __float2half(scale * float((i % 4) - 1));
             std::memcpy(&expected[b * 64 + i], &value, 2);

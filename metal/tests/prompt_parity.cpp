@@ -1,9 +1,3 @@
-// metal/tests/prompt_parity.cpp - the prompt-chunk glue (prompt.metal) against CPU references:
-//   route_topk           softmax + top 10 + renormalised weights (moe_route's rule) for 300 tokens, a third of them
-//                        with exact ties
-//   the HC read as GEMMs gr_norm -> act_f16 -> [w_down; w_inject] GEMM -> gr_epi_down -> w_up GEMM -> gr_epi_up, on
-//                        random BF16 weights, vs the exact formula (fp64) - the fp16 operands set the tolerance
-//   swiglu_h, moe_out    elementwise
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -19,14 +13,13 @@ struct EpiArgs { uint32_t n_tok, n_embd, hc, hc_lr; };
 struct DqArgs { uint32_t n_in, n_out, row_bytes, perm; };
 struct GemmArgs { int M, N, K, pad; };
 double sig(double v) { return 1.0 / (1.0 + std::exp(-v)); }
-}  // namespace
+}
 
 int main() {
     mtl::Context cx;
     const int lib = cx.compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "gr.metal", "prompt.metal"});
     std::printf("device %s\n", cx.device_name().c_str());
     int fails = 0;
-    // ---- route_topk
     {
         const int T = 300;
         mtl::Pipeline p = cx.pipeline(lib, "route_topk");
@@ -69,7 +62,6 @@ int main() {
         fails += !ok;
         std::printf("route_topk, %d tokens: id mismatches %d, worst weight rel err %.2e  %s\n", T, bad, worst, ok ? "PASS" : "FAIL");
     }
-    // ---- the HC read as GEMMs
     for (int apply = 0; apply < 2; ++apply) {
         const int T = 70, NIN = HC * N, NR = LR + HC;
         mtl::Buffer R = cx.alloc(4 * (size_t)T * NIN), bo = cx.alloc(4 * (size_t)T * N), inj = cx.alloc(4 * T * HC),
@@ -115,8 +107,6 @@ int main() {
         gemm(loh, WU, G, T, NIN, LR);
         D(peu, {mtl::Arg::B(G), mtl::Arg::B(xn), mtl::Arg::B(mixed), mtl::Arg::B(mixh), mtl::Arg::V(ea)}, (T * N + 255) / 256, 1, 256);
         cx.run(ds);
-        // the fused read: gr_norm_h (fp16 xn), the down GEMM, gr_epi_down, the up GEMM with the epilogue (w_up rows
-        // interleaved by dq_f16's perm)
         mtl::Buffer mixed2 = cx.alloc(4 * (size_t)T * N), mixh2 = cx.alloc(2 * (size_t)T * N), WU2 = cx.alloc(2 * (size_t)NIN * LR),
                     xnh2 = cx.alloc(2 * (size_t)T * NIN), V2 = cx.alloc(4 * (size_t)T * NR), loh2 = cx.alloc(2 * (size_t)T * LR),
                     injo2 = cx.alloc(4 * T * HC);
@@ -134,7 +124,6 @@ int main() {
                     mtl::Arg::V(ea)}, NIN / 64, (T + 63) / 64, 128);
             cx.run(ds);
         }
-        // reference
         double se = 0, sr = 0, sei = 0, sri = 0, ser = 0, srr = 0, se2 = 0, sh2 = 0;
         std::vector<double> x(NIN), lo(LR);
         for (int t = 0; t < T; ++t) {
@@ -187,7 +176,6 @@ int main() {
         std::printf("HC read as GEMMs, %d tokens, apply %d: mixed rel err %.2e, inject %.2e, residual %.2e; fused read "
                     "(fp16 xn, up GEMM epilogue): mixed %.2e, fp16 %.2e  %s\n", T, apply, rm, ri, rr, r2, rh2, ok ? "PASS" : "FAIL");
     }
-    // ---- swiglu_h, moe_out
     {
         const int n = 5000, T = 7, NE = 640;
         mtl::Pipeline ps = cx.pipeline(lib, "swiglu_h"), pm = cx.pipeline(lib, "moe_out");

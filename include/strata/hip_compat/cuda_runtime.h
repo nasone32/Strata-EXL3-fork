@@ -1,7 +1,5 @@
 #pragma once
-// Included only by STRATA_ENABLE_HIP builds. CUDA builds use NVIDIA headers.
 #if defined(_WIN32)
-// hip_runtime.h pulls in <windows.h> on Windows: keep its min/max macros and the rarely used APIs out of the engine.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -11,7 +9,6 @@
 #endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_version.h>
-// Do not let HIP's legacy macro corrupt libstdc++ attribute names.
 #ifdef __noinline__
 #undef __noinline__
 #endif
@@ -84,10 +81,6 @@
 #define cudaMalloc hipMalloc
 #define cudaMallocHost(...) (::strata::hip_compat::malloc_host(__VA_ARGS__))
 #if defined(_WIN32)
-// Windows: hipMemGetInfo counts this process's own allocations only, so the desktop's and other programs' share of
-// the card is invisible to it, and VRAM sized by it overfills the card (WDDM then moves memory out to system RAM and
-// the GPU slows down).  Its free figure is lowered by what Windows' video memory budget for this process withholds
-// (src/core/device.cu; STRATA_WDDM_BUDGET=0: hipMemGetInfo as it is).
 namespace strata::hip_compat {
 hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes);
 }
@@ -133,7 +126,7 @@ template <typename T>
 inline hipError_t malloc_host(T** pointer, size_t bytes) {
     return hipHostMalloc(reinterpret_cast<void**>(pointer), bytes, hipHostMallocDefault);
 }
-}  // namespace strata::hip_compat
+}
 
 template <typename Kernel>
 inline hipError_t cudaFuncSetAttribute(Kernel kernel, hipFuncAttribute attribute, int value) {
@@ -146,7 +139,7 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph,
                                      hipGraphNode_t* error, char* log, size_t size) {
     return hipGraphInstantiate(exec, graph, error, log, size);
 }
-#define __trap() __builtin_trap()   // the compiled-out sm_80 paths (never selected on AMD)
+#define __trap() __builtin_trap()
 #define cudaMemcpyToSymbol(symbol, ...) hipMemcpyToSymbol(HIP_SYMBOL(symbol), __VA_ARGS__)
 
 #include "intrinsics.hpp"

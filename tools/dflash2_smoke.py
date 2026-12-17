@@ -148,13 +148,10 @@ def main():
             print(f"    {telemetry(spec_line, f'{kind}-spec{spec}')}")
             results[f"{kind}_spec{spec}"] = spec_line
 
-    battery("code", a.tokens)                     # the mandatory identity battery
+    battery("code", a.tokens)
     if a.prompt != "code":
         battery(a.prompt, a.tokens)
 
-    # a > 2048-token FRESH prompt (not a cached continuation): the ring window must refill from the
-    # taps.  The reference is the same window-path form as the battery's (pre-change binary,
-    # --spec 4 --suffix-draft 0, target-only).  A short common prefix is INCONCLUSIVE, not a pass.
     long_ids = tokens_for("long", a.tokenizer)
     n_long = len(long_ids)
     assert n_long > 2048, f"the long prompt is only {n_long} tokens"
@@ -196,7 +193,6 @@ def main():
             print(f"    {telemetry(spec_line, 'long')}")
             results["long"] = spec_line
 
-    # the default path: the modified engine without the new flags must match the pre-change binary
     code_ids = tokens_for("code", a.tokenizer)
     code_args = ["--exl3", a.model, "--ple-exl3", f"{a.model}/ngram_embedding.safetensors",
                  "--tokens", ",".join(code_ids), "--gpu", "0", "--no-pool", "--adapt-swaps", "0",

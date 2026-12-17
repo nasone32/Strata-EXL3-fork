@@ -9,13 +9,13 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import check_isa_guard as G  # noqa: E402
+import check_isa_guard as G
 
 
 class WideInstruction(unittest.TestCase):
     def test_evex_prefix_is_wide(self):
         self.assertTrue(G.is_wide(0x62, "vmovups", "zmm0, zmmword ptr [rcx]"))
-        self.assertTrue(G.is_wide(0x62, "vpmullq", "xmm0, xmm0, xmm6"))      # EVEX with xmm0-15 operands only
+        self.assertTrue(G.is_wide(0x62, "vpmullq", "xmm0, xmm0, xmm6"))
 
     def test_vex_avx2_is_not(self):
         self.assertFalse(G.is_wide(0xC4, "vpinsrd", "xmm1, xmm1, dword ptr [r13 + r9*4 + 0x405fc0], 3"))

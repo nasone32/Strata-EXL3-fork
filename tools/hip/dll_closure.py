@@ -36,7 +36,7 @@ def pe_imports(path) -> list[str]:
         opt_size, = struct.unpack_from("<H", data, pe + 20)
         opt = pe + 24
         magic, = struct.unpack_from("<H", data, opt)
-        dd = opt + (112 if magic == 0x20B else 96)          # PE32+ : 112, PE32 : 96
+        dd = opt + (112 if magic == 0x20B else 96)
         secs = []
         sec0 = opt + opt_size
         for i in range(nsec):
@@ -55,7 +55,7 @@ def pe_imports(path) -> list[str]:
             return data[o:e].decode("ascii", "replace")
 
         names: list[str] = []
-        imp_rva, = struct.unpack_from("<I", data, dd + 8 * 1)                 # directory 1: imports
+        imp_rva, = struct.unpack_from("<I", data, dd + 8 * 1)
         o = off(imp_rva) if imp_rva else None
         while o is not None:
             name_rva = struct.unpack_from("<I", data, o + 12)[0]
@@ -65,13 +65,13 @@ def pe_imports(path) -> list[str]:
             if n is not None:
                 names.append(cstr(n))
             o += 20
-        dly_rva, = struct.unpack_from("<I", data, dd + 8 * 13)                # directory 13: delay imports
+        dly_rva, = struct.unpack_from("<I", data, dd + 8 * 13)
         o = off(dly_rva) if dly_rva else None
         while o is not None:
             attrs, name_rva = struct.unpack_from("<II", data, o)
             if name_rva == 0:
                 break
-            n = off(name_rva)                                                 # (RVA form, attrs bit 0)
+            n = off(name_rva)
             if n is not None:
                 names.append(cstr(n))
             o += 32

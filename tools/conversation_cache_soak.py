@@ -50,9 +50,6 @@ def verify(results):
         require(set(STATE_KEYS) <= record['state'].keys() and record['state'] == c['baseline']['state'],
                 'restored main-model state differs')
         require(0 <= record['cache_bytes'] <= budget, 'parked byte budget exceeded')
-    # Compare steady-state retained snapshot payload, not allocator RSS or VRAM.
-    # Sampled RSS is diagnostic: allocator high-water marks need not shrink,
-    # and request-end samples do not establish a transient peak bound.
     for index in range(len(contexts)):
         tail = [r['cache_bytes'] for r in cycles if r['context'] == index][-3:]
         require(len(tail) == 3 and len(set(tail)) == 1, 'retained payload did not reach a stable plateau')
@@ -159,7 +156,6 @@ def main():
                           f'reused={answer["reused"]} answer={answer_text(answer["text"])}', flush=True)
         finally:
             engine.close()
-            # Keep partial evidence on failure; verify rejects incomplete runs.
             (args.output / 'results.json').write_text(json.dumps(results, indent=2) + '\n')
     verify(results)
     print('PASS: 30+ known-answer A/B/A cycles, streamed/near-limit KV, exact state/output, stable retained payload')

@@ -15,8 +15,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "metal"))
-import setup  # noqa: E402
-import setup_mac as M  # noqa: E402
+import setup
+import setup_mac as M
 
 
 def fake_run(values: dict, clt_rc=0):
@@ -58,15 +58,14 @@ class MacCheck(unittest.TestCase):
 
 class Recommendation(unittest.TestCase):
     def test_by_memory(self):
-        # IQ3_S and UD-Q4_K_XL are the recommended sizes; IQ3_S is the default wherever it stays resident
         self.assertEqual(M.RECOMMENDED, ("IQ3_S", "UD-Q4_K_XL"))
         rec, notes = M.recommend_model(128)
         self.assertEqual(rec, "IQ3_S")
-        self.assertTrue(any("UD-Q4_K_XL" in n and "higher quality" in n for n in notes))   # named next to it
+        self.assertTrue(any("UD-Q4_K_XL" in n and "higher quality" in n for n in notes))
         rec96, notes96 = M.recommend_model(96)
         self.assertEqual(rec96, "IQ3_S")
-        self.assertFalse(notes96)                       # UD-Q4_K_XL does not fit 96 GB resident: no note
-        self.assertEqual(M.recommend_model(64)[0], "Q2_0")      # no recommended size fits: the largest that does
+        self.assertFalse(notes96)
+        self.assertEqual(M.recommend_model(64)[0], "Q2_0")
         self.assertEqual(M.recommend_model(80)[0], "IQ3_XXS")
         rec, notes = M.recommend_model(32)
         self.assertEqual(rec, "Q2_0")
@@ -93,12 +92,11 @@ class Config(unittest.TestCase):
         self.assertEqual(args[args.index("--ple-gguf") + 1], str(Path("/m/a-00002.gguf")))
         self.assertEqual(args[args.index("--mtp") + 1], str(Path("/d/mtp/rt")))
         self.assertIn("--expert-profile", args)
-        self.assertNotIn("--hc-q8", args)                         # Q8_0 HC is the engine's own default on Metal
+        self.assertNotIn("--hc-q8", args)
         st = M.engine_args(Path("/p"), [Path("/a1.gguf"), Path("/a2.gguf")], Path("/d/mtp/rt"), 32768, stream=True)
-        self.assertNotIn("--mtp", st)                             # streaming: one token per step, no draft layer
+        self.assertNotIn("--mtp", st)
         self.assertEqual(st[st.index("--suffix-draft") + 1], "0")
         self.assertEqual(st[st.index("--spec") + 1], "2")
-        # a big Mac that streams (UD-Q5/Q6 on 128 GB) keeps the draft layer, with a longer window
         big = M.engine_args(Path("/p"), [Path("/a1.gguf"), Path("/a2.gguf")], Path("/d/mtp/rt"), 65536, stream=True,
                             ram_gb=128)
         self.assertEqual(big[big.index("--mtp") + 1], str(Path("/d/mtp/rt")))
@@ -197,11 +195,10 @@ class RepackGuard(unittest.TestCase):
     """No engine beside a repack: the locks, and the resident rule that matches the engine's arena_budget.h."""
 
     def test_resident_rule_matches_the_engine(self):
-        # the resident cap: Metal's working set (3/4), and on a Mac of 64 GB or more the RAM less 30%
-        self.assertAlmostEqual(M.gpu_budget_gb(128), 128 * 1.073741824 * 0.70, places=3)    # 96.2 GB, as arena_budget.h
+        self.assertAlmostEqual(M.gpu_budget_gb(128), 128 * 1.073741824 * 0.70, places=3)
         self.assertAlmostEqual(M.gpu_budget_gb(96), 96 * 1.073741824 * 0.70, places=3)
-        self.assertAlmostEqual(M.gpu_budget_gb(32), 32 * 1.073741824 * 0.75, places=3)      # a small Mac: the working set
-        self.assertFalse(M.streams("UD-Q4_K_XL", 128))          # 82.6 + 8 GB: resident (measured: nothing compressed)
+        self.assertAlmostEqual(M.gpu_budget_gb(32), 32 * 1.073741824 * 0.75, places=3)
+        self.assertFalse(M.streams("UD-Q4_K_XL", 128))
         self.assertTrue(M.streams("UD-Q5_K_XL", 128))
         self.assertTrue(M.streams("UD-Q4_K_XL", 96))
 
@@ -212,14 +209,14 @@ class RepackGuard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             self.assertEqual(M.repack_running(d), [])
-            (d / "m-metal.gguf.repack.lock").write_text(str(os.getppid()))          # a live process that is not us
+            (d / "m-metal.gguf.repack.lock").write_text(str(os.getppid()))
             self.assertEqual(M.repack_running(d), [os.getppid()])
-            (d / "m-metal.gguf.repack.lock").write_text("999999999")                # no such process
+            (d / "m-metal.gguf.repack.lock").write_text("999999999")
             self.assertEqual(M.repack_running(d), [])
-            self.assertFalse((d / "m-metal.gguf.repack.lock").exists())             # the stale lock was removed
+            self.assertFalse((d / "m-metal.gguf.repack.lock").exists())
             (d / M.PREPARE_LOCK).write_text(str(os.getppid()))
             self.assertEqual(M.repack_running(d), [os.getppid()])
-            (d / M.PREPARE_LOCK).write_text(str(os.getpid()))                       # our own setup's lock does not stop us
+            (d / M.PREPARE_LOCK).write_text(str(os.getpid()))
             self.assertEqual(M.repack_running(d), [])
 
     @unittest.skipIf(sys.platform == "win32", "os.kill(pid, 0) is a probe on macOS and Linux only")
@@ -243,10 +240,10 @@ class RepackGuard(unittest.TestCase):
 
     def test_the_repack_writes_in_bounded_pieces(self):
         src = (ROOT / "metal" / "tools" / "metal_repack.py").read_text(encoding="utf-8")
-        self.assertIn("SYNC_EVERY = 1 << 30", src)                  # flushed every GiB
-        self.assertIn("nocache(o)", src)                            # F_NOCACHE on the output
-        self.assertIn("buffering=0", src)                           # write() is a write
-        self.assertNotIn("mmap", src)                               # no dirty mapping of the output
+        self.assertIn("SYNC_EVERY = 1 << 30", src)
+        self.assertIn("nocache(o)", src)
+        self.assertIn("buffering=0", src)
+        self.assertNotIn("mmap", src)
 
 
 if __name__ == "__main__":

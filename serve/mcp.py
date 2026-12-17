@@ -33,7 +33,7 @@ import urllib.request
 
 from serve.winjob import contain
 
-PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
+PROTOCOL = "2025-06-18"
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0}
 
 
@@ -75,7 +75,6 @@ def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str
     return msg.get("result") or {}
 
 
-# ------------------------------------------------------------------------------------------------ transports
 class StdioTransport:
     """A server Strata starts: JSON-RPC messages one per line on its stdin and stdout; its stderr is its log."""
     kind = "stdio"
@@ -83,31 +82,30 @@ class StdioTransport:
     def __init__(self, name: str, cfg: dict):
         self.name, self.cfg = name, cfg
         self.proc = None
-        self.lock = threading.Lock()                    # the pending requests
-        self.write_lock = threading.Lock()              # stdin; separate, so a full pipe can't block the reader
+        self.lock = threading.Lock()
+        self.write_lock = threading.Lock()
         self.pending: dict[int, _Slot] = {}
         self.next_id = 0
-        self.stderr = collections.deque(maxlen=40)       # its last log lines, for the error message when it fails
+        self.stderr = collections.deque(maxlen=40)
         self.protocol = PROTOCOL
 
     def start(self):
         env = dict(os.environ)
         env.update({str(k): str(v) for k, v in (self.cfg.get("env") or {}).items()})
         command = str(self.cfg["command"])
-        # On Windows `npx`, `uvx` and friends are .cmd files that CreateProcess finds only with their extension
         exe = shutil.which(command, path=env.get("PATH")) or command
         extra = {}
         if os.name == "nt":
             extra["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         else:
-            extra["start_new_session"] = True           # its own process group, so close() ends its children too
+            extra["start_new_session"] = True
         try:
             self.proc = subprocess.Popen([exe, *[str(a) for a in self.cfg.get("args") or []]], stdin=subprocess.PIPE,
                                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=self.cfg.get("cwd") or None,
                                          env=env, **extra)
         except OSError as e:
             raise McpError(f"could not start {command!r}: {e}") from None
-        contain(self.proc)                              # ends with the server, however it ends (Windows)
+        contain(self.proc)
         self._err_reader = threading.Thread(target=self._read_stderr, daemon=True)
         self._err_reader.start()
         threading.Thread(target=self._read, daemon=True).start()
@@ -138,15 +136,13 @@ class StdioTransport:
                 continue
             try:
                 msg = json.loads(line)
-            except ValueError:                           # a server that prints to stdout; the spec forbids it
+            except ValueError:
                 self.stderr.append(line)
                 continue
             for m in msg if isinstance(msg, list) else [msg]:
                 if isinstance(m, dict):
                     self._dispatch(m)
         self.ended = True
-        # the server's last log line says why it stopped: let the stderr reader take it first (the pipe closes with
-        # the process), or the error raced it and said only "the server stopped"
         self._err_reader.join(1.0)
         code = self.proc.poll()
         err = McpError(f"the server stopped{f' (exit code {code})' if code is not None else ''}{self._tail()}")
@@ -161,7 +157,7 @@ class StdioTransport:
 
     def _dispatch(self, m: dict):
         if "method" in m:
-            if "id" in m:                                # a request from the server: we offer no client features
+            if "id" in m:
                 try:
                     if m["method"] == "ping":
                         self._send({"jsonrpc": "2.0", "id": m["id"], "result": {}})
@@ -170,10 +166,10 @@ class StdioTransport:
                                     "error": {"code": -32601, "message": f"method not supported: {m['method']}"}})
                 except McpError:
                     pass
-            return                                       # notifications (log messages, list changes): not used
+            return
         with self.lock:
             slot = self.pending.pop(m.get("id"), None)
-        if slot is not None:                             # an answer to a call that timed out is simply dropped
+        if slot is not None:
             slot.msg = m
             slot.done.set()
 
@@ -200,7 +196,7 @@ class StdioTransport:
         except (McpTimeout, McpCancelled) as e:
             with self.lock:
                 self.pending.pop(rid, None)
-            try:                                         # tell the server to stop working on it
+            try:
                 self.notify("notifications/cancelled", {"requestId": rid, "reason": str(e)})
             except McpError:
                 pass
@@ -231,7 +227,7 @@ class StdioTransport:
     @staticmethod
     def _kill_tree(p):
         try:
-            if os.name == "nt":                          # npx.cmd -> node: end the whole tree
+            if os.name == "nt":
                 subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL, timeout=10)
             else:
@@ -257,7 +253,7 @@ class HttpTransport:
         self.name, self.url = name, str(cfg["url"])
         self.headers = {str(k): str(v) for k, v in (cfg.get("headers") or {}).items()}
         self.session = None
-        self.protocol = None                             # sent as MCP-Protocol-Version once negotiated
+        self.protocol = None
         self.next_id = 0
         self.lock = threading.Lock()
         self.broken = None
@@ -284,7 +280,7 @@ class HttpTransport:
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 if r.headers.get("Mcp-Session-Id"):
                     self.session = r.headers["Mcp-Session-Id"]
-                if slot is None:                         # a notification: 202, nothing to read
+                if slot is None:
                     return
                 ctype = r.headers.get("Content-Type", "")
                 if "text/event-stream" in ctype:
@@ -305,7 +301,7 @@ class HttpTransport:
                 detail = e.read().decode("utf-8", "replace")[:300]
             except OSError:
                 pass
-            if e.code == 404 and self.session:           # the session expired: a restart starts a new one
+            if e.code == 404 and self.session:
                 self.broken = McpError("the server ended the session")
             err = McpError(f"HTTP {e.code} {e.reason}{': ' + detail if detail else ''}")
             if slot is None:
@@ -346,7 +342,6 @@ class HttpTransport:
             self.next_id += 1
             rid = self.next_id
         slot = _Slot()
-        # the POST runs on its own thread so the stop button and the deadline are noticed while it waits
         threading.Thread(target=self._post, args=({"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
                                                   rid, timeout + 5, slot), daemon=True).start()
         try:
@@ -369,21 +364,20 @@ class HttpTransport:
     def close(self):
         if not self.session:
             return
-        try:                                             # end the session on the server (it may not allow that)
+        try:
             req = urllib.request.Request(self.url, headers=self._headers(), method="DELETE")
             urllib.request.urlopen(req, timeout=3).close()
         except (OSError, ValueError):
             pass
 
 
-# ------------------------------------------------------------------------------------------------ one server
 class McpServer:
     """One configured server: started once (and again after it stopped), with the tools it listed."""
 
     def __init__(self, name: str, cfg: dict, settings: dict):
         self.name, self.cfg, self.settings = name, cfg, settings
         self.kind = "http" if cfg.get("url") else "stdio"
-        self.status = "idle"             # idle -> starting -> ready | failed; ready -> stopped when it ends
+        self.status = "idle"
         self.error = None
         self.tools: list[dict] = []
         self.info: dict = {}
@@ -412,11 +406,11 @@ class McpServer:
             self.info["protocol"] = t.protocol
             t.notify("notifications/initialized")
             tools, cursor = [], None
-            for _ in range(100):                         # pages; a server that never stops paging is cut off
+            for _ in range(100):
                 try:
                     page = t.request("tools/list", {"cursor": cursor} if cursor else {}, timeout)
                 except McpError as e:
-                    if "code -32601" in str(e) and not tools:   # a server without tools (prompts/resources only)
+                    if "code -32601" in str(e) and not tools:
                         break
                     raise
                 tools += [x for x in page.get("tools") or [] if isinstance(x, dict) and x.get("name")]
@@ -438,8 +432,6 @@ class McpServer:
     def call(self, tool: str, arguments: dict, timeout: float, cancel=None) -> dict:
         with self.lock:
             if self.transport is None or not self.transport.alive():
-                # it stopped since its last call (a crash, an expired session): start it again; one that failed to
-                # start is tried again at most every 10 s, so a broken command does not run on every call
                 if self.status == "failed" and time.monotonic() - self.last_start < 10:
                     raise McpError(f"the server is not running ({self.error or 'it stopped'})")
                 print(f"[strata] MCP server {self.name!r} had stopped; starting it again", flush=True)
@@ -461,7 +453,6 @@ class McpServer:
                 self.status = "stopped"
 
 
-# ------------------------------------------------------------------------------------------------ the hub
 def result_text(result: dict) -> str:
     """An MCP tool result as the text the model reads: the text blocks as they are, other blocks named."""
     parts = []
@@ -525,7 +516,7 @@ class McpHub:
             for t in s.tools:
                 name = f"{_clean(s.name)}__{_clean(t['name'])}"[:64]
                 n = 2
-                while name in out:                       # two names that differ only in cleaned characters
+                while name in out:
                     name = f"{name[:60]}_{n}"
                     n += 1
                 out[name] = (s, t["name"])
@@ -593,11 +584,10 @@ class McpHub:
         for s in self.servers.values():
             try:
                 s.close()
-            except Exception:  # noqa: BLE001 - closing is best effort
+            except Exception:
                 pass
 
 
-# ------------------------------------------------------------------------------------------------ config
 def _check_server(name, cfg, where) -> dict:
     if not isinstance(cfg, dict):
         raise SystemExit(f"[strata] {where}: MCP server {name!r} must be an object with \"command\" or \"url\"")
@@ -666,7 +656,7 @@ def hub_from_config(cfg: dict, mcp_config_path: str | None = None) -> McpHub | N
     return McpHub(servers, settings_from(cfg))
 
 
-if __name__ == "__main__":                               # python -m serve.mcp config.json: list what a config offers
+if __name__ == "__main__":
     hub = hub_from_config(json.load(open(sys.argv[1], encoding="utf-8-sig")) if len(sys.argv) > 1 else {},
                           sys.argv[2] if len(sys.argv) > 2 else None)
     if hub is None:

@@ -79,7 +79,7 @@ def run(args) -> dict:
             try:
                 rows[i] = {"q": i, **ask(args.url, request_body(doc, questions[i], args.layout, args.prefix == "on",
                                                                   args.max_tokens, args.model), headers, args.timeout)}
-            except Exception as e:  # noqa: BLE001 - a failed question is reported, the run goes on
+            except Exception as e:
                 rows[i] = {"q": i, "error": repr(e)}
         threads = [threading.Thread(target=one, args=(i,)) for i in group]
         [t.start() for t in threads]

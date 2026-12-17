@@ -17,7 +17,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 
 class Update(unittest.TestCase):
@@ -49,7 +49,7 @@ class Update(unittest.TestCase):
         pip.assert_called_once()
         eng.assert_called_once_with("URL")
         dv.assert_called_once()
-        self.assertEqual(dv.call_args[0][1], "en")                 # the model's own subset is kept
+        self.assertEqual(dv.call_args[0][1], "en")
         start.assert_not_called()
         call.assert_not_called()
         self.assertIn("Strata is updated", out)
@@ -81,7 +81,7 @@ class Update(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn('skipped strata-notes.json (no "exe" or "args"): it is not a Strata model config', out)
         self.assertIn("skipped strata-cut.json (not valid JSON)", out)
-        dv.assert_called_once()                                     # the real model is still refreshed
+        dv.assert_called_once()
         self.assertIn("Qwen IQ3_S: up to date", out)
         self.assertIn("Strata is updated", out)
 
@@ -127,7 +127,7 @@ class SettingsLine(unittest.TestCase):
             exe = Path(d) / "strata.exe"
             exe.write_bytes(b"")
             p = Path(d) / "strata-iq3_s.json"
-            args = [x for x in self.CFG["args"] if x != "m.gguf"]           # no model file here
+            args = [x for x in self.CFG["args"] if x != "m.gguf"]
             p.write_text(json.dumps({**self.CFG, "exe": str(exe), "gpu": 0, "args": args}), encoding="utf-8")
             out = io.StringIO()
             with mock.patch.object(setup, "gpus", lambda: []), \

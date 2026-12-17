@@ -1,8 +1,3 @@
-// src/artifact/exl3_band8_store_test.cpp - CPU-only fixture test for the persistent band-8
-// packed-expert store (notes/EXL3-BAND8-FEASIBILITY-2026-11-06.md). No GPU, no model download:
-// a tiny synthetic safetensors model exercises all four verified rates and every refusal and
-// recovery path. Everything stays under the OS temporary directory and is bounded.
-
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -52,7 +47,6 @@ using strata::Exl3Band8Store;
 using strata::Exl3Model;
 using strata::Exl3TrellisLayout;
 
-// ---- tiny safetensors fixture writer -----------------------------------------
 struct FixtureTensor {
     std::string name, dtype;
     std::vector<int64_t> shape;
@@ -60,7 +54,7 @@ struct FixtureTensor {
 };
 
 void write_shard(const fs::path& path, std::vector<FixtureTensor> tensors) {
-    std::map<std::string, const FixtureTensor*> order;   // sorted: canonical layout
+    std::map<std::string, const FixtureTensor*> order;
     for (const FixtureTensor& t : tensors) order.emplace(t.name, &t);
     std::ostringstream json;
     json << "{";
@@ -94,7 +88,6 @@ void write_index(const fs::path& path, const std::map<std::string, std::string>&
     f << json.str();
 }
 
-// Deterministic per-tensor bytes: stable across runs, so every comparison is reproducible.
 std::vector<uint8_t> synth_bytes(const std::string& name, size_t n) {
     std::vector<uint8_t> b(n);
     std::seed_seq seq(name.begin(), name.end());
@@ -103,15 +96,11 @@ std::vector<uint8_t> synth_bytes(const std::string& name, size_t n) {
     return b;
 }
 
-struct Rate { int last_dim; };   // shape[2]: K = last_dim/16 (+0.5 if last_dim%16==8)
+struct Rate { int last_dim; };
 
-// One synthetic EXL3 model: `layers` x `experts` routed triples at the four verified rates, one
-// dense projection (never requested) and one non-linear tensor, split over two shards.
 struct FixtureModel {
     fs::path dir;
-    std::vector<std::string> expert_prefixes;   // the request list, caller-generated
-    // `weight_tag` shifts every synthetic byte deterministically: two fixtures built with the
-    // same shapes but different tags are byte-disjoint - same sizes, different weights.
+    std::vector<std::string> expert_prefixes;
     void build(const fs::path& d, int layers, int experts, const std::string& weight_tag = "") {
         dir = d;
         fs::create_directories(d);
@@ -128,9 +117,9 @@ struct FixtureModel {
             shard[shard_of].push_back(std::move(t));
         };
         auto rate_of = [&](int layer, int expert) -> int {
-            if (layer == 0) return 32;                       // K2
-            if (layer == 1) return 40;                       // K2.5
-            return expert < 2 ? 48 : 64;                     // K3 / K4
+            if (layer == 0) return 32;
+            if (layer == 1) return 40;
+            return expert < 2 ? 48 : 64;
         };
         for (int l = 0; l < layers; ++l) {
             for (int e = 0; e < experts; ++e) {
@@ -146,11 +135,10 @@ struct FixtureModel {
                     add(p + ".suh", "F16", {ki * 16}, (size_t)ki * 32);
                     add(p + ".svh", "F16", {nj * 16}, (size_t)nj * 32);
                     add(p + ".mul1", "U8", {1}, 1);
-                    shard_of ^= 1;   // spread triples over both shards
+                    shard_of ^= 1;
                 }
             }
         }
-        // Dense projection: present in the source, deliberately NOT in the request list.
         add("model.layers.0.self_attn.q_proj.trellis", "I16", {8, 8, 32}, 8 * 8 * 32 * 2);
         add("model.layers.0.self_attn.q_proj.suh", "F16", {128}, 256);
         add("model.layers.0.self_attn.q_proj.svh", "F16", {128}, 256);
@@ -162,8 +150,6 @@ struct FixtureModel {
     }
 };
 
-// Reference band-8 permutation, written tile-by-tile straight from the formula (independent of
-// the store's band-grouped memcpy implementation).
 std::vector<uint16_t> reference_band8(const std::vector<uint16_t>& native, int ki, int nj, int P) {
     std::vector<uint16_t> out(native.size());
     for (int kt = 0; kt < ki; ++kt)
@@ -176,7 +162,7 @@ std::vector<uint16_t> reference_band8(const std::vector<uint16_t>& native, int k
 }
 
 std::vector<uint8_t> source_bytes(const fs::path& dir, const std::string& tensor) {
-    Exl3Model m(dir.string());   // legacy accessor, no backing
+    Exl3Model m(dir.string());
     std::string path;
     size_t off = 0, bytes = 0;
     if (!m.locate(tensor, path, off, bytes)) throw std::runtime_error("no tensor " + tensor);
@@ -208,27 +194,21 @@ ino_t inode_of(const fs::path& p) {
     return sb.st_ino;
 }
 
-// Independent Avx2Swz2 reference, written tile-by-tile from the formula (not the header's loop).
 std::vector<uint16_t> reference_swz2(const std::vector<uint16_t>& native, int ki, int nj, int bits) {
     std::vector<uint16_t> out(native.size());
-    const size_t wd = size_t(8 * bits);   // dwords per tile
+    const size_t wd = size_t(8 * bits);
     for (int kt = 0; kt < ki; ++kt)
         for (int nt = 0; nt < nj; ++nt)
             for (size_t w = 0; w < wd; ++w) {
                 const size_t src = (size_t(kt) * nj + nt) * wd + w;
                 const size_t dst = (size_t(nt / 2) * ki * 2 + size_t(kt) * 2 + size_t(nt % 2)) * wd +
                                    8 * (w % size_t(bits)) + w / size_t(bits);
-                // a dword is two uint16 words
                 out[dst * 2] = native[src * 2];
                 out[dst * 2 + 1] = native[src * 2 + 1];
             }
     return out;
 }
 
-// The Avx2Swz2 CPU-tier parity + throughput witness (prints; returns failures).  Runs only
-// when the tier is Isa::Avx2 (STRATA_EXL3_CPU_MAX_ISA=avx2 on a wider host): two Exl3CpuMoe
-// services over the SAME fixture, one native (avx2_tiles, 0 MiB cache) and one over the
-// ToAvx2Swz2 arena (avx2_swz2, 0 MiB cache), bitwise-compared on decode- and verify-shaped rows.
 int avx2_swz2_cpu_parity(const FixtureModel& fx, bool bench);
 
 void touch_mtime(const fs::path& p) {
@@ -236,7 +216,7 @@ void touch_mtime(const fs::path& p) {
     if (::stat(p.c_str(), &sb) != 0) throw std::runtime_error("stat failed for touch");
     struct timespec ts[2] {};
     ts[0].tv_nsec = UTIME_OMIT;
-    ts[1].tv_sec = sb.st_mtim.tv_sec + 5;   // strictly later than any previous mtime
+    ts[1].tv_sec = sb.st_mtim.tv_sec + 5;
     if (::utimensat(AT_FDCWD, p.c_str(), ts, 0) != 0) throw std::runtime_error("utimensat failed");
 }
 
@@ -252,7 +232,7 @@ struct timespec mtime_of(const fs::path& p) {
 void touch_exact(const fs::path& p, const struct timespec& t) {
     struct timespec ts[2] {};
     ts[0].tv_nsec = UTIME_OMIT;
-    ts[1] = t;   // full precision: the fingerprint hashes tv_sec AND tv_nsec
+    ts[1] = t;
     if (::utimensat(AT_FDCWD, p.c_str(), ts, 0) != 0) throw std::runtime_error("utimensat failed");
 }
 
@@ -276,8 +256,6 @@ size_t peak_rss_kb() {
     return 0;
 }
 
-// One packed expert, checked byte-for-byte against the reference permutation, via BOTH the
-// linear() pointers and the pread span locate() reports (the critical CPU/GPU equivalence).
 void check_expert_bytes(const std::string& tag, const Exl3Band8Store& store,
                         const Exl3Model& model, const fs::path& src_dir,
                         const std::string& prefix, int ki, int nj, int last_dim) {
@@ -285,8 +263,7 @@ void check_expert_bytes(const std::string& tag, const Exl3Band8Store& store,
     CHECK(store.linear(prefix, L), (tag + ": store.linear covers").c_str());
     CHECK(model.linear(prefix).layout == Exl3TrellisLayout::Band8, (tag + ": model layout Band8").c_str());
     const strata::Exl3Linear ML = model.linear(prefix);
-    const int P = last_dim / 8;   // uint16 words per tile: 16*K = 2*last_dim/... (last_dim = 16K)
-    // words per tile = 16*bits + 8*frac = last_dim  (since last_dim = 16K and K = last_dim/16)
+    const int P = last_dim / 8;
     std::vector<uint16_t> native;
     {
         const std::vector<uint8_t> raw = source_bytes(src_dir, prefix + ".trellis");
@@ -299,7 +276,6 @@ void check_expert_bytes(const std::string& tag, const Exl3Band8Store& store,
     CHECK(L.ki == ki && L.nj == nj && L.words() == last_dim && L.cb == 2 &&
           L.layout == Exl3TrellisLayout::Band8, (tag + ": linear metadata").c_str());
     CHECK(L.bits == last_dim / 16 && L.frac == (last_dim % 16) / 8, (tag + ": rate fields").c_str());
-    // pRead path: locate must describe the SAME packed bytes the pointers read.
     std::string path;
     size_t off = 0, bytes = 0;
     CHECK(store.locate(prefix + ".trellis", path, off, bytes) && bytes == want.size() * 2,
@@ -311,7 +287,6 @@ void check_expert_bytes(const std::string& tag, const Exl3Band8Store& store,
     size_t moff = 0, mbytes = 0;
     CHECK(model.locate(prefix + ".trellis", mpath, moff, mbytes) && mpath == path && moff == off && mbytes == bytes,
           (tag + ": model.locate points at the packed file/range").c_str());
-    // Scales: verbatim copies from the source, also mapped from the CACHE file.
     for (const char* plane : {".suh", ".svh"}) {
         const std::vector<uint8_t> src = source_bytes(src_dir, prefix + plane);
         CHECK(store.locate(prefix + plane, path, off, bytes) && bytes == src.size(),
@@ -331,7 +306,7 @@ void patch_manifest(const fs::path& gen, size_t record_index, size_t field_off, 
         std::ifstream in(mp, std::ios::binary);
         b.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     }
-    const size_t at = 80 + record_index * 40 + field_off;   // record layout: offset@0, bytes@8
+    const size_t at = 80 + record_index * 40 + field_off;
     if (at + 8 > b.size()) throw std::runtime_error("patch out of range");
     for (int i = 0; i < 8; ++i) b[at + i] = uint8_t(value >> (8 * i));
     std::ofstream out(mp, std::ios::binary | std::ios::trunc);
@@ -343,7 +318,6 @@ static bool g_avx2_bench = false;
 int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i)
         if (std::strcmp(argv[i], "--avx2-bench") == 0) g_avx2_bench = true;
-    // Respect TMPDIR rather than depending on the developer's scratch directory.
     const fs::path root_parent = fs::temp_directory_path();
     if (!fs::is_directory(root_parent)) {
         std::printf("FAIL: parent scratch dir %s missing\n", root_parent.c_str());
@@ -357,10 +331,9 @@ int main(int argc, char** argv) {
     Exl3Band8BuildOptions opts;
     opts.progress_every_triples = 4;
 
-    // -- build + byte-exact permutation over all four verified rates --------------------
     FixtureModel fx;
     fx.build(root / "model", 3, 4);
-    const fs::path cache = root / "cache-root";   // generation dirs live UNDER this root
+    const fs::path cache = root / "cache-root";
     std::shared_ptr<const Exl3Band8Store> store;
     try {
         store = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), fx.expert_prefixes, opts);
@@ -374,7 +347,6 @@ int main(int argc, char** argv) {
     CHECK(store != nullptr && store->record_count() == fx.expert_prefixes.size() * 3,
           "record count = 3 plane records per projection entry");
     CHECK(store->layout() == Exl3TrellisLayout::Band8, "store layout is Band8");
-    // ALL later paths derive from the store's own payload location, never a hardcoded root.
     const fs::path gen = gen_of(store);
     CHECK(gen.filename().string().size() == 16 && gen.parent_path() == cache,
           "generation dir is cache-root/<fingerprint-hex16>");
@@ -391,8 +363,6 @@ int main(int argc, char** argv) {
         check_expert_bytes("K4", *store, model, fx.dir, fx.expert_prefixes[30], 16, 8, 64);
     }
 
-    // Host warmup must skip the caller's peer set, dense tensors, and source shadows.
-    // Exercise the exact range planner/reader against both physical backings.
     for (bool packed : {false, true}) {
         Exl3Model model(fx.dir.string(), packed ? store : nullptr);
         std::vector<std::string> selected, excluded;
@@ -404,7 +374,7 @@ int main(int argc, char** argv) {
             CHECK(model.locate(base + plane, p, o, n), "warmup selected plane exists");
             expected += n;
         }
-        selected.push_back(selected.front());  // duplicate must not cause another read
+        selected.push_back(selected.front());
         const auto ranges = strata::exl3_host_warmup_plan(model, selected);
         for (const auto& r : ranges)
             CHECK((r.path == store->payload_path()) == packed, "warmup uses working backing only");
@@ -424,8 +394,6 @@ int main(int argc, char** argv) {
     CHECK_THROW(strata::exl3_host_warmup_read({{store->payload_path(), fs::file_size(store->payload_path()), 1}}),
                 "short/error read");
 
-    // Managed RAM has stable addresses, exact native/packed bytes, no locate
-    // fallthrough, bounded locking, and copy-back-before-release transitions.
     std::vector<strata::Exl3ResidentBacking::Group> resident_groups;
     for (size_t i = 0; i < fx.expert_prefixes.size(); i += 3)
         resident_groups.push_back({(int)(i/12),(int)(i/3%4),
@@ -478,13 +446,6 @@ int main(int argc, char** argv) {
                 ram->cancel_return(0,1);
                 CHECK(!ram->resident(0,1),"cancel preserves original GPU ownership");
                 CHECK(model.linear(resident_groups[0].projections[0]).trellis == stable,"CPU address stable through exchange");
-                // The Qwen peer-complement BORROW rhythm (STRATA_EXL3_RESIDENT=peer +
-                // STRATA_EXL3_PEER_PREFILL_BORROW): a lend RETURNS the outgoing expert's
-                // planes GPU->RAM (prepare/copy/finish), the prompt reads/stages them there,
-                // the restore re-uploads and RELEASES the span back to GPU-only - and the
-                // NEXT prompt repeats the whole cycle on the same fixed address.  The
-                // returned/released counters must track the repeats, and a released expert
-                // must be returnable again immediately.
                 ram->release_to_gpu(0,0);
                 CHECK(!ram->resident(0,0) && ram->has_gpu_only(),"post-restore release returns the span to GPU-only");
                 CHECK(ram->prepare_return(0,0),"repeat cycle: a re-return opens the same target");
@@ -501,21 +462,10 @@ int main(int argc, char** argv) {
         }
         CHECK(locked == 0,"resident destruction releases all locks");
     }
-    // ---- direct-DMA eligibility (R1 prototype, STRATA_EXL3_RESIDENT_DIRECT_DMA) ------------
-    // The capability is the BACKING's own answer for bytes it committed: false for every
-    // default backing and every unproven configuration, true only for the full arena whose
-    // registrar declared its ranges GPU-registered, and per-SPAN so a DMA never reads across
-    // two registrations.  All CPU-only (a fake registrar stands in for cudaHostRegister; the
-    // gpu_registered flag is what the production registrar sets, and it stays off here unless
-    // the case says otherwise - an unpinned fake must never qualify).
     {
         const strata::Exl3ExpertBacking* raw = store.get();
         CHECK(!raw->direct_dma_pinned(nullptr, 4096), "default backing: null is not a range");
         CHECK(!raw->direct_dma_pinned("stack", 1), "default backing (packed store mmap): never eligible");
-        // Read-only open (allow_build=false, the R1 microbench's contract): a MISSING
-        // generation is a hard refusal, and the refusal writes NOTHING - not the cache dir,
-        // not a generation dir, not a partial.  The fixture cache root is its own directory
-        // under the temporary fixture; the real asset cache is never touched.
         {
             const fs::path missing = root / "band8-missing-cache";
             fs::remove_all(missing);
@@ -525,18 +475,10 @@ int main(int argc, char** argv) {
                                                               fx.expert_prefixes, ro),
                         "read-only open refused");
             CHECK(!fs::exists(missing), "read-only refusal created no cache directory");
-            // A PRESENT generation opens unchanged under allow_build=false (no rebuild, no
-            // lock, no partial), and a fingerprint-mismatched generation is refused rather
-            // than rebuilt: point the read-only open at the existing cache with a DIFFERENT
-            // prefix list (order is part of the fingerprint).
             auto reused = strata::Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(),
                                                                 fx.expert_prefixes, ro);
             CHECK(reused && reused->record_count() > 0,
                   "read-only open reuses an existing generation");
-            // The same read-only open succeeds with the cache made PERMISSION-read-only:
-            // nothing in the reuse path needs write access (no lock, no partial, no dir
-            // creation), so a 0555 root must open cleanly.  Permissions are restored
-            // afterwards; the generation count is checked to have stayed put throughout.
             size_t before_ro = 0;
             for (auto& entry : fs::directory_iterator(cache)) ++before_ro;
             std::error_code perm;
@@ -604,7 +546,6 @@ int main(int argc, char** argv) {
                     for (int p = 0; p < 3; ++p) {
                         if (start == nullptr) start = planes[p];
                         expert_bytes += sizes[p];
-                        // every plane, and every prefix of one plane, is eligible on its own
                         CHECK(ram->direct_dma_pinned(planes[p], sizes[p]),
                               "whole plane eligible inside its expert's registration");
                         CHECK(ram->direct_dma_pinned(planes[p], sizes[p] > 1 ? 1 : sizes[p]),
@@ -615,13 +556,6 @@ int main(int argc, char** argv) {
                 CHECK(ram->direct_dma_pinned(start, expert_bytes),
                       "the expert's full nine-plane span is eligible (source contiguity target)");
             }
-            // Bounds and cross-registration refusals.  ALL probe arithmetic goes through
-            // uintptr_t: forming (uint8_t*)p + k / p - k on a FOREIGN pointer is itself
-            // undefined, so the tests never do it - they pass INTEGER-derived addresses,
-            // which is exactly what the implementation is required to tolerate.  An
-            // expert's span is page-rounded, so a range past its ACTUAL bytes still fits
-            // the page pad; only crossing into the NEXT expert's registration must fail,
-            // plus everything outside the arena.
             const uintptr_t base0 = (uintptr_t) starts[0];
             const uintptr_t base1 = (uintptr_t) starts[1];
             const uintptr_t arena_end = (uintptr_t) starts.back() + spans.back();
@@ -640,7 +574,7 @@ int main(int argc, char** argv) {
                   "address-space limit probe refused");
             CHECK(!ram->direct_dma_pinned(nullptr, 4096), "null pointer refused");
             CHECK(!ram->direct_dma_pinned(starts[0], 0), "empty range refused");
-            {   // FOREIGN stack and heap addresses: legal API inputs, never eligible
+            {
                 volatile int on_stack = 0;
                 CHECK(!ram->direct_dma_pinned((const void*) &on_stack, sizeof on_stack),
                       "foreign stack address refused");
@@ -648,9 +582,6 @@ int main(int argc, char** argv) {
                 CHECK(!ram->direct_dma_pinned((const void*) on_heap.data(), 64 * sizeof(uint64_t)),
                       "foreign heap address refused");
             }
-            // The mixed-rate layer (K3/K4 experts in layer 2) still has per-expert contiguous
-            // source planes - capability is per-registration; whether the stream can COALESCE
-            // is a destination question the engine answers separately.
             size_t mixed = 0;
             for (size_t g = 8; g < resident_groups.size(); ++g)
                 if (resident_groups[g].layer == 2) ++mixed;
@@ -659,14 +590,11 @@ int main(int argc, char** argv) {
                 if (resident_groups[g].layer == 2)
                     CHECK(ram->direct_dma_pinned(starts[g], spans[g]),
                           "mixed-rate expert's own span is eligible (rates do not change commitment)");
-            // A mutation (the peer exchange's release) disarms the whole answer.
             ram->release_to_gpu(resident_groups[1].layer, resident_groups[1].expert);
             CHECK(!ram->direct_dma_pinned(starts[0], spans[0]),
                   "exchange mutation disarms direct DMA for the WHOLE arena");
         }
         {
-            // Peer complement: GPU-only experts exist, so the arena is not immutable - the
-            // answer must stay off even with the GPU-registered registrar.
             opt.gpu_registered = true;
             auto ram = strata::Exl3ResidentBacking::create(fx.dir.string(),resident_groups,store);
             Exl3Model model(fx.dir.string(),ram);
@@ -677,9 +605,6 @@ int main(int argc, char** argv) {
                   "peer-complement arena is never direct-DMA eligible");
         }
         for (const bool fast_load : {false, true}) {
-            // Userptr-free cap (max_gpu_register_bytes == 0, discrete RDNA4 / tight-RAM mode):
-            // all experts stay resident in RAM with 0 GPU userptr registrations, and
-            // direct_dma_pinned() answers false so the stream stages via cudaMallocHost.
             strata::Exl3ResidentBacking::Options zero_reg = opt;
             zero_reg.gpu_registered = true;
             zero_reg.max_gpu_register_bytes = 0;
@@ -700,8 +625,6 @@ int main(int argc, char** argv) {
             CHECK(!ram0->direct_dma_pinned(l0.trellis, 16),
                   "max_gpu_register_bytes=0 keeps direct_dma_pinned off");
 
-            // Populate-before-register invariant: when lock(p, n) runs, physical pages in [p, p+n)
-            // already hold the loaded expert bytes (never an unpopulated zero range).
             bool saw_nonzero_before_lock = true;
             strata::Exl3ResidentBacking::Options check_pop = opt;
             check_pop.gpu_registered = true;
@@ -782,7 +705,6 @@ int main(int argc, char** argv) {
         CHECK(!ram->active(),"short direct read is fatal before READY");
     }
 
-    // ---- runtime in-memory repack (Exl3ResidentRepack::ToBand8): RAM only, no artifact ----
     {
         const size_t root_bytes_before = tree_bytes(root);
         uint64_t locked = 0;
@@ -799,8 +721,7 @@ int main(int argc, char** argv) {
         }
         CHECK(ram && ram->layout() == Exl3TrellisLayout::Band8,
               "repack backing reports the FINAL Band8 tag from create() on");
-        {   // Between create() and activate() the backing must not serve anything: the
-            // metadata is native while the mode probe says Band8.
+        {
             strata::Exl3Linear L{};
             CHECK_THROW(ram->linear(fx.expert_prefixes[0],L), "not converted yet");
             std::string p; size_t o = 0, n = 0;
@@ -809,9 +730,6 @@ int main(int argc, char** argv) {
         ram->activate({},opt);
         CHECK(ram->active() && ram->memory_only(),
               "repack activation publishes the memory-only arena");
-        // Every plane of every expert, bitwise, against BOTH the offline store's packed
-        // bytes (built above over the same fixture) and the independent reference
-        // permutation - the runtime conversion must equal the proven offline one.
         Exl3Model via_store(fx.dir.string(), store), via_ram(fx.dir.string(), ram);
         Exl3Model native_view(fx.dir.string());
         uint64_t want_reads = 0;
@@ -829,18 +747,15 @@ int main(int argc, char** argv) {
                     CHECK(std::memcmp(planes_a[q],planes_b[q],sizes[q]) == 0,
                           "repack plane bytes == the offline store's packed bytes");
                 }
-                // trellis: the independent reference permutation as a second witness
                 std::vector<uint8_t> raw = source_bytes(fx.dir, base + ".trellis");
                 std::vector<uint16_t> native(raw.size()/2);
                 std::memcpy(native.data(),raw.data(),raw.size());
                 const std::vector<uint16_t> want = reference_band8(native,a.ki,a.nj,a.words());
                 CHECK(std::memcmp(a.trellis,want.data(),want.size()*2) == 0,
                       "repack trellis == the independent reference permutation");
-                want_reads += 3;   // exactly one bounded read per plane
+                want_reads += 3;
             }
         }
-        // Exact plane-count reads; the byte total is page-rounded per bounded pread (the
-        // final read of a shard may stop at EOF inside its padded tail, so bound it).
         uint64_t plane_bytes_min = 0, plane_bytes_max = 0;
         for (const auto& group : resident_groups)
             for (const auto& base : group.projections) {
@@ -861,15 +776,12 @@ int main(int argc, char** argv) {
         CHECK(tree_bytes(root) == root_bytes_before,
               "the runtime repack wrote NO file (model dir, cache root and scratch all unchanged)");
         CHECK(!fs::exists(root / "cache-root-repack") , "no cache root is created by the runtime path");
-        // gpu-only (peer complement) is refused explicitly, before any lock is taken.
         {
             auto fresh = strata::Exl3ResidentBacking::create(fx.dir.string(),resident_groups,nullptr,
                                                              strata::Exl3ResidentRepack::ToBand8);
             CHECK_THROW(fresh->activate({{0,0}},opt), "FULL arena");
             CHECK(!fresh->active() && locked == st.locked_bytes, "refused complement leaves RAM untouched");
         }
-        // create-time refusals: a packed source backing, a non-mul1 projection, an
-        // unverified rate - all BEFORE any arena byte exists.
         CHECK_THROW(strata::Exl3ResidentBacking::create(fx.dir.string(),resident_groups,store,
                         strata::Exl3ResidentRepack::ToBand8), "already canonical");
         auto one_triple_dir = [&](const fs::path& d, int last_dim, bool mul1) {
@@ -909,7 +821,7 @@ int main(int argc, char** argv) {
         }
         {
             const fs::path d = root / "repack-k6";
-            one_triple_dir(d, 96, true);   // K6: outside the verified set (K2..K5)
+            one_triple_dir(d, 96, true);
             std::vector<strata::Exl3ResidentBacking::Group> one{{0,0,
                 {"model.layers.0.mlp.experts.0.gate_proj",
                  "model.layers.0.mlp.experts.0.up_proj",
@@ -917,8 +829,6 @@ int main(int argc, char** argv) {
             CHECK_THROW(strata::Exl3ResidentBacking::create(d.string(),one,nullptr,
                             strata::Exl3ResidentRepack::ToBand8), "verified set");
         }
-        // Memory failures stay explicit: short available RAM and a failing lock unwind
-        // exactly like the file-backed path, and a truncated source is fatal pre-READY.
         {
             auto fresh = strata::Exl3ResidentBacking::create(fx.dir.string(),resident_groups,nullptr,
                                                              strata::Exl3ResidentRepack::ToBand8);
@@ -956,13 +866,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- runtime in-arena Avx2Swz2 repack (Exl3ResidentRepack::ToAvx2Swz2): mixed rates ----
-    // The AVX2 hosts' zero-cache layout.  The fixture holds integer rates (layer 0 K2, layer 2
-    // K3/K4) AND a half rate (layer 1 K2.5): every integer-rate expert trio must come out in
-    // the Avx2Swz2 order (formula-exact, and bit-exactly reversible by the GPU upload's
-    // exl3_avx2_swz2_unpermute), the half-rate trio must stay Native - no exception, no
-    // half-converted expert - and the scales are verbatim copies everywhere.  Both loaders
-    // (sequential and the fast coalesced one) must produce identical arena bytes.
     {
         FixtureModel mx;
         mx.build(root / "model-mixed", 3, 2);
@@ -989,7 +892,7 @@ int main(int argc, char** argv) {
               "ToAvx2Swz2 backing reports the Avx2Swz2 mode tag from create() on");
         CHECK(swz && swz->avx2_swz2_planes() == 12 && swz->avx2_swz2_experts() == 4,
               "ToAvx2Swz2 converts exactly the 4 integer-rate experts (12 planes), none of K2.5");
-        {   // pre-activation: nothing is served under the mode tag
+        {
             strata::Exl3Linear L{};
             CHECK_THROW(swz->linear(mixed_groups[0].projections[0],L), "not converted yet");
             std::string p; size_t o = 0, n = 0;
@@ -1014,27 +917,23 @@ int main(int argc, char** argv) {
                                                                    : Exl3TrellisLayout::Native;
                     ok = ok && L.layout == want && L.trellis != N.trellis;
                     if (integer) {
-                        // 1) the independent reference permutation
                         std::vector<uint16_t> want_bytes((size_t)N.ki*N.nj*N.words());
                         std::memcpy(want_bytes.data(), N.trellis, want_bytes.size()*2);
                         want_bytes = reference_swz2(want_bytes, L.ki, L.nj, L.bits);
                         ok = ok && std::memcmp(L.trellis, want_bytes.data(), trb) == 0;
-                        // 2) the shared producer on the native bytes
                         std::vector<uint16_t> prod(want_bytes.size());
                         strata::exl3_avx2_swz2_permute(N.trellis, prod.data(), (uint32_t)L.ki, (uint32_t)L.nj, L.bits);
                         ok = ok && std::memcmp(L.trellis, prod.data(), trb) == 0;
-                        // 3) the GPU upload's unpermute lands the NATIVE bytes bit-exactly
                         std::vector<uint16_t> back(prod.size(), 0x5a5a);
                         strata::exl3_avx2_swz2_unpermute(L.trellis, back.data(), (uint32_t)L.ki, (uint32_t)L.nj, L.bits);
                         ok = ok && std::memcmp(back.data(), N.trellis, trb) == 0;
                     } else {
                         ok = ok && std::memcmp(L.trellis, N.trellis, trb) == 0;
                     }
-                    // scales: verbatim copies in every expert
                     ok = ok && std::memcmp(L.suh, N.suh, (size_t)L.in()*2) == 0 &&
                             std::memcmp(L.svh, N.svh, (size_t)L.out()*2) == 0;
                 }
-                ok = ok && trio == (integer ? 3 : 0);   // all three or none, never a mixed expert
+                ok = ok && trio == (integer ? 3 : 0);
                 converted += integer; native_experts += !integer;
             }
             CHECK(ok, (std::string(tag) + ": integer experts are formula-exact Avx2Swz2 and bit-exactly "
@@ -1054,7 +953,7 @@ int main(int argc, char** argv) {
             CHECK(!fresh->active() && locked == swz->stats().locked_bytes,
                   "refused peer complement leaves the Avx2Swz2 arena untouched");
         }
-        {   // the fast coalesced multi-threaded loader: byte-identical arena
+        {
             auto fast = strata::Exl3ResidentBacking::create(mx.dir.string(),mixed_groups,nullptr,
                                                             strata::Exl3ResidentRepack::ToAvx2Swz2);
             auto fo = opt;
@@ -1084,7 +983,6 @@ int main(int argc, char** argv) {
         g_failures += avx2_swz2_cpu_parity(mx, g_avx2_bench);
     }
 
-    // -- two model instances share one owner; legacy model stays Native -----------------
     {
         Exl3Model m1(fx.dir.string(), store), m2(fx.dir.string(), store);
         const strata::Exl3Linear a = m1.linear(fx.expert_prefixes[2]);
@@ -1093,7 +991,6 @@ int main(int argc, char** argv) {
               "two instances: identical packed trellis bytes");
         CHECK(std::memcmp(a.suh, b.suh, (size_t)a.ki * 32) == 0 &&
               std::memcmp(a.svh, b.svh, (size_t)a.nj * 32) == 0, "two instances: identical scale bytes");
-        // Legacy model (no backing): unchanged native behavior and source-file locate.
         Exl3Model legacy(fx.dir.string());
         const strata::Exl3Linear n = legacy.linear(fx.expert_prefixes[2]);
         CHECK(n.layout == Exl3TrellisLayout::Native, "legacy model layout Native");
@@ -1104,7 +1001,6 @@ int main(int argc, char** argv) {
         CHECK(legacy.locate(fx.expert_prefixes[7] + ".trellis", p, o, nb),
               "legacy locate still resolves the source shard");
         CHECK(p.find("fixture-") != std::string::npos, "legacy locate points at the source, not the cache");
-        // close_shards() must not disturb the packed mapping (source mmaps are separate).
         std::vector<uint8_t> before((const uint8_t*)a.trellis,
                                     (const uint8_t*)a.trellis + (size_t)a.ki * a.nj * a.words() * 2);
         m1.close_shards();
@@ -1114,20 +1010,18 @@ int main(int argc, char** argv) {
               "packed bytes valid after close_shards");
         CHECK(m1.locate(fx.expert_prefixes[2] + ".trellis", p, o, nb) &&
               p == store->payload_path(), "packed locate unchanged after close_shards");
-        // Dense projection falls back to the native source path through the backed model.
         const strata::Exl3Linear dense = m1.linear("model.layers.0.self_attn.q_proj");
         CHECK(dense.layout == Exl3TrellisLayout::Native, "uncovered dense projection stays Native");
         CHECK(m1.locate("model.layers.0.input_layernorm.weight", p, o, nb) &&
               p.find("fixture-") != std::string::npos, "non-trellis tensors resolve in the source");
     }
 
-    // -- reopen reuses exactly (no payload scan, no rebuild) ----------------------------
     {
         const ino_t ino = inode_of(gen / "payload.bin");
         struct stat sb {};
         ::stat((gen / "payload.bin").c_str(), &sb);
         const time_t mtime = sb.st_mtim.tv_sec;
-        ::sleep(1);   // a rebuild would produce a fresh inode; reuse must not
+        ::sleep(1);
         std::string p0;
         size_t o0 = 0, b0 = 0;
         store->locate(fx.expert_prefixes[5] + ".trellis", p0, o0, b0);
@@ -1141,18 +1035,15 @@ int main(int argc, char** argv) {
         CHECK(sb.st_mtim.tv_sec == mtime, "reopen did not rewrite the payload");
     }
 
-    // -- refusal: requested-but-missing coverage never falls back -----------------------
     {
         const std::vector<std::string> dup{fx.expert_prefixes[0], fx.expert_prefixes[0]};
         CHECK_THROW(auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), dup, opts);
                     (void)s, "duplicate");
-        // A prefix absent from the source index is a constructor-time error, not a later miss.
         const std::vector<std::string> absent{"model.layers.9.mlp.experts.0.gate_proj"};
         CHECK_THROW(auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), absent, opts);
                     (void)s, "no .trellis");
     }
 
-    // -- invalid-source variants (each its own tiny model dir) --------------------------
     auto bad_model = [&](const std::string& name, int last_dim, bool with_mul1, bool drop_suh,
                          int nj, const char* needle) {
         const fs::path d = root / name;
@@ -1176,34 +1067,32 @@ int main(int argc, char** argv) {
                                                            std::vector<std::string>{p}, opts);
                     (void)s, needle);
     };
-    bad_model("rate-k55", 88, true, false, 8, "verified set");     // K=5.5: unverified half rate
-    bad_model("rate-k8", 128, true, false, 8, "verified set");     // K=8
+    bad_model("rate-k55", 88, true, false, 8, "verified set");
+    bad_model("rate-k8", 128, true, false, 8, "verified set");
     bad_model("no-mul1", 32, false, false, 8, "mul1");
-    bad_model("nj-not-8", 32, true, false, 4, "H128");             // nj=4 tiles: not bandable
-    bad_model("incomplete", 32, true, true, 8, "complete");        // missing .suh in the index
+    bad_model("nj-not-8", 32, true, false, 4, "H128");
+    bad_model("incomplete", 32, true, true, 8, "complete");
 
-    // -- corrupted manifest: bounds checks fire BEFORE any pointer arithmetic -----------
     {
         const ino_t ino = inode_of(gen / "payload.bin");
-        patch_manifest(gen, 3, 0 /*record offset*/, 0);          // reserved zero offset
+        patch_manifest(gen, 3, 0 , 0);
         auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), fx.expert_prefixes, opts);
         CHECK(inode_of(gen / "payload.bin") != ino && s->record_count() == fx.expert_prefixes.size() * 3,
               "offset-0 record invalidates the cache (rebuilt, never reused)");
     }
     {
         const ino_t ino = inode_of(gen / "payload.bin");
-        patch_manifest(gen, 3, 0, 0xFFFFFFFFFFFFFF00ull);        // near-wrap offset
+        patch_manifest(gen, 3, 0, 0xFFFFFFFFFFFFFF00ull);
         auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), fx.expert_prefixes, opts);
         CHECK(inode_of(gen / "payload.bin") != ino, "wrap-offset record invalidates the cache");
     }
     {
         const ino_t ino = inode_of(gen / "payload.bin");
-        patch_manifest(gen, 3, 8 /*record bytes*/, 0xFFFFFFFFFFFFFFFFull);  // size overflow
+        patch_manifest(gen, 3, 8 , 0xFFFFFFFFFFFFFFFFull);
         auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), fx.expert_prefixes, opts);
         CHECK(inode_of(gen / "payload.bin") != ino, "byte-count overflow invalidates the cache");
     }
     {
-        // Corrupt one record NAME so the sorted-unique invariant breaks (duplicate/unsorted).
         const ino_t ino = inode_of(gen / "payload.bin");
         fs::path mp = gen / "manifest.bin";
         std::vector<uint8_t> b;
@@ -1212,7 +1101,7 @@ int main(int argc, char** argv) {
             b.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
         }
         const size_t pool_beg = 80 + fx.expert_prefixes.size() * 3 * 40;
-        for (size_t i = pool_beg; i + 4 < b.size(); ++i)   // inside the name pool
+        for (size_t i = pool_beg; i + 4 < b.size(); ++i)
             if (b[i] == 'g' && b[i + 1] == 'a' && b[i + 2] == 't' && b[i + 3] == 'e') {
                 b[i] = 'z'; b[i + 1] = 'z'; b[i + 2] = 'z'; b[i + 3] = 'z';
                 break;
@@ -1226,7 +1115,6 @@ int main(int argc, char** argv) {
               "name corruption (unsorted/duplicate) invalidates the cache");
     }
     {
-        // Truncated payload with a published manifest: detected via size mismatch, rebuilt.
         const ino_t ino = inode_of(gen / "payload.bin");
         fs::resize_file(gen / "payload.bin", fs::file_size(gen / "payload.bin") - 1);
         auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), fx.expert_prefixes, opts);
@@ -1234,8 +1122,7 @@ int main(int argc, char** argv) {
               "truncated payload invalidates the cache");
     }
     {
-        // A NEWER manifest version is refused outright - never overwritten, never reused.
-        patch_manifest(gen, 0, 0, 0);   // restore clean state first (this patch is repaired below)
+        patch_manifest(gen, 0, 0, 0);
         fs::path mp = gen / "manifest.bin";
         std::vector<uint8_t> b;
         {
@@ -1253,14 +1140,11 @@ int main(int argc, char** argv) {
                                                            fx.expert_prefixes, opts);
                     (void)s, "unsupported manifest version");
         CHECK(inode_of(gen / "payload.bin") == ino, "refused generation is left untouched");
-        // Repair by rebuilding from the still-valid source.
         fs::remove(mp);
         auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), fx.expert_prefixes, opts);
         CHECK(s->record_count() == fx.expert_prefixes.size() * 3, "cache rebuilt after refusal");
     }
 
-    // -- fingerprint: a changed source selects a NEW generation; the old one is never touched.
-    //    Detection is via bytes+size+mtime (a change detector, not a cryptographic identity).
     const struct timespec idx_mtime0 = mtime_of(fx.dir / "model.safetensors.index.json");
     const struct timespec shard_mtime0 = mtime_of(fx.dir / "fixture-00002-of-00002.safetensors");
     fs::path gen2;
@@ -1280,9 +1164,6 @@ int main(int argc, char** argv) {
               "referenced shard mtime change builds another generation");
     }
     {
-        // Restoring the original index AND shard mtimes restores the original fingerprint: the
-        // OLD generation is reused exactly (no rebuild), proving generations are immutable and
-        // selected by fingerprint, not by "most recent".
         touch_exact(fx.dir / "model.safetensors.index.json", idx_mtime0);
         touch_exact(fx.dir / "fixture-00002-of-00002.safetensors", shard_mtime0);
         auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), fx.expert_prefixes, opts);
@@ -1291,15 +1172,12 @@ int main(int argc, char** argv) {
               fs::exists(gen / "manifest.bin"), "old generation still complete");
     }
 
-    // -- builder lock: one builder key per GENERATION.  A pure reuse-open deliberately takes
-    //    no lock (readers never block); force the build path inside this generation by removing
-    //    its manifest (same fingerprint => deterministic in-place repair).  ------------------
     {
         fs::path lk = gen / "build.lock";
-        fs::remove(gen / "manifest.bin");           // force same-generation rebuild
+        fs::remove(gen / "manifest.bin");
         {
             std::ofstream f(lk);
-            f << "pid=" << ::getpid() << "\n";     // we are alive: must refuse
+            f << "pid=" << ::getpid() << "\n";
         }
         CHECK_THROW(auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(),
                                                            fx.expert_prefixes, opts);
@@ -1312,18 +1190,16 @@ int main(int argc, char** argv) {
         fs::remove(gen / "manifest.bin");
         {
             std::ofstream f(lk);
-            f << "pid=4194303\n";                  // parseable and provably dead: reclaimed
+            f << "pid=4194303\n";
         }
         auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), fx.expert_prefixes, opts);
         CHECK(!fs::exists(lk), "stale lock (valid dead pid) reclaimed");
         CHECK(gen_of(s) == gen, "stale-lock recovery stays in-generation");
     }
     {
-        // Empty/unparseable lock = BUSY, not garbage: the creator may be mid-write of its pid
-        // line, so it must not be blindly reclaimed while possibly alive.
         fs::path lk = gen / "build.lock";
         fs::remove(gen / "manifest.bin");
-        { std::ofstream f(lk); f << ""; }           // empty: creator mid-write or crashed?
+        { std::ofstream f(lk); f << ""; }
         CHECK_THROW(auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(),
                                                            fx.expert_prefixes, opts);
                     (void)s, "refusing");
@@ -1331,9 +1207,6 @@ int main(int argc, char** argv) {
         fs::remove(lk);
     }
     {
-        // Same-fingerprint repair is byte-stable: the deterministic layout reproduces the exact
-        // payload bytes and offsets, so the payload rename over the old (removed) manifest is a
-        // content no-op and old readers' paths stay truthful.
         fs::path lk = gen / "build.lock";
         fs::remove(gen / "manifest.bin");
         auto s = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(), fx.expert_prefixes, opts);
@@ -1341,14 +1214,13 @@ int main(int argc, char** argv) {
         CHECK(s->record_count() == fx.expert_prefixes.size() * 3, "repair republishes all records");
     }
 
-    // -- interrupted build leaves no publishable state; the root is never clobbered ---------
     {
         fs::path c2 = root / "cache-interrupted";
         fs::create_directories(c2);
         { std::ofstream(c2 / "user-file.txt") << "not this cache's to delete"; }
         auto first = Exl3Band8Store::build_or_open(fx.dir.string(), c2.string(), fx.expert_prefixes, opts);
         const fs::path g2 = gen_of(first);
-        fs::remove(g2 / "manifest.bin");            // simulate: payload committed, manifest not
+        fs::remove(g2 / "manifest.bin");
         { std::ofstream(g2 / "payload.bin.partial", std::ios::binary) << "garbage"; }
         { std::ofstream(g2 / "manifest.bin.partial", std::ios::binary) << "garbage"; }
         auto s = Exl3Band8Store::build_or_open(fx.dir.string(), c2.string(), fx.expert_prefixes, opts);
@@ -1359,7 +1231,6 @@ int main(int argc, char** argv) {
         CHECK(fs::exists(c2 / "user-file.txt"), "foreign files in the cache root are never deleted");
     }
 
-    // -- low-disk preflight: clean failure reporting the byte gap ---------------------------
     {
         fs::path c3 = root / "cache-lowdisk";
         Exl3Band8BuildOptions low = opts;
@@ -1367,8 +1238,6 @@ int main(int argc, char** argv) {
         CHECK_THROW(auto s = Exl3Band8Store::build_or_open(fx.dir.string(), c3.string(),
                                                            fx.expert_prefixes, low);
                     (void)s, "missing");
-        // The empty generation directory this failed build created is fine (its own artifact);
-        // what must NOT exist anywhere under the root is a payload or partial payload.
         bool any_payload = false;
         for (const auto& e : fs::recursive_directory_iterator(c3))
             if (e.is_regular_file() && (e.path().filename().string().rfind("payload", 0) == 0))
@@ -1376,14 +1245,12 @@ int main(int argc, char** argv) {
         CHECK(!any_payload, "low-disk failure leaves no payload/partial anywhere under the root");
     }
 
-    // -- optional payload checksum: corruption is refused when verification is requested ----
     {
         fs::path c4 = root / "cache-checksum";
         Exl3Band8BuildOptions co = opts;
         co.record_payload_checksum = true;
         auto s = Exl3Band8Store::build_or_open(fx.dir.string(), c4.string(), fx.expert_prefixes, co);
         CHECK(s->record_count() == fx.expert_prefixes.size() * 3, "checksum build succeeds");
-        // Flip one payload byte (in the middle of a trellis plane).
         fs::path pl = s->payload_path();
         std::vector<uint8_t> b;
         {
@@ -1400,19 +1267,12 @@ int main(int argc, char** argv) {
         CHECK_THROW(auto t = Exl3Band8Store::build_or_open(fx.dir.string(), c4.string(),
                                                            fx.expert_prefixes, vo);
                     (void)t, "checksum mismatch");
-        // Without verification the same damage is (documented) undetected on the fast path,
-        // but bounds/metadata still validate - and a WITHOUT-checksum cache cannot verify:
         CHECK_THROW(auto t = Exl3Band8Store::build_or_open(fx.dir.string(), cache.string(),
                                                            fx.expert_prefixes, vo);
                     (void)t, "without a payload checksum");
     }
 
 
-    // -- CONCURRENCY REGRESSION (the audit bug): two same-geometry models, one cache ROOT.
-    //    Old flat design: builder B renamed payload.bin while A's manifest still stood; a new
-    //    reader of A then validated old-manifest + new-payload (same sizes) and served WRONG
-    //    weights. Generations fix it: A and B live in fingerprint-named directories and never
-    //    share bytes.  -----------------------------------------------------------------------
     {
         FixtureModel fa, fb, fd;
         fa.build(root / "modelA", 3, 4, "A");
@@ -1422,7 +1282,6 @@ int main(int argc, char** argv) {
         auto storeA = Exl3Band8Store::build_or_open(fa.dir.string(), shared.string(),
                                                     fa.expert_prefixes, opts);
         const fs::path genA = gen_of(storeA);
-        // Snapshot A's bytes through the public API (linear pointers + pread of locate spans).
         std::map<std::string, std::vector<uint8_t>> a_bytes;
         for (const char* plane : {".trellis", ".suh", ".svh"}) {
             std::string path;
@@ -1437,12 +1296,10 @@ int main(int argc, char** argv) {
               "same geometry + different weights = different generations (never shared bytes)");
         CHECK(fs::exists(genA / "manifest.bin") && fs::exists(genA / "payload.bin"),
               "A's generation files untouched while B built");
-        // Prefix ORDER is part of the layout: same model B, reversed list = another generation.
         std::vector<std::string> rev(fb.expert_prefixes.rbegin(), fb.expert_prefixes.rend());
         auto storeC = Exl3Band8Store::build_or_open(fb.dir.string(), shared.string(), rev, opts);
         CHECK(gen_of(storeC) != genB && storeC->fingerprint() != storeB->fingerprint(),
               "different prefix order = different generation");
-        // Reopen A after B and C exist: still exactly A's bytes.
         {
             auto ra = Exl3Band8Store::build_or_open(fa.dir.string(), shared.string(),
                                                     fa.expert_prefixes, opts);
@@ -1460,15 +1317,10 @@ int main(int argc, char** argv) {
                               a_bytes[".trellis"].size()) == 0,
                   "A linear pointers still serve A's weights");
         }
-        // B serves B's weights (reference permutation of B's OWN source).
         {
             Exl3Model mb(fb.dir.string(), storeB);
             check_expert_bytes("B-after-A", *storeB, mb, fb.dir, fb.expert_prefixes[2], 8, 16, 32);
         }
-        // NEGATIVE CONTROL (file surgery only - no production path is overwritten): reproduce
-        // the OLD flat layout by pairing A's manifest with B's payload in one directory. The
-        // pairing VALIDATES (same geometry/size) yet serves foreign bytes - exactly the race
-        // the generation namespace removes.
         {
             const fs::path flat = root / "flat-old-design";
             fs::create_directories(flat);
@@ -1484,8 +1336,6 @@ int main(int argc, char** argv) {
                   "negative control: A's manifest offsets into B's payload yield B's weights "
                   "(the old race); generation dirs make this pairing unreachable");
         }
-        // Concurrent-reader seam: while D's payload is committed but its manifest is NOT, a
-        // fresh reader of A gets A's complete generation - never D's payload or a partial.
         {
             Exl3Band8BuildOptions seam = opts;
             seam.after_payload_publish_for_tests = [&]() {
@@ -1512,8 +1362,6 @@ int main(int argc, char** argv) {
             Exl3Model md(fd.dir.string(), storeD);
             check_expert_bytes("D", *storeD, md, fd.dir, fd.expert_prefixes[2], 8, 16, 32);
         }
-        // Source-stability recheck: mutate the source DURING the publish window; the build
-        // must refuse to stamp the manifest (mixed-source payload never becomes a generation).
         {
             const fs::path shared2 = root / "shared-root-race";
             Exl3Band8BuildOptions race = opts;
@@ -1533,12 +1381,9 @@ int main(int argc, char** argv) {
         }
     }
 
-    // -- bounds: the whole test stays small, and peak RSS is reported -----------------------
     const size_t total = tree_bytes(root);
     std::printf("fixture+cache total: %zu bytes (%.2f MiB), peak RSS: %zu kB (VmHWM)\n",
                 total, double(total) / (1024 * 1024), peak_rss_kb());
-    // (--avx2-bench adds a ~170 MiB cold-stream expert fixture on purpose: a measured
-    // throughput number needs RAM-resident experts; the ctest runs never build it.)
     const size_t bound = g_avx2_bench ? 256u << 20 : 128u << 20;
     CHECK(total <= bound, "fixture stays within its size bound (128 MiB; 256 MiB with --avx2-bench)");
     CHECK(peak_rss_kb() > 0 && peak_rss_kb() < 1024u << 10, "peak RSS bounded");
@@ -1549,9 +1394,6 @@ int main(int argc, char** argv) {
     return g_failures == 0 ? 0 : 1;
 }
 
-// -------------------------------------------------------------------------------------------
-//   Avx2Swz2 CPU-tier parity and throughput witness (see the declaration above)
-// -------------------------------------------------------------------------------------------
 int avx2_swz2_cpu_parity(const FixtureModel& fx, bool bench) {
     namespace cpu = strata::kernels::cpu;
     if (!cpu::Exl3CpuMoe::avx2_swz2_supported()) {
@@ -1576,7 +1418,6 @@ int avx2_swz2_cpu_parity(const FixtureModel& fx, bool bench) {
     arena->activate({}, opt);
     Exl3Model plain(fx.dir.string()), packed(fx.dir.string(), arena);
     cpu::Exl3CpuMoe nat, swz;
-    // the SAME fill generate.cpp registers (layout tag included)
     auto fill = [](const strata::Exl3Linear& L, cpu::Exl3CpuMatrix& M) {
         M.trellis = L.trellis; M.suh = L.suh; M.svh = L.svh;
         M.k = L.in(); M.n = L.out(); M.bits = L.bits; M.hb = L.frac != 0;
@@ -1600,9 +1441,8 @@ int avx2_swz2_cpu_parity(const FixtureModel& fx, bool bench) {
     }
     CHECK(tagged == 4, "registration: 4 experts carry the Avx2Swz2 CPU tag, the K2.5 pair Native "
                        "(a mixed EXPERT SET registers; no throw)");
-    // 0 MiB repack cache on BOTH: native bytes run `avx2_tiles`, arena bytes `avx2_swz2`.
     nat.set_cache_budget(0); swz.set_cache_budget(0);
-    const int EMB = 256;   // gate/up k = 16*16
+    const int EMB = 256;
     std::mt19937 rng(20261209);
     std::normal_distribution<float> dist(0.0f, 0.5f);
     std::vector<float> x((size_t)4 * EMB);
@@ -1615,9 +1455,6 @@ int avx2_swz2_cpu_parity(const FixtureModel& fx, bool bench) {
         second.run_rows(layer, x.data(), EMB, ids, t, r, count, b.data(), EMB);
         return std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
     };
-    // decode-shaped (2 rows) and verify-shaped (8 rows over 4 tokens), on every layer: the
-    // K2 and K3/K4 layers run avx2_tiles vs avx2_swz2, the K2.5 layer avx2_tiles twice
-    // (Native experts inside a repacked arena).
     const int ids2[2] = {0, 1}, t2[2] = {0, 0}, r2[2] = {0, 1};
     const int ids8[8] = {0, 0, 1, 1, 0, 1, 0, 1}, t8[8] = {0, 1, 1, 2, 3, 0, 2, 3}, r8[8] = {4, 0, 3, 1, 7, 2, 6, 5};
     for (int l = 0; l < 3; ++l) {
@@ -1633,14 +1470,8 @@ int avx2_swz2_cpu_parity(const FixtureModel& fx, bool bench) {
         CHECK(ss.isa == 1 && sn.isa == 1, "both services run the AVX2 tier (Isa::Avx2 = 1)");
     }
     if (bench) {
-        // Throughput at the REAL Qwen3.8-Flash-Next routed-expert shape (hidden 2560, FF 640:
-        // gate/up trellis [160,40,W], down [40,160,W]; W=48 is the 3.05 bpw K3, W=64 the 4.x
-        // bpw K4), one whole expert (gate + up + down) per row, the SAME bytes either side,
-        // decode-shaped (1 token), WARM (2 experts/layer) and COLD (a 40-expert layer cycled in
-        // random order: ~95 MiB per layer, every expert streams from RAM like the resident
-        // arena does in service).  `us/e` is per expert; experts/s = 1e6 / us.
         const int QCOLD = 40;
-        const fs::path qdir = fx.dir.parent_path() / "model-qwen-shape";   // after the no-file check above
+        const fs::path qdir = fx.dir.parent_path() / "model-qwen-shape";
         {
             std::map<std::string, std::string> wm;
             std::vector<FixtureTensor> t;
@@ -1727,7 +1558,7 @@ int avx2_swz2_cpu_parity(const FixtureModel& fx, bool bench) {
                         once();
                     }
                     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count()
-                           / iters;   // us per expert
+                           / iters;
                 };
                 const double un = timeit(qn), us_ = timeit(qs);
                 std::printf("  %-5s K%-8.1f %7d %12.1f %12.1f %9.2fx %12.0f\n", cold ? "cold" : "warm", k, threads,

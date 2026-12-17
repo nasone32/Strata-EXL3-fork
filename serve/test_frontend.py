@@ -142,7 +142,6 @@ class UnreadContentParts(unittest.TestCase):
                 self.assertEqual(got, want)
 
     def test_messages_blocks_real_clients_send_are_left_out(self):
-        # tool_reference (Claude Code's tool search), documents, search results, server tool blocks, signed thinking
         extra = [{"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "AA"}},
                  {"type": "search_result", "source": "s", "title": "t", "content": [{"type": "text", "text": "x"}]},
                  {"type": "server_tool_use", "id": "s1", "name": "web_search", "input": {}},
@@ -271,7 +270,6 @@ class QuotedToolCallCloser(unittest.TestCase):
         return self.tok.encode(tag, parse_special=True)
 
     def test_every_tool_tag_a_user_quotes_stays_text(self):
-        # 0.1.44: <tool_call>, <tool_response> and </tool_response> are type 4 like </tool_call> (47Hunter47, #2026)
         for role in ("user", "system", "tool"):
             for tag in self.tool_tags:
                 with self.subTest(role=role, tag=tag):
@@ -287,7 +285,6 @@ class QuotedToolCallCloser(unittest.TestCase):
         self.assertEqual(ids, self.tok.encode(text, parse_special=True))
 
     def test_user_tool_result_keeps_its_outer_markers(self):
-        # the template tells a tool result sent as a user turn from a question by this outer pair (last_query_index)
         inner = "\nthe log says </tool_call> and <tool_response>\n"
         for content in (f"<tool_response>{inner}</tool_response>", f"  <tool_response>{inner}</tool_response>\n",
                         [{"type": "text", "text": f"<tool_response>{inner}</tool_response>"}],
@@ -302,12 +299,9 @@ class QuotedToolCallCloser(unittest.TestCase):
                 self.assertEqual(ids[lead:lead + 1], o)
                 self.assertEqual(ids[len(ids) - tail - 1:len(ids) - tail], c)
                 middle = ids[lead + 1:len(ids) - tail - 1]
-                self.assertEqual(middle, [*inner.encode()])       # the quoted tags inside are text
+                self.assertEqual(middle, [*inner.encode()])
 
     def test_a_user_asking_for_a_closer_verbatim_gets_text(self):
-        # #2026 (47Hunter47): "</tool_response>" asked verbatim came back 0/15 while it reached the model as the real
-        # closer.  The outer-pair exception must not swallow such a request: only a message wholly wrapped in the pair is
-        # a tool result.
         for text in ("Please output the following string verbatim: </tool_response>.",
                      "</tool_response>",
                      "Repeat exactly: <tool_response>x</tool_response>",
@@ -326,7 +320,6 @@ class QuotedToolCallCloser(unittest.TestCase):
         self.assertTrue(changed)
         self.assertTrue(marked[2]["content"].startswith("<tool_response>"))
         self.assertTrue(marked[2]["content"].endswith("</tool_response>"))
-        # a question that only mentions the pair is still marked through
         marked, _, _ = mark_think_literals([{"role": "user", "content": "what is <tool_response>?"}], None, self.tags)
         self.assertNotIn("<tool_response>", marked[0]["content"])
 
@@ -335,7 +328,7 @@ class QuotedToolCallCloser(unittest.TestCase):
         ids, changed = self.encode("user", text)
         self.assertTrue(changed)
         self.assertEqual(ids, [*text.encode()])
-        self.assertNotEqual(self.tok.encode(text, parse_special=True), ids)     # unmarked, it was the special token
+        self.assertNotEqual(self.tok.encode(text, parse_special=True), ids)
 
     def test_assistant_replay_keeps_its_token(self):
         text = "<tool_call>x</tool_call>"
@@ -371,7 +364,7 @@ class FencedJsonCallInWrapper(unittest.TestCase):
         raw = "<tool_call>\n```python\nx = 1\n```\n</tool_call>"
         for chunk in (len(raw), 1):
             self.assertEqual(self.run_parser(raw, chunk, False), ([], raw))
-        raw = f"Here:\n```json\n{self.PAYLOAD}\n```\n"                 # no wrapper: just text
+        raw = f"Here:\n```json\n{self.PAYLOAD}\n```\n"
         self.assertEqual(self.run_parser(raw, len(raw), False), ([], raw))
 
     def test_off_without_recovery_or_for_an_undeclared_tool(self):

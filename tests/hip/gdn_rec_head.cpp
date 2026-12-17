@@ -1,7 +1,3 @@
-// tests/hip/gdn_rec_head.cpp - the prompt GDN recurrence's four-lanes-per-column kernel + norm (gdn_recurrence_variant 1)
-// against the column-split kernels + the norm kernel (variant 0, the default before it):
-// y, its FP16 bits and the final state must be BITWISE equal, over chunk lengths around the 8-token staging and a
-// long one, from a nonzero state.  Synthetic inputs in the model's ranges (unit q/k rows, log-decay gates < 0).
 #include "strata/prefill/kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -29,7 +25,7 @@ template <typename T> std::vector<T> host(const T* d, size_t n) {
     ck(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost), "download");
     return h;
 }
-}  // namespace
+}
 
 int main() {
     std::mt19937 rng(11);
@@ -43,7 +39,7 @@ int main() {
         for (int64_t t = 0; t < T; ++t) {
             float* ht = h.data() + t * C;
             for (int i = 0; i < C; ++i) ht[i] = nd(rng);
-            for (int hh = 0; hh < 2 * HK; ++hh) {   // q and k heads: unit rows, as after gdn_conv's L2 norm
+            for (int hh = 0; hh < 2 * HK; ++hh) {
                 double ss = 0;
                 for (int d = 0; d < S; ++d) ss += (double) ht[hh * S + d] * ht[hh * S + d];
                 for (int d = 0; d < S; ++d) ht[hh * S + d] = (float) (ht[hh * S + d] / std::sqrt(ss + 1e-6));
@@ -79,8 +75,6 @@ int main() {
                 for (size_t i = 0; i < y.size(); ++i) dy_n += std::memcmp(&y[i], &y_ref[i], 4) != 0;
                 for (size_t i = 0; i < y16.size(); ++i) d16 += y16[i] != y16_ref[i];
                 for (size_t i = 0; i < st.size(); ++i) dsn += std::memcmp(&st[i], &st_ref[i], 4) != 0;
-                // (y, the FP32 scratch, is not part of the contract: 0.1.39's norm kernel no longer stores the normalized value there,
-                // while the head kernels store it unless STRATA_GDN_NOY; what the out projection reads is y16, and the state)
                 const bool ok = d16 == 0 && dsn == 0;
                 failures += !ok;
                 std::printf("%s T %lld variant %d vs 0: y %zu, y16 %zu, state %zu values differ\n", ok ? "PASS" : "FAIL",
@@ -88,7 +82,6 @@ int main() {
             }
             cudaFree(dst); cudaFree(dy); cudaFree(dy16);
         }
-        // timing at the long lengths: variant 0 vs 1
         if (T >= 2048) {
             float* dst = dev(state);
             float* dy = nullptr;

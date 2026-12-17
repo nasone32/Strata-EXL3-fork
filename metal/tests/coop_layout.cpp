@@ -1,6 +1,3 @@
-// metal/tests/coop_layout.cpp - which (index 0, index 1) elements of a single-simdgroup matmul2d's right input, left
-// input and destination cooperative tensors each lane holds (mm_bench.metal coop_layout).
-//   coop_layout [TM_TN_TK]
 #include "mtl_rt.h"
 
 #include <cstdio>

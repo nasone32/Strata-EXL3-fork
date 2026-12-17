@@ -33,10 +33,10 @@ dpct_memcpy(const image_mem_wrapper *src, const sycl::id<3> &src_id,
             const sycl::id<3> &dest_id, const size_t dest_x_offest_byte,
             const sycl::range<3> &size, const size_t copy_x_size_byte,
             sycl::queue q);
-} // namespace detail
-} // namespace experimental
+}
+}
 
-#endif // !SYCL_EXT_ONEAPI_BINDLESS_IMAGES
+#endif
 
 class image_matrix;
 
@@ -45,17 +45,16 @@ static pitched_data to_pitched_data(image_matrix *image);
 
 class mem_mgr {
   mem_mgr() {
-    // Reserved address space, no real memory allocation happens here.
 #if defined(__linux__)
     mapped_address_space =
         (byte_t *)mmap(nullptr, mapped_region_size, PROT_NONE,
                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 #elif defined(_WIN64)
     mapped_address_space = (byte_t *)VirtualAlloc(
-        NULL,               // NULL specified as the base address parameter
-        mapped_region_size, // Size of allocation
-        MEM_RESERVE,        // Allocate reserved pages
-        PAGE_NOACCESS);     // Protection = no access
+        NULL,
+        mapped_region_size,
+        MEM_RESERVE,
+        PAGE_NOACCESS);
 #else
 #error "Only support Windows and Linux."
 #endif
@@ -86,7 +85,6 @@ public:
   mem_mgr(mem_mgr &&) = delete;
   mem_mgr &operator=(mem_mgr &&) = delete;
 
-  /// Allocate
   void *mem_alloc(size_t size) {
     if (!size)
       return nullptr;
@@ -95,20 +93,16 @@ public:
       throw std::runtime_error(
           "dpct_malloc: out of memory for virtual memory pool");
     }
-    // Allocation
     sycl::range<1> r(size);
     buffer_t buf(r);
     allocation A{buf, next_free, size};
-    // Map allocation to device pointer
     void *result = next_free;
     m_map.emplace(next_free + size, A);
-    // Update pointer to the next free space.
     next_free += (size + extra_padding + alignment - 1) & ~(alignment - 1);
 
     return result;
   }
 
-  /// Deallocate
   void mem_free(const void *ptr) {
     if (!ptr)
       return;
@@ -117,7 +111,6 @@ public:
     m_map.erase(it);
   }
 
-  /// map: device pointer -> allocation(buffer, alloc_ptr, size)
   allocation translate_ptr(const void *ptr) {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = get_map_iterator(ptr);
@@ -129,14 +122,12 @@ public:
     return alloc.alloc_ptr;
   }
 
-  /// Check if the pointer represents device pointer or not.
   bool is_device_ptr(const void *ptr) const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return (mapped_address_space <= ptr) &&
            (ptr < mapped_address_space + mapped_region_size);
   }
 
-  /// Returns the instance of memory manager singleton.
   static mem_mgr &instance() {
     static mem_mgr m;
     return m;
@@ -149,21 +140,15 @@ private:
   byte_t *next_free;
   const size_t mapped_region_size = 128ull * 1024 * 1024 * 1024;
   const size_t alignment = 256;
-  /// This padding may be defined to some positive value to debug
-  /// out of bound accesses.
   const size_t extra_padding = 0;
 
   std::map<byte_t *, allocation>::iterator get_map_iterator(const void *ptr) {
     auto it = m_map.upper_bound((byte_t *)ptr);
     if (it == m_map.end()) {
-      // Not a virtual pointer.
       throw std::runtime_error("can not get buffer from non-virtual pointer");
     }
     const allocation &alloc = it->second;
     if (ptr < alloc.alloc_ptr) {
-      // Out of bound.
-      // This may happen if there's a gap between allocations due to alignment
-      // or extra padding and pointer points to this gap.
       throw std::runtime_error("invalid virtual pointer");
     }
     return it;
@@ -191,7 +176,7 @@ static inline void *dpct_malloc(size_t size, sycl::queue &q) {
   return mem_mgr::instance().mem_alloc(size * sizeof(byte_t));
 #else
   return sycl::malloc_device(size, q.get_device(), q.get_context());
-#endif // DPCT_USM_LEVEL_NONE
+#endif
 }
 
 #define PITCH_DEFAULT_ALIGN(x) (((x) + 31) & ~(0x1F))
@@ -201,16 +186,6 @@ static inline void *dpct_malloc(size_t &pitch, size_t x, size_t y, size_t z,
   return dpct_malloc(pitch * y * z, q);
 }
 
-/**
- * @brief Sets \p value to the first \p size elements starting from \p dev_ptr
- * in \p q.
- * @tparam valueT The type of the element to be set.
- * @param [in] q The queue in which the operation is done.
- * @param [in] dev_ptr Pointer to the virtual device memory address.
- * @param [in] value The value to be set.
- * @param [in] size Number of elements to be set to the value.
- * @return An event representing the memset operation.
- */
 template <typename valueT>
 static inline sycl::event dpct_memset(sycl::queue &q, void *dev_ptr,
                                       valueT value, size_t size) {
@@ -232,18 +207,9 @@ static inline sycl::event dpct_memset(sycl::queue &q, void *dev_ptr,
   });
 #else
   return q.fill(dev_ptr, value, size);
-#endif // DPCT_USM_LEVEL_NONE
+#endif
 }
 
-/**
- * @brief Sets \p value to the 3D memory region pointed by \p data in \p q.
- * @tparam valueT The type of the element to be set.
- * @param [in] q The queue in which the operation is done.
- * @param [in] data Pointer to the pitched device memory region.
- * @param [in] value The value to be set.
- * @param [in] size 3D memory region by number of elements.
- * @return An event list representing the memset operations.
- */
 template <typename valueT>
 static inline std::vector<sycl::event>
 dpct_memset(sycl::queue &q, dpct::pitched_data data, valueT value,
@@ -262,17 +228,6 @@ dpct_memset(sycl::queue &q, dpct::pitched_data data, valueT value,
   return event_list;
 }
 
-/**
- * @brief Sets \p val to the pitched 2D memory region pointed by \p ptr in \p q.
- * @tparam valueT The type of the element to be set.
- * @param [in] q The queue in which the operation is done.
- * @param [in] ptr Pointer to the virtual device memory.
- * @param [in] pitch The pitch size by number of elements, including padding.
- * @param [in] val The value to be set.
- * @param [in] x The width of memory region by number of elements.
- * @param [in] y The height of memory region by number of elements.
- * @return An event list representing the memset operations.
- */
 template <typename valueT>
 static inline std::vector<sycl::event> dpct_memset(sycl::queue &q, void *ptr,
                                                    size_t pitch, valueT val,
@@ -317,7 +272,6 @@ static memcpy_direction deduce_memcpy_direction(sycl::queue &q, void *to_ptr,
   case memcpy_direction::device_to_device:
     return dir;
   case memcpy_direction::automatic: {
-    // table[to_attribute][from_attribute]
     static const memcpy_direction
         direction_table[static_cast<unsigned>(pointer_access_attribute::end)]
                        [static_cast<unsigned>(pointer_access_attribute::end)] =
@@ -404,10 +358,9 @@ dpct_memcpy(sycl::queue &q, void *to_ptr, const void *from_ptr, size_t size,
   }
 #else
   return q.memcpy(to_ptr, from_ptr, size, dep_events);
-#endif // DPCT_USM_LEVEL_NONE
+#endif
 }
 
-// Get actual copy range and make sure it will not exceed range.
 static inline size_t get_copy_range(sycl::range<3> size, size_t slice,
                                     size_t pitch) {
   return slice * (size.get(2) - 1) + pitch * (size.get(1) - 1) + size.get(0);
@@ -417,12 +370,11 @@ static inline size_t get_offset(sycl::id<3> id, size_t slice, size_t pitch) {
   return slice * id.get(2) + pitch * id.get(1) + id.get(0);
 }
 
-// RAII for host pointer
 class host_buffer {
   void *_buf;
   size_t _size;
   sycl::queue &_q;
-  const std::vector<sycl::event> &_deps; // free operation depends
+  const std::vector<sycl::event> &_deps;
 
 public:
   host_buffer(size_t size, sycl::queue &q, const std::vector<sycl::event> &deps)
@@ -445,9 +397,6 @@ static sycl::event dpct_memcpy(sycl::queue &q, void *to_ptr, int to_dev_id,
   if (to_dev_id == from_dev_id)
     return dpct_memcpy(q, to_ptr, from_ptr, size,
                        memcpy_direction::device_to_device);
-  // Now, different device have different context, and memcpy API cannot copy
-  // data between different context. So we need use host buffer to copy the data
-  // between devices.
   std::vector<sycl::event> event_list;
   host_buffer buf(size, q, event_list);
   auto copy_events = dpct_memcpy(q, buf.get_ptr(), from_ptr, size,
@@ -478,29 +427,22 @@ static inline void copy_to_device_via_host_buffer(
   std::vector<sycl::event> host_events;
   size_t size_slice = size.get(1) * size.get(0);
   if (to_slice == size_slice) {
-    // Copy host data to a temp host buffer with the shape of target.
     host_events =
         dpct_memcpy(q, buf.get_ptr(), from_surface, to_range, from_range,
                     sycl::id<3>(0, 0, 0), sycl::id<3>(0, 0, 0), size, direction,
                     dep_events);
   } else {
-    // Copy host data to a temp host buffer with the shape of target.
     host_events =
         dpct_memcpy(q, buf.get_ptr(), from_surface, to_range, from_range,
                     sycl::id<3>(0, 0, 0), sycl::id<3>(0, 0, 0), size, direction,
-                    // If has padding data, not sure whether it is useless. So
-                    // fill temp buffer with it.
                     std::vector<sycl::event>{dpct_memcpy(
                         q, buf.get_ptr(), to_surface, buf.get_size(),
                         device_to_host, dep_events)});
   }
-  // Copy from temp host buffer to device with only one submit.
   event_list.push_back(dpct_memcpy(q, to_surface, buf.get_ptr(), buf.get_size(),
                                    host_to_device, host_events));
 }
 
-/// copy 3D matrix specified by \p size from 3D matrix specified by \p from_ptr
-/// and \p from_range to another specified by \p to_ptr and \p to_range.
 static inline std::vector<sycl::event>
 dpct_memcpy(sycl::queue &q, void *to_ptr, const void *from_ptr,
             sycl::range<3> to_range, sycl::range<3> from_range,
@@ -553,11 +495,9 @@ dpct_memcpy(sycl::queue &q, void *to_ptr, const void *from_ptr,
   case device_to_host: {
     host_buffer buf(get_copy_range(size, from_slice, from_range.get(0)), q,
                     event_list);
-    // Copy from host temp buffer to host target with reshaping.
     event_list = dpct_memcpy(
         q, to_surface, buf.get_ptr(), to_range, from_range,
         sycl::id<3>(0, 0, 0), sycl::id<3>(0, 0, 0), size, host_to_host,
-        // Copy from device to temp host buffer with only one submit.
         std::vector<sycl::event>{dpct_memcpy(q, buf.get_ptr(), from_surface,
                                              buf.get_size(), device_to_host,
                                              dep_events)});
@@ -606,7 +546,6 @@ dpct_memcpy(sycl::queue &q, void *to_ptr, const void *from_ptr,
   return event_list;
 }
 
-/// memcpy 2D/3D matrix specified by pitched_data.
 static inline std::vector<sycl::event>
 dpct_memcpy(sycl::queue &q, pitched_data to, sycl::id<3> to_id,
             pitched_data from, sycl::id<3> from_id, sycl::range<3> size,
@@ -617,7 +556,6 @@ dpct_memcpy(sycl::queue &q, pitched_data to, sycl::id<3> to_id,
                      from_id, size, direction);
 }
 
-/// memcpy 2D/3D matrix between different devices.
 static inline std::vector<sycl::event>
 dpct_memcpy(sycl::queue &q, pitched_data to, sycl::id<3> to_id, int to_dev_id,
             pitched_data from, sycl::id<3> from_id, int from_dev_id,
@@ -640,7 +578,6 @@ dpct_memcpy(sycl::queue &q, pitched_data to, sycl::id<3> to_id, int to_dev_id,
   return event_list;
 }
 
-/// memcpy 2D matrix with pitch.
 static inline std::vector<sycl::event>
 dpct_memcpy(sycl::queue &q, void *to_ptr, const void *from_ptr, size_t to_pitch,
             size_t from_pitch, size_t x, size_t y,
@@ -676,7 +613,6 @@ dpct_memcpy(sycl::queue &q, const memcpy_parameter &param) {
   auto size = param.size;
   auto to_pos = param.to.pos;
   auto from_pos = param.from.pos;
-  // If the src and dest are not bindless image, the x can be set to XInByte.
   if (param.size_x_in_bytes != 0) {
     size[0] = param.size_x_in_bytes;
   }
@@ -756,7 +692,7 @@ public:
   }
 };
 
-} // namespace deprecated
+}
 
 inline void dpct_free(void *ptr, const sycl::queue &q) {
   if (ptr) {
@@ -764,7 +700,7 @@ inline void dpct_free(void *ptr, const sycl::queue &q) {
     detail::mem_mgr::instance().mem_free(ptr);
 #else
     sycl::free(ptr, q.get_context());
-#endif // DPCT_USM_LEVEL_NONE
+#endif
   }
 }
 
@@ -782,7 +718,6 @@ inline sycl::event async_dpct_free(const std::vector<void *> &pointers,
   });
 }
 
-/// Device variable with address space of shared, global or constant.
 template <class T, memory_region Memory, size_t Dimension> class device_memory {
 public:
   using accessor_t =
@@ -792,7 +727,6 @@ public:
 
   device_memory() : device_memory(sycl::range<Dimension>(1)) {}
 
-  /// Constructor of 1-D array with initializer list
   device_memory(const sycl::range<Dimension> &in_range,
                 std::initializer_list<value_t> &&init_list)
       : device_memory(in_range) {
@@ -802,7 +736,6 @@ public:
     std::memcpy(_host_ptr, init_list.begin(), init_list.size() * sizeof(T));
   }
 
-  /// Constructor of 2-D array with initializer list
   template <size_t D = Dimension>
   device_memory(
       const typename std::enable_if<D == 2, sycl::range<2>>::type &in_range,
@@ -819,20 +752,16 @@ public:
     }
   }
 
-  /// Constructor with range
   device_memory(const sycl::range<Dimension> &range_in)
       : _size(range_in.size() * sizeof(T)), _range(range_in), _reference(false),
         _host_ptr(nullptr), _device_ptrs(get_ptrs_size(), nullptr) {
     static_assert((Memory == global) || (Memory == constant) ||
                       (Memory == shared),
                   "device memory region should be global, constant or shared");
-    // Make sure that singleton class mem_mgr and dev_mgr will destruct later
-    // than this.
     detail::mem_mgr::instance();
     dev_mgr::instance();
   }
 
-  /// Constructor with range
   template <class... Args>
   device_memory(Args... Arguments)
       : device_memory(sycl::range<Dimension>(Arguments...)) {}
@@ -848,13 +777,9 @@ public:
       std::free(_host_ptr);
   }
 
-  /// Allocate memory with default queue, and init memory if has initial value.
   void init() { init(dpct::get_default_queue()); }
-  /// Allocate memory with specified queue, and init memory if has initial
-  /// value.
   void init(sycl::queue &q) { (void)get_ptr_impl(q); }
 
-  /// The variable is assigned to a device pointer.
 #ifndef DPCT_USM_LEVLE_NONE
   [[deprecated]]
 #endif
@@ -864,14 +789,9 @@ public:
     new (this) device_memory(src, size);
   }
 
-  /// Get memory pointer of the memory object, which is virtual pointer when
-  /// usm is not used, and device pointer when usm is used.
   value_t *get_ptr() { return get_ptr(get_default_queue()); }
-  /// Get memory pointer of the memory object, which is virtual pointer when
-  /// usm is not used, and device pointer when usm is used.
   value_t *get_ptr(sycl::queue &q) { return get_ptr_impl(q); }
 
-  /// Get the device memory object size in bytes.
   size_t get_size() { return _size; }
 
   template <size_t D = Dimension>
@@ -882,11 +802,10 @@ public:
         .get_host_access(sycl::read_write)[index];
 #else
     return ptr[index];
-#endif // DPCT_USM_LEVEL_NONE
+#endif
   }
 
 #ifdef DPCT_USM_LEVEL_NONE
-  /// Get sycl::accessor for the device memory object when usm is not used.
   accessor_t get_access(sycl::handler &cgh) {
     return get_buffer(_device_ptrs.front())
         .template reinterpret<T, Dimension>(_range)
@@ -894,14 +813,12 @@ public:
                              detail::memory_traits<Memory, T>::target>(cgh);
   }
 #else
-  /// Get dpct::accessor with dimension info for the device memory object
-  /// when usm is used and dimension is greater than 1.
   template <size_t D = Dimension>
   typename std::enable_if<D != 1, dpct_accessor_t>::type
   get_access(sycl::handler &cgh) {
     return dpct_accessor_t((T *)_device_ptrs.front(), _range);
   }
-#endif // DPCT_USM_LEVEL_NONE
+#endif
 
 private:
   device_memory(value_t *memory_ptr, size_t size)
@@ -963,22 +880,19 @@ public:
   using accessor_t =
       typename detail::memory_traits<Memory, T>::template accessor_t<0>;
 
-  /// Constructor with initial value.
   device_memory(const value_t &val) : base(sycl::range<1>(1), {val}) {}
 
-  /// Default constructor
   device_memory() : base(1) {}
 
 #ifdef DPCT_USM_LEVEL_NONE
-  /// Get sycl::accessor for the device memory object when usm is not used.
   accessor_t get_access(sycl::handler &cgh) {
     auto buf = get_buffer(base::get_ptr())
                    .template reinterpret<T, 1>(sycl::range<1>(1));
     return accessor_t(buf, cgh);
   }
-#endif // DPCT_USM_LEVEL_NONE
+#endif
 };
 
-} // namespace detail
-} // namespace dpct
-#endif //! __DPCT_DETAIL_MEMORY_DETAIL_HPP__
+}
+}
+#endif

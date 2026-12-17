@@ -21,7 +21,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import setup  # noqa: E402
+import setup
 
 SHA = re.compile(r"/resolve/[0-9a-f]{40}/")
 REPO = "unsloth/Qwen3.6-35B-A3B-MTP-GGUF"
@@ -47,7 +47,7 @@ def run(fn, *a, **kw):
 class Qwen36Entries(unittest.TestCase):
     def test_pinned_and_hashed(self):
         fam = setup.OWN_PATH_FAMILIES["qwen36"]
-        self.assertIs(setup.PREVIEW_FAMILIES, setup.OWN_PATH_FAMILIES)   # the earlier name still works
+        self.assertIs(setup.PREVIEW_FAMILIES, setup.OWN_PATH_FAMILIES)
         self.assertEqual(setup.HF_REVISIONS[REPO], "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d")
         for key in ("hf", "mmproj_hf"):
             self.assertRegex(fam[key], SHA)
@@ -61,14 +61,13 @@ class Qwen36Entries(unittest.TestCase):
         self.assertEqual(fam["sha256"]["Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf"][0], 22853663008)
 
     def test_not_a_pack_family(self):
-        # FAMILIES are Flash-Next files with packs; Qwen3.6 is installed by install_own_path
         self.assertNotIn("qwen36", setup.FAMILIES)
         for m, d in setup.MODELS.items():
             self.assertNotIn("qwen36", d.get("families", ()))
 
     def test_size_recommendation(self):
         fam = setup.OWN_PATH_FAMILIES["qwen36"]
-        self.assertEqual(setup.own_path_size(fam, 24.0), "UD-Q4_K_XL")   # none fits: the smallest
+        self.assertEqual(setup.own_path_size(fam, 24.0), "UD-Q4_K_XL")
         self.assertEqual(setup.own_path_size(fam, 32.0), "UD-Q4_K_XL")
         self.assertEqual(setup.own_path_size(fam, 46.0), "UD-Q6_K_XL")
         self.assertEqual(setup.own_path_size(fam, 64.0), "Q8_0")
@@ -129,12 +128,12 @@ class InstallOwnPath(unittest.TestCase):
         self.assertEqual(get[0][1], setup.hf(REPO) + gguf.name)
         self.assertEqual(get[0][2], gguf)
         self.assertIn(("sha", gguf.name), self.calls)
-        self.assertIn(("engine", "none"), self.calls)            # no image encoder for this family yet
+        self.assertIn(("engine", "none"), self.calls)
         tok = [c for c in self.calls if c[0] == "run"]
         self.assertTrue(tok and "strata_tokenizer.py" in str(tok[0][1]))
         a = self.cfg["args"]
         self.assertEqual(a[a.index("--native") + 1], str(gguf))
-        self.assertEqual(a[a.index("--max-context") + 1], "32768")   # 16 GB card
+        self.assertEqual(a[a.index("--max-context") + 1], "32768")
         self.assertEqual(a[a.index("--mtp") + 1], "2")
         self.assertNotIn("--pack", a)
         self.assertNotIn("--expert-cache", a)
@@ -190,7 +189,7 @@ class InstallOwnPath(unittest.TestCase):
         ch = setup.choices_from_config(p)
         self.assertEqual((ch["family"], ch["model"], ch["context"]), ("qwen36", "UD-Q6_K_XL", 65536))
         self.assertTrue(setup.own_path_config(self.cfg))
-        self.assertEqual(setup.calibration_targets([p], None, None), [])   # the tuning is Flash-Next's
+        self.assertEqual(setup.calibration_targets([p], None, None), [])
 
 
 if __name__ == "__main__":

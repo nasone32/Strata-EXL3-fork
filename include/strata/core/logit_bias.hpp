@@ -6,7 +6,6 @@
 #include <vector>
 
 namespace strata::core {
-// Native protocol: logit_bias=id:value,id:value. -100 is a hard exclusion, not a finite penalty.
 inline bool parse_logit_bias(const std::string& text, int vocab, std::vector<float>& out, std::string& error) {
     out.clear();
     if (text.empty() || vocab <= 0) { error = "empty logit_bias or invalid vocabulary"; return false; }
@@ -36,4 +35,4 @@ inline bool parse_logit_bias(const std::string& text, int vocab, std::vector<flo
     out = std::move(bias);
     return true;
 }
-} // namespace strata::core
+}

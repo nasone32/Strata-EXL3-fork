@@ -14,7 +14,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 LISTINGS = json.loads((ROOT / "tools" / "test_setup_rocm_indexes.json").read_text(encoding="utf-8"))["indexes"]
 
@@ -39,9 +39,9 @@ class RocmPick(unittest.TestCase):
             with self.subTest(arch=arch):
                 version, note = self.want(arch)
                 self.assertIn(version, LISTINGS[setup.rocm_family(setup.ROCM_INDEXES[arch])])
-                self.assertIsNone(note, note)             # the shipped pins all exist: no warning
+                self.assertIsNone(note, note)
 
-    def test_gfx103X_has_no_7_10_but_gets_the_7_13_pin(self):          # #1103
+    def test_gfx103X_has_no_7_10_but_gets_the_7_13_pin(self):
         self.assertFalse([v for v in LISTINGS["gfx103X-all"] if v.startswith("7.10")])
         self.assertEqual(self.want("gfx1030"), ("7.13.0a20260515", None))
         self.assertEqual(self.want("gfx1031"), ("7.13.0a20260515", None))
@@ -50,7 +50,7 @@ class RocmPick(unittest.TestCase):
         for arch in ("gfx1201", "gfx1200", "gfx1100", "gfx1101", "gfx1102"):
             self.assertEqual(self.want(arch), ("7.10.0a20251120", None))
 
-    def test_gfx1151_is_off_the_7_10_wheel(self):                      # #1267
+    def test_gfx1151_is_off_the_7_10_wheel(self):
         version, note = self.want("gfx1151")
         self.assertEqual((version, note), ("7.14.0a20260608", None))
         self.assertGreaterEqual(setup.rocm_vkey(version)[:2], (7, 11))
@@ -59,13 +59,12 @@ class RocmPick(unittest.TestCase):
         old = setup.ROCM_FAMILY_PINS["gfx103X-all"]
         with mock.patch.dict(setup.ROCM_FAMILY_PINS, {"gfx103X-all": "7.13.0a20260301"}):
             version, note = setup.rocm_wanted(setup.ROCM_INDEXES["gfx1030"], page("gfx103X-all"))
-        self.assertEqual(version, "7.13.0a20260515")             # the newest of 7.13, not of 7.14
+        self.assertEqual(version, "7.13.0a20260515")
         self.assertIn("7.13.0a20260301", note)
         self.assertIn("same line", note)
         self.assertEqual(old, "7.13.0a20260515")
 
     def test_whole_line_gone_falls_back_to_the_same_major(self):
-        # gfx103X-all has no 7.10 line at all: the default 7.10.0a20251120 would land on the newest 7.x there
         with mock.patch.dict(setup.ROCM_FAMILY_PINS, {"gfx103X-all": "7.10.0a20251120"}):
             version, note = setup.rocm_wanted(setup.ROCM_INDEXES["gfx1030"], page("gfx103X-all"))
         self.assertEqual(version, "7.14.0a20260612")
@@ -100,12 +99,12 @@ class RocmPick(unittest.TestCase):
         with mock.patch.object(setup, "ROCM_VERSION_OVERRIDE", "7.12.0a20260311"), \
                 mock.patch.object(setup.urllib.request, "urlopen", side_effect=AssertionError("no lookup")):
             self.assertEqual(setup.rocm_wanted(setup.ROCM_INDEXES["gfx1030"]), ("7.12.0a20260311", None))
-        with mock.patch.object(setup, "ROCM_VERSION_OVERRIDE", "7.10.0a20251120"):      # forced, but still warned about
+        with mock.patch.object(setup, "ROCM_VERSION_OVERRIDE", "7.10.0a20251120"):
             version, note = setup.rocm_wanted(setup.ROCM_INDEXES["gfx1151"])
         self.assertEqual(version, "7.10.0a20251120")
         self.assertIn("segfault", note)
 
-    def test_gfx1151_on_the_7_10_wheel_warns(self):                    # #1267 with an override or a fallback
+    def test_gfx1151_on_the_7_10_wheel_warns(self):
         version, note = None, None
         with mock.patch.dict(setup.ROCM_FAMILY_PINS, {"gfx1151": "7.10.0a20251120"}):
             version, note = setup.rocm_wanted(setup.ROCM_INDEXES["gfx1151"], page("gfx1151"))
@@ -116,7 +115,7 @@ class RocmPick(unittest.TestCase):
         v = setup.rocm_index_versions(page("gfx1151"))
         self.assertEqual(v, sorted(v, key=setup.rocm_vkey))
         self.assertEqual(v[-1], "7.14.0a20260612")
-        self.assertLess(setup.rocm_vkey("7.9.0rc20251008"), setup.rocm_vkey("7.10.0a20251009"))   # 7.9 before 7.10
+        self.assertLess(setup.rocm_vkey("7.9.0rc20251008"), setup.rocm_vkey("7.10.0a20251009"))
 
 
 class Sm120Compiler(unittest.TestCase):
@@ -131,7 +130,7 @@ class Sm120Compiler(unittest.TestCase):
         return got, warn
 
     def test_13_2_0_and_13_2_1_warn(self):
-        for build in (51, 78, None):                       # None: a build that cannot be read stays suspect
+        for build in (51, 78, None):
             got, warn = self.run_sm120(build)
             self.assertEqual(got, ("nvcc", (13, 2)))
             warn.assert_called_once()

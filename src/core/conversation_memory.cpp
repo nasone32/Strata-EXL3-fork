@@ -27,7 +27,6 @@ namespace {
 
 std::atomic<uint64_t> g_memory_limit_bytes{0};
 
-// "<key> <n> kB", exactly once, nothing else on the line; the value in bytes.  Anything else is unknown.
 std::optional<uint64_t> meminfo_kb_bytes(std::istream& meminfo, const char* wanted) {
     std::optional<uint64_t> result;
     std::string line;
@@ -46,7 +45,6 @@ std::optional<uint64_t> meminfo_kb_bytes(std::istream& meminfo, const char* want
     return result;
 }
 
-// One cgroup control file: absent (no such file), a number, "max", or unusable (unreadable, empty, not a number).
 struct Value {
     enum Kind { absent, bad, max, number } kind = absent;
     uint64_t n = 0;
@@ -73,10 +71,6 @@ Value read_value(const fs::path& path) {
     return v;
 }
 
-// The one reclaimable kind that is credited: clean inactive file cache, from the same group's memory.stat
-// (v2 inactive_file, v1 total_inactive_file), less its dirty and writeback pages when those are listed, and never
-// more than the group's charged usage.  active_file (it holds mlocked pages) and shmem (pinned complements, the KV
-// pool) are not credited.  A memory.stat that is missing or unparsable gives no credit - not an unknown sample.
 uint64_t reclaimable_cache(const fs::path& dir, uint64_t current, bool v1) {
     std::ifstream stat(dir / "memory.stat");
     if (!stat) return 0;
@@ -104,9 +98,6 @@ uint64_t reclaimable_cache(const fs::path& dir, uint64_t current, bool v1) {
     return credit;
 }
 
-// What the cgroup files say: every finite limit with the usage charged against it (and the cache credit of that
-// group), and the usage and credit of the topmost visible group (the root of this namespace - what a container's own
-// limit is measured over).
 struct CgroupScan {
     struct Limit { uint64_t limit, current, credit; };
     std::vector<Limit> limits;
@@ -115,7 +106,6 @@ struct CgroupScan {
     bool any_files = false;
 };
 
-// `dirs` runs from the top visible group down to the process's own.  False when a file that is there cannot be used.
 bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_names, size_t n_limits,
                  const char* current_name, bool v1, CgroupScan& out) {
     for (size_t i = 0; i < dirs.size(); ++i) {
@@ -130,35 +120,32 @@ bool scan_levels(const std::vector<fs::path>& dirs, const char* const* limit_nam
         }
         if (unusable) return false;
         if (current.kind == Value::absent) {
-            if (finite_limit) return false;   // a limit with no usage beside it: the room cannot be told
-            continue;                          // no memory controller at this level (e.g. the host's root group)
+            if (finite_limit) return false;
+            continue;
         }
         out.any_files = true;
         const uint64_t credit = reclaimable_cache(dirs[i], current.n, v1);
         if (i == 0) { out.root_current = current.n; out.root_credit = credit; }
         for (const Value& v : limits) {
             if (v.kind != Value::number) continue;
-            if (v1 && v.n >= (1ull << 62)) continue;   // v1's "unlimited" is a number near 2^63
+            if (v1 && v.n >= (1ull << 62)) continue;
             out.limits.push_back({v.n, current.n, credit});
         }
     }
     return true;
 }
 
-// "/a/b/c" -> root, root/a, root/a/b, root/a/b/c, cut at the first one that is not a directory here: a container
-// without its own cgroup namespace sees its group's host path in /proc/self/cgroup, but only its own subtree under
-// the mount, so the deepest one that exists (at worst the mount itself) is the nearest group we can read.
 bool group_dirs(const fs::path& root, const std::string& group, std::vector<fs::path>& dirs) {
     dirs.clear();
     std::vector<std::string> names;
     std::istringstream parts(group);
     for (std::string part; std::getline(parts, part, '/');) {
         if (part.empty()) continue;
-        if (part == "." || part == "..") return false;   // never walk out of the mount, nor trust a path that tries
+        if (part == "." || part == "..") return false;
         names.push_back(part);
     }
     std::error_code ec;
-    if (!fs::is_directory(root, ec)) return true;   // nothing mounted: no cgroup terms
+    if (!fs::is_directory(root, ec)) return true;
     dirs.push_back(root);
     fs::path at = root;
     for (const std::string& part : names) {
@@ -173,7 +160,7 @@ bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
     std::optional<std::string> v2_group, v1_group;
     std::ifstream groups(paths.self_cgroup);
     if (!groups) {
-        v2_group = "/";   // no /proc/self/cgroup: the mount's own top group is still readable
+        v2_group = "/";
     } else {
         std::string line;
         while (std::getline(groups, line)) {
@@ -192,7 +179,7 @@ bool scan_cgroups(const MemoryProbePaths& paths, CgroupScan& out) {
         static const char* const names[] = {"memory.max", "memory.high"};
         if (!scan_levels(dirs, names, 2, "memory.current", false, out)) return false;
     }
-    if (!out.any_files && v1_group) {   // cgroup v1: the memory controller's own tree
+    if (!out.any_files && v1_group) {
         if (!group_dirs(fs::path(paths.cgroup_root) / "memory", *v1_group, dirs)) return false;
         static const char* const names[] = {"memory.limit_in_bytes"};
         if (!scan_levels(dirs, names, 1, "memory.usage_in_bytes", true, out)) return false;
@@ -210,7 +197,7 @@ std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std:
     r.limit = total.value_or(0);
     r.current = total && *total >= *available ? *total - *available : 0;
     for (const CgroupScan::Limit& l : cg.limits) {
-        const uint64_t used = l.current - l.credit;   // credit <= current
+        const uint64_t used = l.current - l.credit;
         const uint64_t room = l.limit > used ? l.limit - used : 0;
         if (room < r.available) {
             r.available = room;
@@ -227,7 +214,7 @@ std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std:
         else return {};
         const uint64_t net = used - credit;
         const uint64_t room = explicit_limit > net ? explicit_limit - net : 0;
-        if (room <= r.available) {   // a tie goes to the operator's number: it is the one that names the real cap
+        if (room <= r.available) {
             r.available = room;
             r.source = MemorySource::flag;
             r.limit = explicit_limit;
@@ -238,7 +225,7 @@ std::optional<HostMemoryReading> combine(std::optional<uint64_t> available, std:
     return r;
 }
 
-} // namespace
+}
 
 const char* memory_source_name(MemorySource source) {
     switch (source) {
@@ -265,8 +252,6 @@ std::optional<HostMemoryReading> sample_host_memory(const MemoryProbePaths& path
     if (total_file) total = meminfo_kb_bytes(total_file, "MemTotal:");
     CgroupScan cg;
     if (!scan_cgroups(paths, cg)) {
-        // Without an operator cap the cgroup files are only an extra: the guard falls back to MemAvailable alone (what
-        // 0.1.41 used), once-warned.  With a cap the usage cannot be told, so the sample stays unknown.
         if (explicit_limit != 0) return {};
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true))
@@ -281,7 +266,6 @@ std::optional<HostMemoryReading> sample_host_memory() {
 #if defined(_WIN32)
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof status;
-    // #1607: the commit limit (RAM + page file) refuses an allocation while physical RAM is still free
     if (!GlobalMemoryStatusEx(&status)) return {};
     return combine(std::min<uint64_t>(status.ullAvailPhys, status.ullAvailPageFile), status.ullTotalPhys, CgroupScan{}, memory_limit_bytes());
 #elif defined(__linux__)
@@ -297,4 +281,4 @@ std::optional<uint64_t> available_host_bytes() {
     return reading->available;
 }
 
-} // namespace strata::core
+}

@@ -13,9 +13,6 @@ struct Exl3WarmRange {
     size_t offset = 0, bytes = 0;
 };
 
-// Startup only. Resolve through locate(), so packed experts warm the packed file,
-// never the native shadow. The caller excludes peer residents AFTER placement;
-// primary residents remain included because main-cache evictions can reuse them.
 inline std::vector<Exl3WarmRange> exl3_host_warmup_plan(
         const Exl3Model& model, const std::vector<std::string>& prefixes) {
     std::vector<Exl3WarmRange> ranges;
@@ -48,8 +45,6 @@ inline std::vector<Exl3WarmRange> exl3_host_warmup_plan(
     return ranges;
 }
 
-// One bounded buffer; no pinning, second expert cache, cache eviction/advice, or
-// changes to expert residency/frequency. Checked reads make a short warmup fatal.
 inline uint64_t exl3_host_warmup_read(const std::vector<Exl3WarmRange>& ranges) {
     std::vector<char> buffer(4 << 20);
     std::ifstream file;
@@ -78,4 +73,4 @@ inline uint64_t exl3_host_warmup_read(const std::vector<Exl3WarmRange>& ranges) 
     return bytes;
 }
 
-} // namespace strata
+}

@@ -13,8 +13,8 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import setup  # noqa: E402
-from test_setup_golden import PROFILES, install  # noqa: E402
+import setup
+from test_setup_golden import PROFILES, install
 
 FLAG = "--remote-expert-opt"
 HELPER = ["--expert-cache-device1", "auto"]
@@ -37,7 +37,7 @@ class Rule(unittest.TestCase):
         cfg = {"args": ["--spec", "4"], "gpu": [0, 1]}
         setup.recommend_remote_expert_opt(cfg)
         self.assertEqual(cfg["args"], ["--spec", "4"])
-        kept = {"args": [FLAG], "gpu": [0, 1]}                # a flag already there is the user's: left alone
+        kept = {"args": [FLAG], "gpu": [0, 1]}
         setup.recommend_remote_expert_opt(kept)
         self.assertEqual(kept["args"], [FLAG])
         eq = {"args": ["--expert-cache-device2=auto"], "gpu": [0, 1, 2]}
@@ -67,14 +67,14 @@ class Rule(unittest.TestCase):
         both = {"args": [FLAG, "--pipeline-windows", "2"], "gpu": [0, 1]}
         with mock.patch.object(setup, "warn") as w:
             setup.recommend_remote_expert_opt(both)
-        self.assertEqual(both["args"], [FLAG, "--pipeline-windows", "2"])    # a recommendation, never forced
+        self.assertEqual(both["args"], [FLAG, "--pipeline-windows", "2"])
         self.assertEqual(w.call_count, 1)
-        off = {"args": ["--pipeline-windows", "0"] + HELPER, "gpu": [0, 1]}   # 0: no pipeline asked for
+        off = {"args": ["--pipeline-windows", "0"] + HELPER, "gpu": [0, 1]}
         setup.recommend_remote_expert_opt(off)
         self.assertIn(FLAG, off["args"])
 
     def test_the_users_key_is_kept_on_a_rerun(self):
-        self.assertNotIn("remote_expert_opt", setup.SETUP_KEYS)   # #629: carried over, so the opt-out survives
+        self.assertNotIn("remote_expert_opt", setup.SETUP_KEYS)
 
 
 class Install(unittest.TestCase):

@@ -44,13 +44,10 @@ SIDEAR_NAME = "model-00148-of-00148.safetensors"
 SIDEAR_BYTES = 1_691_383_434
 SIDEAR_URL = "https://huggingface.co/tencent/Hy4-flash/resolve/main/" + SIDEAR_NAME
 
-# The official DFly2 geometry (tencent/Hy4-flash config.json + the real sidecar header):
 H, L, HEADS, QLORA, NOPE, ROPE, VLO = 3072, 5, 32, 1024, 192, 64, 512
 VL, FFN, VOCAB, MASK = 256, 9216, 120832, 120009
 EPS, THETA, TOPK = 1e-5, 1e7, 2048
 
-# (name after "model.dfly_layers.", rows, cols, count) - cols 1 means a 1-D tensor.  Read from the
-# real header; kSpecs in src/program/hy4_dfly.cpp mirrors this table.
 SPECS = []
 for n in range(L):
     SPECS += [
@@ -81,12 +78,10 @@ SPECS += [
     ("hidden_correction.gate_proj.weight", (H, 2 * H), None),
     ("hidden_correction.up_proj.weight", (H, 2 * H), None),
     ("hidden_correction.down_proj.weight", (H, H), None),
-    # skipped by the official loader, present in the checkpoint
     ("confidence_head.proj.weight", (1, H), None),
     ("confidence_head.proj.bias", (1,), None),
 ]
 PREFIX = "model.dfly_layers."
-# tensors the fixture fills with near-unity values (they are RMSNorm gammas) instead of noise
 _NORMS = ("layernorm.weight", "post_proj_norm.weight", "final_norm.weight",
           "mtp_fusion.enorm.weight", "mtp_fusion.hnorm.weight",
           "hidden_correction.hidden_norm.weight", "hidden_correction.embed_norm.weight")
@@ -111,12 +106,10 @@ def write_safetensors(path: Path, seed: int = 20261121) -> None:
         elif leaf.endswith("learnable_sink_param"):
             f = rng.standard_normal(n).astype(np.float32) * 0.1
         elif leaf == "mtp_fusion.gate":
-            # a trained fusion gate is O(1); noise scale here would make the fusion's effect on
-            # the drafts unobservably small for the sensitivity battery
             f = rng.standard_normal(n).astype(np.float32)
         else:
             f = rng.standard_normal(n).astype(np.float32) * 0.02
-        bf = (f.view(np.uint32) >> 16).astype(np.uint16)  # truncate to bf16 (exact on load)
+        bf = (f.view(np.uint32) >> 16).astype(np.uint16)
         name = PREFIX + leaf
         header[name] = {"dtype": "BF16", "shape": list(shape),
                         "data_offsets": [offset, offset + 2 * n]}
@@ -165,8 +158,6 @@ def compile_check(verbose: bool) -> Path:
 def run(exe: Path, sidecar: Path, *args: str) -> subprocess.CompletedProcess:
     return subprocess.run([str(exe), str(sidecar), *args], capture_output=True, text=True)
 
-
-# ---------------------------------------------------------------- corrupt variants
 
 def header_of(path: Path) -> tuple[dict, int]:
     with open(path, "rb") as fh:
@@ -217,8 +208,6 @@ def rejection_tests(exe: Path, base: Path) -> bool:
     return ok
 
 
-# ---------------------------------------------------------------- the oracle
-
 def _mix64(x: np.ndarray) -> np.ndarray:
     x = x.copy()
     x ^= x >> np.uint64(30)
@@ -267,7 +256,6 @@ class Oracle:
             self._cache = {name: (u.astype(np.uint32) << 16).view(np.float32).reshape(shape)}
         return self._cache[name]
 
-    # -- the synthetic target side, bit-identical to tools/test_hy4_dfly_check.cpp
     def embed(self, token: int) -> np.ndarray:
         i = np.arange(H, dtype=np.uint64)
         t = np.full(H, np.uint64(token) & np.uint64(0xFFFFFFFFFFFFFFFF), dtype=np.uint64)
@@ -280,12 +268,11 @@ class Oracle:
         j = np.arange(VOCAB, dtype=np.uint64)
         tj = j * np.uint64(0x9E3779B97F4A7C15)
         scores = np.zeros(VOCAB, np.float32)
-        with np.errstate(over="ignore"):  # uint64 wraparound is the intended arithmetic
+        with np.errstate(over="ignore"):
             for k in range(64):
                 scores += hs[k] * _unit(_mix64(tj ^ np.uint64(k) * np.uint64(0xC2B2AE3D27D4EB4F)))
         return int(np.argmax(scores))
 
-    # -- the official math
     @staticmethod
     def rms(x: np.ndarray, gamma: np.ndarray) -> np.ndarray:
         d = np.float32(1.0) / np.sqrt(np.mean(x.astype(np.float32) ** 2, axis=-1,
@@ -310,8 +297,6 @@ class Oracle:
         emb[0] = emb[0] + self.w("mtp_fusion.gate") * fused
         A, B = emb.copy(), np.zeros_like(emb)
         for l in range(L):
-            # HYV4FlashDFlyLayer.forward, statement by statement: the residual keeps the RAW sum
-            # s = A + B; input_layernorm(s) feeds only attention (and its output gate); B = s + o.
             s = A + B
             x = self.rms(s, self.w(f"{l}.input_layernorm.weight"))
             kvrows = x @ self.w(f"{l}.self_attn.kv_a_proj_with_mqa.weight").T
@@ -332,7 +317,7 @@ class Oracle:
             sinks = self.w(f"{l}.self_attn.learnable_sink_param")
             vals = np.zeros((width, HEADS * VL), np.float32)
             for j in range(width):
-                rows = np.concatenate([kv[l], own[: j + 1]], axis=0)  # history, then slots 0..j
+                rows = np.concatenate([kv[l], own[: j + 1]], axis=0)
                 s_j = (qlat[j] @ rows[:, :VLO].T
                        + q[j, :, NOPE:] @ rows[:, VLO:].T) * np.float32(1.0 / 16.0)
                 m = np.maximum(s_j.max(axis=1), sinks)
@@ -397,7 +382,6 @@ def residual_skip_mutation(exe: Path, sidecar: Path, label: str, verbose: bool) 
            str(ROOT / "tools/test_hy4_dfly_check.cpp"), str(msrc), "-o", str(exe_m)]
     r = subprocess.run(cmd, capture_output=True, text=True)
     assert r.returncode == 0, "mutant compile failed: " + r.stderr
-    # the widest episode: 16 greedy draws, the most argmax chances to diverge
     width, count, rounds, seed = 17, 96, 1, 44
     d = WORK / f"episode_{label}_{width}_{count}"
     episode_files(d, width, count, rounds, seed)

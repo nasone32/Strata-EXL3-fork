@@ -1,12 +1,3 @@
-// STRATA_HCD_EXACT's kernel against hipBLASLt, bit for bit.  Gemm::bf16_hcd_exact (the hyper-connection read's down
-// projection, N 320 x K 10240, BF16 in, FP32 out) reproduces hipBLASLt solutions 1176 / 1177's k order, StaggerU
-// included; it launches only when the tuning table makes hipBLASLt take one of them for the shape.  This test runs both
-// for several chunk sizes T on the same random inputs (the activations at the token stride the engine uses, K + 64) and
-// requires every output to be equal: a hipBLASLt update that renumbers its solutions or changes their order shows up
-// here as a mismatch (or as the kernel declining, which is reported).
-//
-// Needs STRATA_HIPBLASLT_TUNING (the gfx1151 table in tools/hip) on a gfx11 card: exit 77 (SKIP) otherwise, or when no
-// T is taken by the kernel at all.
 #include <cuda_runtime.h>
 
 #include "strata/kernels/bf16_bits.hpp"
@@ -71,7 +62,7 @@ int main() {
         HIP_CHECK(hipMemcpy(dx, x.data(), x.size() * 2, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemset(dy_ref, 0xff, (size_t) T * N * 4));
         HIP_CHECK(hipMemset(dy, 0xee, (size_t) T * N * 4));
-        gemm.bf16(dx, dw, dy_ref, T, N, K, 0, 0.0f, LDX);   // hipBLASLt (the table's solution), the same stride
+        gemm.bf16(dx, dw, dy_ref, T, N, K, 0, 0.0f, LDX);
         HIP_CHECK(hipStreamSynchronize(stream));
         if (!gemm.bf16_hcd_exact(dx, LDX, dw, dy, T, N, K)) {
             std::printf("T %5lld: the kernel declines (the table does not pick solution 1176 / 1177 here): hipBLASLt runs it\n", (long long) T);

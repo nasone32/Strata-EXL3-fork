@@ -19,7 +19,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 REPO = "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
 PATH = "Q2_0/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf"
@@ -120,7 +120,7 @@ class Download(Base):
         self.assertFalse(self.dst.with_name(self.dst.name + ".done").exists())
 
     def test_no_hash_published(self):
-        setup.download(HF_URL, self.dst)              # no API file: the download is kept, as from Hugging Face
+        setup.download(HF_URL, self.dst)
         self.assertEqual(self.dst.read_bytes(), self.data)
         self.assertTrue(self.dst.with_name(self.dst.name + ".done").exists())
 

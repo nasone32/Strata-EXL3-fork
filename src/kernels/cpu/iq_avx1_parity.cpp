@@ -1,18 +1,3 @@
-// src/kernels/cpu/iq_avx1_parity.cpp - the AVX1 expert kernels (iq_avx1.cpp) against ggml-cpu's dots and
-// against themselves at every token count.  No GPU, no model: random blocks (every grid index and sign
-// pattern occurs) and random activations quantized the way the engine quantizes them.
-//
-//     iq_avx1_parity            IQ3_XXS/IQ3_S/IQ2_S/IQ4_XS gate/up rows and IQ4_NL/Q2_0 down rows:
-//                               every row bit for bit the same kernel's one-token row (#152), and rel <= 1e-5
-//                               against ggml-cpu's vec_dot (the scalar _generic the engine runs without these).
-//     iq_avx1_parity --bench [--mb 128] [--nt 1,2,4] [--cpu N]
-//                               ms per expert on one thread: ggml-cpu's per-token dot vs the iq128 kernel over
-//                               --mb MB of expert blobs (more than any L3: the weights stream from DRAM as in
-//                               decode), for the nt in --nt.
-//
-// Runs on any CPU with AVX (the kernels are compiled for SSE4.2 + AVX); on an AVX2 machine it checks the
-// older-CPU path exactly as an AVX-only machine runs it (the engine's dispatch gate is separate: this calls
-// the kernels directly).
 #include "strata/kernels/cpu/iq_avx1.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -39,10 +24,10 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr int kH = 2560, kFF = 640;   // the experts' geometry: n_embd, expert width (as iq_avx2_parity)
+constexpr int kH = 2560, kFF = 640;
 constexpr int kMaxT = 8;
 
-uint64_t mix(uint64_t& s) {   // splitmix64
+uint64_t mix(uint64_t& s) {
     uint64_t z = (s += 0x9E3779B97F4A7C15ull);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
@@ -51,7 +36,6 @@ uint64_t mix(uint64_t& s) {   // splitmix64
 
 const ggml_type_traits_cpu* traits_cpu(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
-// random bytes, then a sane fp16 scale at the front of every block (iq_avx2_parity's)
 void fill_blocks(uint8_t* p, size_t bytes, int type, uint64_t& seed) {
     for (size_t i = 0; i < bytes; i += 8) {
         const uint64_t v = mix(seed);
@@ -66,8 +50,8 @@ void fill_blocks(uint8_t* p, size_t bytes, int type, uint64_t& seed) {
 }
 
 void fill_blob(uint8_t* blob, const cpu::NativeFmt& f, uint64_t& seed) {
-    fill_blocks(blob, f.down_off, f.gu_type, seed);                        // the gate and up rows
-    fill_blocks(blob + f.down_off, f.bytes - f.down_off, f.d_type, seed);  // the down rows
+    fill_blocks(blob, f.down_off, f.gu_type, seed);
+    fill_blocks(blob + f.down_off, f.bytes - f.down_off, f.d_type, seed);
 }
 
 struct Case {
@@ -80,13 +64,12 @@ const Case kCases[] = {
     {18, 42, "iq3_xxs/q2_0"},   {21, 42, "iq3_s/q2_0"},   {22, 42, "iq2_s/q2_0"},   {23, 42, "iq4_xs/q2_0"},
 };
 
-// one expert, nt tokens of quantized activations, and the reference rows
 struct Fixture {
     cpu::NativeFmt f;
     std::vector<uint8_t> blob;
-    std::vector<std::vector<uint8_t>> act, hq;          // per token
+    std::vector<std::vector<uint8_t>> act, hq;
     std::vector<std::vector<float>> x, h;
-    std::vector<float> ff_ref, out_ref;                 // [t][row]
+    std::vector<float> ff_ref, out_ref;
 };
 
 void make_fixture(Fixture& fx, int gu, int dn, int nt, uint64_t& seed) {
@@ -103,7 +86,6 @@ void make_fixture(Fixture& fx, int gu, int dn, int nt, uint64_t& seed) {
         cpu::native_quant_act(fx.f, fx.x[t].data(), fx.act[t].data());
         cpu::native_quant_h(fx.f, fx.h[t].data(), fx.hq[t].data());
     }
-    // reference rows: ggml-cpu's own dots, per token (what the engine runs without the iq128 kernels)
     const ggml_vec_dot_t gu_dot = traits_cpu(gu)->vec_dot;
     const ggml_vec_dot_t dn_dot = traits_cpu(dn)->vec_dot;
     fx.ff_ref.resize((size_t) nt * kFF); fx.out_ref.resize((size_t) nt * kH);
@@ -125,13 +107,12 @@ void make_fixture(Fixture& fx, int gu, int dn, int nt, uint64_t& seed) {
 int failures = 0;
 
 void check(const char* what, const std::vector<float>& got, const std::vector<float>& ref, bool exact) {
-    if (exact) {   // bit-exact (iq_avx2_parity's rows_differ)
+    if (exact) {
         size_t d = 0;
         for (size_t i = 0; i < ref.size(); ++i) d += std::memcmp(&got[i], &ref[i], sizeof(float)) != 0;
         if (d) { std::printf("  FAIL %s: %zu of %zu rows differ\n", what, d, ref.size()); ++failures; }
         return;
     }
-    // the repo's bar (iq_avx2_parity's rel): aggregate sum|diff| / sum|ref| <= 1e-5
     double num = 0, den = 0;
     for (size_t i = 0; i < ref.size(); ++i) {
         num += std::fabs((double) got[i] - (double) ref[i]);
@@ -141,7 +122,6 @@ void check(const char* what, const std::vector<float>& got, const std::vector<fl
     if (!(r <= 1e-5)) { std::printf("  FAIL %s: rel %.3e > 1e-5 vs ggml-cpu\n", what, r); ++failures; }
 }
 
-// ---- the checks
 void run_checks() {
     for (const Case& c : kCases) {
         uint64_t seed = 0x5EED1234u + (uint64_t) c.gu * 1000 + (uint64_t) c.dn;
@@ -155,7 +135,6 @@ void run_checks() {
             ff[t].resize(kFF); out[t].resize(kH);
             ffp[t] = ff[t].data(); outp[t] = out[t].data();
         }
-        // gate/up: nt = 1..8, every width bit-identical to that token's nt = 1 row (#152), all rel <= 1e-5 vs ggml
         std::vector<std::vector<float>> ff1(kMaxT), out1(kMaxT);
         for (int nt = 1; nt <= kMaxT; ++nt) {
             cpu::iq128_gu_rows(c.gu, fx.blob.data(), fx.f.gu_row, fx.f.up_off, kH, actp, nt, ffp, 0, kFF);
@@ -171,7 +150,6 @@ void run_checks() {
                 }
             }
         }
-        // down
         for (int nt = 1; nt <= kMaxT; ++nt) {
             cpu::iq128_down_rows(c.dn, fx.blob.data() + fx.f.down_off, fx.f.d_row, kFF, hqp, nt, outp, 0, kH);
             for (int t = 0; t < nt; ++t) {
@@ -190,7 +168,6 @@ void run_checks() {
     }
 }
 
-// ---- the bench: ms per expert, the weights streamed from DRAM
 void run_bench(int mb, const std::vector<int>& nts) {
     for (const Case& c : kCases) {
         uint64_t seed = 0xBEEF0000u + (uint64_t) c.gu * 1000 + (uint64_t) c.dn;
@@ -200,13 +177,12 @@ void run_bench(int mb, const std::vector<int>& nts) {
         const int nexp = (int) ((size_t) mb * 1024 * 1024 / per);
         std::vector<uint8_t> blob((size_t) nexp * per);
         for (int e = 0; e < nexp; ++e) std::memcpy(blob.data() + (size_t) e * per, fx.blob.data(), per);
-        // vary the blocks a little so the run is not one blob repeated (the same bytes hit the same caches)
         for (int e = 1; e < nexp; ++e) {
             uint64_t s2 = seed + (uint64_t) e * 7919;
             const size_t o = (size_t) e * per;
             for (size_t i = 0; i + 8 <= per; i += 128) {
                 const uint64_t v = mix(s2);
-                std::memcpy(blob.data() + o + i, &v, 8);   // keep block scales (first 2 bytes of each block)
+                std::memcpy(blob.data() + o + i, &v, 8);
             }
         }
         for (int nt : nts) {
@@ -214,7 +190,7 @@ void run_bench(int mb, const std::vector<int>& nts) {
             const void* actp[kMaxT]; const void* hqp[kMaxT];
             float* ffp[kMaxT]; float* outp[kMaxT];
             std::vector<std::vector<float>> ff(kMaxT, std::vector<float>(kFF)), out(kMaxT, std::vector<float>(kH));
-            Fixture fx8;   // nt tokens of activations
+            Fixture fx8;
             uint64_t s8 = seed + 0x1234;
             make_fixture(fx8, c.gu, c.dn, nt, s8);
             for (int t = 0; t < nt; ++t) {
@@ -222,7 +198,6 @@ void run_bench(int mb, const std::vector<int>& nts) {
                 ffp[t] = ff[t].data(); outp[t] = out[t].data();
             }
             const ggml_vec_dot_t gu_dot = traits_cpu(c.gu)->vec_dot, dn_dot = traits_cpu(c.dn)->vec_dot;
-            // ggml-cpu's path (what the engine runs today on this CPU): per-token dots over every row
             auto t0 = Clock::now();
             for (int e = 0; e < nexp; ++e) {
                 for (int r = 0; r < kFF; ++r) {
@@ -254,7 +229,7 @@ void run_bench(int mb, const std::vector<int>& nts) {
     }
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool bench = false;

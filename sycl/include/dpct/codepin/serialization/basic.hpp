@@ -493,9 +493,9 @@ public:
   }
 };
 
-} // namespace detail
-} // namespace codepin
-} // namespace experimental
-} // namespace dpct
+}
+}
+}
+}
 
 #endif

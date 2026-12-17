@@ -1,10 +1,3 @@
-// metal/tests/rt_bench.cpp - the M-series GPU's achievable read bandwidth and the cost of a dispatch.
-//
-//   rt_bench bw [MiB]       streaming read kernels over a buffer (default 2048 MiB, far beyond the SLC), per
-//                           threadgroup size and grid size; read+write (copy); small sizes (cache-resident)
-//   rt_bench dispatch       empty / dependent / small kernels: N dispatches in one serial or concurrent encoder,
-//                           with or without barriers, through an indirect command buffer, and one command buffer
-//                           per dispatch (commit + wait round trip)
 #include "mtl_rt.h"
 
 #include <algorithm>
@@ -61,7 +54,6 @@ static void bw(mtl::Context& cx, int lib, size_t mib) {
             }
         }
     }
-    // contiguous chunk per threadgroup
     for (uint32_t tg : {256u, 512u, 1024u}) {
         for (uint32_t chunk_kib : {16u, 64u, 256u, 1024u}) {
             const uint32_t chunk = chunk_kib * 1024 / 16;
@@ -84,7 +76,6 @@ static void bw(mtl::Context& cx, int lib, size_t mib) {
     }
     std::printf("BEST read: %.1f GB/s (%s)\n", best_all, best_cfg.c_str());
 
-    // read + write
     {
         mtl::Buffer dst = cx.alloc(bytes / 2);
         mtl::Pipeline pk = cx.pipeline(lib, "k_copy");
@@ -104,7 +95,6 @@ static void bw(mtl::Context& cx, int lib, size_t mib) {
         std::printf("BEST copy (read+write, both counted): %.1f GB/s\n", bestc);
         cx.free(dst);
     }
-    // cache-resident sizes: the same kernel on a small prefix
     for (size_t kib : {1024ul, 4096ul, 16384ul, 32768ul, 65536ul, 131072ul, 262144ul}) {
         if (kib * 1024 > bytes) break;
         const uint32_t nn = (uint32_t)(kib * 1024 / 16);
@@ -115,7 +105,6 @@ static void bw(mtl::Context& cx, int lib, size_t mib) {
             d.args = {mtl::Arg::B(src), mtl::Arg::B(out), mtl::Arg::V(nn)};
             d.grid[0] = groups;
             d.tg[0] = 256;
-            // many repetitions in one command buffer, so the launch is amortised
             const int reps = (int)std::max<size_t>(1, (256ul << 10) / kib * 4);
             double med, best;
             timed(1, 5, [&] { return cx.run({d}, reps) / reps; }, med, best);
@@ -127,8 +116,6 @@ static void bw(mtl::Context& cx, int lib, size_t mib) {
     cx.free(out);
 }
 
-// A read of `kib` from DRAM per dispatch (each dispatch a different, uncached chunk of a 4 GiB buffer), dependent
-// dispatches in one serial encoder: the bound for a kernel that streams that much once.
 static void bwsize(mtl::Context& cx, int lib) {
     const size_t big = 4ull << 30;
     mtl::Buffer src = cx.alloc(big), out = cx.alloc(64u << 20);
@@ -198,7 +185,6 @@ static void dispatch(mtl::Context& cx, int lib) {
         timed(2, 7, [&] { return cx.run_icb(ds, 1, true); }, med, best);
         std::printf("%-8s %-36s %10.2f\n", k.name, "ICB + barrier each", med / N * 1e6);
     }
-    // command buffer round trips
     {
         std::vector<mtl::Dispatch> one(1, mk(pe, 0));
         double gpu = 0;
@@ -212,7 +198,6 @@ static void dispatch(mtl::Context& cx, int lib) {
         std::printf("%-8s %-36s %10.2f  (GPU %.2f us)\n", "empty", "100 dispatches/cmdbuf, wall per cb", wall2 / 100 * 1e6,
                     gpu / 100 * 1e6);
     }
-    // the fixed cost of one command buffer as seen by the GPU timer (1 dispatch)
     {
         std::vector<mtl::Dispatch> one(1, mk(pe, 0));
         double med, best;

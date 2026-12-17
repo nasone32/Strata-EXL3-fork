@@ -13,13 +13,8 @@ namespace dpct::shmemx {
 
 enum flags { RUNTIME_MPI = 1 << 1, RUNTIME_OPENSHMEM = 1 << 2 };
 
-/// Initialize Intel SHMEM library based on exisiting communicator
-/// \param [in] runtime_flags specify the underlying communicator like MPI/
-/// OpenSHMEM to initialize iSHMEM for launcher agnostic bootstrapping
-/// \param [in] attr Additional attributes for initializing the iSHMEM library.
 void init_attr(unsigned runtime_flags, ishmemx_attr_t *attr) {
   if (runtime_flags == 0) {
-    // if no runtime flags are present, initialize iSHMEM normally
     ishmem_init();
   } else {
     unsigned ishmem_runtime_flags = 0;
@@ -34,13 +29,6 @@ void init_attr(unsigned runtime_flags, ishmemx_attr_t *attr) {
   }
 }
 
-/// Update signal address with signal using signal operation
-/// \param [out] sig_addr Symmetric address of the signal data object to be
-/// updated on the remote PE.
-/// \param [in] signal Unsigned 64-bit value that is used for updating the
-/// remote sig_addr signal data object.
-/// \param [in] sig_op Operator used to update signal data object
-/// \param [in] pe Processing element
 void signal_op(uint64_t *sig_addr, uint64_t signal, int sig_op, int pe) {
   if (sig_op == ISHMEM_SIGNAL_SET) {
     ishmemx_signal_set(sig_addr, signal, pe);
@@ -51,6 +39,6 @@ void signal_op(uint64_t *sig_addr, uint64_t signal, int sig_op, int pe) {
   }
 }
 
-} // namespace dpct::shmemx
+}
 
-#endif // __DPCT_SHMEM_UTILS_HPP__
+#endif

@@ -22,7 +22,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-import mtp_fetch as M  # noqa: E402
+import mtp_fetch as M
 
 
 def shard(tensors):
@@ -116,7 +116,7 @@ class Ranges(FetchCase):
                 M.check_range(status, cr, 10, 19)
 
     def test_a_mirror_that_ignores_range_is_refused(self):
-        for cut in (False, True):                 # the whole file, or cut to the asked length (#327's proxy)
+        for cut in (False, True):
             with self.subTest(cut=cut), mock.patch.object(M.urllib.request, "urlopen", Mirror(True, cut)), \
                     contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(IOError, "not honoured"):
                 M.get(M.REPO + "model-1.safetensors", 8, 15)
@@ -130,16 +130,16 @@ class Ranges(FetchCase):
 
     def test_wrong_bytes_are_fetched_again_once_then_refused(self):
         self.fetch(Mirror())
-        bad = bytes(len(A))                       # an install the #327 mirror corrupted: right size, wrong bytes
+        bad = bytes(len(A))
         (self.out / "tensors" / "mtp.a.bin").write_bytes(bad)
         self.assertEqual(M.verify(str(self.out)), ["mtp.a"])
-        err = self.fetch(Mirror())                # setup runs fetch again: the bad one is fetched again
+        err = self.fetch(Mirror())
         self.assertIn("mtp.a: wrong bytes", err)
         self.assertEqual(self.tensor("mtp.a"), A)
         self.assertEqual(M.verify(str(self.out)), [])
         os.remove(self.out / "tensors" / "mtp.b.bin")
         with self.assertRaises(SystemExit) as cm:
-            self.fetch(Mirror(wrong={"mtp.b"}))     # a source that keeps sending wrong data
+            self.fetch(Mirror(wrong={"mtp.b"}))
         self.assertIn("is not the checkpoint's", str(cm.exception))
         self.assertFalse((self.out / "tensors" / "mtp.b.bin").exists())
 
@@ -148,10 +148,10 @@ class Ranges(FetchCase):
         inv = json.loads((self.out / "mtp-inventory.json").read_text())
         inv["repo"] = "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/main/"
         for r in inv["tensors"]:
-            r["start"] += 1                        # that revision's ranges: not this one's
+            r["start"] += 1
             r["end"] += 1
         (self.out / "mtp-inventory.json").write_text(json.dumps(inv))
-        (self.out / "tensors" / "mtp.b.bin").write_bytes(B[:10])     # half a tensor from that revision
+        (self.out / "tensors" / "mtp.b.bin").write_bytes(B[:10])
         mirror = Mirror()
         self.fetch(mirror)
         self.assertEqual(json.loads((self.out / "mtp-inventory.json").read_text())["repo"], M.REPO)
@@ -169,7 +169,7 @@ class Ranges(FetchCase):
             self.assertEqual(M.verify(str(self.out)), [])
         with mock.patch.object(M, "REPO", "https://huggingface.co/Qwen/Qwen3.8-Flash-Next/resolve/main/"):
             (self.out / "tensors" / "mtp.a.bin").write_bytes(b"x")
-            self.assertEqual(M.verify(str(self.out)), [])          # STRATA_MTP_REVISION: other hashes
+            self.assertEqual(M.verify(str(self.out)), [])
         self.assertEqual(M.verify(str(self.out)), ["mtp.a"])
         self.assertEqual(M.verify(str(self.out / "nothing")), [])
 
@@ -188,7 +188,7 @@ class Setup(unittest.TestCase):
         import setup
         with tempfile.TemporaryDirectory() as d:
             mtp = Path(d)
-            self.assertFalse(setup.mtp_corrupt(mtp))              # no tensors kept: nothing to check
+            self.assertFalse(setup.mtp_corrupt(mtp))
             (mtp / "tensors").mkdir()
             for code, want in ((0, False), (3, True), (1, False)):
                 with self.subTest(code=code), mock.patch.object(

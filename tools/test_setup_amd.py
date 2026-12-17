@@ -14,7 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 
 def fake_sysfs(root: Path, nodes: list) -> None:
@@ -45,17 +45,17 @@ class KfdDetection(unittest.TestCase):
 
     def test_every_family(self):
         fake_sysfs(self.root, [
-            (0, 0, 0, None, 0),                                   # the CPU node: skipped
-            (110001, 120, 128, "", 16 << 30),                     # gfx1101 without a product name
-            (120000, 64, 129, None, 16 << 30),                    # gfx1200, no product_name file
+            (0, 0, 0, None, 0),
+            (110001, 120, 128, "", 16 << 30),
+            (120000, 64, 129, None, 16 << 30),
             (120001, 128, 130, "AMD Radeon AI PRO R9700", 32 << 30),
-            (110002, 64, 131, None, 8 << 30),                     # gfx1102: supported, unvalidated (#938)
-            (100306, 4, 132, None, 512 << 20),                    # an integrated gfx1036: listed, not supported
+            (110002, 64, 131, None, 8 << 30),
+            (100306, 4, 132, None, 512 << 20),
             (110000, 192, 133, "Radeon RX 7900 XTX", 24 << 30),
         ])
         g = setup.amd_gpus(str(self.root))
         self.assertEqual([x["arch"] for x in g], ["gfx1101", "gfx1200", "gfx1201", "gfx1102", "gfx1036", "gfx1100"])
-        self.assertEqual([x["index"] for x in g], [0, 1, 2, 3, 4, 5])          # HIP numbers: GPU nodes only
+        self.assertEqual([x["index"] for x in g], [0, 1, 2, 3, 4, 5])
         self.assertEqual(g[0]["name"], setup.AMD_NAMES["gfx1101"])
         self.assertEqual(g[1]["name"], setup.AMD_NAMES["gfx1200"])
         self.assertEqual(g[2]["name"], "AMD Radeon AI PRO R9700")
@@ -75,7 +75,6 @@ class KfdDetection(unittest.TestCase):
         self.assertTrue(setup.ROCM_INDEXES["gfx1200"].endswith("/gfx120X-all/"))
         self.assertEqual(setup.ROCM_INDEXES["gfx1101"], setup.ROCM_INDEXES["gfx1100"])
         self.assertEqual(setup.ROCM_INDEXES["gfx1200"], setup.ROCM_INDEXES["gfx1201"])
-        # #524: the RX 6700 XT (gfx1031) takes the RDNA2 wheels, as the RX 6800 / 6900 (gfx1030)
         self.assertEqual(setup.ROCM_INDEXES["gfx1031"], setup.ROCM_INDEXES["gfx1030"])
         self.assertIsNone(setup.amd_problem({"arch": "gfx1031"}))
 
@@ -107,7 +106,7 @@ class GpuLists(unittest.TestCase):
                 setup.amd_parse_gpus(text, self.AMD)
 
     def test_wheels_hold_one_family(self):
-        with tempfile.TemporaryDirectory() as d:        # no system ROCm there: the wheels would be needed
+        with tempfile.TemporaryDirectory() as d:
             old = setup.os.environ.get("ROCM_PATH")
             setup.os.environ["ROCM_PATH"] = d
             try:
@@ -124,7 +123,7 @@ class GpuLists(unittest.TestCase):
         hip_runtime.h) is not used for the build: a warning says what is missing and the wheels path follows (here
         it stops at the two-family check, which only the wheels path makes); with the files it is used as before."""
         said = []
-        setup.say = lambda msg="": said.append(msg)          # tearDown puts the real one back
+        setup.say = lambda msg="": said.append(msg)
         with tempfile.TemporaryDirectory() as d:
             sysroot = Path(d)
             for rel, text in (("bin/hipcc", ""), ("lib/libhipblas.so.3", ""),
@@ -138,7 +137,7 @@ class GpuLists(unittest.TestCase):
                 self.assertIn(f"the ROCm in {sysroot} has no HIP development files (lib/cmake/hip-lang/hip-lang-"
                               "config.cmake, include/hip/hip_runtime.h): using AMD's wheels", "\n".join(said))
                 self.assertIn("two GPU families", "\n".join(said))
-                for lib in ("lib64", "lib"):                 # either place CMake looks
+                for lib in ("lib64", "lib"):
                     with self.subTest(lib=lib):
                         cfg = sysroot / lib / "cmake/hip-lang/hip-lang-config.cmake"
                         cfg.parent.mkdir(parents=True, exist_ok=True)
@@ -179,10 +178,10 @@ class GpuLists(unittest.TestCase):
                 import json
                 self.assertEqual(json.loads((root / "engine" / "BUILD.json").read_text())["archs"],
                                  ["gfx1100", "gfx1201"])
-                calls.clear()                            # one of those cards alone: already built, no compile
+                calls.clear()
                 setup.build_engine_hip({"arch": "gfx1100"}, root)
                 self.assertNotIn("defs", calls)
-                setup.build_engine_hip({"arch": "gfx1101"}, root)   # another arch: compiled again
+                setup.build_engine_hip({"arch": "gfx1101"}, root)
                 self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1101", calls["defs"])
             finally:
                 for k, v in saved.items():
@@ -193,16 +192,16 @@ class WindowsDetection(unittest.TestCase):
     """Windows: the AMD cards from the display adapters (mocked Win32_VideoController rows and display-class registry
     values), the HIP runtime's numbering from `strata-device --list-devices`, and the card setup chose matched to its
     HIP ordinal (#325: an integrated Radeon is HIP's device 0)."""
-    ADAPTERS = [  # Win32_VideoController: name, PNPDeviceID, AdapterRAM (32-bit: at most 4 GB)
+    ADAPTERS = [
         {"name": "NVIDIA GeForce RTX 5070", "pnp": r"PCI\VEN_10DE&DEV_2F04&SUBSYS_1234&REV_A1\4&1", "ram": 4293918720},
         {"name": "AMD Radeon RX 9070 XT", "pnp": r"PCI\VEN_1002&DEV_7550&SUBSYS_0E3B1002&REV_C0\6&2", "ram": 4293918720},
         {"name": "AMD Radeon(TM) Graphics", "pnp": r"PCI\VEN_1002&DEV_164E&SUBSYS_88771043&REV_C1\4&3", "ram": 536870912},
         {"name": "AMD Radeon RX 7800 XT", "pnp": r"PCI\VEN_1002&DEV_7499&SUBSYS_0000&REV_C8\6&4", "ram": 4293918720},
     ]
-    REGISTRY = [  # the display class's driver instances: 64-bit VRAM size (as int, or as bytes)
+    REGISTRY = [
         {"DriverDesc": "NVIDIA GeForce RTX 5070", "MatchingDeviceId": r"PCI\VEN_10DE&DEV_2F04",
          "HardwareInformation.qwMemorySize": 12 << 30},
-        {"DriverDesc": "AMD Radeon RX 6600", "MatchingDeviceId": r"PCI\VEN_1002&DEV_73FF",     # a removed card
+        {"DriverDesc": "AMD Radeon RX 6600", "MatchingDeviceId": r"PCI\VEN_1002&DEV_73FF",
          "HardwareInformation.qwMemorySize": 8 << 30},
         {"DriverDesc": "AMD Radeon RX 9070 XT", "MatchingDeviceId": r"PCI\VEN_1002&DEV_7550&REV_C0",
          "HardwareInformation.qwMemorySize": (16 << 30).to_bytes(8, "little"), "DriverVersion": "32.0.21013.1000"},
@@ -220,12 +219,12 @@ class WindowsDetection(unittest.TestCase):
     def test_adapters(self):
         g = setup.amd_gpus_windows(self.ADAPTERS, self.REGISTRY)
         self.assertEqual([x["name"] for x in g], ["AMD Radeon RX 9070 XT", "AMD Radeon(TM) Graphics",
-                                                  "AMD Radeon RX 7800 XT"])     # AMD only, present only, in order
+                                                  "AMD Radeon RX 7800 XT"])
         self.assertEqual([x["index"] for x in g], [0, 1, 2])
-        self.assertEqual(g[0]["arch"], "gfx1201")                               # by PCI device id
-        self.assertEqual(g[2]["arch"], "gfx1101")                               # an unlisted id: by its name
-        self.assertTrue(g[1]["arch"].startswith("unknown"))                     # the iGPU: listed, not supported
-        self.assertAlmostEqual(g[0]["vram_gb"], 16.0)                           # the registry's 64-bit size
+        self.assertEqual(g[0]["arch"], "gfx1201")
+        self.assertEqual(g[2]["arch"], "gfx1101")
+        self.assertTrue(g[1]["arch"].startswith("unknown"))
+        self.assertAlmostEqual(g[0]["vram_gb"], 16.0)
         self.assertEqual(g[0]["driver"], "32.0.21013.1000")
         self.assertEqual([setup.amd_problem(x) is None for x in g], [True, False, True])
 
@@ -268,7 +267,7 @@ class WindowsDetection(unittest.TestCase):
         self.assertIsNone(setup.amd_problem(h[1]))
         cannot = setup.hip_devices(text="device 0: AMD Radeon RX 9070 XT\n  arch gfx1201, 15.9 GiB, wave32\n"
                                         "  cannot run: GPU 0 runs wave64\n")
-        self.assertEqual(setup.amd_problem(cannot[0]), "GPU 0 runs wave64")   # the engine's own check counts
+        self.assertEqual(setup.amd_problem(cannot[0]), "GPU 0 runs wave64")
         self.assertEqual(setup.hip_devices(text="(no GPU device)\n"), [])
 
     def test_the_card_by_its_hip_ordinal(self):
@@ -277,7 +276,7 @@ class WindowsDetection(unittest.TestCase):
         hip = setup.hip_devices(text=self.LIST)
         self.assertEqual(setup.hip_match(listed[0], listed, hip)["index"], 1)
         self.assertEqual(setup.hip_match(listed[2], listed, hip)["index"], 2)
-        two = [{"index": 0, "arch": "gfx1201"}, {"index": 1, "arch": "gfx1201"}]   # two of a kind: by rank
+        two = [{"index": 0, "arch": "gfx1201"}, {"index": 1, "arch": "gfx1201"}]
         self.assertEqual(setup.hip_match(two[1], two, [{"index": 0, "arch": "gfx1036"}, {"index": 1, "arch": "gfx1201"},
                                                        {"index": 2, "arch": "gfx1201"}])["index"], 2)
         self.assertIsNone(setup.hip_match({"index": 0, "arch": "gfx1100"}, [{"index": 0, "arch": "gfx1100"}], hip))
@@ -290,10 +289,10 @@ class WindowsDetection(unittest.TestCase):
         self.assertEqual((g["index"], g["count"], g["arch"], g["vram_gb"]), (1, 3, "gfx1201", 15.9))
         with mock.patch.object(setup, "hip_devices", lambda probe=None, text=None: []), \
                 mock.patch.object(setup, "say", lambda *a, **k: None), self.assertRaises(SystemExit):
-            setup.hip_card(Path("engine"), listed[0], listed)          # no AMD driver: stops before the download
+            setup.hip_card(Path("engine"), listed[0], listed)
         with mock.patch.object(setup, "hip_devices", lambda probe=None, text=None: setup_hip(self.LIST)[:1]), \
                 mock.patch.object(setup, "say", lambda *a, **k: None), self.assertRaises(SystemExit):
-            setup.hip_card(Path("engine"), listed[0], listed)          # HIP does not list the card
+            setup.hip_card(Path("engine"), listed[0], listed)
 
     def test_windows_dispatch(self):
         """amd_gpus() on Windows: HIP's numbering once the HIP engine answers, the display adapters before."""
@@ -310,7 +309,7 @@ class WindowsDetection(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             eng = Path(d)
             (eng / "strata-device.exe").write_text("x")
-            (eng / "BUILD.json").write_text('{"backend": "cuda"}')     # an NVIDIA engine is never asked
+            (eng / "BUILD.json").write_text('{"backend": "cuda"}')
             self.assertIsNone(setup.hip_devices(eng / "strata-device.exe"))
 
     def test_prebuilt_hip_zip(self):
@@ -325,7 +324,7 @@ class WindowsDetection(unittest.TestCase):
 
             def publish(meta):
                 with zipfile.ZipFile(pub / setup.WIN_HIP_ASSET, "w") as z:
-                    z.writestr(setup.EXE, "engine")       # #975: "strata" on Linux
+                    z.writestr(setup.EXE, "engine")
                     z.writestr("strata-device.exe", "probe")
                     z.writestr("rocm/bin/amdhip64_7.dll", "dll")
                     z.writestr("BUILD.json", json.dumps(meta))
@@ -343,11 +342,11 @@ class WindowsDetection(unittest.TestCase):
                 self.assertEqual(eng, root / "engine")
                 self.assertTrue((eng / "rocm" / "bin" / "amdhip64_7.dll").exists())
                 self.assertEqual(setup.hip_lib_dirs(eng), [eng / "rocm" / "bin"])
-                (pub / setup.WIN_HIP_ASSET).unlink()           # installed: kept, nothing downloaded again
+                (pub / setup.WIN_HIP_ASSET).unlink()
                 self.assertEqual(setup.get_prebuilt_hip(str(pub) + "/", {"arch": "gfx1201"}), eng)
 
 
-_HIP_DEVICES = setup.hip_devices                      # the real parser, for the tests that mock setup.hip_devices
+_HIP_DEVICES = setup.hip_devices
 
 
 def setup_hip(text):
@@ -382,13 +381,12 @@ class CalibrationKey(unittest.TestCase):
         return c
 
     def test_hip_key_names_the_amd_card_and_its_arch(self):
-        def no_nvidia(*a, **k):                     # a HIP config never asks nvidia-smi (a PC with both kinds)
+        def no_nvidia(*a, **k):
             raise AssertionError("gpu_info called for a HIP config")
         with mock.patch.object(setup, "gpu_info", no_nvidia):
             self.assertEqual(setup.hardware_key(self.cfg(0)),
                              "AMD Radeon RX 7900 XTX (gfx1100)|24GB|AMD Ryzen 9 7950X|64GB|qwen3.8-flash-next-iq3_xxs|"
                              "32768|text")
-            # the arch is not repeated when the name already holds it (no product name in sysfs)
             self.assertTrue(setup.hardware_key(self.cfg(2)).startswith("AMD Radeon (gfx1201)|16GB|"))
 
     def test_two_cards_of_one_arch_are_two_keys(self):
@@ -423,10 +421,10 @@ class CalibrationKey(unittest.TestCase):
         store = {"calibration": {setup.hardware_key(cfg): saved, setup.hardware_key(self.cfg(0)): other}}
         with mock.patch.object(setup, "load_settings", lambda: store):
             with mock.patch.object(setup, "WIN", False):
-                self.assertEqual(setup.setup_calibration(cfg, hip=True), saved)       # its own card's, not the XTX's
-                self.assertIsNone(setup.setup_calibration(self.cfg(2), hip=True))     # never tuned on that card
+                self.assertEqual(setup.setup_calibration(cfg, hip=True), saved)
+                self.assertIsNone(setup.setup_calibration(self.cfg(2), hip=True))
             with mock.patch.object(setup, "WIN", True):
-                self.assertIsNone(setup.setup_calibration(cfg, hip=True))             # Windows HIP: defaults for now
+                self.assertIsNone(setup.setup_calibration(cfg, hip=True))
 
 
 class WindowsHipVision(unittest.TestCase):
@@ -454,14 +452,14 @@ class HipRuntimeBesideExe(unittest.TestCase):
             setup.hip_runtime_beside_exe(eng)
             self.assertEqual((eng / "amdhip64_7.dll").read_bytes(), b"hip-3686")
             self.assertEqual((eng / "amd_comgr.dll").read_bytes(), b"comgr")
-            self.assertFalse((eng / "rocblas.dll").exists())          # finds its kernels relative to rocm/bin
-            (rb / "amdhip64_7.dll").write_bytes(b"hip-3690-newer")    # a newer zip: replaced on the next start
+            self.assertFalse((eng / "rocblas.dll").exists())
+            (rb / "amdhip64_7.dll").write_bytes(b"hip-3690-newer")
             setup.hip_runtime_beside_exe(eng)
             self.assertEqual((eng / "amdhip64_7.dll").read_bytes(), b"hip-3690-newer")
 
     def test_no_rocm_bin_is_a_no_op(self):
         with tempfile.TemporaryDirectory() as d:
-            setup.hip_runtime_beside_exe(Path(d))                   # no BUILD.json (a CUDA or Linux engine)
+            setup.hip_runtime_beside_exe(Path(d))
             self.assertEqual(list(Path(d).iterdir()), [])
 
 
@@ -505,7 +503,7 @@ class DeviceAccess(unittest.TestCase):
         guard = src[src.rindex("#if", 0, i):i]
         self.assertIn("cudaGetDeviceCount", guard)
         self.assertIn('access("/dev/kfd", R_OK | W_OK)', guard)
-        self.assertIn("STRATA_USE_HIP", guard)               # CUDA builds keep the "another program" text
+        self.assertIn("STRATA_USE_HIP", guard)
         self.assertIn("another program (or an engine that is still exiting)", src)
 
 

@@ -1,21 +1,3 @@
-// src/kernels/mimo_router_parity.cpp - the MiMo v2 router (src/kernels/cuda/mimo_router.cu) against an independent CPU
-// reference: the F16 gemv, sigmoid scoring, noaux_tc biased top-8 selection (descending biased score, ties to
-// the lower expert id) and the unbiased renormalised weights (notes/MIMO-V2-PORT.md §1).  The reference is
-// written from the spec, in double, sharing no code with the kernel; ids match EXACTLY (the random inputs have
-// comfortable gaps between selection scores, so a rounding difference cannot flip a pick - the deliberate tie
-// cases are exact in F16 by construction), the weights within FP32-order slack, and every row's weights sum to
-// 1.  Cases: random batches (64 and 7 rows, two hidden widths), an all-tie row (zero input), duplicated router
-// rows (exact score ties inside the top-8), a bias that flips the top-8 against the raw sigmoid order (one
-// expert pushed in, the raw winner pushed out), a NaN router row (score clamped to 0, never selected) and a
-// saturated row (sigmoid exactly 0/1 in FP32).  The WINDOW arm (mimo_router_route_window, the
-// T=2..8 verify windows' batched split kernels) is gated BYTE-EXACT against the one-block
-// kernel on the same device buffers - per row count 1/2/3/4/5/8, the real geometry 256x4096
-// top-8, the fixture's 4/2, a 33-expert/k-5 and a k-32 shape, with tie/bias/NaN inputs, tail
-// guards on every buffer, a scores-scratch full-write check and the pre-launch validation
-// battery (bad shapes and aliased buffers refused, outputs untouched).  `--bench [reps batch]`
-// times the one-block kernel against the window arm at the real geometry with CUDA events
-// (median/quartiles per row count; launch-count facts only, no sub-us claims).  GPU-gated:
-// exits 77 (skip) with no device, the convention of qsa_topk_active_parity.
 #include <cuda_runtime.h>
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/mimo_router.hpp"
@@ -47,9 +29,6 @@ namespace k = strata::kernels;
 
 static constexpr int NE = 256, K = 8;
 
-/// The spec in double: unbiased sigmoid scores, biased selection (ties: the lower expert id), unbiased
-/// renormalised weights.  A NaN dot reads as score 0 and a NaN biased score is never selected, mirroring the
-/// kernel's documented clamps.
 static void reference(const std::vector<uint16_t>& router, const std::vector<uint16_t>& x, const std::vector<float>& bias,
                       int rows, int n_embd, std::vector<int32_t>& ids, std::vector<float>& weights) {
     ids.assign((size_t) rows * K, -1);
@@ -70,7 +49,7 @@ static void reference(const std::vector<uint16_t>& router, const std::vector<uin
         for (int rank = 0; rank < K; ++rank) {
             int best_e = -1;
             double best_c = 0.0;
-            for (int e = 0; e < NE; ++e) {   // the first pass wins ties: the LOWER expert id
+            for (int e = 0; e < NE; ++e) {
                 if (taken[e]) continue;
                 const double c = s[e] + (double) bias[e];
                 if (std::isnan(c)) continue;
@@ -85,7 +64,6 @@ static void reference(const std::vector<uint16_t>& router, const std::vector<uin
     }
 }
 
-/// GPU run on the host arrays, copied back.  Fills `ids`/`weights`.
 static void run_gpu(const std::vector<uint16_t>& router, const std::vector<uint16_t>& x, const std::vector<float>& bias,
                     int rows, int n_embd, std::vector<int32_t>& ids, std::vector<float>& weights) {
     uint16_t* dw = nullptr;
@@ -101,7 +79,7 @@ static void run_gpu(const std::vector<uint16_t>& router, const std::vector<uint1
     CHECK(cudaMemcpy(dw, router.data(), router.size() * 2, cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
     CHECK(cudaMemcpy(db, bias.data(), bias.size() * 4, cudaMemcpyHostToDevice));
-    CHECK(cudaMemset(di, 0x7f, (size_t) rows * K * 4));   // poison: an unwritten rank shows up as INT32_MAX
+    CHECK(cudaMemset(di, 0x7f, (size_t) rows * K * 4));
     CHECK(cudaMemset(dw8, 0x7f, (size_t) rows * K * 4));
     k::mimo_router_route(dw, dx, db, di, dw8, rows, n_embd, NE, K, nullptr);
     CHECK(cudaGetLastError());
@@ -123,8 +101,6 @@ static int row_of(const std::vector<int32_t>& ids, int r, int expert) {
     return -1;
 }
 
-/// The decode arm on one row: the same host arrays through `mimo_router_route_decode`, plus the
-/// one-block kernel's output on the same inputs so a case can demand bit-identity between arms.
 static void run_gpu_decode(const std::vector<uint16_t>& router, const std::vector<uint16_t>& x,
                            const std::vector<float>& bias, int n_embd, std::vector<int32_t>& ids,
                            std::vector<float>& weights, std::vector<int32_t>* mono_ids = nullptr,
@@ -155,7 +131,7 @@ static void run_gpu_decode(const std::vector<uint16_t>& router, const std::vecto
     weights.resize(K);
     CHECK(cudaMemcpy(ids.data(), di, K * 4, cudaMemcpyDeviceToHost));
     CHECK(cudaMemcpy(weights.data(), dw8, K * 4, cudaMemcpyDeviceToHost));
-    if (mono_ids != nullptr) {   // the one-block kernel on the same buffers
+    if (mono_ids != nullptr) {
         CHECK(cudaMalloc(&mi, (size_t) K * 4));
         CHECK(cudaMalloc(&mw, (size_t) K * 4));
         CHECK(cudaMemset(mi, 0x7f, (size_t) K * 4));
@@ -178,18 +154,11 @@ static void run_gpu_decode(const std::vector<uint16_t>& router, const std::vecto
     (void) cudaFree(mw);
 }
 
-/// The window arm (rows tokens through `mimo_router_route_window`) against the one-block
-/// kernel on the SAME device buffers: ids and weights must be BIT-IDENTICAL (the split
-/// kernels share the one-block kernel's per-warp accumulation and warp-0 selection, so any
-/// difference is a real bug, not rounding).  Every device buffer carries a poison TAIL guard
-/// (a row-stride overrun writes poison-visible bytes past the logical end) and the scores
-/// scratch must be fully rewritten (a sigmoid score is always in [0,1]; the 0x7f poison
-/// pattern is ~3.4e38).  Returns 0 on pass; fills this arm's host ids/weights either way.
 static int run_gpu_window(const char* name, const std::vector<uint16_t>& router,
                           const std::vector<uint16_t>& x, const std::vector<float>& bias,
                           int rows, int n_embd, int ne, int k, std::vector<int32_t>& ids,
                           std::vector<float>& weights) {
-    constexpr size_t kGuard = 64;   // BYTES of poison past every guarded buffer's end
+    constexpr size_t kGuard = 64;
     const size_t out_floats = (size_t) rows * k;
     uint16_t* dw = nullptr;
     uint16_t* dx = nullptr;
@@ -240,7 +209,7 @@ static int run_gpu_window(const char* name, const std::vector<uint16_t>& router,
     CHECK(cudaMemcpy(&guards[3 * (kGuard / 4)], (uint8_t*) di + out_floats * 4, kGuard, cudaMemcpyDeviceToHost));
     CHECK(cudaMemcpy(&guards[4 * (kGuard / 4)], (uint8_t*) dw8 + out_floats * 4, kGuard, cudaMemcpyDeviceToHost));
     int bad = 0;
-    for (int r = 0; r < rows; ++r) {   // the gate: BYTE EXACT against the one-block kernel
+    for (int r = 0; r < rows; ++r) {
         if (std::memcmp(&ids[(size_t) r * k], &fused_ids[(size_t) r * k], (size_t) k * 4) != 0 ||
             std::memcmp(&weights[(size_t) r * k], &fused_w[(size_t) r * k], (size_t) k * 4) != 0) {
             if (bad < 2) {
@@ -254,7 +223,7 @@ static int run_gpu_window(const char* name, const std::vector<uint16_t>& router,
             ++bad;
         }
     }
-    bool scores_full = true;   // every scratch score rewritten: all in [0,1], no poison left
+    bool scores_full = true;
     for (int i = 0; i < rows * ne; ++i)
         if (!(scores[(size_t) i] >= 0.0f && scores[(size_t) i] <= 1.0f)) scores_full = false;
     bool tail_ok = true;
@@ -277,9 +246,6 @@ static int run_gpu_window(const char* name, const std::vector<uint16_t>& router,
     return bad + (scores_full ? 0 : 1) + (tail_ok ? 0 : 1);
 }
 
-/// The window arm's input validation must refuse BEFORE any launch (std::invalid_argument,
-/// outputs untouched).  `call` wraps an otherwise-valid setup with one broken argument; when a
-/// probe pointer is given, its byte must survive the refusal (nothing ran).
 static bool refuses(const char* what, const std::function<void()>& call, float* scratch_probe) {
     if (scratch_probe != nullptr) {
         CHECK(cudaMemset(scratch_probe, 0x5a, 4));
@@ -322,7 +288,7 @@ static int compare(const char* name, const std::vector<uint16_t>& router, const 
             if (!(std::fabs(got - want) <= 5e-4 + 1e-3 * std::fabs(want))) ok = false;
             sum += got;
         }
-        if (std::fabs(sum - 1.0) > 5e-4) ok = false;   // the renormalised weights sum to 1 (sum s >> 1e-20 here)
+        if (std::fabs(sum - 1.0) > 5e-4) ok = false;
         if (!ok) {
             if (bad < 2) {
                 std::printf("  row %d: ids", r);
@@ -347,15 +313,6 @@ static std::vector<uint16_t> random_f16(std::mt19937& rng, size_t n, double scal
     return v;
 }
 
-/// The launch-count + CUDA-event microbench at the target model's router geometry (256
-/// experts x 4096 hidden, top-8): the one-block kernel (`mimo_router_route`, the T-window
-/// status quo) vs the window arm (`mimo_router_route_window`) per row count T in
-/// {1,2,3,4,5,8}.  Protocol: per row count, warmup both arms, then `reps` samples per arm of
-/// `batch` consecutive calls timed between two CUDA events on one stream, arms INTERLEAVED
-/// with the starting arm swapped every sample (order counterbalanced within and across row
-/// counts); the reported number is the per-call mean of a sample.  Structural launch counts
-/// (1 vs 2 kernels per call) are facts from the code, printed beside the times.  Event
-/// resolution rules: no claim finer than 0.1 us, and medians/quartiles over samples only.
 static int bench(int reps, int batch) {
     if (reps < 5 || batch < 1) {
         std::fprintf(stderr, "bench: reps >= 5 and batch >= 1\n");
@@ -406,14 +363,14 @@ static int bench(int reps, int batch) {
         const std::vector<uint16_t> x = random_f16(rng, (size_t) rows * n_embd, 1.0);
         CHECK(cudaMemcpy(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice));
         std::vector<double> fused, split;
-        for (int warm = 0; warm < 5; ++warm) {   // both arms compiled in and warm
+        for (int warm = 0; warm < 5; ++warm) {
             k::mimo_router_route(dw, dx, db, mi, mw, rows, n_embd, NE, K, stream);
             k::mimo_router_route_window(dw, dx, db, ds, di, dw8, rows, n_embd, NE, K, stream);
         }
         CHECK(cudaStreamSynchronize(stream));
         CHECK(cudaGetLastError());
         for (int s = 0; s < reps; ++s) {
-            for (int arm = 0; arm < 2; ++arm) {   // interleave; the starting arm swaps per sample
+            for (int arm = 0; arm < 2; ++arm) {
                 const bool fused_first = ((s + rows) & 1) == 0;
                 const bool run_fused = arm == 0 ? fused_first : !fused_first;
                 CHECK(cudaEventRecord(ev0, stream));
@@ -438,7 +395,6 @@ static int bench(int reps, int batch) {
                     "(q25 %.1f q75 %.1f) | ratio %.2fx\n",
                     rows, fm * 1000.0, fq1 * 1000.0, fq3 * 1000.0, sm * 1000.0, sq1 * 1000.0, sq3 * 1000.0,
                     fm / std::max(sm, 1e-9));
-        // the bench never gates correctness; a NaN time would still be reported loudly
         if (!(fm >= 0.0 && sm >= 0.0)) ++failures;
     }
     CHECK(cudaEventDestroy(ev0));
@@ -472,7 +428,6 @@ int main(int argc, char** argv) {
     }
     int fails = 0;
 
-    // random batches: two hidden widths, a large batch and an odd small one
     {
         std::mt19937 rng(4001);
         const int rows = 64, n_embd = 4096;
@@ -481,10 +436,6 @@ int main(int argc, char** argv) {
         const std::vector<float> bias(NE, 0.0f);
         fails += compare("random batch", w, x, bias, rows, n_embd) ? 1 : 0;
     }
-    // the decode arm (one token): the reference agrees, and the picks are BIT-IDENTICAL to the
-    // one-block kernel's on the same inputs (the scores kernel copies the per-warp accumulation
-    // order; the selection kernel is the same warp-0 code) - a drift here would make a prompt
-    // chunk and its decode tokens route differently
     {
         std::mt19937 rng(4101);
         const int n_embd = 4096;
@@ -527,13 +478,11 @@ int main(int argc, char** argv) {
         const std::vector<uint16_t> x = random_f16(rng, (size_t) rows * n_embd, 1.0);
         std::vector<float> bias(NE, 0.0f);
         std::mt19937 brng(4003);
-        std::normal_distribution<float> bd(0.0f, 0.02f);   // small random biases on top of the random batch
+        std::normal_distribution<float> bd(0.0f, 0.02f);
         for (auto& b : bias) b = bd(brng);
         fails += compare("random batch, random bias, n_embd 512", w, x, bias, rows, n_embd) ? 1 : 0;
     }
 
-    // the pure tie rule: a zero input row makes every sigmoid exactly 0.5, every biased score exactly 0.5 -
-    // the top-8 must be experts 0..7 in order, each weight exactly 0.125
     {
         std::mt19937 rng(4004);
         const int n_embd = 4096;
@@ -549,10 +498,6 @@ int main(int argc, char** argv) {
         fails += ok ? 0 : 1;
     }
 
-    // exact score ties from duplicated router rows: {10, 200} share the strongest row, {11, 12, 13} the
-    // second strongest; both members of a tie must be selected, the LOWER id at the better rank.  The strong
-    // rows are built as a scaled copy of x, so their dots land at a chosen logit (7.0 and 6.3) - clearly above
-    // every base row (~N(0,1)) and below sigmoid saturation, so the two groups tie within, not across
     {
         std::mt19937 rng(4005);
         const int n_embd = 4096;
@@ -562,7 +507,7 @@ int main(int argc, char** argv) {
             const float xi = k::f32_from_f16(x[(size_t) i]);
             const uint16_t a = k::f16_from_f32(xi * (float) (7.0 / n_embd));
             w[(size_t) 10 * n_embd + i] = a;
-            w[(size_t) 200 * n_embd + i] = a;   // bitwise the same row: the same dot, the same score
+            w[(size_t) 200 * n_embd + i] = a;
             const uint16_t b = k::f16_from_f32(xi * (float) (6.3 / n_embd));
             w[(size_t) 11 * n_embd + i] = b;
             w[(size_t) 12 * n_embd + i] = b;
@@ -585,8 +530,6 @@ int main(int argc, char** argv) {
         fails += compare("duplicated rows vs reference", w, x, bias, 1, n_embd) ? 1 : 0;
     }
 
-    // the bias flips the top-8 against the raw sigmoid order: +8 pushes a mid-score expert in at rank 0,
-    // -8 drops the raw winner out entirely, and the pushed-in expert's WEIGHT is its small unbiased score
     {
         std::mt19937 rng(4006);
         const int n_embd = 4096;
@@ -604,9 +547,9 @@ int main(int argc, char** argv) {
         std::vector<float> weights;
         run_gpu(w, x, bias, 1, n_embd, ids, weights);
         const int r77 = row_of(ids, 0, 77), rtop = row_of(ids, 0, raw_top), rraw77 = row_of(raw_ids, 0, 77);
-        bool ok = r77 == 0 && rtop < 0;             // in at rank 0, the raw winner gone
-        ok = ok && (rraw77 < 0);                    // ...and 77 was NOT in the raw top-8
-        ok = ok && weights[0] < 0.5f;               // its weight is the UNBIASED score (sigmoid stays mid)
+        bool ok = r77 == 0 && rtop < 0;
+        ok = ok && (rraw77 < 0);
+        ok = ok && weights[0] < 0.5f;
         fails += compare("bias-flip vs reference", w, x, bias, 1, n_embd) ? 1 : 0;
         std::printf("%s: bias flip - expert 77 out of the raw top-8 (rank %d) to rank %d, raw winner %d dropped; "
                     "weight %.4f is the unbiased score\n",
@@ -614,12 +557,11 @@ int main(int argc, char** argv) {
         fails += ok ? 0 : 1;
     }
 
-    // a NaN router row: the dot is NaN, the score clamps to 0, the expert is never selected; the rest match
     {
         std::mt19937 rng(4007);
         const int n_embd = 4096;
         std::vector<uint16_t> w = random_f16(rng, (size_t) NE * n_embd, 1.0 / 64.0);
-        for (int i = 0; i < n_embd; ++i) w[(size_t) 5 * n_embd + i] = 0x7e00;   // half NaN
+        for (int i = 0; i < n_embd; ++i) w[(size_t) 5 * n_embd + i] = 0x7e00;
         const std::vector<uint16_t> x = random_f16(rng, (size_t) n_embd, 1.0);
         const std::vector<float> bias(NE, 0.0f);
         std::vector<int32_t> ids;
@@ -631,8 +573,6 @@ int main(int argc, char** argv) {
         fails += compare("NaN row vs reference", w, x, bias, 1, n_embd) ? 1 : 0;
     }
 
-    // saturation: 60x weights put the top-8 logits near 110, where FP32 sigmoid is exactly 1 (and the negative
-    // tail's exactly 0) - the selected weights must come out exactly 0.125 each
     {
         std::mt19937 rng(4008);
         const int n_embd = 4096;
@@ -648,12 +588,6 @@ int main(int argc, char** argv) {
         fails += ok ? 0 : 1;
     }
 
-    // ---- the WINDOW arm (mimo_router_route_window): the same math, batched over the rows by
-    // the decode arm's two kernels.  The gate is BYTE EXACTNESS against the one-block kernel
-    // on the same device buffers (per T row count, both hidden widths, three expert/k shapes),
-    // with tail guards on every buffer and the scores-scratch full-write check (see
-    // run_gpu_window).  The special-value contracts above are re-demanded through the window
-    // arm: the same tie/bias/NaN inputs must route the same rows bit-for-bit.
     {
         std::mt19937 rng(4201);
         const int n_embd = 4096;
@@ -662,12 +596,12 @@ int main(int argc, char** argv) {
         std::mt19937 brng(4202);
         std::normal_distribution<float> bd(0.0f, 0.02f);
         for (auto& b : bias) b = bd(brng);
-        for (int rows : {1, 2, 3, 4, 5, 8}) {   // the verify-window envelope's edges and the real widths
+        for (int rows : {1, 2, 3, 4, 5, 8}) {
             const std::vector<uint16_t> x = random_f16(rng, (size_t) rows * n_embd, 1.0);
             std::vector<int32_t> ids;
             std::vector<float> weights;
             fails += run_gpu_window("random windows", w, x, bias, rows, n_embd, NE, K, ids, weights) ? 1 : 0;
-            if (rows == 4) {   // the batch also agrees with the double reference (both arms, one shot)
+            if (rows == 4) {
                 std::vector<int32_t> ref_ids;
                 std::vector<float> ref_w;
                 reference(w, x, bias, rows, n_embd, ref_ids, ref_w);
@@ -687,31 +621,26 @@ int main(int argc, char** argv) {
                 fails += ok ? 0 : 1;
             }
         }
-        // ties and special values INSIDE one multi-row batch, both contracts of the single-row
-        // cases: row 1 is the pure-tie row (zero input), a NaN router row clamps to score 0, a
-        // NaN bias is never selected, and a +8 bias wins rank 0 with its UNBIASED weight
         {
             const int rows = 5;
             std::vector<uint16_t> x = random_f16(rng, (size_t) rows * n_embd, 1.0);
             std::vector<uint16_t> wt = w;
-            for (int i = 0; i < n_embd; ++i) x[(size_t) 1 * n_embd + i] = 0;   // row 1 ties everything
-            for (int i = 0; i < n_embd; ++i) wt[(size_t) 5 * n_embd + i] = 0x7e00;   // NaN expert 5
+            for (int i = 0; i < n_embd; ++i) x[(size_t) 1 * n_embd + i] = 0;
+            for (int i = 0; i < n_embd; ++i) wt[(size_t) 5 * n_embd + i] = 0x7e00;
             std::vector<float> bt(NE, 0.0f);
-            bt[77] = 8.0f;                                        // the bias-flip contract
-            bt[200] = std::numeric_limits<float>::quiet_NaN();    // a NaN bias never poisons the argmax
+            bt[77] = 8.0f;
+            bt[200] = std::numeric_limits<float>::quiet_NaN();
             std::vector<int32_t> ids;
             std::vector<float> weights;
             fails += run_gpu_window("tie/bias/NaN windows", wt, x, bt, rows, n_embd, NE, K, ids, weights) ? 1 : 0;
-            bool ok = ids[(size_t) 1 * K] == 77;   // row 1: everything ties at 0.5, the +8 bias wins rank 0
+            bool ok = ids[(size_t) 1 * K] == 77;
             for (int r = 0; r < rows; ++r)
-                ok = ok && row_of(ids, r, 5) < 0 && row_of(ids, r, 200) < 0;   // NaN row/bias never selected
+                ok = ok && row_of(ids, r, 5) < 0 && row_of(ids, r, 200) < 0;
             std::printf("%s: window arm's tie/NaN rows - pure-tie row biased winner at rank 0, NaN expert %d, "
                         "NaN-biased expert %d never picked\n",
                         ok ? "PASS" : "FAIL", 5, 200);
             fails += ok ? 0 : 1;
         }
-        // exact score ties from duplicated router rows on the batch's first row (the single-row
-        // case's construction): {10,200} and {11,12,13} tie within, lower id at the better rank
         {
             const int rows = 4;
             std::vector<uint16_t> x = random_f16(rng, (size_t) rows * n_embd, 1.0);
@@ -726,8 +655,7 @@ int main(int argc, char** argv) {
                 wt[(size_t) 12 * n_embd + i] = b;
                 wt[(size_t) 13 * n_embd + i] = b;
             }
-            std::vector<float> bt(NE, 0.0f);   // zero bias: the duplicated-row ties must stay EXACT
-            // (near-equal biased scores are already covered by the random-window batches above)
+            std::vector<float> bt(NE, 0.0f);
             std::vector<int32_t> ids;
             std::vector<float> weights;
             fails += run_gpu_window("duplicated-row windows", wt, x, bt, rows, n_embd, NE, K, ids, weights) ? 1 : 0;
@@ -740,9 +668,6 @@ int main(int argc, char** argv) {
             fails += ok ? 0 : 1;
         }
     }
-    // the window arm at the engine fixture's other shapes: the mini engine's 4 experts/k 2,
-    // a 33-expert/k 5 count (lanes past n_expert in the values[8] tail), k 32 (the bound) and
-    // the second hidden width - all bitwise against the one-block kernel
     for (auto shape : std::vector<std::array<int, 4>>{{4, 2, 64, 8}, {33, 5, 512, 3}, {256, 32, 1024, 2}}) {
         const int ne = shape[0], k = shape[1], n_embd = shape[2], rows = shape[3];
         if (!k::mimo_router_supported(ne, k)) {
@@ -761,8 +686,6 @@ int main(int argc, char** argv) {
         std::vector<float> weights;
         fails += run_gpu_window("shape sweep", w, x, bias, rows, n_embd, ne, k, ids, weights) ? 1 : 0;
     }
-    // the window arm's validation: every broken argument is refused BEFORE a launch, and a
-    // refused call leaves every buffer untouched (the probe byte survives)
     {
         const int rows = 4, n_embd = 512, ne = 64, k = 4;
         std::mt19937 rng(4501);

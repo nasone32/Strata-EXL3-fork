@@ -1,8 +1,3 @@
-// metal/tests/dense_mm_parity.cpp - dense prompt projections (dense_mm.metal): dequantize to fp16 once, then the
-// MPP GEMM. Parity vs a reference with the same fp16 operands (and the exact float one), every dense format and
-// awkward row counts; then the speed on the packs' shapes for a 2048-token chunk.
-//   dense_mm_parity            parity
-//   dense_mm_parity --bench    speed
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -24,7 +19,7 @@ int unit_of(int t) {
         default: return 32;
     }
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";

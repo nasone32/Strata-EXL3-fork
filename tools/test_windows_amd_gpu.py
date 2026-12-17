@@ -14,7 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
-from serve import telemetry as T  # noqa: E402
+from serve import telemetry as T
 
 GB = 1 << 30
 
@@ -62,7 +62,7 @@ class Adapters(unittest.TestCase):
     def test_reads_names_vram_and_drivers(self):
         a = self.read([IGPU, CARD, GEFORCE])
         self.assertEqual([x["name"] for x in a], ["AMD Radeon(TM) Graphics", "AMD Radeon RX 6900 XT", "NVIDIA GeForce RTX 5070"])
-        self.assertEqual(a[1]["vram_bytes"], 16 * GB)       # the binary form of the memory size
+        self.assertEqual(a[1]["vram_bytes"], 16 * GB)
         self.assertEqual(a[2]["vram_bytes"], 12 * GB)
         self.assertEqual([x["name"] for x in self.read([IGPU, CARD, GEFORCE], "amd")],
                          ["AMD Radeon(TM) Graphics", "AMD Radeon RX 6900 XT"])

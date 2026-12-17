@@ -1,10 +1,3 @@
-// metal/kernels/router.metal - the router GEMV and moe_route in ONE dispatch (after quant/units/moe/gemv.metal): the
-// logits rows as gemv's (LPR = 32 lanes a row, KS = 1: bitwise gemv_<F>_32_1_*_1's), 16 rows a threadgroup of 512
-// threads; every threadgroup bumps a device counter after its rows (device-scope fences around it), and the LAST one
-// runs moe_route's body (the softmax / top-10 / weights, then the plan) with its 512 threads (= n_expert) and resets
-// the counter.  No threadgroup waits for another.  ids / w / plan are bitwise moe_route's.
-// Buffers: W, xp, s16, logits, args (GemvArgs: n_out = n_expert), ids, w, plan, MoeArgs, counter (one uint, zero).
-
 static inline void route_body(device const float* logits, device int* ids, device float* w, device int* plan,
                               constant MoeArgs& a, ushort tid, ushort nth, ushort sg, ushort lane, threadgroup int* s_grp,
                               threadgroup int* s_ent) {
@@ -68,7 +61,6 @@ kernel void router_route(device const uchar* W [[buffer(0)]], device const float
     threadgroup uint last;
     load_tab<F>(tab, tid, nth);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // the GEMV: simdgroup sg -> row tg.x * 16 + sg, 32 lanes over its units
     const int row = int(tgx) * 16 + sg;
     const int rr = min(row, int(ga.n_out) - 1);
     device const uchar* rp = W + (ulong)rr * ga.row_bytes;
@@ -89,7 +81,6 @@ kernel void router_route(device const uchar* W [[buffer(0)]], device const float
         const float v = lane_sum<32>(acc[t]);
         if (lane == 0 && row < int(ga.n_out)) logits[t * int(ga.y_stride) + row] = v;
     }
-    // the last threadgroup to finish routes
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
     threadgroup_barrier(mem_flags::mem_device);
     if (tid == 0) last = atomic_fetch_add_explicit(counter, 1u, memory_order_relaxed) == ngx - 1 ? 1u : 0u;

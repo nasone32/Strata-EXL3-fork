@@ -1,22 +1,3 @@
-// src/kernels/cpu/iq_avx2_parity.cpp - the AVX-2 expert kernels' variants (iq_avx2.cpp, q2_avx2.cpp) bit for bit
-// against each other and against ggml-cpu, and their time per expert.  No GPU, no model: random blocks, so every grid
-// index and sign pattern occurs, and random activations quantized the way the engine quantizes them.
-//
-//     iq_avx2_parity [--cpu N]
-//         IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS gate/up rows, IQ4_NL and Q2_0 down rows: every variant
-//         this CPU runs, 1..8 tokens, each token's rows bit for bit the scalar variant's rows for that token alone (so
-//         also the same at every width, #152); the scalar rows against ggml-cpu's vec_dot (Q2_0: a double
-//         reference), rel <= 1e-5; and where the engine's dispatch (native_gu_rows) takes the multi-token kernel from
-//         one token on (native_gu_mt_min), each token's rows the same alone and in a group.
-//     iq_avx2_parity --bench [--cpu N] [--nt 1,2,3,4] [--mb 256] [--reps 5] [--pairs iq3_s/iq4_nl,...] [--dispatch]
-//         ms per expert on one thread: each variant, ggml-cpu's per-token dot, and the engine's dispatch
-//         (native_gu_rows, native_down_rows / q2_rows_any) over --mb MB of expert blobs - far more than an L3 holds, so
-//         the weights stream from DRAM as they do in decode.  --dispatch: only the kernels' own dispatch, ggml and the
-//         engine's (the env decides: STRATA_IQ256_GATHER, STRATA_NO_AVXVNNI, STRATA_IQ_MT_MIN), for A/B runs against
-//         another build.  --cpu pins the thread to that logical CPU.
-//
-// Built with -DSTRATA_IQ_PARITY_DISPATCH_ONLY=1 it calls only the kernels' public entry points, so the same program
-// builds on an engine from before the variants (--bench --dispatch against it).
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
@@ -57,10 +38,9 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr int64_t kH = 2560, kFF = 640;   // the experts' geometry: n_embd, expert width
+constexpr int64_t kH = 2560, kFF = 640;
 constexpr int kMaxT = 8;
 
-// ---- the variants: the public dispatch only in a DISPATCH_ONLY build
 #if defined(STRATA_IQ_PARITY_DISPATCH_ONLY)
 constexpr bool kVariants = false;
 int gu_variants() { return 0; }
@@ -105,7 +85,6 @@ std::string variant_name(int v) {
 }
 #endif
 
-// every subset of a variant mask, the empty one (scalar) first
 std::vector<int> subsets(int mask) {
     std::vector<int> v;
     for (int s = 0; s <= mask; ++s)
@@ -113,7 +92,7 @@ std::vector<int> subsets(int mask) {
     return v;
 }
 
-uint64_t mix(uint64_t& s) {   // splitmix64
+uint64_t mix(uint64_t& s) {
     uint64_t z = (s += 0x9E3779B97F4A7C15ull);
     z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
     z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
@@ -122,7 +101,6 @@ uint64_t mix(uint64_t& s) {   // splitmix64
 
 const ggml_type_traits_cpu* traits_cpu(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
-// random bytes, then a sane fp16 scale at the front of every block (each format here starts its block with it)
 void fill_blocks(uint8_t* p, size_t bytes, int type, uint64_t& seed) {
     for (size_t i = 0; i < bytes; i += 8) {
         const uint64_t v = mix(seed);
@@ -137,12 +115,10 @@ void fill_blocks(uint8_t* p, size_t bytes, int type, uint64_t& seed) {
 }
 
 void fill_blob(uint8_t* blob, const cpu::NativeFmt& f, uint64_t& seed) {
-    fill_blocks(blob, f.down_off, f.gu_type, seed);                     // the gate and up rows
+    fill_blocks(blob, f.down_off, f.gu_type, seed);
     fill_blocks(blob + f.down_off, f.bytes - f.down_off, f.d_type, seed);
 }
 
-// kMaxT tokens: the gate/up activation (ggml's vec_dot type, Q8_K for the i-quants), the down one in ggml's form and in
-// the Q2_0 kernels' form (ActQ), as the engine quantizes them
 struct Acts {
     std::vector<std::vector<uint8_t>> gu, dn;
     std::vector<cpu::ActQ> q2;
@@ -180,7 +156,7 @@ size_t rows_differ(const float* a, const float* b, size_t n) {
     return d;
 }
 
-unsigned core_type() {   // CPUID 1Ah of the calling thread: 40h performance core, 20h E-core, 0 not reported
+unsigned core_type() {
     unsigned r[4] = {0, 0, 0, 0};
 #if defined(_MSC_VER)
     int x[4];
@@ -219,7 +195,6 @@ int type_of(const std::string& name) {
     return -1;
 }
 
-// ---- parity
 int check_gate_up(int type) {
     cpu::NativeFmt f;
     std::string err;
@@ -236,7 +211,6 @@ int check_gate_up(int type) {
     for (int t = 0; t < kMaxT; ++t)
         for (size_t r = 0; r < R; ++r)
             traits_cpu(type)->vec_dot((int) kH, &ref[t * R + r], 0, blob.data() + r * f.gu_row, 0, a.gup[t], 0, 1);
-    // the first variant (scalar), each token alone: the rows every variant must give that token at every width
     std::vector<float> one_g(kMaxT * R), one_ff(kMaxT * R);
     for (int t = 0; t < kMaxT; ++t) {
         float* og = &one_g[t * R];
@@ -285,7 +259,7 @@ int check_down(int d_type) {
         for (int t = 0; t < kMaxT; ++t)
             for (size_t r = 0; r < R; ++r)
                 traits_cpu(20)->vec_dot((int) kFF, &ref[t * R + r], 0, w + r * f.d_row, 0, a.dnp[t], 0, 1);
-    } else {   // Q2_0 in the GGUF layout against the kernels' own activations: w = d * (code - 1), in double
+    } else {
         for (int t = 0; t < kMaxT; ++t)
             for (size_t r = 0; r < R; ++r) {
                 const uint8_t* row = w + r * f.d_row;
@@ -333,9 +307,6 @@ int check_down(int d_type) {
 }
 
 #if !defined(STRATA_IQ_PARITY_DISPATCH_ONLY)
-// #152 through the engine's dispatch: where native_gu_rows gives a format the multi-token kernel from one token on
-// (native_gu_mt_min 1: IQ3_S where its grid is gathered, or every format under STRATA_IQ_MT_MIN=1), each token's
-// gate/up rows must be the same alone and in any group.
 int check_engine_width(int type) {
     const int mt = cpu::native_gu_mt_min(type);
     if (mt != 1) {
@@ -369,7 +340,6 @@ int check_engine_width(int type) {
 }
 #endif
 
-// ---- bench
 struct Method {
     std::string name;
     std::function<void(const uint8_t* blob, int nt)> gu, dn;
@@ -434,7 +404,7 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
                               else cpu::q2_0_gguf_rows_multi_avx2(blob + f.down_off, f.d_row, (int) (kFF / 64), a.q2p, nt, out, 0, (int) kH);
                           }});
         }
-        ms.push_back({"ggml",   // ggml-cpu's dot, token by token: the engine's one-token path (#152's rule)
+        ms.push_back({"ggml",
                       [&](const uint8_t* blob, int nt) {
                           for (int64_t r = 0; r < kFF; ++r)
                               for (int t = 0; t < nt; ++t) {
@@ -449,7 +419,7 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
                               for (int t = 0; t < nt; ++t)
                                   ddot((int) kFF, &out[t][r], 0, blob + f.down_off + (size_t) r * f.d_row, 0, a.dnp[t], 0, 1);
                       }});
-        ms.push_back({"engine",   // what the pool calls: native_gu_rows, native_down_rows or (Q2_0) q2_rows_any
+        ms.push_back({"engine",
                       [&](const uint8_t* blob, int nt) { cpu::native_gu_rows(f, blob, a.gup, nt, ff, 0, (int) kFF); },
                       [&, dt](const uint8_t* blob, int nt) {
                           if (dt == 42) cpu::q2_rows_any(blob + f.down_off, f.d_row, (int) (kFF / 64), a.q2p, nt, out, 0, (int) kH);
@@ -463,7 +433,7 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
             std::vector<std::vector<double>> tg(ms.size()), td(ms.size());
             for (int rep = 0; rep < reps; ++rep)
                 for (size_t k = 0; k < ms.size(); ++k) {
-                    const size_t m = (k + (size_t) rep) % ms.size();   // rotate the order from rep to rep
+                    const size_t m = (k + (size_t) rep) % ms.size();
                     double sg = 0, sd = 0;
                     for (size_t e = 0; e < E; ++e) {
                         const uint8_t* blob = blobs + e * f.bytes;
@@ -493,7 +463,7 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, in
     return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);

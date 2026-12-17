@@ -1,4 +1,3 @@
-// CPU-only task partition parity. Optional real expert: pool_tasks_test GU_TYPE DOWN_TYPE BLOB_FILE
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "ggml.h"
@@ -16,7 +15,6 @@ namespace cpu = strata::kernels::cpu;
 
 int main(int argc, char** argv) {
     if (argc != 1 && argc != 4) return 2;
-    // its activation quantiser is the AVX one at least (act_quant_any): a CPU without AVX (Westmere) would stop on an illegal instruction
     if (!cpu::cpu_avx1_ok()) { std::printf("pool_tasks_test: no AVX on this CPU, skipped\n"); return 0; }
     cpu::NativeFmt f;
     std::string err;
@@ -64,7 +62,7 @@ int main(int argc, char** argv) {
                 jobs[e].out[t] = out.data() + ((size_t) e * cpu::MAXT + t) * cpu::H;
             }
         }
-        { // The default partition is the arithmetic reference; inactive token slots remain zero.
+        {
             cpu::ExpertPool baseline(3, false);
             baseline.run_split_multi_native(f, jobs.data(), n);
         }

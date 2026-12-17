@@ -22,10 +22,7 @@
 
 namespace strata::hy4x {
 namespace {
-constexpr int MaxRows = 8, MaxIn = 16384, MaxOut = 120832;   // widest input: a sliding layer's o_proj (64 heads x 256)
-// The kernels' own workspaces (exl3_gemv_reserve: under 1 MiB here; the row-tiled slabs: at most
-// 16 partitions x 8 rows x the widest output, 62 MiB) and this object's activation and result
-// scratch (4.3 MiB).
+constexpr int MaxRows = 8, MaxIn = 16384, MaxOut = 120832;
 constexpr size_t WorkspaceAllowance = 80u << 20;
 using Clock = std::chrono::steady_clock;
 
@@ -44,8 +41,6 @@ __global__ void fractional_output(const uint16_t* x, float* y, int count) {
     if (i < count) y[i] = __half2float(__ushort_as_half(x[i]));
 }
 
-// Walk `/sys/bus/pci/devices/DDDD:BB:DD.0` and all upstream PCIe bridge directories to find the
-// true bottleneck link width and effective DMA bandwidth (catches x16 endpoints behind x4 chipsets).
 void detect_pcie_bottleneck(int domain, int bus, int dev_id, int& out_lanes, double& out_gbps) {
     out_lanes = 16;
     out_gbps = 16.0;
@@ -69,8 +64,6 @@ void detect_pcie_bottleneck(int domain, int bus, int dev_id, int& out_lanes, dou
         int w = 0;
         double gt = 0.0;
         if ((fw >> w) && (fs >> gt) && w > 0 && gt > 0.0) {
-            // Effective host<->device DMA payload per lane (128b/130b + TLP overhead):
-            // Gen3 (8 GT/s) ~0.79 GB/s, Gen4 (16 GT/s) ~1.58 GB/s, Gen5 (32 GT/s) ~3.15 GB/s
             const double per_lane = (gt <= 5.5) ? (gt * 0.08) : (gt * 0.0985);
             min_lanes = std::min(min_lanes, w);
             min_gbps = std::min(min_gbps, double(w) * per_lane);
@@ -86,7 +79,7 @@ void detect_pcie_bottleneck(int domain, int bus, int dev_id, int& out_lanes, dou
     }
 #endif
 }
-} // namespace
+}
 
 struct HipExl3::Impl {
     int dev = -1;
@@ -128,8 +121,6 @@ HipExl3::HipExl3(int device, size_t weight_bytes, size_t reserve_bytes) : impl(s
     check(hipStreamCreateWithFlags(&impl->stream, hipStreamNonBlocking), "create stream");
     check(hipMalloc(&impl->x, size_t(MaxRows) * MaxIn * sizeof(float)), "allocate activation");
     check(hipMalloc(&impl->y, size_t(MaxRows) * MaxOut * sizeof(float)), "allocate result");
-    // Allocated once here, outside any later call: the scalar pipeline's buffers and the permutation
-    // table.  Nothing below checks a reserve, so the allowance above was checked first.
     kernels::exl3_gemv_reserve(MaxIn, MaxOut);
     check(hipGetLastError(), "reserve GEMV workspace");
 }
@@ -165,11 +156,9 @@ const DeviceLinear* HipExl3::upload(const uint16_t* trellis, const uint16_t* suh
             impl->blocks.push_back(dev[i]);
             check(hipMemcpy(dev[i], host[i], bytes[i], hipMemcpyHostToDevice), "upload EXL3 weights");
         }
-        // Grow this shape's row-tiled workspace now (bounded by the allowance; no reserve check inside).
         kernels::exl3_dense_mr_reserve_shape(0, ki, nj);
         check(hipGetLastError(), "reserve row-tiled workspace");
     } catch (...) {
-        // The descriptors already returned must stay valid: only this call's blocks are released.
         for (void* b : {static_cast<void*>(dev[0]), static_cast<void*>(dev[1]), static_cast<void*>(dev[2])})
             if (b) {
                 for (auto it = impl->blocks.begin(); it != impl->blocks.end(); ++it)
@@ -192,8 +181,6 @@ void HipExl3::gemv(const DeviceLinear& m, int out, const float* x, float* y, int
     check(hipMemcpyAsync(impl->x, x, size_t(tokens) * k * sizeof(float), hipMemcpyHostToDevice, impl->stream),
           "copy activation");
     if (m.frac) {
-        // The shared FP32 wrappers can route to the integer-only multirow kernel.
-        // Enter the scalar fractional GEMV directly on the legacy Hy4 path.
         uint16_t* x16 = impl->fractional_io;
         uint16_t* y16 = x16 + MaxIn;
         for (int t = 0; t < tokens; ++t) {
@@ -223,11 +210,7 @@ void HipExl3::gemv(const DeviceLinear& m, int out, const float* x, float* y, int
     }
 }
 
-} // namespace strata::hy4x
-
-// =====================================================================================================
-//  Routed-expert cache (HipExl3Experts): hot experts of the checkpoint on one device, their FFN chain
-// =====================================================================================================
+}
 
 #include "hy4_weights.hpp"
 #include "hy4_exl3.hpp"
@@ -249,15 +232,14 @@ static_assert(HipExl3Experts::kDim == hy4::F && HipExl3Experts::kExperts == hy4:
 
 namespace {
 
-constexpr int HAD = 128;                       // the Hadamard order of the EXL3 transform
-constexpr int Tiles = 4;                       // output tiles per GEMV block: exl3.cu's GEMV_T
-constexpr float Unit = 0.08838834764831845f;   // 1/sqrt(128)
+constexpr int HAD = 128;
+constexpr int Tiles = 4;
+constexpr float Unit = 0.08838834764831845f;
 constexpr int Dim = HipExl3Experts::kDim, MaxRoutes = HipExl3Experts::kMaxRoutes, MaxTokens = HipExl3Experts::kMaxTokens;
-constexpr int kK3Tiles = Dim / 16;             // 96 tiles along K and N
-constexpr int kK3Parts = 6;                    // 16 k-tiles (256 dims) per partition
+constexpr int kK3Tiles = Dim / 16;
+constexpr int kK3Parts = 6;
 
 
-// One trellis linear as the kernels read it: 40 bytes, carried between host and device as bytes.
 struct Mat {
     const uint16_t* trellis;
     const uint16_t* suh;
@@ -266,26 +248,20 @@ struct Mat {
 };
 static_assert(sizeof(Mat) == 40, "the route descriptor's layout is shared with the device by memcpy");
 
-// Grouped expert descriptor for RDNA3 multi-row K3 mul1 execution.
-// Routes that hit the same expert within a tile (up to 8 tokens) share one weight decode pass.
 struct GroupDesc {
     Mat gate, up, down;
     int32_t first;
     int32_t rows;
 };
 
-// What one chain reads: grouped descriptors, sorted route metadata, and the token rows.
 struct Input {
-    Mat routes[3 * MaxRoutes];       // sorted by expert group: [gate, up, down] per sorted route
-    GroupDesc groups[MaxRoutes];     // [0..num_groups)
-    int32_t rows[MaxRoutes];         // token row index for each sorted route
-    int32_t orig_route[MaxRoutes];   // original caller route index for each sorted route
+    Mat routes[3 * MaxRoutes];
+    GroupDesc groups[MaxRoutes];
+    int32_t rows[MaxRoutes];
+    int32_t orig_route[MaxRoutes];
     float x[MaxTokens * Dim];
 };
 
-// The mul1 codebook value of a 16-bit window: h2f(0x6400 + bytesum(w * 0x83DCD12D)) * h2f(0x1eee) +
-// h2f(0xc931), rounded once to fp16, which is what tools/exl3's specification and the CPU reference
-// compute.
 __device__ __forceinline__ float decode_mul1(uint32_t w) {
     const uint32_t x = w * 0x83DCD12Du;
     const uint32_t s = (x & 0xFFu) + ((x >> 8) & 0xFFu) + ((x >> 16) & 0xFFu) + (x >> 24) + 0x6400u;
@@ -296,7 +272,6 @@ __device__ __forceinline__ float dev_h2f(uint16_t h) {
     return __half2float(__ushort_as_half(h));
 }
 
-// The 128-point Hadamard in place, exl3.cu's butterfly.
 __device__ __forceinline__ void hadamard(float* b, int t) {
     for (int step = 1; step < HAD; step <<= 1) {
         if ((t & step) == 0) {
@@ -308,8 +283,6 @@ __device__ __forceinline__ void hadamard(float* b, int t) {
     }
 }
 
-// Hy4's routed SwiGLU, the CPU tier's: with a positive clamp silu(min(clamp, g)) * clamp(u, -clamp,
-// clamp); otherwise silu(g) * u.
 __device__ __forceinline__ float swiglu(float g, float u, float clamp) {
     if (!(clamp > 0.f)) return g / (1.f + expf(-g)) * u;
     const float gv = fminf(clamp, g), uv = fminf(clamp, fmaxf(-clamp, u));
@@ -355,14 +328,6 @@ __device__ __forceinline__ void rdna_sched_barrier() {
 #endif
 }
 
-// RDNA3 native grouped K3 mul1 GEMV:
-// - When FUSED_PRE is true (gate|up), gridDim.z = 2 * num_groups (0..G-1 = gate, G..2G-1 = up),
-//   and each active warp (0..rows-1) runs the 2-block H128 register-shuffle prologue directly on
-//   x_dev[rows_dev[first + r]] * m.suh before packing slices[r] into LDS (saving a kernel launch
-//   and global xh write/read).
-// - When FUSED_PRE is false (down), gridDim.z = num_groups and slices[r] come from mid_pairs.
-// - Decodes each 16x16 K3 mul1 trellis tile ONCE in registers with 4-tile prefetch + v_alignbit_b32
-//   + v_sad_u8/hi_u8, and dots it against all live rows (1..MAX_ROWS) in the group via v_dot2_f32_f16.
 template <int MAX_ROWS, bool FUSED_PRE, bool BAND8, bool Frac = false>
 __global__ __launch_bounds__(256) void rdna_k3_grouped_kernel(
         const float* __restrict__ x_dev, size_t x_stride, const int32_t* __restrict__ rows_dev,
@@ -373,7 +338,7 @@ __global__ __launch_bounds__(256) void rdna_k3_grouped_kernel(
     constexpr int last = Frac ? 11 : 9;
     constexpr int second = Frac ? 7 : 6;
     constexpr int third = Frac ? 4 : 3;
-    constexpr int kPartTiles = kK3Tiles / kK3Parts; // 16 k-tiles = 256 elements = 128 half2 pairs
+    constexpr int kPartTiles = kK3Tiles / kK3Parts;
     __shared__ uint32_t slices[MAX_ROWS][kPartTiles * 8];
     __shared__ float sh_scale[MAX_ROWS];
 
@@ -447,7 +412,6 @@ __global__ __launch_bounds__(256) void rdna_k3_grouped_kernel(
         (void)x_dev;
         (void)x_stride;
         (void)rows_dev;
-        // Stage the group's live rows for this K-partition into LDS (128 uint32 half2 pairs per row).
         for (int mm = 0; mm < rows; ++mm) {
             const uint32_t* src = xh_pairs + size_t(first + mm) * (Dim / 2) + kt0 * 8;
             if (tid < kPartTiles * 8) slices[mm][tid] = src[tid];
@@ -564,8 +528,6 @@ __global__ __launch_bounds__(256) void copy_bytes_64_kernel(
     if (idx < n_vec) dst[idx] = src[idx];
 }
 
-// One 256-thread block per sorted route r: reduces gate and up partitions, runs H128 + svh on both,
-// applies Hy4's clamped SwiGLU, scales by down.suh, runs H128, and packs normalized FP16 pairs for down.
 __global__ __launch_bounds__(256) void middle_grouped_f16_kernel(
         const float* __restrict__ zg, const float* __restrict__ zu,
         const Mat* __restrict__ mats, float clamp,
@@ -643,8 +605,6 @@ __global__ __launch_bounds__(256) void middle_grouped_f16_kernel(
     }
 }
 
-// Reduces down partitions, applies H128 + down.svh, and scatters in caller's original route order,
-// packing to normalized FP16 + per-row scale so PCIe D2H transfers half the bytes without overflow.
 __global__ __launch_bounds__(256) void postscale_grouped_f16_kernel(
         const float* __restrict__ z_down, const Mat* __restrict__ mats,
         const int32_t* __restrict__ orig_route, uint16_t* __restrict__ out16,
@@ -696,8 +656,6 @@ __global__ __launch_bounds__(256) void postscale_grouped_f16_kernel(
     }
 }
 
-// Peer P2P metadata copy + hardware-ordered wait for `xr` BAR1 writes from GPU 0,
-// staging `xr` from uncached BAR1 landing VRAM into L2-cached `xr_cached_dst` for grouped GEMV reuse.
 __global__ __launch_bounds__(256) void copy_meta_wait_xr_kernel(
         const uint4* __restrict__ src, uint4* __restrict__ dst, int n_vec,
         const uint4* __restrict__ xr_uncached_src, uint4* __restrict__ xr_cached_dst, int xr_vec,
@@ -728,9 +686,6 @@ __global__ __launch_bounds__(256) void copy_meta_wait_xr_kernel(
     }
 }
 
-// Peer P2P postscale: reduces down partitions, applies H128 + down.svh, normalizes to FP16 + scale,
-// stages contiguous 16-byte vectors in LDS, pushes them directly to GPU 0 VRAM over BAR1, and signals
-// GPU 0's uncached VRAM doorbell once the final block finishes flushing.
 __global__ __launch_bounds__(256) void postscale_p2p_f16_signal_kernel(
         const float* __restrict__ z_down, const Mat* __restrict__ mats,
         const int32_t* __restrict__ dst_slots, uint8_t* __restrict__ gpu0_pkt,
@@ -808,8 +763,6 @@ __global__ __launch_bounds__(256) void postscale_p2p_f16_signal_kernel(
     }
 }
 
-// Device-resident postscale: reduces down partitions, applies H128 + down.svh, and scatters FP32
-// directly into `parts_dev + dst_slots[r] * Dim` in VRAM (matching the FP16-rounded chain arithmetic).
 __global__ __launch_bounds__(256) void postscale_scatter_f32_kernel(
         const float* __restrict__ z_down, const Mat* __restrict__ mats,
         const int32_t* __restrict__ dst_slots, float* __restrict__ parts_dev) {
@@ -839,7 +792,6 @@ __global__ __launch_bounds__(256) void postscale_scatter_f32_kernel(
     }
 }
 
-// xh[e] = H(x[row[e]] * suh) / sqrt(128) for the gate/up launch (non-GFX11 / non-K3 fallback).
 __global__ void prescale_kernel(const float* __restrict__ x, const int* __restrict__ rows,
                                 const Mat* __restrict__ mats, int routes, float* __restrict__ xh) {
     __shared__ float b[HAD];
@@ -950,7 +902,6 @@ __global__ void postscale_kernel(const float* __restrict__ z, int parts, const M
     out[size_t(dst_e) * Dim + idx] = b[t] * Unit * kernels::f32_from_f16(mats[3 * e + 2].svh[idx]);
 }
 
-// exl3.cu's build_pinv: the tensor-core permutation of a 16x16 tile, pinv[row * 16 + col] = stored position.
 void build_pinv(int* pinv) {
     for (int t = 0; t < 256; ++t) {
         const int g = t >> 3, s = t & 7;
@@ -961,7 +912,6 @@ void build_pinv(int* pinv) {
     }
 }
 
-// Fast AVX2+F16C unpack of scaled FP16 rows to FP32 on host.
 #if defined(__x86_64__) && !defined(__HIP_DEVICE_COMPILE__)
 __attribute__((target("avx2,f16c")))
 #endif
@@ -985,10 +935,9 @@ void unpack_scaled_f16_rows(const uint16_t* src16, const float* scales, float* d
 #endif
 }
 
-// An expert's record holds its three linears, gate, up and down, in that order.
 constexpr int Parts = 3;
 
-} // namespace
+}
 
 
 struct HipExl3Experts::Impl {
@@ -1000,49 +949,47 @@ struct HipExl3Experts::Impl {
     bool is_arena_avx2_swz2 = false;
     bool rdna_pending = false;
     bool peer_zero_sdma = true;
-    int mapped_meta_mode = 1;    // 0: hipMemcpyAsync, 1: GFX copy kernel, 2: direct mapped read
+    int mapped_meta_mode = 1;
     uint32_t meta_cursor = 0;
     size_t reserve = 0;
     hipStream_t stream = nullptr;
     hipEvent_t done_ev = nullptr;
-    uint8_t* stage = nullptr;          // pinned mapped host: compact packed input packet
-    uint8_t* stage_dev = nullptr;      // device view of stage
-    uint8_t* in = nullptr;             // device copy of compact input packet
-    uint8_t* meta_stage = nullptr;     // pinned mapped host: 128-slot metadata ring for enqueue_device
-    uint8_t* meta_stage_dev = nullptr; // device view of meta_stage
-    uint8_t* meta_in = nullptr;        // device: 128-slot metadata ring for enqueue_device
-    float* xh = nullptr;               // [2 * MaxRoutes][Dim]: fallback gate/up inputs
-    float* xh_scale = nullptr;         // [3 * MaxRoutes] scales
-    float* z = nullptr;                // [2 * MaxRoutes][parts][Dim]: gate and up partial products
-    float* mid = nullptr;              // [MaxRoutes][Dim]: clamped SwiGLU intermediate
-    float* z_down = nullptr;           // [MaxRoutes][parts][Dim]
-    float* y = nullptr;                // [MaxRoutes][Dim] (or compact OutPacket)
+    uint8_t* stage = nullptr;
+    uint8_t* stage_dev = nullptr;
+    uint8_t* in = nullptr;
+    uint8_t* meta_stage = nullptr;
+    uint8_t* meta_stage_dev = nullptr;
+    uint8_t* meta_in = nullptr;
+    float* xh = nullptr;
+    float* xh_scale = nullptr;
+    float* z = nullptr;
+    float* mid = nullptr;
+    float* z_down = nullptr;
+    float* y = nullptr;
     int* pinv = nullptr;
-    uint32_t* p2p_blk_cnt_d = nullptr; // [kLayers] arrival counters for P2P BAR1 completion
-    uint8_t* out_pkt = nullptr;        // pinned mapped host: compact fp16 + scales packet
-    uint8_t* out_pkt_dev = nullptr;    // device view of out_pkt
-    float* out = nullptr;              // pinned/host fp32 rows returned by finish()
-    // The cache block and its slots.
-    uint8_t* arena = nullptr;    // the reserved block; upload() and the fills write slots in it
+    uint32_t* p2p_blk_cnt_d = nullptr;
+    uint8_t* out_pkt = nullptr;
+    uint8_t* out_pkt_dev = nullptr;
+    float* out = nullptr;
+    uint8_t* arena = nullptr;
     size_t arena_left = 0;
     int layers = 0, slots = 0, lent_ranks = 0, bits = 0, frac = 0;
-    size_t record = 0;           // bytes of one expert's record, 0 until the slots are configured
-    RecordParts layout{};        // where the nine parts sit in a record of this bitrate
-    std::vector<int32_t> owner;  // [slot][layer]: the expert a slot holds or is being filled with, -1 empty
-    std::vector<uint8_t> state;  // [slot][layer]: 0 empty, 1 filling, 2 ready
-    std::vector<int32_t> where;  // [layer][expert]: the slot of a resident expert, -1
-    std::vector<DeviceExpert> table;    // [layer][expert]: valid where the slot is ready
-    // Fills: a stream of their own and a ring of pinned staging records.
+    size_t record = 0;
+    RecordParts layout{};
+    std::vector<int32_t> owner;
+    std::vector<uint8_t> state;
+    std::vector<int32_t> where;
+    std::vector<DeviceExpert> table;
     hipStream_t fill_stream = nullptr;
-    hipEvent_t order_ev = nullptr;   // orders fills behind the host's compute stream (order_fills_after)
-    uint8_t* ring = nullptr;     // pinned: kFillRing records
+    hipEvent_t order_ev = nullptr;
+    uint8_t* ring = nullptr;
     std::array<hipEvent_t, HipExl3Experts::kFillRing> events{};
     bool ring_busy[HipExl3Experts::kFillRing] = {};
     struct Fill { int ring, layer, slot, expert; };
     std::deque<Fill> fills_pending;
     uint64_t fills = 0;
     size_t fill_bytes = 0;
-    size_t cached = 0;           // bytes in slots that hold or are receiving an expert
+    size_t cached = 0;
     int pcie_lanes = 16;
     double pcie_gbps = 16.0;
     int max_adapt_inflight = 4;
@@ -1051,14 +998,12 @@ struct HipExl3Experts::Impl {
     hy4::GemvStats* stats = nullptr;
     hy4::GemvStats own;
     hy4::GemvStats& s() { return stats ? *stats : own; }
-    // Rank-major slot layout: ((slot * layers) + layer) * record so tail ranks are contiguous across all layers.
     uint8_t* slot_address(int layer, int slot) const {
         return arena + (size_t(slot) * size_t(layers) + size_t(layer)) * record;
     }
     size_t slot_index(int layer, int slot) const { return size_t(slot) * size_t(layers) + size_t(layer); }
     size_t expert_index(int layer, int expert) const { return size_t(layer) * size_t(kExperts) + size_t(expert); }
     bool in_range(int layer, int expert) const { return layer >= 0 && layer < layers && expert >= 0 && expert < kExperts; }
-    // Slot `slot` of `layer` now holds `expert`: named by expert() from here on.
     void publish(int layer, int slot, int expert) {
         auto* base = reinterpret_cast<uint16_t*>(slot_address(layer, slot));
         DeviceExpert t{};
@@ -1075,7 +1020,6 @@ struct HipExl3Experts::Impl {
         if (dev < 0) return;
         (void)hipSetDevice(dev);
         if (stream) (void)hipStreamSynchronize(stream);
-        // No fill may still be reading the pinned ring when it is freed.
         if (fill_stream) (void)hipStreamSynchronize(fill_stream);
         for (auto* b : blocks) if (b) (void)hipFree(b);
         for (void* p : {static_cast<void*>(in), static_cast<void*>(meta_in), static_cast<void*>(xh),
@@ -1101,7 +1045,7 @@ HipExl3Experts::HipExl3Experts(int device, size_t reserve_bytes) : impl(std::mak
     check(hipSetDevice(device), "select expert device");
     impl->dev = device;
     impl->reserve = reserve_bytes;
-    impl->parts = kK3Parts;   // 6 partitions x 16 k-tiles = 96 tiles (1536 dims)
+    impl->parts = kK3Parts;
     const int parts = impl->parts;
     constexpr size_t kMaxInPkt = sizeof(Input) + 256;
     constexpr size_t kMaxOutPkt = size_t(MaxRoutes) * sizeof(float) + size_t(MaxRoutes) * Dim * sizeof(uint16_t) + 256;
@@ -1122,8 +1066,6 @@ HipExl3Experts::HipExl3Experts(int device, size_t reserve_bytes) : impl(std::mak
                      std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
     detect_pcie_bottleneck(prop.pciDomainID, prop.pciBusID, prop.pciDeviceID,
                            impl->pcie_lanes, impl->pcie_gbps);
-    // Size per-round in-flight fills (~2.55 MiB each) so background DMA finishes within ~0.5-0.8 ms
-    // (inside the ~3.6 ms DFly2 draft window) without stalling narrow chipset links during verify.
     impl->max_adapt_inflight = (impl->pcie_gbps >= 20.0) ? 4 : (impl->pcie_gbps >= 10.0 ? 2 : 1);
     if (const char* env_inf = std::getenv("HY4_ADAPT_MAX_INFLIGHT"); env_inf && *env_inf)
         impl->max_adapt_inflight = std::clamp(std::atoi(env_inf), 1, int(kFillRing));
@@ -1262,7 +1204,6 @@ void HipExl3Experts::upload(int layer, const int* expert_ids, int count, const u
                                      std::to_string(layer) + " is uploaded twice or out of range");
     }
     if (d.bits != bits || d.frac != frac) throw std::runtime_error("Hy4 EXL3 experts: experts of different bitrates on one device");
-    // The records go into the layer's first empty slots, in order (rank-major stride across slots).
     const int cap = d.slots - d.lent_ranks;
     const int first = free_slot(layer, cap);
     if (first < 0 || first + count > cap)
@@ -1280,7 +1221,7 @@ namespace {
 void check_fill(hipError_t code, const char* op) {
     if (code != hipSuccess) throw std::runtime_error(std::string("Hy4 EXL3 experts: ") + op + ": " + hipGetErrorString(code));
 }
-} // namespace
+}
 
 int HipExl3Experts::fill_room() const {
     int free = 0;
@@ -1300,7 +1241,6 @@ void HipExl3Experts::submit_fill(int layer, int slot, int expert, const uint8_t*
     auto& d = *impl;
     if (!d.slots) throw std::runtime_error("Hy4 EXL3 experts: submit_fill() before configure_slots()");
     check(hipSetDevice(d.dev), "select expert device");
-    // A fill writes the block a chain in flight may be reading: never both.
     if (d.chain_pending) throw std::runtime_error("Hy4 EXL3 experts: submit_fill() while a chain is in flight");
     const size_t index = d.slot_index(layer, slot);
     if (!d.in_range(layer, expert) || slot < 0 || slot >= (d.slots - d.lent_ranks) || d.state[index] != 0 || !record)
@@ -1313,8 +1253,6 @@ void HipExl3Experts::submit_fill(int layer, int slot, int expert, const uint8_t*
     for (int r = 0; r < kFillRing; ++r)
         if (!d.ring_busy[r]) { ring = r; break; }
     if (ring < 0) throw std::runtime_error("Hy4 EXL3 experts: the fill staging ring is full");
-    // Copy the record into pinned staging using non-temporal stores when aligned so 2.55 MiB cold
-    // expert trellises bypass CPU caches instead of evicting hot router/Engram state.
     uint8_t* stage_dst = d.ring + size_t(ring) * d.record;
     if (d.is_arena_avx2_swz2) {
         copy_expert_record_for_gpu(stage_dst, record, d.layout, Dim / 16, Dim / 16, d.bits, true);
@@ -1349,7 +1287,6 @@ void HipExl3Experts::submit_fill(int layer, int slot, int expert, const uint8_t*
                                   hipMemcpyHostToDevice, d.fill_stream), "enqueue expert fill");
         check_fill(hipEventRecord(d.events[size_t(ring)], d.fill_stream), "record expert fill");
     } catch (...) {
-        // Nothing may stay in flight against a failed fill: its staging slot is reused after this.
         (void)hipStreamSynchronize(d.fill_stream);
         d.ring_busy[ring] = false;
         d.owner[index] = -1;
@@ -1386,7 +1323,7 @@ int HipExl3Experts::poll_fills(std::vector<std::pair<int,int>>& landed) {
     while (!d.fills_pending.empty()) {
         const auto& fill = d.fills_pending.front();
         const hipError_t done = hipEventQuery(d.events[size_t(fill.ring)]);
-        if (done == hipErrorNotReady) break;   // in order: nothing behind it has landed either
+        if (done == hipErrorNotReady) break;
         if (done != hipSuccess) throw std::runtime_error(std::string("Hy4 EXL3 experts: expert fill: ") + hipGetErrorString(done));
         d.ring_busy[fill.ring] = false;
         d.publish(fill.layer, fill.slot, fill.expert);
@@ -1394,13 +1331,12 @@ int HipExl3Experts::poll_fills(std::vector<std::pair<int,int>>& landed) {
         d.fills_pending.pop_front();
         ++published;
     }
-    return published;   // how many landed; the rest are still in flight
+    return published;
 }
 
 int HipExl3Experts::withdraw(int layer, int expert) {
     auto& d = *impl;
     if (!holds(layer, expert)) return -1;
-    // The slot is released for a fill here: no chain may still be naming the expert.
     if (d.chain_pending) throw std::runtime_error("Hy4 EXL3 experts: withdraw() while a chain is in flight");
     const int slot = d.where[d.expert_index(layer, expert)];
     const size_t index = d.slot_index(layer, slot);
@@ -1430,7 +1366,6 @@ int HipExl3Experts::owner(int layer, int slot) const {
 bool HipExl3Experts::verify_slot(int layer, int slot, const uint8_t* record) const {
     const auto& d = *impl;
     (void)hipSetDevice(d.dev);
-    // A readback is only meaningful on a quiet cache: a chain may be reading, a fill writing.
     if (d.chain_pending || !d.fills_pending.empty())
         throw std::runtime_error("Hy4 EXL3 experts: verify_slot() on a busy cache (finish() the chain, drain_fills() first)");
     if (!d.in_range(layer, 0) || slot < 0 || slot >= d.slots || !record) return false;
@@ -1501,7 +1436,7 @@ double HipExl3Experts::restore_tail(
             valid.push_back(ent);
         }
 
-        constexpr int kHalf = kFillRing / 2; // double-buffer 2 x 8 slots inside the 16-slot pinned ring
+        constexpr int kHalf = kFillRing / 2;
         std::array<bool, 2> half_used{false, false};
         int half_idx = 0;
         for (size_t base = 0; base < valid.size(); base += kHalf) {
@@ -1549,13 +1484,11 @@ double HipExl3Experts::restore_tail(
                     }
                 }
             } else if (cnt > 1) {
-                // Re-stage slot 0 too since non-distinct scratch buffer overwrote srcs[0] during probing
                 const uint8_t* s0 = get_record(ctx, valid[base].layer, valid[base].expert);
                 copy_expert_record_for_gpu(stage_base, s0, d.layout,
                                            Dim / 16, Dim / 16, d.bits, d.is_arena_avx2_swz2);
             }
 
-            // Coalesce contiguous rank-major device addresses into single bulk hipMemcpyAsync transfers
             for (size_t j = 0; j < cnt;) {
                 uint8_t* dst0 = d.slot_address(valid[base + j].layer, valid[base + j].slot);
                 size_t run = 1;
@@ -1602,7 +1535,6 @@ void HipExl3Experts::begin(const DeviceExpert* routes, const int* rows, const fl
         }
     }
 
-    // Group routes that name the same expert so multi-token tiles decode each expert's trellis once.
     std::array<int32_t, MaxRoutes> order{};
     for (int r = 0; r < count; ++r) order[size_t(r)] = r;
     std::sort(order.begin(), order.begin() + count, [&](int32_t a, int32_t b) {
@@ -1896,7 +1828,6 @@ void HipExl3Experts::enqueue_device(const DeviceExpert* routes, const int* rows,
     } else {
         (void)groups_dev;
         const int parts = d.parts, grid = Dim / 16 / Tiles, b8 = d.is_band8 ? 1 : 0;
-        // Fallback path requires contiguous x_stride == Dim
         prescale_kernel<<<dim3(Dim / HAD, 2 * count), HAD, 0, st>>>(x_dev, rows_dev, mats_dev, count, d.xh);
         gemv_kernel<<<dim3(grid, parts, 2 * count), 256, 0, st>>>(d.xh, mats_dev, count, 0, b8, d.pinv, d.z);
         middle_kernel<<<dim3(Dim / HAD, count), HAD, 0, st>>>(d.z, d.z + size_t(count) * parts * Dim, parts, mats_dev, clamp, d.mid);
@@ -2034,7 +1965,7 @@ void HipExl3Experts::enqueue_p2p(const DeviceExpert* routes, const int* rows, co
     postscale_p2p_f16_signal_kernel<<<dim3(unsigned(count)), 256, 0, d.stream>>>(
         d.z_down, mats_dev, dst_dev, gpu0_pkt_dev, &d.p2p_blk_cnt_d[slot % kLayers], gpu0_done_seq_dev, done_gen);
     check(hipGetLastError(), "launch P2P expert postscale + BAR1 signal");
-    const hipError_t qst = hipStreamQuery(d.stream); // kick ROCm hardware queue before switching back to GPU 0
+    const hipError_t qst = hipStreamQuery(d.stream);
     if (qst != hipSuccess && qst != hipErrorNotReady) check(qst, "kick P2P peer stream");
 
     const auto t1 = Clock::now();
@@ -2051,4 +1982,4 @@ void HipExl3Experts::order_fills_after(void* compute_stream) {
     check(hipStreamWaitEvent(d.fill_stream, d.order_ev, 0), "order the fills after the compute stream");
 }
 
-} // namespace strata::hy4x
+}

@@ -1,19 +1,3 @@
-// prefill_fused_iq_test - #136: the fused int8 expert kernels for the native packs (moe_fused_iq.hpp, STRATA_PF_FUSED=1)
-// on random native expert blobs ([gate rows | up rows | down rows], GGUF blocks) and random routing, per format pair,
-// against
-//   - a double-precision reference: the weights dequantized by ggml's own to_float, times the FP32 activations
-//     (gate/up, SwiGLU, down), and
-//   - the MMQ path in prefill.cpp's sequence (gather_native into 16-expert groups, q8_1 of the slots' activations,
-//     gate/up, SwiGLU, q8_1 of H, down).
-// Both round the activations and H to int8 per 32 values, differently, so this is not a bitwise test: the fused
-// path's error against the reference has to be comparable to MMQ's own (at most 1.5x its RMS and 2x its worst row).
-// The pairs cover every format the kernels take: gate/up IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S IQ4_XS, down Q2_0 IQ4_NL.
-// Part 1 (reference), per pair: 256 tokens over 64 experts, skewed routing - experts with 0 rows, with one, with
-// several 64-row tiles - an all-zero token, per-expert blobs at unrelated (2-byte aligned) addresses, three launches of
-// different expert ranges.  Part 2 (timing): one layer at the engine's chunks (2048, 3584, 8192 tokens; 512 experts,
-// top 10) on both paths and on MMQ's products alone (no gathers), for the IQ2_XS, IQ3_XXS and IQ3_S packs' most
-// common layers, with the grouping checked and a sample of rows against the reference.  --no-ref, --no-timing,
-// --only=NAME, --chunks=A,B.  Exit 77 without a CUDA device of sm_80 or newer.
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 
@@ -57,7 +41,6 @@ struct Pair {
     ggml_type gu, d;
     const char* name;
 };
-// MMQ covers this pair (the HIP build has no Q4_K / Q5_K / Q5_1 MMQ: those pairs are checked against the reference only)
 bool mmq_ok(const Pair& p) { return mmq::supported((int) p.gu) && mmq::supported((int) p.d); }
 
 struct Geo {
@@ -77,8 +60,6 @@ struct Geo {
     }
 };
 
-// random blocks with a sane fp16 scale `d` at each block's start (every format here begins with it): scales chosen so
-// that the weights' typical size is that of a 2-3 bit expert (a few hundredths)
 void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt19937& rng) {
     const size_t bs = ggml_type_size(t), nb = (size_t) rows * (size_t) (cols / ggml_blck_size(t));
     std::uniform_int_distribution<int> byte(0, 255);
@@ -90,7 +71,7 @@ void fill_matrix(uint8_t* m, ggml_type t, int64_t rows, int64_t cols, std::mt199
     for (size_t b = 0; b < nb; ++b) {
         const ggml_fp16_t h = ggml_fp32_to_fp16(sc(rng));
         std::memcpy(m + b * bs, &h, 2);
-        if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q5_1) {   // the minimum's scale, either sign
+        if (t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K || t == GGML_TYPE_Q5_1) {
             const ggml_fp16_t h2 = ggml_fp32_to_fp16(sc(rng) * ((rng() & 1) ? 1.0f : -1.0f) * (t == GGML_TYPE_Q5_1 ? 4.0f : 1.0f));
             std::memcpy(m + b * bs + 2, &h2, 2);
         }
@@ -103,7 +84,6 @@ std::vector<uint8_t> make_blob(const Pair& p, const Geo& g, std::mt19937& rng) {
     return b;
 }
 
-// ggml's dequantized weights: gate [640][2560], up [640][2560], down [2560][640]
 void dequant(const Pair& p, const Geo& g, const std::vector<uint8_t>& b, std::vector<float>& gu, std::vector<float>& dn) {
     const auto* tg = ggml_get_type_traits(p.gu);
     const auto* td = ggml_get_type_traits(p.d);
@@ -113,7 +93,6 @@ void dequant(const Pair& p, const Geo& g, const std::vector<uint8_t>& b, std::ve
     for (int r = 0; r < N; ++r) td->to_float(b.data() + g.down_off + (size_t) r * g.d_row, dn.data() + (size_t) r * FF, FF);
 }
 
-// activations: N(0, 1) with a few large values (the hidden state has outliers); token `zero` all zero
 std::vector<float> make_x(int T, std::mt19937& rng, int zero) {
     std::vector<float> x((size_t) T * N);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -123,7 +102,6 @@ std::vector<float> make_x(int T, std::mt19937& rng, int zero) {
     return x;
 }
 
-// K distinct experts per token; `hot` > 0 skews the first choices towards the lowest ids
 std::vector<int32_t> make_ids(int T, int E, std::mt19937& rng, int hot, int unused) {
     std::vector<int32_t> ids((size_t) T * K);
     std::uniform_int_distribution<int> any(0, E - 1 - unused);
@@ -142,8 +120,8 @@ std::vector<int32_t> make_ids(int T, int E, std::mt19937& rng, int hot, int unus
 }
 
 struct Routing {
-    std::vector<int32_t> cnt, off, src;   // per expert; sorted row -> token (rows in pair order within an expert)
-    std::vector<int32_t> row_of;          // pair -> sorted row
+    std::vector<int32_t> cnt, off, src;
+    std::vector<int32_t> row_of;
 };
 Routing sort_rows(const std::vector<int32_t>& ids, int E) {
     Routing r;
@@ -162,8 +140,6 @@ Routing sort_rows(const std::vector<int32_t>& ids, int E) {
     return r;
 }
 
-// MMQ, as prefill.cpp runs a native layer: per group of 16 routed experts a gather, gate/up, SwiGLU (gate rows, then
-// up rows), q8_1 of H, down.  Returns Dm [rows][N] in sorted-row order.
 struct MmqBufs {
     Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
     MmqBufs(const Pair& p, int64_t rows, int E)
@@ -172,8 +148,6 @@ struct MmqBufs {
           bounds((size_t) (2 * (E + E / GROUP + 2)) * 4), grp_gu(GROUP * mmq::matrix_bytes(p.gu, 1280, N) + 4096),
           grp_d(GROUP * mmq::matrix_bytes(p.d, N, FF) + 4096) {}
 };
-// `direct`: no gathers - the products read the blobs where they are (they must lie at a fixed stride, every expert
-// with rows: the timing part's layout), the cost of MMQ's own kernels alone
 void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const Routing& r, const float* x_dev,
              const int32_t* src_dev, const std::vector<const uint8_t*>& blob, int64_t rows, cudaStream_t s,
              bool direct = false, size_t stride = 0) {
@@ -226,7 +200,6 @@ void run_mmq(const Pair& p, const Geo& geo, mmq::Context& ctx, MmqBufs& b, const
     }
 }
 
-// the fused path: quantize, group on the device, then launches over expert ranges `cuts` (e.g. {0, 20, 64})
 struct FusedBufs {
     Dev xa, ha, dm, scratch, slot, src, ids;
     FusedBufs(int T, int64_t rows, int E)
@@ -252,9 +225,8 @@ void run_fused(const Pair& p, const Geo& geo, FusedBufs& b, const float* x_dev, 
 }
 
 struct Err {
-    double rms = 0, worst = 0;   // RMS error / RMS of the reference; the worst row's max |error| / its max |ref|
+    double rms = 0, worst = 0;
 };
-// y_a[row_a(i)] against y_b[row_b(i)] for every pair i (rows of N values)
 template <typename RA, typename RB>
 Err compare(const std::vector<float>& a, RA row_a, const std::vector<float>& b, RB row_b, size_t pairs) {
     double e2 = 0, r2 = 0;
@@ -272,13 +244,12 @@ Err compare(const std::vector<float>& a, RA row_a, const std::vector<float>& b, 
             mr = std::max(mr, (double) std::fabs(yb[o]));
         }
         if (mr > 0) out.worst = std::max(out.worst, me / mr);
-        else if (me > 0) out.worst = 1e30;   // a zero row must stay exactly zero
+        else if (me > 0) out.worst = 1e30;
     }
     out.rms = r2 > 0 ? std::sqrt(e2 / r2) : 0;
     return out;
 }
 
-// the kernels' int8 rounding per 32 values (quant_act_nat_kernel / the H epilogue), as floats: codes * (amax / 127)
 void quant32(const float* in, float* out, int n) {
     for (int b = 0; b < n; b += 32) {
         float am = 0.0f;
@@ -299,7 +270,6 @@ std::vector<int32_t> download_i(const Dev& d, size_t n) {
     return h;
 }
 
-// part 1: against the double-precision reference
 void reference_part(const Pair& p, cudaStream_t s) {
     constexpr int T = 256, E = 64, ZERO = 77;
     const Geo geo(p);
@@ -309,13 +279,13 @@ void reference_part(const Pair& p, cudaStream_t s) {
     std::vector<const uint8_t*> blob((size_t) E);
     for (int e = 0; e < E; ++e) {
         host[(size_t) e] = make_blob(p, geo, rng);
-        dev.push_back(std::make_unique<Dev>(geo.bytes + 4096 * (size_t) (e % 3) + 64));   // unrelated addresses
-        uint8_t* q = dev.back()->as<uint8_t>() + 256 * (size_t) (e % 3) + 2 * (size_t) (e % 2);   // 2-byte aligned
+        dev.push_back(std::make_unique<Dev>(geo.bytes + 4096 * (size_t) (e % 3) + 64));
+        uint8_t* q = dev.back()->as<uint8_t>() + 256 * (size_t) (e % 3) + 2 * (size_t) (e % 2);
         ck(cudaMemcpy(q, host[(size_t) e].data(), geo.bytes, cudaMemcpyHostToDevice), "blob");
         blob[(size_t) e] = q;
     }
     const std::vector<float> x = make_x(T, rng, ZERO);
-    const std::vector<int32_t> ids = make_ids(T, E, rng, 2, 4);   // experts 0, 1 hot (several tiles), 60-63 unused
+    const std::vector<int32_t> ids = make_ids(T, E, rng, 2, 4);
     const int64_t rows = (int64_t) T * K;
     const Routing r = sort_rows(ids, E);
     std::printf("%s - reference part: %d tokens, %d experts, rows per expert: max %d, experts without rows %d\n", p.name,
@@ -324,8 +294,6 @@ void reference_part(const Pair& p, cudaStream_t s) {
     Dev x_dev(x.size() * 4), src_dev((size_t) rows * 4);
     ck(cudaMemcpy(x_dev.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
     ck(cudaMemcpy(src_dev.p, r.src.data(), r.src.size() * 4, cudaMemcpyHostToDevice), "src");
-    // (the uploads above are on the legacy stream and the work below on a non-blocking one: a cudaMemcpy from pageable
-    // memory may return before its DMA lands - on Windows it can wait in the queue until the next synchronous call)
     ck(cudaDeviceSynchronize(), "uploads");
     const bool mq = mmq_ok(p);
     mmq::Context ctx;
@@ -333,7 +301,7 @@ void reference_part(const Pair& p, cudaStream_t s) {
     if (mq) run_mmq(p, geo, ctx, *mbp, r, x_dev.as<float>(), src_dev.as<int32_t>(), blob, rows, s);
     FusedBufs fb(T, rows, E);
     ck(cudaMemcpy(fb.ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
-    ck(cudaMemset(fb.dm.p, 0xff, (size_t) rows * N * 4), "sentinel");   // an unwritten row is NaN
+    ck(cudaMemset(fb.dm.p, 0xff, (size_t) rows * N * 4), "sentinel");
     ck(cudaDeviceSynchronize(), "uploads");
     run_fused(p, geo, fb, x_dev.as<float>(), T, E, {0, 1, 20, E}, blob, s);
     ck(cudaStreamSynchronize(s), "sync");
@@ -344,8 +312,7 @@ void reference_part(const Pair& p, cudaStream_t s) {
     for (int64_t i = 0; i < rows; ++i)
         if (fsrc[(size_t) slot[(size_t) i]] != (int32_t) (i / K)) throw std::runtime_error("group: slot/src disagree");
 
-    // the reference, an expert at a time on all cores
-    std::vector<float> ref((size_t) rows * N), ref2((size_t) rows * N);   // ref2: the same with the kernels' int8 rounding
+    std::vector<float> ref((size_t) rows * N), ref2((size_t) rows * N);
     std::vector<std::thread> th;
     const int nth = std::max(1, std::min(16, (int) std::thread::hardware_concurrency()));
     for (int w = 0; w < nth; ++w)
@@ -407,7 +374,7 @@ void reference_part(const Pair& p, cudaStream_t s) {
         for (int o = 0; o < N; ++o)
             zmax = std::max(zmax, (double) std::fabs(y_f[(size_t) slot[(size_t) (ZERO * K + k)] * N + o]));
     if (zmax != 0) throw std::runtime_error(std::string(p.name) + ": the all-zero token's outputs are not zero");
-    if (!mq) {   // no MMQ here: the int8 activations' own error (the IQ pairs' fused path sits at ~1e-2 rel RMS)
+    if (!mq) {
         if (ef.rms > 0.03 || ef.worst > 0.25)
             throw std::runtime_error(std::string(p.name) + ": the fused path's error against the reference is too large");
         return;
@@ -416,14 +383,11 @@ void reference_part(const Pair& p, cudaStream_t s) {
         throw std::runtime_error(std::string(p.name) + ": the fused path's error is not comparable to MMQ's");
 }
 
-// part 2: one layer at a real chunk, timed
 void timing_part(const Pair& p, int T, cudaStream_t s) {
-    static const int E = [] { const char* v = std::getenv("S20_E"); return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 512; }();   // S20_E=256: the Coder pack
+    static const int E = [] { const char* v = std::getenv("S20_E"); return v != nullptr && std::atoi(v) > 0 ? std::atoi(v) : 512; }();
     const Geo geo(p);
     std::mt19937 rng(1360);
     const int64_t rows = (int64_t) T * K;
-    // 512 distinct blobs - the products read each once per tile, as the engine does
-    // at a stride of whole blocks of both formats (MMQ's expert stride counts blocks), + MMQ's read past the end
     size_t unit = ggml_type_size(p.gu);
     while (unit % ggml_type_size(p.d) != 0 || unit % 16 != 0) unit += ggml_type_size(p.gu);
     const size_t stride = (geo.bytes + unit - 1) / unit * unit;
@@ -432,7 +396,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     {
         std::vector<uint8_t> b = make_blob(p, geo, rng);
         for (int e = 0; e < E; ++e) {
-            b[4 + (size_t) (e % 16)] ^= (uint8_t) e;   // not all equal (inside the first block, not its scale)
+            b[4 + (size_t) (e % 16)] ^= (uint8_t) e;
             ck(cudaMemcpy(blobs.as<uint8_t>() + (size_t) e * stride, b.data(), geo.bytes, cudaMemcpyHostToDevice),
                "blob");
         }
@@ -448,10 +412,10 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     const bool mq = mmq_ok(p);
     mmq::Context ctx;
     MmqBufs* mbp = mq ? new MmqBufs(p, rows, E) : nullptr;
-    MmqBufs& mb = *mbp;   // (only used when mq)
+    MmqBufs& mb = *mbp;
     FusedBufs fb(T, rows, E);
     ck(cudaMemcpy(fb.ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
-    ck(cudaDeviceSynchronize(), "uploads");   // (see reference_part)
+    ck(cudaDeviceSynchronize(), "uploads");
     cudaEvent_t a, b;
     ck(cudaEventCreate(&a), "event");
     ck(cudaEventCreate(&b), "event");
@@ -470,7 +434,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     auto direct_run = [&] {
         run_mmq(p, geo, ctx, mb, r, x_dev.as<float>(), src_dev.as<int32_t>(), blob, rows, s, true, stride);
     };
-    if (std::getenv("S20_IDSDIAG")) {   // which step overwrites the routing ids on the device
+    if (std::getenv("S20_IDSDIAG")) {
         auto check = [&](const char* after) {
             ck(cudaStreamSynchronize(s), "sync");
             const std::vector<int32_t> d = download_i(fb.ids, (size_t) rows);
@@ -491,8 +455,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
             check("an MMQ run without gathers");
         }
     }
-    // ~1 s of both first (the clocks ramp up), then alternating rounds; the medians
-    const bool no_mmq = !mq || std::getenv("S20_NOMMQ") != nullptr;   // (debug: the fused runs alone)
+    const bool no_mmq = !mq || std::getenv("S20_NOMMQ") != nullptr;
     for (float spent = 0; spent < 1000.0f;) spent += (no_mmq ? 0.0f : once(mmq_run)) + once(fused_run);
     std::vector<float> tm, tf, td;
     for (int rep = 0; rep < 8; ++rep) {
@@ -508,7 +471,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     if (all_routed)
         std::printf("  (MMQ's products alone, no gathers: %.3f ms - fused %.2fx)\n", td[td.size() / 2],
                     td[td.size() / 2] / t_f);
-    std::vector<float> tf2;   // back to back
+    std::vector<float> tf2;
     for (int rep = 0; rep < 8; ++rep) tf2.push_back(once(fused_run));
     std::sort(tf2.begin(), tf2.end());
     std::printf("  (fused back to back: median %.3f ms, min %.3f; alternating min %.3f; MMQ min %.3f)\n", tf2[4],
@@ -516,9 +479,9 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     const std::vector<float> y_mmq = mq ? download(mb.dm, (size_t) rows * N) : std::vector<float>((size_t) rows * N, 0.0f),
                              y_f = download(fb.dm, (size_t) rows * N);
     const std::vector<int32_t> slot = download_i(fb.slot, (size_t) rows);
-    {   // (Aurora S23) a hash of the fused output's bits, to compare two builds bit for bit
+    {
         uint64_t hsh = 1469598103934665603ull;
-        for (size_t i = 0; i < (size_t) rows; ++i)   // in pair order: the rows of an expert are placed in any order
+        for (size_t i = 0; i < (size_t) rows; ++i)
             for (size_t c = 0; c < (size_t) N; ++c) { uint32_t u; std::memcpy(&u, &y_f[(size_t) slot[i] * N + c], 4); hsh = (hsh ^ u) * 1099511628211ull; }
         std::printf("  fused output bits hash %016llx\n", (unsigned long long) hsh);
     }
@@ -527,7 +490,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     std::printf("%s - timing part: %d tokens x top %d over %d experts, one layer: MMQ path %.3f ms, fused %.3f ms "
                 "(%.2fx); fused vs MMQ rel RMS %.3e worst row %.3e\n",
                 p.name, T, K, E, t_mmq, t_f, t_mmq / t_f, efm.rms, efm.worst);
-    {   // the grouping: every pair in its expert's rows (the near-identical blobs here would hide a wrong expert)
+    {
         const std::vector<int32_t> fsrc = download_i(fb.src, (size_t) rows);
         int64_t bad = 0, bad_src = 0;
         for (size_t i = 0; i < (size_t) rows; ++i) {
@@ -548,7 +511,6 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
                         "ts[E] %d\n", smin, smax, tbl[E], tbl[E + 1], tbl[E + 2], tbl[E + 3], tbl[2 * E], tbl[2 * E + 1],
                         tbl[2 * E + 2], tbl[2 * E + 3], tbl[2 * E + 4], tbl[3 * E + 1], tbl[3 * E + 2], tbl[3 * E + 3],
                         tbl[3 * E + 4], tbl[4 * E + 1]);
-            // the group again on these ids, synchronously
             fused::group(fb.ids.as<int32_t>(), rows, K, E, fb.scratch.p, fb.slot.as<int32_t>(), fb.src.as<int32_t>(), s);
             ck(cudaStreamSynchronize(s), "sync");
             std::vector<int32_t> t2((size_t) 4 * E + 2);
@@ -566,7 +528,7 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
             throw std::runtime_error(std::string(p.name) + ": the grouping is wrong");
         }
     }
-    if (std::getenv("S20_ROWDIAG")) {   // the pairs whose rows differ most: expert, its rows, the row's place
+    if (std::getenv("S20_ROWDIAG")) {
         const std::vector<int32_t> fsrc = download_i(fb.src, (size_t) rows);
         std::vector<std::pair<double, size_t>> worst;
         for (size_t i = 0; i < (size_t) rows; ++i) {
@@ -580,7 +542,6 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
         for (int k = 0; k < 12; ++k) {
             const size_t i = worst[(size_t) k].second;
             const int e = ids[i];
-            // the expert's rows start at its first fused row: the smallest slot of its pairs
             int32_t first = INT32_MAX;
             for (size_t j = 0; j < (size_t) rows; ++j) if (ids[j] == e) first = std::min(first, slot[j]);
             std::printf("    pair %zu token %zu expert %d (%d rows) fused row %d (+%d in the expert) max rel %.3e\n", i,
@@ -588,7 +549,6 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
         }
         (void) fsrc;
     }
-    // both against the double-precision reference on a sample of 96 pairs
     {
         std::vector<size_t> pick;
         for (size_t i = 0; i < 96; ++i) pick.push_back((i * 2654435761u) % (size_t) rows);
@@ -626,11 +586,10 @@ void timing_part(const Pair& p, int T, cudaStream_t s) {
     cudaEventDestroy(a);
     cudaEventDestroy(b);
     delete mbp;
-    // the two int8 paths at the real shape, every tile of the layer: R9700 rel RMS 1.3-1.9e-4, worst row 2.9e-3-8.3e-3
     if (mq && !no_mmq && (efm.rms > 1e-3 || efm.worst > 2e-2))
         throw std::runtime_error(std::string(p.name) + ": the paths disagree at the real shape");
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     try {
@@ -638,11 +597,10 @@ int main(int argc, char** argv) {
         _putenv_s("STRATA_PF_FUSED", "1");
 #else
         setenv("STRATA_PF_FUSED", "1", 1);
-        setenv("STRATA_PF_FUSED_KQ", "1", 1);   // (the HIP build's Q4_K / Q5_K / Q5_1 / Q8_0 pairs)
+        setenv("STRATA_PF_FUSED_KQ", "1", 1);
 #endif
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) { std::printf("no CUDA device: skipped\n"); return 77; }
-        // gfx12: only the native kernels exist (fused::available() is the Q2_0 pack's), so they decide there
         if (!fused::available() && !fused::native_supported(GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL)) {
             std::printf("the fused kernels need sm_80 or newer (or gfx11 / gfx12 matrix cores): skipped\n");
             return 77;
@@ -652,17 +610,15 @@ int main(int argc, char** argv) {
             {GGML_TYPE_IQ2_S, GGML_TYPE_Q2_0, "IQ2_S / Q2_0"},       {GGML_TYPE_IQ2_XXS, GGML_TYPE_Q2_0, "IQ2_XXS / Q2_0"},
             {GGML_TYPE_IQ2_XS, GGML_TYPE_IQ4_NL, "IQ2_XS / IQ4_NL"}, {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_NL, "IQ3_XXS / IQ4_NL"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_NL, "IQ3_S / IQ4_NL"},   {GGML_TYPE_IQ4_XS, GGML_TYPE_Q2_0, "IQ4_XS / Q2_0"},
-            // (HIP only) UD-Q4_K_XL's: 47 layers Q4_K / Q5_1, 4 Q4_K / Q8_0, and the one Q5_K layer
             {GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, "Q4_K / Q5_1"},         {GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, "Q4_K / Q8_0"},
             {GGML_TYPE_Q5_K, GGML_TYPE_Q5_1, "Q5_K / Q5_1"},         {GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, "Q5_K / Q8_0"},
-            // the Coder IQ1_M pack's other pairs (appended: the default timing set takes pairs 0, 1, 4, 3 by index)
             {GGML_TYPE_IQ2_S, GGML_TYPE_IQ4_NL, "IQ2_S / IQ4_NL"},   {GGML_TYPE_IQ3_XXS, GGML_TYPE_Q2_0, "IQ3_XXS / Q2_0"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_Q2_0, "IQ3_S / Q2_0"},       {GGML_TYPE_IQ4_XS, GGML_TYPE_IQ4_NL, "IQ4_XS / IQ4_NL"}};
-        const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
+        const char* only = nullptr;
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
-        bool timing = true, ref = true;   // --no-timing, --no-ref: skip a part
-        std::vector<int> chunks = {2048, 3584, 8192};   // --chunks=A,B: the timing part's chunk sizes
+        bool timing = true, ref = true;
+        std::vector<int> chunks = {2048, 3584, 8192};
         for (int i = 1; i < argc; ++i) {
             if (std::strcmp(argv[i], "--no-timing") == 0) timing = false;
             if (std::strcmp(argv[i], "--no-ref") == 0) ref = false;
@@ -684,7 +640,6 @@ int main(int argc, char** argv) {
             if (ref) reference_part(p, s);
         }
         if (timing) {
-            // the IQ2_XS pack's layers (34 of 48 IQ2_S / Q2_0, 11 IQ2_XXS / Q2_0), the IQ3_S pack's most common, IQ3_XXS's
             for (const Pair& p : only ? pairs : std::vector<Pair>{pairs[0], pairs[1], pairs[4], pairs[3]}) {
                 if (only && std::string(p.name).find(only) == std::string::npos) continue;
                 for (int T : chunks) timing_part(p, T, s);

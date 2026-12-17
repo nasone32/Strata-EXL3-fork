@@ -1,28 +1,3 @@
-// src/kernels/s2_expert_grouped_parity.cpp - the rewritten expert kernels against the previous ones,
-// BITWISE (GPU, synthetic, no model).
-//
-//     build/s2_expert_grouped_parity            the checks below; exit 1 on any difference
-//     build/s2_expert_grouped_parity --bench    previous vs new kernel timings on engine-like shapes
-//
-// Random Q2_0 expert blobs (random codes, fp16 scales in a realistic range) and random Q8_0 activations.  Every entry
-// point of `s2_expert_grouped.hpp` that gained a new kernel runs twice from identical inputs and sentinel-filled
-// outputs - `moe_grouped_select_old(1)`, then `(0)` - and the two runs are compared byte for byte:
-//   1. `moe_hit_grouped_s2`          per hit, host count; with fp32 activation scales and with the blocks' fp16 `d`
-//   2. `moe_hit_grouped_s2_dev`      device count below the capacity (the rows past it must stay untouched)
-//   3. `moe_hit_grouped_s2_multi`    verify window: each hit reads its own token's activation row
-//   4. `moe_grouped_s2`              host-built groups of 1..8 entries, one of them a mapped HOST blob (the PCIe
-//                                    share), and more group capacity than groups
-//   5. `moe_group_resident` + `moe_grouped_s2`   the MTP layer's shape, with and without fp32 scales
-//   6. an activation row that is only 2-byte aligned: the new path must fall back to the previous kernels
-//   7. a slot stride that is not a multiple of 8 (BLOB + 4), and 8. an arena 4 bytes past an aligned address: the
-//      per-hit path must fall back as well (its codes are read as uint2)
-// Every run asks `moe_grouped_last_path` which kernels it launched, so a new path that silently declined cannot pass
-// as "the previous kernels against themselves": forced new must report the new kernels, and 6-8 the previous ones.
-// (A misaligned scratch is not exercised: the previous kernels store floats there, so it is not a legal input.)
-// The output AND the scratch (gate/up, the quantized intermediate and its scales) are compared, so a failure names
-// the projection.  Bitwise equality with the previous kernels is the contract; on top of it a double-precision
-// host reference of every up row and every down row checks that the fixture computes an expert at all - two
-// kernels agreeing on garbage would otherwise pass.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -44,7 +19,6 @@
 namespace k = strata::kernels;
 
 namespace {
-// The blob geometry, `cpu/expert.hpp`'s (restated as in the kernel).
 constexpr int H = 2560, FF = 640, NCH_GU = H / 32, NCH_D = FF / 32;
 constexpr size_t ROW_GU = H / 4, ROW_D = FF / 4, SC_GU = H / 64, SC_D = FF / 64;
 constexpr size_t O_D_CODES = 2ull * FF * ROW_GU;
@@ -52,16 +26,11 @@ constexpr size_t O_GU_SCALES = O_D_CODES + (size_t) H * ROW_D;
 constexpr size_t O_D_SCALES = O_GU_SCALES + 2ull * FF * SC_GU * 2;
 constexpr size_t BLOB = O_D_SCALES + (size_t) H * SC_D * 2;
 static_assert(BLOB == 1382400, "the Q2_0 expert blob is 1,382,400 bytes");
-constexpr size_t XROW = (size_t) NCH_GU * 34;   // one token's activation row of block_q8_0
+constexpr size_t XROW = (size_t) NCH_GU * 34;
 
 int g_fail = 0;
 
 void ck(dpct::err0 e, const char *w) {
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
 }
 template <typename T> T* dalloc(size_t n) {
     T* p = nullptr;
@@ -74,12 +43,6 @@ template <typename T> T* dalloc(size_t n) {
     return p;
 }
 template <typename T> void up(T* d, const std::vector<T>& h) {
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
            d, h.data(), h.size() * sizeof(T)).wait()),
        "h2d");
@@ -100,15 +63,12 @@ void put16(uint8_t* p, float f) {
     p[1] = (uint8_t) (h >> 8);
 }
 
-// Random codes; fp16 scales of either sign in [1e-3, 3e-2] (a real pack's range, so no overflow downstream).
 void fill_blob(uint8_t* b, std::mt19937& rng) {
     for (size_t i = 0; i < O_GU_SCALES; ++i) b[i] = (uint8_t) rng();
     std::uniform_real_distribution<float> mag(1e-3f, 3e-2f);
     for (size_t i = O_GU_SCALES; i < BLOB; i += 2) put16(b + i, (rng() & 1 ? -1.0f : 1.0f) * mag(rng));
 }
 
-// `n_tok` activation rows: per 32-chunk an fp16 `d` then 32 int8 in [-127, 127] (what `quantize_q8_0` writes),
-// plus the fp32 scales `quantize_q8_0_scaled` would pass alongside.  Some chunks are saturated on purpose.
 void fill_x(std::vector<uint8_t>& x, std::vector<float>& xs, int n_tok, std::mt19937& rng) {
     x.assign((size_t) n_tok * XROW, 0);
     xs.assign((size_t) n_tok * NCH_GU, 0.0f);
@@ -125,8 +85,6 @@ void fill_x(std::vector<uint8_t>& x, std::vector<float>& xs, int n_tok, std::mt1
     }
 }
 
-// Double-precision reference of one row against one activation row: sum_c dw * dx * sum_e (code_e - 1) * x_e.
-// `mag` receives sum |term|, the scale the tolerance is relative to.
 double row_ref(const uint8_t* codes, const uint8_t* scales, const uint8_t* xrow, const float* xs, int n_chunks,
                double* mag) {
     double acc = 0.0, a = 0.0;
@@ -159,8 +117,6 @@ struct Scratch {
     uint64_t q8_bytes() const { return ((uint64_t) cap * NCH_D * 34 + 15) & ~15ull; }
 };
 
-// One entry point, run with the previous kernels then with the new ones from identical sentinel-filled buffers;
-// every differing float of the output and byte of the scratch is counted.  `keep` receives the new run.
 struct Run {
     std::vector<float> out;
     std::vector<uint8_t> scratch;
@@ -178,7 +134,7 @@ bool twice(const char* name, float* d_out, size_t out_floats, const Scratch& s,
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(s.p, 0x5A, s.bytes).wait()),
            "sentinel scratch");
         k::moe_grouped_select_old(old);
-        (void) k::moe_grouped_last_path();   // clear
+        (void) k::moe_grouped_last_path();
         call();
         const int path = k::moe_grouped_last_path();
         const int want = old ? 0 : (expect_new ? 1 : 0);
@@ -187,11 +143,6 @@ bool twice(const char* name, float* d_out, size_t out_floats, const Scratch& s,
                         path == 1 ? "the new" : path == 0 ? "the previous" : "no", want ? "the new" : "the previous");
             ++g_fail;
         }
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use the
-        error codes. The cudaGetLastError function call was replaced with 0. You
-        need to rewrite this code.
-        */
         ck(0, name);
         ck(DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()),
            name);
@@ -221,12 +172,10 @@ bool twice(const char* name, float* d_out, size_t out_floats, const Scratch& s,
     return ok;
 }
 
-// The host reference on a finished run: every up row (the second half of gate/up, which the swiglu leaves alone)
-// against the activation row it read, and every written down row against the intermediate the run produced.
 struct Entry {
-    const uint8_t* blob;   // host copy of the entry's blob
-    int tok;               // activation row it reads
-    int dst;               // output row it writes
+    const uint8_t* blob;
+    int tok;
+    int dst;
 };
 void reference(const char* name, const Run& r, const Scratch& s, const std::vector<Entry>& ent,
                const std::vector<uint8_t>& x, const std::vector<float>* xs) {
@@ -239,7 +188,7 @@ void reference(const char* name, const Run& r, const Scratch& s, const std::vect
         const uint8_t* b = ent[e].blob;
         const uint8_t* xrow = x.data() + (size_t) ent[e].tok * XROW;
         const float* xsr = xs ? xs->data() + (size_t) ent[e].tok * NCH_GU : nullptr;
-        for (int rr = 0; rr < FF; rr += 7) {   // up row rr = row-slot 2rr + 1
+        for (int rr = 0; rr < FF; rr += 7) {
             double mag;
             const double ref = row_ref(b + (size_t) (2 * rr + 1) * ROW_GU, b + O_GU_SCALES + (size_t) (2 * rr + 1) * SC_GU * 2,
                                        xrow, xsr, NCH_GU, &mag);
@@ -267,7 +216,7 @@ void reference(const char* name, const Run& r, const Scratch& s, const std::vect
 
 struct Fixture {
     int nb = 0;
-    std::vector<uint8_t> h;   // nb blobs
+    std::vector<uint8_t> h;
     uint8_t* d = nullptr;
     const uint8_t* hb(int i) const { return h.data() + (size_t) i * BLOB; }
 };
@@ -290,13 +239,11 @@ Scratch make_scratch(int64_t cap) {
     return s;
 }
 
-// ---------------------------------------------------------------- the checks
 void check_all() {
     std::mt19937 rng(20260928);
     const Fixture fx = make_blobs(12, rng);
     constexpr int K = 10;
 
-    // Activations for up to 8 tokens, device copies with and without the fp32 scales.
     std::vector<uint8_t> x;
     std::vector<float> xs;
     fill_x(x, xs, 8, rng);
@@ -305,7 +252,6 @@ void check_all() {
     up(d_x, x);
     up(d_xs, xs);
 
-    // ---- 1. moe_hit_grouped_s2: 9 hits of 10 routed rows, slots and destinations shuffled
     {
         const int n_hits = 9;
         std::vector<int32_t> slot(n_hits), dst(K);
@@ -332,7 +278,6 @@ void check_all() {
         }
     }
 
-    // ---- 2. moe_hit_grouped_s2_dev: capacity 10, device count 7
     {
         const int cap = 10, count = 7;
         std::vector<int32_t> slot(cap), dst(cap);
@@ -355,7 +300,6 @@ void check_all() {
                                       d_xs);
         }, &r);
         reference("moe_hit_grouped_s2_dev (count 7 of 10)", r, s, ent, x, &xs);
-        // the rows of the hits past the count keep the sentinel
         long touched = 0;
         for (int i = count; i < cap; ++i)
             for (int c = 0; c < H; ++c) {
@@ -367,7 +311,6 @@ void check_all() {
         if (touched) ++g_fail;
     }
 
-    // ---- 3. moe_hit_grouped_s2_multi: 4 tokens x 10 routed entries, 29 hits
     {
         const int T = 4, n = T * K, count = 29;
         std::vector<int32_t> ent_ids(n);
@@ -378,7 +321,7 @@ void check_all() {
             dst[i] = ent_ids[i];
             slot[i] = (int32_t) (rng() % fx.nb);
         }
-        std::sort(dst.begin(), dst.begin() + count);   // hit order is routing order, as `moe_hit_select_multi` makes it
+        std::sort(dst.begin(), dst.begin() + count);
         int32_t* d_slot = dalloc<int32_t>(n);
         int32_t* d_dst = dalloc<int32_t>(n);
         int32_t* d_count = dalloc<int32_t>(1);
@@ -397,25 +340,18 @@ void check_all() {
         reference("moe_hit_grouped_s2_multi (4 tokens, 29 hits)", r, s, ent, x, &xs);
     }
 
-    // ---- 4. moe_grouped_s2: 8 tokens x 10 entries in groups of 1..8, one group on a mapped host blob
     {
         const int T = 8, n = T * K;
         uint8_t* h_host = nullptr;
         uint8_t* d_host = nullptr;
-        /*
-        DPCT1048: The original value cudaHostAllocMapped is not meaningful in
-        the migrated code and was removed or replaced with 0. You may need to
-        check the migrated code.
-        */
         ck(DPCT_CHECK_ERROR(h_host = (uint8_t *)sycl::malloc_host(
                                 BLOB, dpct::get_in_order_queue())),
            "host blob");
         std::memcpy(h_host, fx.hb(fx.nb - 1), BLOB);
         ck(DPCT_CHECK_ERROR(*(void **)&d_host = (uint8_t *)h_host),
            "host blob ptr");
-        // group sizes: 8, 1, 5, 2, 7, 3, 1, 6, 4, ... up to n entries
         const int sizes[] = {8, 1, 5, 2, 7, 3, 1, 6, 4, 8, 1, 2, 3, 4, 5, 6, 7, 1, 1, 5};
-        std::vector<int32_t> order(n);   // the output rows, in group order
+        std::vector<int32_t> order(n);
         std::iota(order.begin(), order.end(), 0);
         std::shuffle(order.begin(), order.end(), rng);
         std::vector<unsigned long long> gptr;
@@ -464,11 +400,10 @@ void check_all() {
            "free host blob");
     }
 
-    // ---- 5. moe_group_resident + moe_grouped_s2: the MTP layer (experts resident at base + id * BLOB)
     {
         const int T = 5, n = T * K;
         std::vector<int32_t> ids(n);
-        for (int t = 0; t < T; ++t) {   // distinct within a token, shared across tokens
+        for (int t = 0; t < T; ++t) {
             std::vector<int32_t> pick(fx.nb);
             std::iota(pick.begin(), pick.end(), 0);
             std::shuffle(pick.begin(), pick.end(), rng);
@@ -485,7 +420,7 @@ void check_all() {
         ck(DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()),
            "group_resident");
         const std::vector<int32_t> edst = down(d_edst, n), etok = down(d_etok, n);
-        std::vector<Entry> ent(n);   // entry e: dst = routing index, blob = its expert
+        std::vector<Entry> ent(n);
         for (int e = 0; e < n; ++e) ent[e] = {fx.hb(ids[(size_t) edst[e]]), etok[e], edst[e]};
         const Scratch s = make_scratch(n);
         float* d_out = dalloc<float>((size_t) n * H);
@@ -500,15 +435,8 @@ void check_all() {
         }
     }
 
-    // ---- 6. a 2-byte aligned activation row: the new path must decline and the previous kernels run
     {
         uint8_t* d_x2 = dalloc<uint8_t>(x.size() + 2);
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         ck(DPCT_CHECK_ERROR(
                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_x2 + 2, x.data(), XROW).wait()),
            "x2");
@@ -525,11 +453,10 @@ void check_all() {
         Run r;
         twice("moe_hit_grouped_s2 (2-byte aligned x)", d_out, (size_t) K * H, s, [&] {
             k::moe_hit_grouped_s2(fx.d, d_slot, d_dst, n_hits, (int64_t) BLOB, d_x2 + 2, s.p, d_out, nullptr, d_xs);
-        }, &r, /*expect_new=*/false);
+        }, &r, false);
         reference("moe_hit_grouped_s2 (2-byte aligned x)", r, s, ent, x, &xs);
     }
 
-    // ---- 7. slots BLOB + 4 bytes apart, and 8. an arena at an address that is 4 mod 8: per-hit fallback
     {
         constexpr size_t STRIDE = BLOB + 4;
         static_assert(STRIDE % 8 != 0, "the stride must defeat the uint2 code loads");
@@ -545,15 +472,7 @@ void check_all() {
         float* d_out = dalloc<float>((size_t) K * H);
         std::vector<Entry> ent;
         for (int i = 0; i < n_hits; ++i) ent.push_back({fx.hb(slot[i]), 0, dst[i]});
-        // One allocation for both layouts: the BLOB + 4 strided copies first, then the same blobs BLOB apart from
-        // `d_arena + 4` over them.
         for (int i = 0; i < nb; ++i)
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                    d_arena + (size_t)i * STRIDE, fx.hb(i), BLOB).wait()),
                "arena");
@@ -562,16 +481,10 @@ void check_all() {
             twice("moe_hit_grouped_s2 (slot stride BLOB + 4)", d_out, (size_t) K * H, s, [&] {
                 k::moe_hit_grouped_s2(d_arena, d_slot, d_dst, n_hits, (int64_t) STRIDE, d_x, s.p, d_out, nullptr,
                                       d_xs);
-            }, &r, /*expect_new=*/false);
+            }, &r, false);
             reference("moe_hit_grouped_s2 (slot stride BLOB + 4)", r, s, ent, x, &xs);
         }
         for (int i = 0; i < nb; ++i)
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                    d_arena + 4 + (size_t)i * BLOB, fx.hb(i), BLOB).wait()),
                "arena");
@@ -580,34 +493,19 @@ void check_all() {
             twice("moe_hit_grouped_s2 (arena 4 mod 8)", d_out, (size_t) K * H, s, [&] {
                 k::moe_hit_grouped_s2(d_arena + 4, d_slot, d_dst, n_hits, (int64_t) BLOB, d_x, s.p, d_out, nullptr,
                                       d_xs);
-            }, &r, /*expect_new=*/false);
+            }, &r, false);
             reference("moe_hit_grouped_s2 (arena 4 mod 8)", r, s, ent, x, &xs);
         }
     }
 }
 
-// ---------------------------------------------------------------- --bench
-// Engine-like shapes with the blobs cycled through a set larger than the L2, so each call reads its codes from
-// DRAM as the engine's do.  Reports microseconds per call and the codes' effective bandwidth.
 void bench() {
     int dev = 0;
     dpct::device_info prop{};
     ck(DPCT_CHECK_ERROR(dev = dpct::get_current_device_id()), "dev");
     ck(DPCT_CHECK_ERROR(dpct::get_device(dev).get_device_info(prop)), "props");
-    /*
-    DPCT1051: SYCL does not support a device property functionally
-    compatible with l2CacheSize. It was migrated to global_mem_cache_size. You
-    may need to adjust the value of global_mem_cache_size for the specific
-    device.
-    */
     const int nb = std::max(
         48, (int)(3ull * (size_t)prop.get_global_mem_cache_size() / BLOB) + 8);
-    /*
-    DPCT1051: SYCL does not support a device property functionally
-    compatible with l2CacheSize. It was migrated to global_mem_cache_size. You
-    may need to adjust the value of global_mem_cache_size for the specific
-    device.
-    */
     std::printf("bench: %s, L2 %d MB, %d blobs (%.0f MB) cycled\n",
                 prop.get_name(), prop.get_global_mem_cache_size() >> 20, nb,
                 nb * (double)BLOB / 1e6);
@@ -619,12 +517,6 @@ void bench() {
         std::vector<uint8_t> b(BLOB);
         for (int i = 0; i < nb; ++i) {
             fill_blob(b.data(), rng);
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                    fx.d + (size_t)i * BLOB, b.data(), BLOB).wait()),
                "blob");
@@ -646,18 +538,8 @@ void bench() {
     call(0);
         ck(DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()),
            "warm");
-        /*
-        DPCT1024: The original code returned the error code that was further
-        consumed by the program logic. This original code was replaced with 0.
-        You may need to rewrite the program logic consuming the error code.
-        */
         ck(DPCT_CHECK_ERROR(dpct::sync_barrier(e0)), "rec");
         for (int i = 0; i < ITERS; ++i) call(i % SETS);
-        /*
-        DPCT1024: The original code returned the error code that was further
-        consumed by the program logic. This original code was replaced with 0.
-        You may need to rewrite the program logic consuming the error code.
-        */
         ck(DPCT_CHECK_ERROR(dpct::sync_barrier(e1)), "rec");
         ck(DPCT_CHECK_ERROR(e1->wait_and_throw()), "sync");
         float ms = 0;
@@ -683,13 +565,11 @@ void bench() {
             us[old ? 0 : 1] = time(call);
         }
         k::moe_grouped_select_old(-1);
-        const double gb = blobs_per_call * (double) BLOB / 1e3;   // bytes / us = MB/s ... / 1e3 -> GB/s
+        const double gb = blobs_per_call * (double) BLOB / 1e3;
         std::printf("  %-40s previous %8.1f us (%6.0f GB/s)   new %8.1f us (%6.0f GB/s)   x%.2f\n", name, us[0],
                     gb / us[0], us[1], gb / us[1], us[0] / us[1]);
     };
 
-    // per-hit path, decode: 9 hits of 10 (5090-like residency), 5 of 10, and the low-residency 1-3 hits, where the
-    // new kernels' grid (80 gate/up blocks per hit) is below one block per SM - see `STRATA_GROUPED_PAIR_MIN_HITS`
     for (const int n_hits : {9, 5, 3, 2, 1}) {
         std::vector<int32_t> slots((size_t) SETS * n_hits), dst(K);
         for (auto& v : slots) v = (int32_t) (rng() % nb);
@@ -706,8 +586,6 @@ void bench() {
                                   d_out, nullptr, d_xs);
         });
     }
-    // grouped path, verify window: T tokens x 10, routed with `share` = the chance an entry reuses an expert already
-    // routed by an earlier token of the window
     struct Shape { int T; double share; const char* what; };
     for (const Shape sh : {Shape{4, 0.0, "4 tokens, no sharing"}, Shape{4, 0.3, "4 tokens, 30% shared"},
                            Shape{8, 0.3, "8 tokens, 30% shared"}, Shape{8, 1.0, "8 tokens, all shared (ne 8)"}}) {
@@ -717,8 +595,8 @@ void bench() {
         double groups = 0;
         std::uniform_real_distribution<double> u(0, 1);
         for (int set = 0; set < SETS; ++set) {
-            std::vector<std::vector<int>> g;       // per group: routing indices
-            std::vector<int> gexp;                 // per group: blob
+            std::vector<std::vector<int>> g;
+            std::vector<int> gexp;
             for (int t = 0; t < sh.T; ++t) {
                 std::vector<char> used(g.size(), 0);
                 for (int j = 0; j < K; ++j) {
@@ -771,7 +649,7 @@ void bench() {
         });
     }
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool do_bench = false;

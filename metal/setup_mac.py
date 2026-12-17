@@ -31,30 +31,22 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-import setup as S  # noqa: E402
+import setup as S
 
-# Apple's metal-cpp headers for the macOS 26 SDK (https://developer.apple.com/metal/cpp/), pinned by SHA-256
 METAL_CPP_URL = "https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip"
 METAL_CPP_SHA256 = "4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4"
 BUILD_DIR = ROOT / "build-metal"
 EXE = BUILD_DIR / "strata"
-MIN_MACOS = (15, 0)        # MTLResidencySet (the engine keeps every buffer resident through one)
+MIN_MACOS = (15, 0)
 
-# The Mac's packs.  shard1_gb: the file the GPU maps (resident in unified memory while the model runs); the n-gram
-# table (shard 2, 28.8 GB) is read from the SSD a few rows at a time.  tested: measured on the M5 Max (docs/MAC.md).
 MAC_MODELS = {
     "Q2_0": {"shard1_gb": 37.6, "tested": True},
     "IQ3_XXS": {"shard1_gb": 47.0, "tested": True},
     "IQ3_S": {"shard1_gb": 54.8, "tested": True},
-    # Unsloth's ~4-6-bit files (family "unsloth", 4-6 shards cutting through layers): setup repacks the experts and
-    # dense tensors into one GGUF for the GPU (metal/tools/metal_repack.py); shard1_gb is that file, the n-gram
-    # table stays in its shard on the SSD
     "UD-Q4_K_XL": {"shard1_gb": 82.6, "tested": True, "family": "unsloth", "shards": 4},
     "UD-Q5_K_XL": {"shard1_gb": 103.9, "tested": True, "family": "unsloth", "shards": 6},
     "UD-Q6_K_XL": {"shard1_gb": 114.8, "tested": True, "family": "unsloth", "shards": 6},
 }
-# the Unsloth files at setup.py's pinned revision: name -> (bytes, SHA-256), the Hub's LFS pointers (UD-Q4_K_XL's
-# are setup.py's UNSLOTH_SHARDS)
 UD_SHARDS = {
     "Qwen3.8-Flash-Next-UD-Q5_K_XL-00001-of-00006.gguf": (10946618, "610922cdb1afe1094e95d7a3e86b12ee33317ebbf7320ac9344e21b6ae4bb69f"),
     "Qwen3.8-Flash-Next-UD-Q5_K_XL-00002-of-00006.gguf": (682434912, "494ca4ed3dbf97bc28da88af3890b8877b9032f909812d00c0526a9ca5e91d2e"),
@@ -81,40 +73,24 @@ def model_shard_names(model: str) -> list[str]:
 
 def shard_sha(name: str):
     return UD_SHARDS.get(name) or getattr(S, "UNSLOTH_SHARDS", {}).get(name)
-# The recommended sizes (owner's decision): IQ3_S is the default where it stays resident, UD-Q4_K_XL the higher-quality one
-RECOMMENDED = ("IQ3_S", "UD-Q4_K_XL")   # the owner's recommended sizes (UD-IQ4_XS is not offered on Mac yet)
-# a pack that does not fit Metal's share streams its experts from the SSD (the engine decides by itself, f-mac-ssd):
-# measured on a 32 GB M4 Mac mini, one token per step (MTP is slower there: its layer's memory is worth more as cache)
+RECOMMENDED = ("IQ3_S", "UD-Q4_K_XL")
 STREAM_MEASURED = {"Q2_0": "~14 tok/s", "IQ3_XXS": "~10 tok/s"}
-STREAM_COPY_GAIN = "decoding about 15%, prompts about 25%"   # without the experts' copy, on the 32 GB M4 (IQ3_XXS)
-# A streaming Mac with this much memory keeps most of the experts in its arena (the 128 GB M5 Max: 80% of UD-Q5_K_XL's):
-# there the draft layer pays, and a longer window pays more because every window costs a fixed hand-shake per layer
-# (UD-Q5_K_XL, story: 28 tok/s without MTP, 41.8 at --spec 2, 50.6 at --spec 3). Smaller Macs stream without it.
+STREAM_COPY_GAIN = "decoding about 15%, prompts about 25%"
 STREAM_MTP_FROM_GB = 96
 STREAM_SPEC = 3
-# beside the mapped file: the prompt kernels' buffers (chunks of 2,048 rows), the KV cache, the draft layer, the
-# Q8_0 copies of the hyper-connection matrices and the macOS desktop
 OVERHEAD_GB = 8.0
-# the share of the unified memory Metal lets one process keep resident (recommendedMaxWorkingSetSize): 107.5 of 128 GB
-# measured on the M5 Max; 3/4 is the conservative rule for the other sizes
 GPU_SHARE = 0.75
-# what a Mac of BIG_MAC_GB or more leaves to macOS, its file cache and the user's other programs when the pack stays RESIDENT
-# (the engine's resident_cap in arena_budget.h, the same rule).  A resident pack is mapped file pages: clean, so macOS can
-# drop them, never compress them.  Measured on the 128 GB M5 Max, UD-Q4_K_XL resident (wired 91.7 GB, 67%) with a 40 GB file
-# write and a 16 GB program beside it: no swap-out, nothing compressed.  (The streaming arena is anonymous memory and gets a
-# tighter cap in the engine: 40% left, from the same measurements.)
 RESIDENT_LEAVE_SHARE = 0.30
 BIG_MAC_GB = 64.0
-GIB_GB = 1.073741824    # a GiB in GB: ram_gb is binary, the model sizes are decimal
+GIB_GB = 1.073741824
 CONTEXTS = [8192, 32768, 65536, 131072]
 MAC_ABOUT = {"Q2_0": "2-bit, the fastest", "IQ3_XXS": "3-bit i-quant, better quality",
              "IQ3_S": "3.5-bit i-quant, the best quality (matches the full model), the slowest",
              "UD-Q4_K_XL": "Unsloth ~4.5-bit (111 GB download)", "UD-Q5_K_XL": "Unsloth ~5.5-bit (158 GB download)",
              "UD-Q6_K_XL": "Unsloth ~6.5-bit (169 GB download)"}
-TESTED_CONTEXT = 32768     # needles and the KL harness ran to 32K on the Mac
+TESTED_CONTEXT = 32768
 
 
-# ------------------------------------------------------------------------------------------------ the Mac
 def _sysctl(name: str, run=subprocess.run) -> str:
     try:
         return run(["sysctl", "-n", name], capture_output=True, text=True, timeout=10).stdout.strip()
@@ -126,7 +102,7 @@ def mac_info(run=subprocess.run) -> dict:
     """The chip, its unified memory, macOS, the architecture and the Command Line Tools."""
     chip = _sysctl("machdep.cpu.brand_string", run) or "unknown chip"
     try:
-        ram = int(_sysctl("hw.memsize", run) or 0) / 2 ** 30   # GB as Apple sells them (128 GB = 2^37 bytes)
+        ram = int(_sysctl("hw.memsize", run) or 0) / 2 ** 30
     except ValueError:
         ram = 0.0
     try:
@@ -220,7 +196,6 @@ def recommend_context(ram_gb: float) -> int:
     return 32768 if ram_gb < 96 else 65536
 
 
-# ------------------------------------------------------------------------------------------------ the engine
 def metal_cpp() -> Path:
     """Apple's metal-cpp headers in third_party/metal-cpp (one zip, pinned)."""
     dst = ROOT / "third_party" / "metal-cpp"
@@ -291,7 +266,6 @@ def build_engine(llama: Path, jobs: int | None = None) -> Path:
     return EXE
 
 
-# ------------------------------------------------------------------------------------------------ the config
 def stream_mtp(stream: bool, ram_gb: float) -> bool:
     """Whether the config carries the MTP draft layer: always when the model is resident; when it streams, only on a
     Mac with STREAM_MTP_FROM_GB or more (a 32 GB M4 is faster without it)."""
@@ -305,7 +279,7 @@ def engine_args(pack: Path, shards: list, rt: Path, ctx: int, stream: bool = Fal
     Mac with STREAM_MTP_FROM_GB or more keeps the draft layer and uses --spec STREAM_SPEC."""
     mtp = stream_mtp(stream, ram_gb)
     args = ["--pack", str(pack), "--native", str(shards[0]), "--ple-gguf", str(shards[1])]
-    if shards[0].name.endswith("-metal.gguf"):         # the repacked file: it is its own dense GGUF
+    if shards[0].name.endswith("-metal.gguf"):
         args += ["--native-dense-gguf", str(shards[0])]
     args += [
             "--expert-profile", str(ROOT / "data" / "expert-profile.bin"), "--expert-cache", "64",
@@ -313,10 +287,9 @@ def engine_args(pack: Path, shards: list, rt: Path, ctx: int, stream: bool = Fal
     args += ["--suffix-draft", "0"] if stream else []
     args += ["--mtp", str(rt)] if mtp else []
     return args + ["--max-context", str(ctx),
-                   "--mmap-experts"]   # what the Metal engine does anyway (the GGUF mapped in place); the server says so
+                   "--mmap-experts"]
 
 
-# the image encoder's projector (setup.py's pinned revision): name -> (bytes, SHA-256)
 VISION_SHA256 = {"mmproj-Qwen3.8-Flash-Next-BF16.gguf":
                  (907543008, "b1a82259702816a5330d7bd7607cd9676b11780e79ff7348c21103ff3ce49bd0")}
 VISION_EXE = ROOT / "build-vision" / "bin" / "strata-vision"
@@ -360,7 +333,6 @@ def ple_shard(files: list) -> Path:
     S.fail(f"no shard of {files[0].name} holds the n-gram table (per_layer_token_embd)")
 
 
-# the experts' streaming copy (metal/tools/stream_experts.py): what stays free on the disk after it is written
 EXPERTS_MARGIN_GB = 10.0
 
 
@@ -412,15 +384,15 @@ def mac_configs() -> list[Path]:
     return out
 
 
-REPACK_LOCK = ".repack.lock"       # metal_repack.py: <out>.repack.lock holds the repack's pid while it runs
-PREPARE_LOCK = ".preparing.lock"   # setup: beside the repacked file, holds setup's pid from the repack to the end of the pack
+REPACK_LOCK = ".repack.lock"
+PREPARE_LOCK = ".preparing.lock"
 
 
 def _pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
     except PermissionError:
-        return True            # it exists, it is somebody else's
+        return True
     except OSError:
         return False
     return True
@@ -465,7 +437,7 @@ def start(cfg_path: Path, port: int | None, open_browser: bool = True) -> int:
     if missing:
         S.fail(f"{cfg_path.name} refers to missing files: {missing[0]}", "run ./setup.sh --setup to repair it")
     busy = [p for g in cfg["args"] if g.endswith(".gguf") for p in repack_running(Path(g).parent)]
-    if busy:       # never start an engine while a repack (or the pack after it) is writing: wait would hide a stuck one
+    if busy:
         S.fail(f"a model repack is still running here (pid {busy[0]}): the engine is not started beside it",
                "wait for it to finish (or stop it), then start again")
     cfg_path.touch()
@@ -482,7 +454,6 @@ def start(cfg_path: Path, port: int | None, open_browser: bool = True) -> int:
     return subprocess.call(cmd)
 
 
-# ------------------------------------------------------------------------------------------------ main
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--family", choices=["qwen", "unsloth"], default=None,
@@ -517,7 +488,6 @@ def main(argv=None) -> int:
     if have and not (a.setup or a.model or a.check or a.no_start or a.update or a.build):
         return start(have[0], a.port, a.browser is not False)
 
-    # ---- 1. the Mac
     S.step(1, "checking your Mac")
     info = mac_info()
     S.ok(f"{info['chip']}, {info['ram_gb']:.0f} GB unified memory, macOS {info['macos'] or '?'}")
@@ -531,7 +501,6 @@ def main(argv=None) -> int:
     if problems:
         S.fail(problems[0])
 
-    # ---- 2. the choices
     S.step(2, "your choices")
     rec, notes = recommend_model(info["ram_gb"])
     for n in notes:
@@ -539,7 +508,7 @@ def main(argv=None) -> int:
     if a.model:
         model = a.model
     else:
-        names = [m for m in MAC_MODELS if not MAC_MODELS[m].get("missing")]   # --model offers the others
+        names = [m for m in MAC_MODELS if not MAC_MODELS[m].get("missing")]
         for i, m in enumerate(names, 1):
             S.say(f"  {i}) {m:8} {MAC_ABOUT[m]}  (maps {MAC_MODELS[m]['shard1_gb']:.0f} GB"
                   + ("" if MAC_MODELS[m]["tested"] else ", not measured on a Mac") + ")"
@@ -559,15 +528,13 @@ def main(argv=None) -> int:
         S.warn(f"--family {a.family}: {model} is a {family} file; using {family}")
     fam = S.FAMILIES[family]
     tag = fam["tag"] + model
-    need = (0 if a.gguf_dir else S.MODELS[model]["download_gb"]) + 6   # --gguf-dir: the files are there already
+    need = (0 if a.gguf_dir else S.MODELS[model]["download_gb"]) + 6
     if free < need:
         S.warn(f"about {need:.0f} GB are needed on the disk ({free:.0f} GB free): kept as you chose; it may run out")
 
-    # ---- 3. Python packages (cmake and ninja among them: the engine build's tools)
     S.step(3, "Python packages")
     S.pip_install(S.requirement_lines() if S.REQUIREMENTS.exists() else S.PY_PACKAGES, "numpy, jinja2, ..., cmake, ninja")
 
-    # ---- 4. the engine
     S.step(4, "the Strata engine (Metal)")
     llama = S.get_llama_cpp()
     S.ok(f"llama.cpp {S.LLAMA_CPP_COMMIT[:7]} (ggml, gguf-py)")
@@ -577,7 +544,6 @@ def main(argv=None) -> int:
     if a.update:
         return 0
 
-    # ---- 5. the model
     S.step(5, f"downloading {fam['title']} {model}")
     models_dir = Path(a.gguf_dir) if a.gguf_dir else models_root / tag
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -588,7 +554,7 @@ def main(argv=None) -> int:
             continue
         S.download(fam["hf"].format(q=model) + s.name, s)
     S.check_shards(files)
-    for s in files:                                    # the Unsloth files: pinned sizes and SHA-256
+    for s in files:
         if shard_sha(s.name):
             S.verify_sha256(s, *shard_sha(s.name))
     S.ok("model files present")
@@ -603,13 +569,9 @@ def main(argv=None) -> int:
             S.verify_sha256(mmproj, *sha)
         vexe = build_vision(llama)
 
-    # ---- 6. the pack and the MTP draft layer
     S.step(6, "preparing the model for Strata")
     pack = S.find_in(roots, f"packs/{tag.lower()}") or data / "packs" / tag.lower()
     env = dict(os.environ, STRATA_GGUF_PY=str(llama / "gguf-py"))
-    # The repack and the pack move 100+ GB through the disk and the pack's python holds up to 20 GB: no engine may run beside
-    # them (an engine of 70-90 GB with a repack froze the 128 GB M5 Max twice).  A lock beside the GPU's file tells the engine
-    # and start() to wait; a running engine stops setup here.
     lock_dir = data / "metal" if len(files) > 2 else files[0].parent
     native0 = data / "metal" / f"{tag.lower()}-metal.gguf"
     work = (len(files) > 2 and not (native0.exists() and S.done(native0))) or \
@@ -624,8 +586,6 @@ def main(argv=None) -> int:
         prep_lock.write_text(str(os.getpid()))
         atexit.register(lambda: prep_lock.unlink() if prep_lock.exists() else None)
     if len(files) > 2:
-        # many shards: the experts and dense tensors into one GGUF the GPU maps (or streams), the n-gram table read
-        # from its own shard (every tensor checked byte for byte: --verify)
         native = data / "metal" / f"{tag.lower()}-metal.gguf"
         native.parent.mkdir(parents=True, exist_ok=True)
         if not (native.exists() and S.done(native)):
@@ -640,7 +600,7 @@ def main(argv=None) -> int:
         shards = files
     if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
         S.run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(shards[0]), "--out", str(pack),
-               *fam.get("pack_args", [])], env=env)   # Unsloth: --compat-bf16 (the host's copies; the GPU reads the file)
+               *fam.get("pack_args", [])], env=env)
     S.ok(f"model prepared: {pack}")
     prep_lock.unlink(missing_ok=True)
     mtp = (S.find_in(roots, "mtp/mtp-q2_0.gguf") or data / "mtp" / "mtp-q2_0.gguf").parent
@@ -654,7 +614,7 @@ def main(argv=None) -> int:
         S.ok(f"the experts will stream from the SSD; the MTP draft layer stays on, with --spec {STREAM_SPEC} "
              "(a longer window pays when every window has a fixed cost per layer)")
     if stream and info["ram_gb"] < STREAM_MTP_FROM_GB:
-        experts_file(shards[0])           # a small Mac: its misses are many; a big Mac's arena holds most experts
+        experts_file(shards[0])
     if use_mtp and not (mtp / "mtp-q2_0.gguf").exists():
         S.say("  The MTP draft layer (speculative decoding) comes from the original Qwen checkpoint: only its ~5 GB of")
         S.say("  MTP tensors are downloaded.")
@@ -663,15 +623,14 @@ def main(argv=None) -> int:
         S.run([sys.executable, str(ROOT / "tools" / "mtp_pack.py"), "--src", str(mtp), "--experts", "q2_0",
                "--out", str(mtp / "mtp-q2_0.gguf")], env=env)
     if use_mtp:
-        rt.mkdir(parents=True, exist_ok=True)          # the Metal engine reads mtp-q2_0.gguf beside it (no rt pack)
+        rt.mkdir(parents=True, exist_ok=True)
         S.refresh_draft_vocab(rt, a.draft_vocab or "cjk")
         S.ok(f"MTP draft layer: {mtp / 'mtp-q2_0.gguf'}")
 
-    # ---- 7. the config, the start script
     S.step(7, "writing the start script")
     port = a.port or 8080
     cfg = mac_config(exe, engine_args(pack, shards, rt, ctx, stream, info["ram_gb"]), pack, f"{fam['name']}-{model.lower()}", tag, port)
-    cfg["env"] = {"STRATA_METAL_STREAM": "1" if stream else "0"}   # the engine follows setup's measured choice
+    cfg["env"] = {"STRATA_METAL_STREAM": "1" if stream else "0"}
     if vision == "yes":
         cfg["args"] += ["--vision"]
         cfg["vision"] = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True,

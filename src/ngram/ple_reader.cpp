@@ -1,4 +1,3 @@
-// src/ngram/ple_reader.cpp - see include/strata/ngram/ple_reader.hpp.
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/platform/aux_cpus.hpp"
 
@@ -32,17 +31,14 @@ constexpr size_t LATENCY_RING = 65536;
 constexpr uint32_t WAYS = 8;
 constexpr uint32_t EMPTY = 0xFFFFFFFFu;
 
-/// Set-associative row cache: 8 ways per set with TinyLFU 4-bit Count-Min Sketch admission
-/// (adapted from ExLlamaV3's NgramRowCache), preventing long prefill scans from thrashing hot
-/// decode n-gram rows. Bounded by construction.
 struct RowCache {
     uint64_t sets = 0;
-    uint32_t rb = ROW_BYTES;        // bytes per row
-    std::vector<uint32_t> keys;     // sets * WAYS
-    std::vector<uint8_t> data;      // sets * WAYS * rb
-    std::vector<uint8_t> next;      // per-set round-robin tie-breaker
-    std::vector<uint8_t> sketch;    // packed 4-bit Count-Min Sketch (2 nibbles/byte)
-    uint64_t sketch_mask = 0;       // power-of-two nibble count - 1
+    uint32_t rb = ROW_BYTES;
+    std::vector<uint32_t> keys;
+    std::vector<uint8_t> data;
+    std::vector<uint8_t> next;
+    std::vector<uint8_t> sketch;
+    uint64_t sketch_mask = 0;
     uint64_t sketch_ops = 0;
     uint64_t sketch_reset = 0;
     uint64_t used = 0;
@@ -119,8 +115,6 @@ struct RowCache {
             }
         }
         sketch_inc(row);
-        // Prefer an empty way first; otherwise pick the lowest-frequency victim in the set
-        // (tie-broken by round-robin `next[s]`) and admit if incoming freq >= victim freq.
         uint32_t start = next[s];
         uint32_t victim = start;
         uint8_t victim_freq = 255;
@@ -149,40 +143,36 @@ struct RowCache {
 
 struct Use {
     uint32_t row;
-    uint32_t in_page;      // byte offset of the row inside the read buffer
+    uint32_t in_page;
     uint8_t* dst;
 };
 
 struct Job {
-    uint64_t offset = 0;   // aligned file offset
-    uint32_t length = 0;   // PAGE or 2 * PAGE (a row that straddles a page boundary)
+    uint64_t offset = 0;
+    uint32_t length = 0;
     uint32_t ticket = 0;
     std::vector<Use> uses;
     double issued_us = 0;
-    bool keepalive = false;// no rows and no ticket: it only keeps the SSD awake (`set_keepalive`)
+    bool keepalive = false;
 };
 
 struct TicketState {
-    uint32_t pending = 0;  // jobs not yet completed
+    uint32_t pending = 0;
 };
 
-}  // namespace
+}
 
-// THREADING. With `io_thread` (the default) one worker thread owns every DirectFile call: it submits queued jobs
-// and reaps completions, so `issue` on the caller's thread only builds jobs and wakes it (~11 us per ReadFile
-// no longer lands on the host loop). `mu` guards everything below except `file`, which only the worker touches
-// (plus `wake`, which is thread-safe). Without `io_thread` the caller does all of it, as before.
 struct PleReader::Impl {
     DirectFile file;
     uint64_t table_offset = 0;
     uint64_t n_rows = 0;
     uint32_t row_bytes = ROW_BYTES;
     uint32_t max_inflight = 0;
-    uint8_t* slab = nullptr;              // max_inflight slots of 2 pages
+    uint8_t* slab = nullptr;
     std::vector<uint32_t> free_slots;
-    std::vector<Job> inflight;            // indexed by slot
-    std::vector<Completion> delayed;      // completed but held back by fault injection
-    std::deque<Job> queue;                // not yet submitted
+    std::vector<Job> inflight;
+    std::vector<Completion> delayed;
+    std::deque<Job> queue;
     std::unordered_map<uint32_t, TicketState> tickets;
     uint32_t next_ticket = 1;
     RowCache cache;
@@ -190,18 +180,17 @@ struct PleReader::Impl {
     size_t ring_pos = 0;
     double delay_us = 0;
     std::string error;
-    // the keep-alive (`set_keepalive`), steady-clock microseconds; `keep_us` 0 = off
     double keep_us = 0;
     double keep_window_us = 0;
-    double last_issue_us = 0;             // the last `issue`
-    double last_read_us = 0;              // the last read that went out, rows or keep-alive
+    double last_issue_us = 0;
+    double last_read_us = 0;
     uint64_t rng = 0x9E3779B97F4A7C15ull;
 
     bool threaded = false;
     bool stop = false;
     std::mutex mu;
-    std::condition_variable cv_work;      // worker: there is something to submit
-    std::condition_variable cv_done;      // collectors: a ticket may have completed
+    std::condition_variable cv_work;
+    std::condition_variable cv_done;
     std::thread worker;
 
     uint8_t* slot_buf(uint32_t s) { return slab + (size_t) s * 2 * PAGE; }
@@ -229,9 +218,9 @@ struct PleReader::Impl {
             queue.pop_front();
             Job& j = inflight[s];
             j.issued_us = now_us();
-            std::string kerr;             // a keep-alive read that cannot go out must not fail the reader
+            std::string kerr;
             if (!file.submit(j.offset, slot_buf(s), j.length, s, j.keepalive ? kerr : error)) {
-                if (j.keepalive) {                 // no more of them: the SSD may sleep as before
+                if (j.keepalive) {
                     keep_us = 0;
                     j.keepalive = false;
                     free_slots.push_back(s);
@@ -245,7 +234,7 @@ struct PleReader::Impl {
                 return false;
             }
             last_read_us = j.issued_us;
-            if (!j.keepalive) {                    // a keep-alive read counts when it completes (`finish`)
+            if (!j.keepalive) {
                 stats.submit_us += now_us() - j.issued_us;
                 ++stats.reads;
             }
@@ -253,14 +242,11 @@ struct PleReader::Impl {
         return true;
     }
 
-    /// When the next keep-alive read is due, or < 0 when none is: it is off, the reader failed, or no rows
-    /// were asked for within the window (then the SSD may sleep; the next `issue` re-arms it).
     double keepalive_due(double now) const {
         if (keep_us <= 0 || !error.empty() || last_issue_us <= 0 || now - last_issue_us > keep_window_us) return -1;
         return last_read_us + keep_us;
     }
 
-    /// One page of the table, a different one each time, so the SSD really reads (not its controller's buffer).
     void queue_keepalive() {
         rng ^= rng << 13;
         rng ^= rng >> 7;
@@ -281,8 +267,8 @@ struct PleReader::Impl {
             return false;
         }
         Job& j = inflight[s];
-        if (j.keepalive) {                         // no rows: it counts once it is done, with how long it took;
-            if (c.ok) {                            // a failed one turns the keep-alive off, not the reader
+        if (j.keepalive) {
+            if (c.ok) {
                 ++stats.keepalive_reads;
                 stats.keepalive_us_max = std::max(stats.keepalive_us_max, now_us() - j.issued_us);
             } else {
@@ -326,7 +312,6 @@ struct PleReader::Impl {
         return error.empty() ? pump() : true;
     }
 
-    /// Completions (or wake packets) just returned by `file.wait`, applying fault injection.
     bool process(const Completion* got, int n) {
         bool ok = true;
         for (int i = 0; i < n; ++i) {
@@ -342,7 +327,7 @@ struct PleReader::Impl {
                 ++stats.late_injected;
                 continue;
             }
-            if (!finish(got[i])) ok = false;   // drain the rest of this batch so no completed slot is stranded
+            if (!finish(got[i])) ok = false;
         }
         return ok;
     }
@@ -361,12 +346,11 @@ struct PleReader::Impl {
         return true;
     }
 
-    /// Caller-thread mode: process whatever has completed; blocks up to `timeout_ms` for the first completion.
     bool drain(int timeout_ms) {
         Completion got[64];
         if (!delayed.empty()) {
             if (!release_delayed()) return false;
-            timeout_ms = 0;                        // keep polling the held completions
+            timeout_ms = 0;
         }
         const int n = file.wait(got, 64, timeout_ms);
         return process(got, n);
@@ -375,7 +359,6 @@ struct PleReader::Impl {
     void worker_loop() {
         std::unique_lock<std::mutex> lk(mu);
         for (;;) {
-            // Idle: wait for work. While rows are being asked for, the wait ends in time for a keep-alive read.
             while (!(stop || !queue.empty() || busy())) {
                 const double now = now_us();
                 const double due = keepalive_due(now);
@@ -391,7 +374,6 @@ struct PleReader::Impl {
                 if (!busy()) { cv_work.wait(lk, [&] { return stop; }); break; }
             }
             if (!busy()) { cv_done.notify_all(); continue; }
-            // Block in the port WITHOUT the lock, so `issue` can queue work; `issue` wakes us with a packet.
             const int timeout = delayed.empty() ? -1 : 0;
             lk.unlock();
             Completion got[64];
@@ -460,14 +442,12 @@ void PleReader::close() {
         {
             std::lock_guard<std::mutex> lk(m.mu);
             m.stop = true;
-            m.queue.clear();                       // unsubmitted work is dropped; in-flight reads still drain
+            m.queue.clear();
         }
         m.cv_work.notify_all();
         m.file.wake();
         m.worker.join();
     }
-    // Outstanding reads must finish before their buffers are released (caller-thread mode, or a worker that
-    // stopped on an error).
     if (m.file.is_open()) {
         while (m.free_slots.size() < m.max_inflight) {
             Completion c[64];
@@ -505,7 +485,7 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
     const bool rearm = m.keep_us > 0 && (m.last_issue_us <= 0 || now - m.last_issue_us > m.keep_window_us);
     m.last_issue_us = now;
     TicketState& ts = m.tickets[id];
-    std::unordered_map<uint64_t, size_t> by_page;     // aligned offset -> index in `jobs`
+    std::unordered_map<uint64_t, size_t> by_page;
     by_page.reserve(std::min<size_t>(n, 131072));
     std::vector<Job> jobs;
     jobs.reserve(std::min<size_t>(n, 65536));
@@ -541,7 +521,6 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         j.uses.push_back(Use{rows[i], (uint32_t) (at - first), dst});
         jobs.push_back(std::move(j));
     }
-    // Sorted by offset: prefill chunks then read the SSD in near-sequential order.
     std::sort(jobs.begin(), jobs.end(), [](const Job& a, const Job& b) { return a.offset < b.offset; });
     ts.pending = (uint32_t) jobs.size();
     const bool has_jobs = ts.pending > 0;
@@ -550,9 +529,9 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         lk.unlock();
         if (has_jobs) {
             m.cv_work.notify_one();
-            m.file.wake();                         // in case the worker is blocked in the port
+            m.file.wake();
         } else if (rearm) {
-            m.cv_work.notify_one();                // the keep-alive had lapsed: start it again
+            m.cv_work.notify_one();
         }
     } else if (!m.pump() && m.error.empty()) {
         m.error = "PleReader: submit failed";
@@ -616,11 +595,11 @@ ReaderStats PleReader::snapshot() const {
 void PleReader::reset_stats() {
     Impl& m = *impl_;
     std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
-    if (m.threaded) lk.lock();                     // the worker may be counting a keep-alive read
+    if (m.threaded) lk.lock();
     m.stats = ReaderStats{};
     m.ring_pos = 0;
 }
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const { return impl_->cache.used; }
 
-}  // namespace strata::ngram
+}

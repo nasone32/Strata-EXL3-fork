@@ -1,34 +1,3 @@
-// src/qwen35/q36ref.cu - NEW-MODELS-PLAN.md phase T1: the reference path for Qwen3.6-35B-A3B (GGUF architecture
-// qwen35moe), exactness first.  One GPU, the whole model resident in VRAM (UD-Q4_K_XL: 21.3 GiB on a 32 GB card),
-// one token at a time (the prompt too), fp32 activations, every weight read in its GGUF form.  Two kernel sets:
-// --kernels plain, this file's own plain kernels (the reference), and --kernels strata (default), Strata's native
-// MMVQ for the quantized matmuls (dense and routed experts) and its fused GDN step with the SiLU-gated norm - the
-// engine's kernels on the new family's shapes.  No expert cache, no MTP, no graphs: checked against llama.cpp
-// (per-layer hidden states, greedy tokens, teacher-forced KL: tools/qwen35/).
-//
-// The forward pass, as llama.cpp's src/models/qwen35moe.cpp builds it:
-//   x = token_embd[tok]
-//   per layer l < 40:  h = rms(x) * attn_norm
-//       GDN (l % 4 != 3): qkv = W_qkv h (8192), z = W_gate h (4096), b = sigmoid(W_beta h), a = W_alpha h (32 each)
-//            c = silu(causal conv4(qkv)); q, k = l2norm(c[0:2048]), l2norm(c[2048:4096]) (16 heads), v = c[4096:] (32)
-//            g = softplus(a + dt_bias) * ssm_a;  per V head h (K head h % 16):  S = S * exp(g_h);
-//            d = (v - S k) * b_h;  S += d k^T;  o = S q / sqrt(128);  o = rms(o) * ssm_norm * silu(z_h)
-//            y = W_ssm_out o
-//       attention (l % 4 == 3): attn_q -> per head [q 256 | gate 256]; q, k = rms(.) * q_norm/k_norm; NEOX RoPE over the
-//            first 64 dims (base 1e7; text positions: the M-RoPE sections all carry the same position); GQA 16 / 2;
-//            y = W_o (softmax(q k^T / 16) v * sigmoid(gate))
-//       x += y;  h2 = rms(x) * post_attention_norm
-//       MoE: p = softmax(W_router h2) over 256, top-8, renormalised; sum_e p_e W_down_e (silu(W_gate_e h2) * W_up_e h2)
-//            + sigmoid(w_shexp_gate . h2) * W_down_s (silu(W_gate_s h2) * W_up_s h2);  x += moe
-//   logits = W_output (rms(x) * output_norm)
-//
-// Usage: strata-q36ref --model Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf --tokens 248045,846,198,... [--n 64] [--ctx 4096]
-//                      [--dump-layers FILE] [--dump-logits FILE] [--act q8|f32] [--kernels strata|plain]
-//                      [--force IDS] [--dump-full-logits F]
-//   prints the greedy ids ("gen: id id ..."); --dump-layers writes every processed position's 40 layer outputs (f32,
-//   [pos][layer][2048]); --dump-logits writes each greedy step's top-2 (id, logit) pairs for the near-tie report;
-//   --force feeds the given continuation instead of the greedy ids and --dump-full-logits writes every step's
-//   logits (f32, [step][vocab]) for the teacher-forced KL check (tools/qwen35/kl.py).
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/kernels/fused_gdn.hpp"
@@ -59,8 +28,6 @@ namespace {
         }                                                                                                              \
     } while (0)
 
-// ------------------------------------------------------------------------------------------------ dequantisation
-// ggml's block formats, 32 values at a time ("chunk" c of a row).  The formulas are ggml-quants.c's dequantize_row_*.
 enum : int { T_F32 = 0, T_F16 = 1, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14, T_BF16 = 30 };
 
 __device__ __forceinline__ float h2f(uint16_t h) {
@@ -84,7 +51,6 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& d, in
     }
 }
 
-/// The 32 values of chunk `c` of one row (`row` = the row's first byte).
 template <int T> __device__ void deq32(const uint8_t* row, int c, float* out) {
     if constexpr (T == T_F32) {
         const float* r = (const float*) row + 32 * c;
@@ -155,8 +121,6 @@ __device__ float block_sum(float v, float* sh) {
 
 constexpr int kThreads = 128;
 
-/// y[sel][o] = W_e[o] . x[sel] for row o (grid.x), selection `sel` (grid.y): expert ids[sel] (or 0 without ids),
-/// x of selection sel at x + sel * x_stride.  `beta` != 0 adds into y.
 template <int T>
 __global__ void k_gemv(const uint8_t* W, size_t row_bytes, size_t expert_bytes, const int* ids, int n_in, const float* x,
                        size_t x_stride, float* y, int n_out) {
@@ -180,7 +144,6 @@ template <int T> __global__ void k_row(const uint8_t* W, size_t row_bytes, int r
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n / 32; c += gridDim.x * blockDim.x) deq32<T>(r, c, out + 32 * c);
 }
 
-/// y = x / sqrt(mean(x^2) + eps) * w, per group of n (grid = groups); w (length n) may be null.
 __global__ void k_rms(const float* x, const float* w, float* y, int n, float eps) {
     __shared__ float sh[kThreads];
     const float* xg = x + (size_t) blockIdx.x * n;
@@ -196,7 +159,6 @@ __device__ __forceinline__ float silu(float v) { return v / (1.0f + expf(-v)); }
 __device__ __forceinline__ float sigm(float v) { return 1.0f / (1.0f + expf(-v)); }
 __device__ __forceinline__ float softplus(float v) { return v > 20.f ? v : log1pf(expf(v)); }
 
-/// The causal 4-tap conv over the 8192 qkv channels with its 3-input state, then SiLU; the state moves by one.
 __global__ void k_conv(const float* qkv, float* state, const float* w, float* out, int C, int K) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -208,9 +170,8 @@ __global__ void k_conv(const float* qkv, float* state, const float* w, float* ou
     out[c] = silu(acc);
 }
 
-/// One gated delta-rule step per V head (grid = HV, block = D = 128): S[i][j] row i owned by thread i.
 __global__ void k_gdn(const float* conv, const float* alpha, const float* dt_bias, const float* ssm_a,
-                      const float* beta_raw, float* S, float* out, int HK, int /*HV: the grid*/, int D, float eps) {
+                      const float* beta_raw, float* S, float* out, int HK, int , int D, float eps) {
     extern __shared__ float sm[];
     float* q = sm;
     float* k = sm + D;
@@ -238,7 +199,6 @@ __global__ void k_gdn(const float* conv, const float* alpha, const float* dt_bia
     out[h * D + i] = o;
 }
 
-/// The fused path's gate and beta, in place: alpha -> softplus(alpha + dt) * ssm_a (exp'd by the step), beta -> sigmoid.
 __global__ void k_gdn_gb(float* alpha, const float* dt_bias, const float* ssm_a, float* beta, int HV) {
     const int h = threadIdx.x;
     if (h >= HV) return;
@@ -246,7 +206,6 @@ __global__ void k_gdn_gb(float* alpha, const float* dt_bias, const float* ssm_a,
     beta[h] = sigm(beta[h]);
 }
 
-/// o = rms(o) * w * silu(z), per V head (grid = HV, block = D).
 __global__ void k_gated_norm(float* o, const float* w, const float* z, int D, float eps) {
     __shared__ float sh[kThreads];
     float* oh = o + (size_t) blockIdx.x * D;
@@ -255,14 +214,12 @@ __global__ void k_gated_norm(float* o, const float* w, const float* z, int D, fl
     oh[threadIdx.x] = v / sqrtf(s / (float) D + eps) * w[threadIdx.x] * silu(z[blockIdx.x * D + threadIdx.x]);
 }
 
-/// The attention layer's per-token preparation: q (from the [q | gate] pairs) and k RMS-normed per head with their
-/// weights, NEOX RoPE over the first n_rot dims, k and v appended to the cache at `pos`, the gate kept.
 __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
-                            float* q, float* gate, float* kc, float* vc, int H, int /*HKV: the grid*/, int D, int n_rot, int pos,
+                            float* q, float* gate, float* kc, float* vc, int H, int , int D, int n_rot, int pos,
                             int ctx, float base, float eps) {
     __shared__ float sh[kThreads];
     __shared__ float buf[512];
-    const int head = blockIdx.x;   // 0..H-1: query heads, H..H+HKV-1: key heads
+    const int head = blockIdx.x;
     const bool isq = head < H;
     const float* src = isq ? qg + (size_t) head * 2 * D : kx + (size_t) (head - H) * D;
     float s = 0.f;
@@ -290,7 +247,6 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
             vc[((size_t) (head - H) * ctx + pos) * D + i] = vx[(size_t) (head - H) * D + i];
 }
 
-/// softmax(q k^T * scale) v for one query head per block (GQA: KV head = head / (H / HKV)), times sigmoid(gate).
 __global__ void k_attn(const float* q, const float* kc, const float* vc, const float* gate, float* out, int H, int HKV,
                        int D, int n_pos, int ctx, float scale) {
     extern __shared__ float sc[];
@@ -335,7 +291,6 @@ __global__ void k_add(float* x, const float* y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) x[i] += y[i];
 }
-/// x += sum_s w[s] * y[s] (the routed experts), + sigmoid(gs) * ys (the shared expert)
 __global__ void k_moe_sum(float* x, const float* y, const float* w, int k, const float* ys, const float* gs, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -344,9 +299,8 @@ __global__ void k_moe_sum(float* x, const float* y, const float* w, int k, const
     x[i] += acc + sigm(gs[0]) * ys[i];
 }
 
-// ------------------------------------------------------------------------------------------------ the model
 struct Tensor {
-    const uint8_t* d = nullptr;   // device
+    const uint8_t* d = nullptr;
     int type = -1;
     std::vector<int64_t> shape;
     size_t row_bytes = 0;
@@ -364,10 +318,6 @@ void gemv_t(const Tensor& w, size_t expert_bytes, const int* ids, int n_sel, con
     k_gemv<T><<<dim3(n_out, n_sel), kThreads>>>(w.d, w.row_bytes, expert_bytes, ids, n_in, x, x_stride, y, n_out);
 }
 
-/// llama.cpp's GPU matmuls on quantized weights (MMVQ for one token, MMQ for a batch) read the activations as q8_1:
-/// per 32 values d = amax / 127, q = round(x / d).  --act q8 (the default) gives this path the same rounding, so
-/// its numbers follow llama.cpp's instead of drifting from them by the activation rounding; --act f32 reads them as
-/// they are.  `x` (n_sel vectors of n, `stride` apart) -> `out` (packed, n apart).
 __global__ void k_act_q8(const float* x, size_t stride, int n, float* out) {
     const int sel = blockIdx.y, blk = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, l = threadIdx.x % 32;
     if (blk * 32 >= n) return;
@@ -387,14 +337,10 @@ bool g_act_q8 = true;
 float* g_act_buf = nullptr;
 constexpr size_t kActBuf = 1 << 16;
 
-// --kernels strata (the default): the quantized matmuls run on Strata's native MMVQ (llama.cpp's pinned MMVQ: q8_1
-// activations, one launch per routed expert) and the GDN step on Strata's fused kernels (conv + SiLU + L2, then the
-// step with the SiLU-gated norm); --kernels plain keeps every op on this file's own kernels (the reference).  The
-// Strata kernels run on a blocking stream, so they and the null-stream work here stay in order.
 bool g_strata = true;
 cudaStream_t g_st = nullptr;
 void* g_q8 = nullptr;
-std::vector<int> g_ids_host;   // the routed experts of the current layer (the native expert path launches per id)
+std::vector<int> g_ids_host;
 
 void gemv(const Tensor& w, const float* x, float* y, const int* ids = nullptr, int n_sel = 1, size_t x_stride = 0) {
     const size_t eb = w.shape.size() == 3 ? w.row_bytes * (size_t) w.shape[1] : 0;
@@ -440,14 +386,13 @@ void gemv(const Tensor& w, const float* x, float* y, const int* ids = nullptr, i
     CK(cudaGetLastError());
 }
 
-/// A 1-D tensor as f32 on the device (F32 as is, BF16 widened at load).
 struct Model {
     strata::core::ModelGeometry g;
     int64_t top_k = 8;
     float eps = 1e-6f, rope_base = 1e7f;
     int n_rot = 64;
     std::map<std::string, Tensor> t;
-    std::map<std::string, float*> f32;   // the small vectors, f32
+    std::map<std::string, float*> f32;
 
     const Tensor& W(const std::string& n) const {
         auto it = t.find(n);
@@ -496,11 +441,9 @@ bool load(const std::string& path, Model& m, std::string& err) {
         for (const strata::TensorInfo& ti : f.tensors()) {
             const uint64_t nb = strata::tensor_payload_bytes(ti);
             const uint8_t* src = f.tensor_data(ti);
-            // the MTP block (blk.40) is not run by this path: not loaded
             if (ti.name.rfind("blk." + std::to_string(m.g.n_layers) + ".", 0) == 0) continue;
             const bool conv = ti.name.size() > 17 && ti.name.compare(ti.name.size() - 17, 17, "ssm_conv1d.weight") == 0;
             if (ti.shape.size() == 1 || conv) {
-                // the small vectors (and the conv taps): f32 on the device
                 std::vector<float> h(ti.elements());
                 if (ti.type == T_F32) std::memcpy(h.data(), src, h.size() * 4);
                 else if (ti.type == T_BF16)
@@ -541,11 +484,10 @@ bool load(const std::string& path, Model& m, std::string& err) {
 
 struct State {
     int ctx = 4096, pos = 0;
-    // scratch
     float *x, *h, *y, *qkv, *z, *alpha, *beta, *conv_out, *gdn_out, *qg, *k, *v, *q, *gate, *att, *router, *eg, *eu, *eh,
         *ey, *sg, *su, *sh, *sy, *sgate, *wts, *logits;
     int* ids;
-    std::vector<float*> conv_state, S, kc, vc;   // per layer (GDN: conv + S; attention: K/V cache)
+    std::vector<float*> conv_state, S, kc, vc;
 };
 
 float* dalloc(size_t n) {
@@ -570,7 +512,7 @@ void init_state(const Model& m, State& s) {
     s.logits = dalloc(g.n_vocab);
     CK(cudaMalloc(&s.ids, K * sizeof(int)));
     g_act_buf = dalloc(kActBuf);
-    CK(cudaStreamCreate(&g_st));   // blocking: ordered with this file's null-stream launches and copies
+    CK(cudaStreamCreate(&g_st));
     CK(cudaMalloc(&g_q8, strata::kernels::native_q8_1_bytes((int) kActBuf, 1)));
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (strata::core::is_qsa_layer(g, l)) {
@@ -605,7 +547,6 @@ void embed(const Model& m, State& s, int tok) {
     CK(cudaGetLastError());
 }
 
-/// One token through the model at position s.pos; the layer outputs into `layers` (host, n_layers x N) when given.
 void forward(const Model& m, State& s, int tok, float* layers) {
     const auto& g = m.g;
     const int N = (int) g.n_embd, K = (int) m.top_k, FF = (int) g.n_ff, FS = (int) g.n_ff_shexp;
@@ -621,7 +562,6 @@ void forward(const Model& m, State& s, int tok, float* layers) {
             gemv(m.W(L(l, "ssm_beta.weight")), s.h, s.beta);
             gemv(m.W(L(l, "ssm_alpha.weight")), s.h, s.alpha);
             if (g_strata && D == 128 && g.ssm_d_conv == 4) {
-                // Strata's fused GDN (its own state layouts: conv history [channel][3], S [row][head][col])
                 strata::kernels::fused_gdn_conv_l2(s.conv_state[l], s.qkv, m.F(L(l, "ssm_conv1d.weight")), s.conv_out,
                                                    C, 2 * HK, m.eps, g_st);
                 k_gdn_gb<<<1, 64, 0, g_st>>>(s.alpha, m.F(L(l, "ssm_dt.bias")), m.F(L(l, "ssm_a")), s.beta, HV);
@@ -652,10 +592,8 @@ void forward(const Model& m, State& s, int tok, float* layers) {
         CK(cudaGetLastError());
         k_add<<<(N + B - 1) / B, B>>>(s.x, s.y, N);
         k_rms<<<1, kThreads>>>(s.x, m.F(L(l, "post_attention_norm.weight")), s.h, N, m.eps);
-        // router: softmax over every expert, top-k, renormalised (host side: exact and simple)
         gemv(m.W(L(l, "ffn_gate_inp.weight")), s.h, s.router);
         if (g_strata && strata::kernels::native_router_topk_supported((int) g.n_expert, K)) {
-            // Strata's router (llama.cpp's topk-moe contract) for 256 / 8; the ids come back for the per-expert launches
             strata::kernels::native_router_topk(s.router, s.ids, s.wts, (int) g.n_expert, K, 1, g_st);
             g_ids_host.resize((size_t) K);
             CK(cudaMemcpy(g_ids_host.data(), s.ids, K * sizeof(int), cudaMemcpyDeviceToHost));
@@ -682,7 +620,6 @@ void forward(const Model& m, State& s, int tok, float* layers) {
         gemv(m.W(L(l, "ffn_up_exps.weight")), s.h, s.eu, s.ids, K, 0);
         k_swiglu<<<(K * FF + B - 1) / B, B>>>(s.eg, s.eu, s.eh, K * FF);
         gemv(m.W(L(l, "ffn_down_exps.weight")), s.eh, s.ey, s.ids, K, FF);
-        // shared expert with its sigmoid scalar gate
         gemv(m.W(L(l, "ffn_gate_shexp.weight")), s.h, s.sg);
         gemv(m.W(L(l, "ffn_up_shexp.weight")), s.h, s.su);
         k_swiglu<<<(FS + B - 1) / B, B>>>(s.sg, s.su, s.sh, FS);
@@ -717,7 +654,7 @@ std::vector<int> parse_ids(const std::string& s) {
     return v;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     std::string model, tokens, dump_layers, dump_logits, force, dump_full;
@@ -764,8 +701,6 @@ int main(int argc, char** argv) {
         }
     }
     const std::vector<int> prompt = parse_ids(tokens);
-    // --force: the continuation is these tokens (teacher forcing: the KL check reads both engines on one sequence);
-    // the greedy ids are still printed
     const std::vector<int> forced = parse_ids(force);
     if (!forced.empty()) n_gen = (int) forced.size() + 1;
     if (model.empty() || prompt.empty()) {

@@ -27,9 +27,9 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
-AURORA_RAM_GB = 127098456 * 1024 / 2 ** 30          # /proc/meminfo MemTotal on Aurora: 121.2 GiB
+AURORA_RAM_GB = 127098456 * 1024 / 2 ** 30
 GIB = 1 << 30
 
 
@@ -48,7 +48,7 @@ def fake_gpu(root: Path, node: int, ver: int, simd: int, minor: int, pci_id: int
         (d / name).write_text(val + "\n")
     if product:
         (d / "product_name").write_text(product + "\n")
-    if card is not None:                              # /sys/class/drm/card<N>/device (what amd_pci_devices reads)
+    if card is not None:
         c = root / f"class/drm/card{card}/device"
         c.mkdir(parents=True, exist_ok=True)
         for name in ("vendor", "device", "mem_info_vram_total", "mem_info_gtt_total"):
@@ -82,11 +82,11 @@ class LinuxBase(unittest.TestCase):
 class ExactArch(unittest.TestCase):
     def test_gfx1151_is_exact(self):
         self.assertTrue(setup.gfx_arch_is("gfx1151", "gfx1151"))
-        self.assertTrue(setup.gfx_arch_is("gfx1151:sramecc-:xnack-", "gfx1151"))     # gcnArchName
+        self.assertTrue(setup.gfx_arch_is("gfx1151:sramecc-:xnack-", "gfx1151"))
         for other in ("gfx1150", "gfx1152", "gfx115", "gfx11510", "gfx1103", "gfx1100", "gfx1201", "gfx1030", "", None):
             self.assertFalse(setup.gfx_arch_is(other, "gfx1151"), other)
             self.assertFalse(setup.is_strix_halo({"arch": other}), other)
-        self.assertFalse(setup.gfx_arch_is("gfx1151", "gfx115"))                     # no prefix match either way
+        self.assertFalse(setup.gfx_arch_is("gfx1151", "gfx115"))
         self.assertFalse(setup.is_strix_halo({}))
 
     def test_matches_the_engines_header(self):
@@ -96,7 +96,7 @@ class ExactArch(unittest.TestCase):
         wmma = re.search(r"gfx_arch_is_gfx11_wmma.*?\n}", hpp, re.S).group(0)
         listed = set(re.findall(r'"(gfx\d+)"', wmma))
         self.assertIn("gfx1151", listed)
-        self.assertIn("gfx1103", listed)          # 0.1.44: the 780M runs the gfx11 WMMA kernels (decode x1.53)
+        self.assertIn("gfx1103", listed)
         self.assertNotIn("gfx1152", listed)
         self.assertIn('gfx_arch_is(gcn, "gfx1151")', hpp)
         self.assertEqual(setup.STRIX_HALO_ARCH, "gfx1151")
@@ -105,14 +105,13 @@ class ExactArch(unittest.TestCase):
         self.assertIn("gfx1151", setup.AMD_ARCHS)
         self.assertIn("gfx1151", setup.ROCM_INDEXES)
         self.assertTrue(setup.ROCM_INDEXES["gfx1151"].endswith("/gfx1151/"))
-        for a in ("gfx1150", "gfx1152", "gfx1103"):                                  # never supported by accident
+        for a in ("gfx1150", "gfx1152", "gfx1103"):
             self.assertNotIn(a, setup.AMD_ARCHS)
         self.assertIn("docs/STRIX_HALO.md", setup.AMD_CARDS)
 
 
 class PciIds(unittest.TestCase):
     def test_strix_halo_id(self):
-        # pci.ids: one id for every Strix Halo part (8060S, 8050S, 8040S share it; they differ by CU count)
         self.assertEqual(setup.STRIX_HALO_PCI_IDS, {0x1586})
         self.assertEqual(setup.AMD_IGPU_PCI[0x1586], "gfx1151")
 
@@ -126,20 +125,19 @@ class PciIds(unittest.TestCase):
     def test_windows_id_then_name(self):
         f = setup.win_amd_arch
         self.assertEqual(f(0x1586, ""), "gfx1151")
-        self.assertEqual(f(0x1586, "AMD Radeon(TM) Graphics"), "gfx1151")           # the generic name Windows may show
+        self.assertEqual(f(0x1586, "AMD Radeon(TM) Graphics"), "gfx1151")
         for name in ("AMD Radeon(TM) 8060S Graphics", "AMD Radeon(TM) 8050S Graphics", "AMD Radeon(TM) 8040S Graphics"):
-            self.assertEqual(f(None, name), "gfx1151", name)                          # an id we do not know: by name
+            self.assertEqual(f(None, name), "gfx1151", name)
         self.assertEqual(f(0x150E, "AMD Radeon(TM) 890M Graphics"), "gfx1150")
         self.assertEqual(f(None, "AMD Radeon(TM) 880M Graphics"), "gfx1150")
         self.assertEqual(f(None, "AMD Radeon(TM) 860M Graphics"), "gfx1152")
         self.assertEqual(f(None, "AMD Radeon(TM) 840M Graphics"), "gfx1152")
         self.assertEqual(f(0x15BF, "AMD Radeon(TM) 780M Graphics"), "gfx1103")
         self.assertEqual(f(None, "AMD Radeon(TM) 760M Graphics"), "gfx1103")
-        # the discrete cards keep their own arch
         self.assertEqual(f(0x744C, "AMD Radeon RX 7900 XTX"), "gfx1100")
         self.assertEqual(f(None, "AMD Radeon RX 7900 XTX"), "gfx1100")
         self.assertEqual(f(0x7550, "AMD Radeon RX 9070 XT"), "gfx1201")
-        self.assertEqual(f(None, "AMD Radeon RX 7600M XT"), "gfx1102")                # not the 780M rule
+        self.assertEqual(f(None, "AMD Radeon RX 7600M XT"), "gfx1102")
         self.assertEqual(f(None, "AMD Radeon RX 6800M"), "")
 
 
@@ -151,13 +149,13 @@ class AuroraFixture(LinuxBase):
         self.assertEqual(len(g), 1)
         g = g[0]
         self.assertEqual((g["index"], g["arch"], g["pci_id"]), (0, "gfx1151", 0x1586))
-        self.assertEqual(g["name"], "AMD Radeon 8060S (Ryzen AI Max, Strix Halo, gfx1151)")     # 80 SIMDs = 40 CUs
+        self.assertEqual(g["name"], "AMD Radeon 8060S (Ryzen AI Max, Strix Halo, gfx1151)")
         self.assertIsNone(setup.amd_problem(g))
         self.assertTrue(g["uma"] and setup.is_strix_halo(g))
-        self.assertAlmostEqual(g["dedicated_gb"], 2.0)                                # the BIOS carve-out
-        self.assertAlmostEqual(g["shared_gb"], 112.0)                                 # GTT, below RAM - 6
+        self.assertAlmostEqual(g["dedicated_gb"], 2.0)
+        self.assertAlmostEqual(g["shared_gb"], 112.0)
         self.assertAlmostEqual(g["vram_gb"], 114.0)
-        self.assertAlmostEqual(setup.low_ram_vram(g), 2.0)                            # the shared pool is the RAM itself
+        self.assertAlmostEqual(setup.low_ram_vram(g), 2.0)
         self.assertIn("unified memory", setup.amd_mem_text(g))
 
     def test_marketing_name_by_cu_count(self):
@@ -168,7 +166,7 @@ class AuroraFixture(LinuxBase):
             self.assertIn(name, g["name"])
             self.assertEqual(g["arch"], "gfx1151")
         root = Path(tempfile.mkdtemp(dir=self.root))
-        fake_gpu(root, 0, 110501, 48, 128, 0x1586, 2 * GIB, 112 * GIB)                  # an unknown CU count
+        fake_gpu(root, 0, 110501, 48, 128, 0x1586, 2 * GIB, 112 * GIB)
         self.assertEqual(setup.amd_gpus(str(root))[0]["name"], setup.AMD_NAMES["gfx1151"])
 
     def test_name_from_sysfs_is_kept(self):
@@ -183,7 +181,7 @@ class AuroraFixture(LinuxBase):
         self.assertIn(d[0]["pci_id"], setup.STRIX_HALO_PCI_IDS)
 
     def test_gtt_never_exceeds_the_ram(self):
-        fake_gpu(self.root, 0, 110501, 80, 128, 0x1586, 512 << 20, 200 * GIB)         # a bogus 200 GiB GTT
+        fake_gpu(self.root, 0, 110501, 80, 128, 0x1586, 512 << 20, 200 * GIB)
         g = setup.amd_gpus(str(self.root))[0]
         self.assertAlmostEqual(g["shared_gb"], AURORA_RAM_GB - setup.UMA_OS_LEFT_GB)
 
@@ -193,17 +191,17 @@ class AuroraFixture(LinuxBase):
         self.assertAlmostEqual(g["shared_gb"], AURORA_RAM_GB / 2)
 
     def test_big_carve_out(self):
-        fake_gpu(self.root, 0, 110501, 80, 128, 0x1586, 96 * GIB, 24 * GIB)           # 96 GB carve-out, 32 GB left
+        fake_gpu(self.root, 0, 110501, 80, 128, 0x1586, 96 * GIB, 24 * GIB)
         with mock.patch.object(setup, "ram_gb", return_value=30.0):
             g = setup.amd_gpus(str(self.root))[0]
         self.assertAlmostEqual(g["dedicated_gb"], 96.0)
         self.assertAlmostEqual(g["vram_gb"], 96.0 + 24.0)
-        self.assertAlmostEqual(setup.low_ram_vram(g), 96.0)                           # that memory is extra to the RAM
+        self.assertAlmostEqual(setup.low_ram_vram(g), 96.0)
         notes = setup.strix_halo_notes(g, 30.0)
         self.assertTrue(any(n.startswith("!") and "carve-out" in n for n in notes))
 
     def test_small_carve_out(self):
-        fake_gpu(self.root, 0, 110501, 80, 128, 0x1586, 512 << 20, 60 * GIB)          # 512 MB carve-out
+        fake_gpu(self.root, 0, 110501, 80, 128, 0x1586, 512 << 20, 60 * GIB)
         g = setup.amd_gpus(str(self.root))[0]
         self.assertAlmostEqual(g["dedicated_gb"], 0.5)
 
@@ -246,7 +244,7 @@ class OtherChips(LinuxBase):
             self.assertEqual(g["arch"], arch)
             self.assertFalse(g.get("uma"), arch)
             self.assertFalse(setup.is_strix_halo(g), arch)
-            self.assertAlmostEqual(g["vram_gb"], vram)                                # a card's VRAM is not changed
+            self.assertAlmostEqual(g["vram_gb"], vram)
             self.assertEqual(setup.low_ram_vram(g), vram)
             self.assertIsNone(setup.amd_problem(g), arch)
 
@@ -259,12 +257,11 @@ class DualGpu(LinuxBase):
         g = setup.amd_gpus(str(self.root))
         self.assertEqual([(x["index"], x["arch"]) for x in g], [(0, "gfx1151"), (1, "gfx1100")])
         self.assertTrue(g[0]["uma"] and not g[1].get("uma"))
-        self.assertTrue(g[0]["vram_gb"] > g[1]["vram_gb"])                           # 114 GB of unified memory vs 24
-        self.assertEqual(min(g, key=setup.amd_rank)["arch"], "gfx1100")              # the card with its own memory
+        self.assertTrue(g[0]["vram_gb"] > g[1]["vram_gb"])
+        self.assertEqual(min(g, key=setup.amd_rank)["arch"], "gfx1100")
         self.assertEqual([x["arch"] for x in setup.amd_parse_gpus("all", g)], ["gfx1100", "gfx1151"])
         self.assertEqual([x["arch"] for x in setup.amd_parse_gpus("0,1", g)], ["gfx1151", "gfx1100"])
-        self.assertEqual(sorted(a for a in {x["arch"] for x in g}), ["gfx1100", "gfx1151"])   # compiled for both if split
-        # two TheRock families: a split needs a system ROCm (rocm_root says so); one card does not
+        self.assertEqual(sorted(a for a in {x["arch"] for x in g}), ["gfx1100", "gfx1151"])
         self.assertNotEqual(setup.ROCM_INDEXES["gfx1100"], setup.ROCM_INDEXES["gfx1151"])
 
     def test_strix_halo_with_strix_point_is_impossible_but_not_confused(self):
@@ -308,8 +305,8 @@ class WindowsDetection(unittest.TestCase):
         self.assertEqual((g[0]["arch"], g[0]["pci_id"]), ("gfx1151", 0x1586))
         self.assertIsNone(setup.amd_problem(g[0]))
         self.assertTrue(g[0]["uma"])
-        self.assertAlmostEqual(g[0]["dedicated_gb"], 4.0)                              # the registry's carve-out
-        self.assertAlmostEqual(g[0]["shared_gb"], 48.0)                                # Windows: half the RAM
+        self.assertAlmostEqual(g[0]["dedicated_gb"], 4.0)
+        self.assertAlmostEqual(g[0]["shared_gb"], 48.0)
         self.assertAlmostEqual(g[0]["vram_gb"], 52.0)
         self.assertEqual(g[0]["name"], "AMD Radeon(TM) 8060S Graphics")
 
@@ -366,7 +363,7 @@ class WindowsZip(unittest.TestCase):
                   mock.patch.object(setup, "hip_runtime_beside_exe", lambda eng: None)):
             p.start()
             self.addCleanup(p.stop)
-        self.archs = ["gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030"]      # the 0.1.39 zip
+        self.archs = ["gfx1100", "gfx1101", "gfx1102", "gfx1200", "gfx1201", "gfx1030"]
 
     def fake_download(self, url, dest, label=""):
         with zipfile.ZipFile(dest, "w") as z:
@@ -397,8 +394,8 @@ class WindowsZip(unittest.TestCase):
         self.assertIn("no gfx1151 code", msg)
         self.assertIn("docs/STRIX_HALO.md", msg)
         self.assertIn("build_windows.bat", msg)
-        self.assertFalse((self.root / "engine" / "strata-windows-x64-hip.zip").exists())   # dropped
-        self.assertFalse((self.root / "engine" / setup.EXE).exists())                      # nothing installed
+        self.assertFalse((self.root / "engine" / "strata-windows-x64-hip.zip").exists())
+        self.assertFalse((self.root / "engine" / setup.EXE).exists())
 
     def test_zip_with_gfx1151_is_installed(self):
         self.archs = self.archs + ["gfx1151"]
@@ -429,8 +426,8 @@ class Recommendation(unittest.TestCase):
         self.assertIn(setup.STRIX_HALO_FAMILY, setup.FAMILIES)
         self.assertTrue(setup.strix_halo_recommends(self.halo(), AURORA_RAM_GB))
         self.assertTrue(setup.strix_halo_recommends(self.halo(), 128.0))
-        self.assertTrue(setup.strix_halo_recommends(self.halo(32.0), 60.0))             # 32 GB carve-out + 60 GB RAM
-        self.assertFalse(setup.strix_halo_recommends(self.halo(), 62.0))                # a 64 GB box: no recommendation
+        self.assertTrue(setup.strix_halo_recommends(self.halo(32.0), 60.0))
+        self.assertFalse(setup.strix_halo_recommends(self.halo(), 62.0))
         self.assertFalse(setup.strix_halo_recommends(self.halo(), 30.0))
         self.assertFalse(setup.strix_halo_recommends({"arch": "gfx1100", "vram_gb": 24.0}, 256.0))
         self.assertFalse(setup.strix_halo_recommends({"arch": "gfx1150", "vram_gb": 0.5}, 256.0))
@@ -449,7 +446,7 @@ class Recommendation(unittest.TestCase):
             joined = "\n".join(notes)
             self.assertIn("docs/STRIX_HALO.md", joined)
             self.assertIn("UD-IQ4_XS", joined)
-            self.assertTrue(any(n.startswith("!") and "ttm.pages_limit" in n for n in notes))   # a small GTT: a warning
+            self.assertTrue(any(n.startswith("!") and "ttm.pages_limit" in n for n in notes))
             self.assertIn("changes no host setting", joined)
             big = {**self.halo(), "shared_gb": 112.0, "vram_gb": 114.0}
             self.assertFalse(any(n.startswith("!") for n in setup.strix_halo_notes(big, AURORA_RAM_GB)))
@@ -468,9 +465,8 @@ class LowRamUsesTheCarveOutOnly(unittest.TestCase):
         card = {"arch": "gfx1100", "vram_gb": 24.0, "index": 0}
         self.assertEqual(setup.low_ram_vram(halo), 2.0)
         self.assertEqual(setup.low_ram_vram(card), 24.0)
-        # a 32 GB-RAM Strix Halo: the smallest model is not "made to fit" by counting the GPU's shared memory as extra
         self.assertFalse(setup.low_ram_fits("IQ1_M", 24.0, setup.low_ram_vram(halo)))
-        self.assertTrue(setup.low_ram_fits("IQ1_M", 24.0, 40.0))                            # a 40 GB dedicated card does
+        self.assertTrue(setup.low_ram_fits("IQ1_M", 24.0, 40.0))
 
 
 class IgpuTextIsArchExact(unittest.TestCase):

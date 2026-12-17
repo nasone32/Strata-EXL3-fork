@@ -1,19 +1,3 @@
-// src/kernels/exl3_cpu_parity.cpp - the ported EXL3 CPU expert tier against the oracle.
-//
-// Three checks on the REAL 3bpw model (default path below, argv[1] overrides):
-//   1. ORACLE: one expert's end-to-end row (gate -> silu*up -> down, unweighted) vs
-//      cpu::exl3_folded_gemv chains.  The service quantizes activations to int8 per GEMV, so
-//      this is a tolerance check (the reference measures ~0.9% per-call RMS for the int8
-//      class); the gate is 3% RMS / 12% max.
-//   2. BIT-EXACT ROWS: row r of a multi-selection call is bitwise the single-selection call of
-//      the same expert, and deduped rows (one expert serving two tokens) are bitwise the solo
-//      rows - the property the verify path relies on when it groups routes by expert.
-//   3. LAYOUT A/B: swizzled (repack cache) vs native trellis bytes, same tier, bitwise equal.
-//
-// With --sum the outputs of checks 1-3 are folded into one FNV-1a hash printed at the end, so
-// runs under different STRATA_EXL3_CPU_MAX_ISA caps (separate processes: the tier is chosen by
-// a static initializer) can be compared for the tiers' claimed cross-bit-exactness.  --bench
-// replaces pass/fail with a throughput report (decode and verify shapes, warm).
 #include "strata/kernels/cpu/exl3_moe.hpp"
 #include "strata/kernels/cpu/exl3.hpp"
 #include "strata/artifact/exl3_model.hpp"
@@ -40,19 +24,17 @@ uint64_t fnv1a(const void* data, size_t bytes, uint64_t h = 1469598103934665603u
 
 uint16_t f32_to_f16_bits(float v)
 {
-    // round-to-nearest-even, no subnormal finesse needed for N(0,1)-scale activations
     uint32_t x;
     std::memcpy(&x, &v, 4);
     const uint32_t sign = (x >> 16) & 0x8000u;
     int32_t exp = (int32_t)((x >> 23) & 0xff) - 127 + 15;
     uint32_t man = x & 0x7fffffu;
-    if (((x >> 23) & 0xff) == 0xff) return (uint16_t)(sign | 0x7c00u);   // inf/nan
-    if (((x >> 23) & 0xff) == 0) return (uint16_t)sign;                   // zero (flush)
-    if (exp >= 0x1f) return (uint16_t)(sign | 0x7c00u);                    // overflow -> inf
-    if (exp <= 0) return (uint16_t)sign;                                   // underflow -> 0
+    if (((x >> 23) & 0xff) == 0xff) return (uint16_t)(sign | 0x7c00u);
+    if (((x >> 23) & 0xff) == 0) return (uint16_t)sign;
+    if (exp >= 0x1f) return (uint16_t)(sign | 0x7c00u);
+    if (exp <= 0) return (uint16_t)sign;
     man >>= 13;
     uint16_t h = (uint16_t)(sign | ((uint32_t)exp << 10) | man);
-    // rounding from the dropped bits
     const uint32_t dropped = x & 0x1fffu;
     if (dropped > 0x1000u || (dropped == 0x1000u && (h & 1))) ++h;
     return h;
@@ -66,7 +48,6 @@ void check(bool ok, const char* what)
     if (!ok) ++failures;
 }
 
-// One expert's reference row: exact fp decode through the CPU oracle, silu*up, down
 void oracle_expert(const strata::Exl3Linear& g, const strata::Exl3Linear& u, const strata::Exl3Linear& d,
                    const uint16_t* x_f16, float* y_out, int H, int I)
 {
@@ -80,7 +61,7 @@ void oracle_expert(const strata::Exl3Linear& g, const strata::Exl3Linear& u, con
     strata::kernels::cpu::exl3_folded_gemv(d.trellis, d.ki, d.nj, d.bits, Exl3Codebook::Mul1, d.suh, d.svh, act_f16.data(), 1, y_out);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv)
 {
@@ -138,8 +119,6 @@ int main(int argc, char** argv)
     double worst_rms = 0.0, worst_max = 0.0;
 
     if (costs) {
-        // Rotating 256 real experts (~450 MiB) exceeds both CCDs' L3 caches.
-        // This is CPU service latency, not a DRAM-bandwidth or end-to-end claim.
         constexpr int working_set = 256, iterations = 128;
         std::vector<float> x((size_t) 4 * H), out((size_t) 40 * H);
         for (auto& v : x) v = dist(rng);
@@ -156,7 +135,6 @@ int main(int argc, char** argv)
                     svc.run_rows_join();
                 } else svc.run_rows(test_layers[0],x.data(),H,ids.data(),tok.data(),dst.data(),rows,out.data(),H);
             };
-            // Measure the first traversal separately: first layout sees repack fills here.
             const auto before = svc.stats();
             auto start = std::chrono::steady_clock::now();
             const int cold_calls = (working_set+groups-1)/groups;
@@ -182,7 +160,6 @@ int main(int argc, char** argv)
         return 0;
     }
 
-    // ---- 1. oracle tolerance + 2. row bit-exactness ----
     for (int l : test_layers)
     {
         for (int e : test_experts)
@@ -218,9 +195,6 @@ int main(int argc, char** argv)
                 std::printf("oracle layer %2d expert %3d: rel RMS %.4f%%, rel max %.2f%%\n", l, e, 100 * rms, 100 * relmax);
             sum = fnv1a(got.data(), got.size() * sizeof(float), sum);
 
-            // bit-exact: the same expert inside a 4-row call (other rows are other experts).
-            // Two token rows in the buffer: token 1 selects e alone (solo comparison target),
-            // e2 twice on token 0 (a dedup chunk with m = 2).
             {
                 std::vector<float> x2((size_t) 2 * H);
                 for (int i = 0; i < 2 * H; ++i) x2[(size_t) i] = dist(rng);
@@ -234,7 +208,6 @@ int main(int argc, char** argv)
                 int mt[4] = { 0, 1, 1, 0 };
                 int mr[4] = { 0, 1, 2, 3 };
                 svc.run_rows(l, x2.data(), H, mid, mt, mr, 4, multi.data(), H);
-                // row 1 (expert e, token 1) must equal the solo call of (e, token 1) bitwise
                 if (std::memcmp(multi.data() + (size_t) H, solo2.data(), (size_t) H * sizeof(float)) != 0)
                 {
                     int ndiff = 0, first = -1;
@@ -256,7 +229,6 @@ int main(int argc, char** argv)
                       "multi-call solo row is bitwise the single call");
                 sum = fnv1a(multi.data(), multi.size() * sizeof(float), sum);
                 sum = fnv1a(solo2.data(), solo2.size() * sizeof(float), sum);
-                // rows 0 and 3: same expert, same token -> identical outputs
                 check(std::memcmp(multi.data(), multi.data() + (size_t) 3 * H, (size_t) H * sizeof(float)) == 0,
                       "same (expert, token) rows agree bitwise");
             }
@@ -270,7 +242,6 @@ int main(int argc, char** argv)
         check(worst_rms < 0.03 && worst_max < 0.12, what);
     }
 
-    // ---- 3. layout A/B: the same computation with the repack cache disabled ----
     {
         setenv("STRATA_EXL3_CPU_SWIZZLE", "0", 1);
         strata::kernels::cpu::Exl3CpuMoe native;
@@ -315,9 +286,6 @@ int main(int argc, char** argv)
         return failures == 0 ? 0 : 1;
     }
 
-    // ---- 4. the overlapping dispatch vs the blocking one, bitwise, many iterations: the bg
-    // phase barrier is the one piece of scheduling the other checks cannot reach, and its
-    // failure mode is intermittent (a laggard worker credited to the next phase) ----
     {
         const int tokens = 6, k = 10, iters = 300;
         std::vector<float> x((size_t) tokens * H);
@@ -330,7 +298,7 @@ int main(int argc, char** argv)
             for (int i = 0; i < tokens * H; ++i) x[(size_t) i] = dist(r5);
             for (int i = 0; i < tokens * k; ++i)
             {
-                ids[(size_t) i] = (int) (r5() % 64);   // dense: many duplicate experts -> m>1 chunks
+                ids[(size_t) i] = (int) (r5() % 64);
                 t[(size_t) i] = i / k;
                 rr[(size_t) i] = i;
             }
@@ -360,8 +328,6 @@ int main(int argc, char** argv)
         check(bad == 0, what);
     }
 
-    // Small repack cache must not evict bytes already referenced by this job.
-    // Destroying the service must retire its detached pool workers too.
     {
         const char* old_budget = std::getenv("STRATA_EXL3_CPU_CACHE_MIB");
         const std::string saved = old_budget ? old_budget : "";
@@ -401,7 +367,6 @@ int main(int argc, char** argv)
         else unsetenv("STRATA_EXL3_CPU_CACHE_MIB");
     }
 
-    // ---- bench: warm throughput on decode and verify shapes ----
     if (bench)
     {
         using clock = std::chrono::steady_clock;
@@ -413,7 +378,6 @@ int main(int argc, char** argv)
             for (int i = 0; i < H; ++i) x[(size_t) i] = dist(r2);
             return x;
         };
-        // decode: 1 token, 10 experts (all misses by construction of the ids below)
         {
             const int rep = 200;
             std::vector<float> out((size_t) 10 * H);
@@ -424,11 +388,10 @@ int main(int argc, char** argv)
             const auto t0 = clock::now();
             for (int it = 0; it < rep; ++it) svc.run_rows(l, x, H, ids, t, rr, 10, out.data(), H);
             const double ms = std::chrono::duration<double, std::milli>(clock::now() - t0).count() / rep;
-            const double gb = 10.0 * 1843200.0 / 1e9;   // 3 x 614400 trellis bytes per expert
+            const double gb = 10.0 * 1843200.0 / 1e9;
             std::printf("bench decode (1 token x 10 experts): %.3f ms/call, %.1f GB/s -> %.4f ms/expert-layer\n",
                         ms, gb / (ms / 1000.0), ms / 10.0);
         }
-        // verify window: 6 tokens x 10 experts, deduped
         {
             const int tokens = 6, k = 10, rep = 100;
             std::vector<float> x((size_t) tokens * H);

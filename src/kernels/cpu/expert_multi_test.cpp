@@ -1,11 +1,3 @@
-// src/kernels/cpu/expert_multi_test.cpp - plan v0.3 P6: one expert, several tokens (CPU only, synthetic data).
-//
-//   expert_multi_test              bitwise check: s2_expert_vnni_multi vs s2_expert_vnni_q per token, n = 1..8
-//   expert_multi_test --bench [E]  time per expert for n = 1..5 over E synthetic experts (default 256 = 354 MB,
-//                                  far beyond L3, so the blob comes from DRAM as it does in the engine); 1 thread
-//
-// The bench measures the speculation model's `extra_use_cost`: the CPU time of each extra token routed to an
-// expert, as a fraction of reading the expert once (tools/spec_economics.py assumes 0.2).
 #include "strata/kernels/cpu/expert.hpp"
 
 #include <chrono>
@@ -18,8 +10,6 @@
 namespace c = strata::kernels::cpu;
 
 namespace {
-// the pool's path: the gate/up rows, the second activation quantization, the down rows (what the engine's expert
-// jobs run), for one expert and n tokens
 void rows_path(const uint8_t* blob, const c::ActQ* const* a1, int n, float* const* out, c::ExpertScratchMulti& ws) {
     float* ffp[c::MAXT];
     const c::ActQ* a2[c::MAXT];
@@ -33,8 +23,8 @@ void rows_path(const uint8_t* blob, const c::ActQ* const* a1, int n, float* cons
 }
 
 void make_blob(uint8_t* b, std::mt19937& rng) {
-    for (size_t i = 0; i < c::O_GU_SCALES; ++i) b[i] = (uint8_t) rng();              // codes
-    for (size_t i = c::O_GU_SCALES; i < c::BLOB; i += 2) {                            // fp16 scales ~0.004-0.016
+    for (size_t i = 0; i < c::O_GU_SCALES; ++i) b[i] = (uint8_t) rng();
+    for (size_t i = c::O_GU_SCALES; i < c::BLOB; i += 2) {
         const uint16_t h = (uint16_t) (0x1C00 + rng() % 0x0800);
         std::memcpy(b + i, &h, 2);
     }
@@ -43,10 +33,10 @@ void make_blob(uint8_t* b, std::mt19937& rng) {
 double now_ms() {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
-    if (const c::CpuFeatures feat = c::cpu_features(); !feat.usable()) {   // the AVX-512 kernel: nothing to test here
+    if (const c::CpuFeatures feat = c::cpu_features(); !feat.usable()) {
         std::printf("expert_multi_test: CPU lacks %s: SKIPPED\n", feat.reason());
         return 77;
     }
@@ -101,7 +91,7 @@ int main(int argc, char** argv) {
     std::printf("%d experts x %.2f MB, one thread\n", E, c::BLOB / 1e6);
     double base = 0;
     for (int n = 1; n <= 5; ++n) {
-        c::s2_expert_vnni_multi(&blobs[0], a1, n, outs, wsm);                     // warm the code path
+        c::s2_expert_vnni_multi(&blobs[0], a1, n, outs, wsm);
         const double t0 = now_ms();
         for (int e = 0; e < E; ++e) c::s2_expert_vnni_multi(&blobs[(size_t) e * c::BLOB], a1, n, outs, wsm);
         const double us = 1000.0 * (now_ms() - t0) / E;

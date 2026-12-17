@@ -1,12 +1,3 @@
-// src/prefill/gemm_f32_parity.cu - Pascal: Gemm::f16's opt-in FP32 route (cublasSgemm on FP32 copies of the FP16
-// operands, STRATA_DENSE_F32=1) against the cuBLAS FP16-operand call it replaces, bitwise, over the dense projections'
-// shapes and a sweep of chunk sizes T (GPU, synthetic, no model).  Whether the two agree is a property of the cuBLAS
-// build (measured: 12.4.5.8 on a Tesla P40, 5,201 sizes): run this before setting STRATA_DENSE_F32=1.
-//
-//     build/gemm_f32_parity [--quick | --full] [--bench]
-// default: every 7th T from the route's first to 8192, every T of 7000-7100 and around the powers of two, 8192;
-// --quick: every 251st T; --full: every T.  --bench prints both times for a few T.  Exit 0: every output bitwise
-// equal (or the route is not built here: not the experimental CUDA 12 engine).
 #include "strata/prefill/gemm.hpp"
 
 #include <cuda_fp16.h>
@@ -37,7 +28,7 @@ bool ok(cudaError_t e, const char* what) {
     return e == cudaSuccess;
 }
 struct Shape { const char* what; int64_t N, K, t_min; };
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
@@ -56,7 +47,6 @@ int main(int argc, char** argv) {
     strata::prefill::Gemm gemm;
     std::string err;
     if (!gemm.init(st, 0, err)) { std::printf("FAIL: %s\n", err.c_str()); return 1; }
-    // the shapes the route takes and its first T for each (gemm.cu, dense_f32_min_t)
     const Shape shapes[] = {{"gdn qkv", 10240, 2560, 256}, {"qsa query", 12288, 2560, 256}, {"gdn gate", 6144, 2560, 512},
                             {"gdn out", 2560, 6144, 4096}, {"qsa out", 2560, 4096, 4096}};
     const int64_t TMAX = 8192;
@@ -81,7 +71,7 @@ int main(int argc, char** argv) {
         if (!quick) {
             for (int64_t t = 7000; t <= 7100; ++t) if (t >= s.t_min) ts.insert(t);
             for (int64_t p = 256; p <= TMAX; p *= 2) for (int64_t d = -3; d <= 3; ++d) if (p + d >= s.t_min && p + d <= TMAX) ts.insert(p + d);
-            for (int64_t t = 6540; t <= 6570; ++t) if (t >= s.t_min) ts.insert(t);   // around the activation slices' first split (K 2560)
+            for (int64_t t = 6540; t <= 6570; ++t) if (t >= s.t_min) ts.insert(t);
         }
         long long bad = 0, bad_outputs = 0;
         int64_t first_bad = 0;

@@ -1,13 +1,3 @@
-// src/kernels/sampler_parity.cpp - P2.S2's test for the sampler chain.
-//
-// THE CHECK THAT MATTERS IS THAT THE ORDER IS OBSERVABLE.  A sampler in the wrong order still returns a valid
-// token, so "it produced a token" proves nothing; and because temperature is MONOTONIC it does not change which
-// tokens `top_k` keeps, so a top-k-only fixture cannot see the order either.  What it changes is `top_p`'s CUT:
-// at T < 1 the distribution sharpens, the cumulative mass reaches p sooner, and fewer tokens survive.
-//
-// So this builds a fixture where that happens, computes the greedy pick under BOTH orders, and requires them to
-// DIFFER - then requires the kernel to agree with the specified one.  Without the first half, the test would
-// pass against either order.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -28,8 +18,6 @@ namespace {
 void check(dpct::err0 e, const char *what) {
 }
 
-// The host reference for the specified order: top_k -> top_p -> temperature -> argmax.
-// `temp_first` swaps the first and last stages, which is the intuitive-but-wrong order.
 int reference_pick(const std::vector<float>& l, const strata::kernels::SamplerParams& p, bool temp_first) {
     const int nv = (int) l.size();
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
@@ -62,10 +50,9 @@ int reference_pick(const std::vector<float>& l, const strata::kernels::SamplerPa
         if (cut < p.min_keep) cut = p.min_keep < (int) ids.size() ? p.min_keep : (int) ids.size();
         ids.resize((size_t) cut);
     }
-    return ids[0];      // greedy: the largest SURVIVING logit, and `ids` is in descending order
+    return ids[0];
 }
 
-// The number of survivors AFTER top_p, in the given order - the quantity the order actually changes.
 int reference_cut(const std::vector<float>& l, const strata::kernels::SamplerParams& p, bool temp_first) {
     const int nv = (int) l.size();
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
@@ -108,17 +95,9 @@ int run(const char* name, const std::vector<float>& logits, int n_tokens, const 
     check(DPCT_CHECK_ERROR(d_o = sycl::malloc_device<int>(
                                (size_t)n_tokens, dpct::get_in_order_queue())),
           "malloc out");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
               d_l, logits.data(), logits.size() * sizeof(float)).wait()),
           "copy");
-    // -1 in every output slot first: a row the kernel leaves unwritten can never match (a verify window reads
-    // every row, so "no output" is a wrong answer, not a skipped one)
     check(
         DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                              .memset(d_o, 0xFF, (size_t)n_tokens * sizeof(int))
@@ -129,12 +108,6 @@ int run(const char* name, const std::vector<float>& logits, int n_tokens, const 
         check(DPCT_CHECK_ERROR(d_h = sycl::malloc_device<int>(
                                    hist.size(), dpct::get_in_order_queue())),
               "malloc hist");
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                   d_h, hist.data(), hist.size() * sizeof(int)).wait()),
               "copy hist");
@@ -158,9 +131,6 @@ int run(const char* name, const std::vector<float>& logits, int n_tokens, const 
     return bad;
 }
 
-// The Philox draw, host side - a transcription of the kernel's `philox_uniform` so the SAMPLED pick (not
-// just the greedy argmax) can be pinned against a reference.  `__umulhi(a, b)` is the high half of a 32x32
-// multiply, spelled `(uint32_t)(((uint64_t) a * b) >> 32)` here.
 struct PhiloxRound {
     uint32_t& c0; uint32_t& c1; uint32_t& c2; uint32_t& c3;
     void step(uint32_t k0, uint32_t k1) const {
@@ -184,10 +154,6 @@ float host_philox_uniform(uint64_t seed, uint64_t counter) {
     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
 }
 
-// The full SAMPLED chain, host side - the kernel's `sampler_kernel` in serial form, in llama.cpp's order:
-// penalties on the raw logits during the top_k selection (ties to the lowest index), top_p's cut in double over
-// the top_k list, the min_p prefix cut on its survivors, the temperature, and one Philox draw at
-// (seed, counter + row).  One penalties stage (issue #53: this reference used to repeat the kernel's second one).
 int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
                       const strata::kernels::SamplerParams& p, int row) {
     auto penal = [&](float logit, int count) {
@@ -198,7 +164,7 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
     };
     auto count = [&](int v) { int c = 0; for (int h : hist) if (h == v) ++c; return c; };
     const int nv = (int) l.size();
-    const int KMAX = 64;                       // 1..64 as given; 0 (off) and wider keep the widest list, 64
+    const int KMAX = 64;
     const int k = std::min(nv, (p.top_k > 0 && p.top_k < KMAX) ? p.top_k : KMAX);
     std::vector<int> sel_ids;
     std::vector<float> sel_logit;
@@ -213,7 +179,6 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
         taken[(size_t) best] = 1;
         sel_ids.push_back(best); sel_logit.push_back(bv);
     }
-    // llama.cpp's order (issue #53): top_p over the whole top_k list, then min_p on its survivors
     const int n_sel = (int) sel_ids.size();
     int n_keep = n_sel;
     if (p.top_p < 1.0f) {
@@ -234,7 +199,7 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
             if (sel_logit[(size_t) i] < thresh) { n_keep = i; break; }
     }
     const float inv_t = p.temperature > 0.0f ? 1.0f / p.temperature : 0.0f;
-    auto scaled = [&](int i) { return sel_logit[(size_t) i] * inv_t; };   // one penalties stage, before (#53)
+    auto scaled = [&](int i) { return sel_logit[(size_t) i] * inv_t; };
     float smx = scaled(0);
     for (int i = 1; i < n_keep; ++i) smx = std::fmax(smx, scaled(i));
     double sum = 0.0;
@@ -249,8 +214,6 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
     return pick;
 }
 
-// Survivors after the min_p + top_p cuts, in the sampled chain - the quantity an order or a threshold
-// actually changes, used to assert a fixture can SEE the feature before asserting the kernel matches.
 int sampled_cut(const std::vector<float>& l, const std::vector<int>& hist, const strata::kernels::SamplerParams& p) {
     auto penal = [&](float logit, int count) {
         if (count <= 0) return logit;
@@ -292,18 +255,11 @@ int sampled_cut(const std::vector<float>& l, const std::vector<int>& hist, const
     return cut;
 }
 
-// ---- the kernel's own semantics, for the fixtures ----
-//
-// `sampled_reference` picks the first unpicked logit even when it is -inf or NaN; the kernels never pick either, and
-// a round that finds nothing stores id 0 with a -inf logit (and later rounds treat id 0 as taken, as `sampler_kernel`
-// does).  The mirror below follows the kernels, so rows with -inf, NaN, +inf and more requested than finite logits
-// can be pinned exactly.  On rows without those it is `sampled_reference`.
 struct SelList {
     std::vector<int> ids;
     std::vector<float> logit;
 };
 
-// The top_k list of `sampler_kernel` for one row: `window` is the counted history (the row's last penalty_last_n).
 SelList mirror_select(const float* l, int nv, const std::vector<int>& window, const strata::kernels::SamplerParams& p,
                       int k) {
     std::vector<float> s((size_t) nv);
@@ -332,7 +288,6 @@ SelList mirror_select(const float* l, int nv, const std::vector<int>& window, co
     return out;
 }
 
-// The tail of `sampler_kernel` over a list (its first `k` entries): top_p, min_p, temperature, the Philox draw.
 int mirror_pick(const SelList& sel, int k, const strata::kernels::SamplerParams& p, int row) {
     int n_keep = k;
     float mx = sel.logit[0];
@@ -372,8 +327,6 @@ int mirror_pick(const SelList& sel, int k, const strata::kernels::SamplerParams&
 
 int sampled_k(int top_k, int nv) { return std::min(nv, (top_k > 0 && top_k < 64) ? top_k : 64); }
 
-// Rows uploaded once and sampled under many parameter sets: `sample` returns the picks of one launch on `stream`
-// (nullptr: the legacy stream), -1 prefilled as in `run`.
 struct DeviceRows {
     float* l = nullptr;
     int* h = nullptr;
@@ -388,12 +341,6 @@ struct DeviceRows {
             DPCT_CHECK_ERROR(o = sycl::malloc_device<int>(
                                  (size_t)n_tokens, dpct::get_in_order_queue())),
             "malloc out");
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                   l, logits.data(), logits.size() * sizeof(float)).wait()),
               "copy");
@@ -402,12 +349,6 @@ struct DeviceRows {
                 DPCT_CHECK_ERROR(h = sycl::malloc_device<int>(
                                      hist.size(), dpct::get_in_order_queue())),
                 "malloc hist");
-            /*
-            DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-            assuming in the original code the source host memory is pageable
-            memory. If the memory is not pageable, call wait() on event return
-            by memcpy API to ensure synchronization behavior.
-            */
             check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                       h, hist.data(), hist.size() * sizeof(int)).wait()),
                   "copy hist");
@@ -440,7 +381,6 @@ struct DeviceRows {
     }
 };
 
-// The counted window of row t: the last min(penalty_last_n, hist_len) entries (none without penalties).
 std::vector<int> window_of(const std::vector<int>& hist, int hist_len, int t, int last_n) {
     if (hist_len <= 0 || last_n <= 0) return {};
     const int h = std::min(last_n, hist_len);
@@ -448,7 +388,6 @@ std::vector<int> window_of(const std::vector<int>& hist, int hist_len, int t, in
     return std::vector<int>(row + (hist_len - h), row + hist_len);
 }
 
-// `--bench`: the sampled path alone at the engine's vocabulary, per call, on the path the environment selects.
 void bench_sampled() {
     const int NV = 248320;
     dpct::queue_ptr s = &dpct::get_in_order_queue();
@@ -467,12 +406,6 @@ void bench_sampled() {
         check(DPCT_CHECK_ERROR(d_o = sycl::malloc_device<int>(
                                    (size_t)T, dpct::get_in_order_queue())),
               "bench out");
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                   d_l, l.data(), l.size() * sizeof(float)).wait()),
               "bench copy");
@@ -485,23 +418,11 @@ void bench_sampled() {
             check(DPCT_CHECK_ERROR(e0 = new sycl::event()), "event");
             check(DPCT_CHECK_ERROR(e1 = new sycl::event()), "event");
             const int iters = 50;
-            /*
-            DPCT1024: The original code returned the error code that was
-            further consumed by the program logic. This original code was
-            replaced with 0. You may need to rewrite the program logic consuming
-            the error code.
-            */
             check(DPCT_CHECK_ERROR(dpct::sync_barrier(e0, s)), "record");
             for (int it = 0; it < iters; ++it) {
                 p.counter = (uint64_t) it;
                 strata::kernels::sample_tokens(d_l, T, NV, nullptr, 0, p, d_o, s);
             }
-            /*
-            DPCT1024: The original code returned the error code that was
-            further consumed by the program logic. This original code was
-            replaced with 0. You may need to rewrite the program logic consuming
-            the error code.
-            */
             check(DPCT_CHECK_ERROR(dpct::sync_barrier(e1, s)), "record");
             check(DPCT_CHECK_ERROR(e1->wait_and_throw()), "bench sync");
             float ms = 0.0f;
@@ -523,7 +444,7 @@ void bench_sampled() {
     dpct::get_current_device().destroy_queue(s);
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool selftest = false, bench = false;
@@ -533,7 +454,6 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench]\n"); return 2; }
     }
     {
-        // the sampled path under test; ctest runs this binary once per path
         auto on = [](const char* n) { const char* e = std::getenv(n); return e && *e && std::strcmp(e, "0") != 0; };
         std::printf("  sampled path: %s\n", on("STRATA_OLD_SAMPLER")         ? "sampler_kernel (STRATA_OLD_SAMPLER)"
                                             : on("STRATA_SAMPLER_ONE_BLOCK") ? "one block (STRATA_SAMPLER_ONE_BLOCK)"
@@ -546,7 +466,6 @@ int main(int argc, char** argv) {
     int bad = 0;
     const int NV = 512, NT = 4;
 
-    // ---- fixture 1: plain greedy.  top_k = 0 (disabled), top_p = 1 (disabled), T = 1 -> argmax.
     {
         strata::kernels::SamplerParams p; p.top_k = 0; p.top_p = 1.0f; p.temperature = 1.0f; p.greedy = true;
         std::mt19937 rng(3); std::normal_distribution<float> g(0.0f, 1.0f);
@@ -557,29 +476,20 @@ int main(int argc, char** argv) {
         bad += run("greedy argmax", l, NT, p, want);
     }
 
-    // ---- fixture 2: THE ORDER FIXTURE.  T = 0.5 sharpens the distribution enough that top_p = 0.5 cuts
-    // differently before and after the scaling, and the two orders then pick DIFFERENT tokens.
     {
         strata::kernels::SamplerParams p; p.top_k = 0; p.top_p = 0.5f; p.temperature = 0.5f;
         p.min_keep = 1; p.greedy = true;
         std::vector<float> l((size_t) NV * NT, -1000.0f);
         for (int t = 0; t < NT; ++t) {
-            // a flat-ish head so the cumulative mass crosses 0.5 inside it, and one clear leader
             l[(size_t) t * NV + 0] = 3.0f;
             for (int v = 1; v < 8; ++v) l[(size_t) t * NV + v] = 2.6f - 0.05f * (float) v;
         }
         std::vector<int> want((size_t) NT), other((size_t) NT);
         for (int t = 0; t < NT; ++t) {
             const std::vector<float> row(l.begin() + (size_t) t * NV, l.begin() + (size_t) (t + 1) * NV);
-            want[(size_t) t] = reference_pick(row, p, false);      // the SPECIFIED order
-            other[(size_t) t] = reference_pick(row, p, true);      // temperature first
+            want[(size_t) t] = reference_pick(row, p, false);
+            other[(size_t) t] = reference_pick(row, p, true);
         }
-        // If the two orders agree on this fixture the test cannot see the order, and saying "the kernel
-        // matches the spec" would be vacuous.
-        // GREEDY CANNOT SEE THE ORDER, and saying otherwise would be a vacuous check: no filter removes the
-        // global argmax, and temperature is monotonic, so the greedy pick is order-independent by
-        // construction.  What the order changes is the top_p CUT, so the fixture is asserted to be
-        // order-SENSITIVE at the cut, which is a property of the fixture rather than of the kernel.
         int cut_spec = 0, cut_alt = 0;
         for (int t = 0; t < NT; ++t) {
             const std::vector<float> row(l.begin() + (size_t) t * NV, l.begin() + (size_t) (t + 1) * NV);
@@ -591,12 +501,9 @@ int main(int argc, char** argv) {
                     distinguishable ? "yes" : "*** NO - THE FIXTURE CANNOT SEE THE ORDER ***", cut_spec,
                     cut_alt);
         if (!distinguishable) ++bad;
-        // greedy is still checked here, but as an ARGMAX check, not an order check
         bad += run("greedy over this fixture", l, NT, p, want);
     }
 
-    // ---- fixture 3: greedy consumes NO random number.  Two runs with different seeds must agree, or the
-    // seeded streams diverge between greedy and sampled runs - which docs/sampling.md §3 calls out.
     {
         strata::kernels::SamplerParams a; a.top_k = 20; a.top_p = 0.95f; a.temperature = 1.0f; a.greedy = true; a.seed = 1;
         strata::kernels::SamplerParams b = a; b.seed = 999999;
@@ -615,12 +522,6 @@ int main(int argc, char** argv) {
         check(DPCT_CHECK_ERROR(d_b = sycl::malloc_device<int>(
                                    (size_t)NT, dpct::get_in_order_queue())),
               "m3");
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                   d_l, l.data(), l.size() * sizeof(float)).wait()),
               "c1");
@@ -652,9 +553,7 @@ int main(int argc, char** argv) {
     }
 
 
-    // ---- fixture 4: PENALTIES.  Two sub-cases, each built so the rule it tests decides the answer.
     {
-        // host reference for the penalty stage, transcribed from llama_sampler_penalties_apply
         auto penal = [](float logit, int count, const strata::kernels::SamplerParams& p) {
             if (count <= 0) return logit;
             if (logit <= 0.0f) logit *= p.penalty_repeat; else logit /= p.penalty_repeat;
@@ -682,11 +581,10 @@ int main(int argc, char** argv) {
         strata::kernels::SamplerParams p; p.top_k = 0; p.top_p = 1.0f; p.temperature = 1.0f;
         p.greedy = true; p.penalty_last_n = 4; p.penalty_repeat = 2.0f;
 
-        // A: ALL logits negative, so the multiply-or-divide rule decides the argmax
         std::vector<float> la((size_t) NV2 * NT2, -8.0f);
         for (int t = 0; t < NT2; ++t) {
-            la[(size_t) t * NV2 + 0] = -1.0f;      // in the history -> penalised
-            la[(size_t) t * NV2 + 1] = -1.2f;      // not penalised -> should win
+            la[(size_t) t * NV2 + 0] = -1.0f;
+            la[(size_t) t * NV2 + 1] = -1.2f;
         }
         std::vector<int> hist_a((size_t) NT2 * 4, -1);
         for (int t = 0; t < NT2; ++t) hist_a[(size_t) t * 4 + 0] = 0;
@@ -695,7 +593,7 @@ int main(int argc, char** argv) {
             const std::vector<float> row(la.begin() + (size_t) t * NV2, la.begin() + (size_t) (t + 1) * NV2);
             const std::vector<int> h(hist_a.begin() + (size_t) t * 4, hist_a.begin() + (size_t) (t + 1) * 4);
             want_a[(size_t) t] = pick(row, h, p, false);
-            alt_a[(size_t) t] = pick(row, h, p, true);      // divide unconditionally
+            alt_a[(size_t) t] = pick(row, h, p, true);
         }
         const bool A_visible = want_a[0] != alt_a[0];
         std::printf("  %-34s %s (multiply-rule %d, divide-always %d)\n",
@@ -704,17 +602,15 @@ int main(int argc, char** argv) {
         if (!A_visible) ++bad;
         else bad += run("penalties: repeat on negatives", la, NT2, p, want_a, hist_a, 4);
 
-        // B: the PRESENCE penalty is a boolean, so two occurrences cost the same as one.  The runner's margin
-        // is inside the difference between one and two applications.
         std::vector<float> lb((size_t) NV2 * NT2, -8.0f);
         for (int t = 0; t < NT2; ++t) {
-            lb[(size_t) t * NV2 + 0] = 5.0f;       // seen twice -> penalised ONCE (presence) + freq*2
-            lb[(size_t) t * NV2 + 1] = 3.4f;       // unseen
+            lb[(size_t) t * NV2 + 0] = 5.0f;
+            lb[(size_t) t * NV2 + 1] = 3.4f;
         }
         std::vector<int> hist_b((size_t) NT2 * 4, -1);
         for (int t = 0; t < NT2; ++t) {
             hist_b[(size_t) t * 4 + 0] = 0;
-            hist_b[(size_t) t * 4 + 1] = 0;        // twice
+            hist_b[(size_t) t * 4 + 1] = 0;
         }
         strata::kernels::SamplerParams q = p; q.penalty_present = 1.5f; q.penalty_freq = 0.0f;
         std::vector<int> want_b((size_t) NT2);
@@ -728,24 +624,14 @@ int main(int argc, char** argv) {
         bad += run("penalties: presence is boolean", lb, NT2, q, want_b, hist_b, 4);
     }
 
-    // ---- fixture 5: TEMPERATURE 0 MUST STILL RETURN THE ARGMAX.  Regression test for a real bug.
-    //
-    // The greedy branch used to read `apply_penalties(l[v] * inv_t, ...)`.  `inv_t` is 0.0f whenever
-    // temperature <= 0, so at temperature 0 EVERY logit became 0.0f and the argmax returned index 0 - the
-    // sampler emitted token 0 forever, whatever the model predicted.  OpenAI clients send `temperature: 0`
-    // for greedy decoding, so this was reachable from any ordinary client.
-    //
-    // It survived because EVERY other greedy fixture in this file sets temperature = 1.0f, where inv_t = 1.0
-    // and the extra multiply is harmless.  The bug needs temperature <= 0 to appear, and no fixture used it.
-    // The fixture below makes token 0 the WORST token in every row, so returning 0 is unambiguously wrong.
     {
         const int NV3 = 512, NT3 = 4;
         std::vector<float> l((size_t) NV3 * NT3, -5.0f);
         std::vector<int> want((size_t) NT3);
         for (int t = 0; t < NT3; ++t) {
-            const int best = 100 + t;                    // the argmax is never token 0
+            const int best = 100 + t;
             l[(size_t) t * NV3 + best] = 3.0f;
-            l[(size_t) t * NV3 + 0] = -9.0f;             // token 0 is the worst in the row
+            l[(size_t) t * NV3 + 0] = -9.0f;
             want[(size_t) t] = best;
         }
         strata::kernels::SamplerParams p0;
@@ -759,9 +645,6 @@ int main(int argc, char** argv) {
         bad += run("T=1 greedy=true  is the argmax", l, NT3, p2, want);
     }
 
-    // ---- fixture 6: PENALTIES IN THE SAMPLED CHAIN.  Fixture 4 pins the greedy (argmax) path; the sampled
-    // chain gets its own reference (the full chain with the host Philox) and its own observability check: with
-    // the penalties on, the history row's favourite must LOSE a pick it would win penalty-free.
     {
         const int NV2 = 8, NT2 = 2;
         strata::kernels::SamplerParams p;
@@ -772,9 +655,9 @@ int main(int argc, char** argv) {
         std::vector<int> hist((size_t) NT2 * 4, -1);
         for (int t = 0; t < NT2; ++t) {
             float* row = l.data() + (size_t) t * NV2;
-            row[0] = 9.0f; row[1] = 4.5f; row[2] = 4.4f; row[3] = 4.3f;   // token 0 leads clean (9 vs 4.5)
-            hist[(size_t) t * 4 + 0] = 0;                                  // and falls to 2.2/2.0 penalised
-            hist[(size_t) t * 4 + 1] = t == 1 ? 0 : -1;                    // (repeat 3, freq, presence)
+            row[0] = 9.0f; row[1] = 4.5f; row[2] = 4.4f; row[3] = 4.3f;
+            hist[(size_t) t * 4 + 0] = 0;
+            hist[(size_t) t * 4 + 1] = t == 1 ? 0 : -1;
         }
         std::vector<int> want((size_t) NT2), clean((size_t) NT2);
         strata::kernels::SamplerParams clean_p = p;
@@ -794,16 +677,13 @@ int main(int argc, char** argv) {
         else bad += run("sampled chain: penalties + top_k/p", l, NT2, p, want, hist, 4);
     }
 
-    // ---- fixture 7: MIN_P.  The cut is a PREFIX of the descending top_k list (logit >= max + log(min_p)),
-    // so the fixture asserts the survivor count moves with the threshold (the observability half) and that
-    // the kernel's pick equals the reference's through the full sampled chain (the correctness half).
     {
         const int NV3 = 8, NT3 = 2;
         std::vector<float> l((size_t) NV3 * NT3, -8.0f);
         for (int t = 0; t < NT3; ++t) {
             float* row = l.data() + (size_t) t * NV3;
-            row[0] = 4.0f; row[1] = 3.5f; row[2] = 3.2f; row[3] = 3.1f;   // gaps keep the cut off the
-            row[4] = 2.0f;                                                // logf/rounding knife edge
+            row[0] = 4.0f; row[1] = 3.5f; row[2] = 3.2f; row[3] = 3.1f;
+            row[4] = 2.0f;
         }
         strata::kernels::SamplerParams base;
         base.top_k = 6; base.top_p = 1.0f; base.temperature = 0.9f; base.seed = 77;
@@ -834,10 +714,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    // ---- fixture 8: THE PENALTY WINDOW IS THE TAIL.  With an 8-entry history and penalty_last_n = 4, only
-    // the LAST four entries count: a token punished in the old half must come back to full strength, and one
-    // punished in the tail half stays down.  The reference counts the same tail; the observability check runs
-    // the reference once more WITHOUT the clamp (counting all 8) and requires the picks to differ.
     {
         const int NV4 = 8;
         strata::kernels::SamplerParams p;
@@ -845,8 +721,8 @@ int main(int argc, char** argv) {
         p.penalty_last_n = 4; p.penalty_repeat = 3.0f; p.penalty_freq = 0.3f; p.penalty_present = 0.5f;
 
         std::vector<float> l((size_t) NV4, -8.0f);
-        l[0] = 6.0f; l[3] = 6.5f;                       // token 0 leads clean; token 3 is the tail offender
-        std::vector<int> hist = {0, 0, 0, 0, 3, 3, 3, 3};   // token 0 old (out), token 3 in the tail
+        l[0] = 6.0f; l[3] = 6.5f;
+        std::vector<int> hist = {0, 0, 0, 0, 3, 3, 3, 3};
 
         auto pick_clamped = [&](bool clamp) {
             int best = 0; float bv = 0; bool first = true;
@@ -868,12 +744,6 @@ int main(int argc, char** argv) {
         else bad += run("penalty window: tail only", {l.begin(), l.end()}, 1, p, {want}, hist, 8);
     }
 
-    // ---- fixture 9: ONE PENALTIES STAGE (issue #53), against an independently computed distribution, not the
-    // reference above (which had copied the kernel's mistake).  Two tokens with equal logits, token 0 in the
-    // history, presence penalty 1.5, temperature 0.7: llama.cpp's chain gives token 0 the logit (0 - 1.5) / 0.7,
-    // P = 1 / (1 + exp(1.5 / 0.7)) = 0.1050; a second penalty after the temperature made it 0.0255.  Over 8,000
-    // draws the kernel's share of token 0 must be near 0.105 (4 sigma = 0.014), and its picks must equal the
-    // reference's draw for draw.
     {
         const int NT9 = 8000;
         strata::kernels::SamplerParams p;
@@ -895,10 +765,6 @@ int main(int argc, char** argv) {
         bad += run("sampled chain: #53's example", l, NT9, p, want, hist, 1);
     }
 
-    // ---- fixture 10: TOP_P BEFORE MIN_P (llama.cpp's order).  Probabilities 0.4 / 0.3 / 0.2 / 0.1, top_p 0.75,
-    // min_p 0.3 (keeps p >= 0.12): top_p over all four keeps three (0.4 + 0.3 < 0.75 <= 0.9) and min_p keeps them;
-    // min_p first would drop 0.1, renormalise, and top_p would then stop at two (0.444 + 0.333 >= 0.75).  So token
-    // 2 must be drawn sometimes - never in the old order - and every pick must equal the reference's.
     {
         const int NT10 = 256;
         strata::kernels::SamplerParams p;
@@ -919,9 +785,6 @@ int main(int argc, char** argv) {
         bad += run("sampled chain: top_p then min_p", l, NT10, p, want);
     }
 
-    // ---- fixture 11: A STALE HISTORY WITH last_n = 0 IS INERT (PR #59).  A caller can hand over a history buffer
-    // from a previous penalised request while this request disables the penalties - the run must equal the
-    // no-history run in both kernels, and the bitmap the launch did not size must stay untouched.
     {
         std::mt19937 rng(11); std::normal_distribution<float> g(0.0f, 1.0f);
         std::vector<float> l((size_t) NV * NT);
@@ -945,12 +808,6 @@ int main(int argc, char** argv) {
         bad += run("stale history, last_n=0 (greedy)", l, NT, gp, gwant, hist, 8);
     }
 
-    // ---- fixture 12: ONE HISTORY PER ROW (engine 0.1.19).  A verify window samples T rows, and row t's pick
-    // follows the drafts 1..t: its penalties must count them.  The engine used to stage row 0 alone, so rows
-    // 1..T-1 read slots nobody wrote.  Here every row gets `penalty_rows`' history and is pinned against a
-    // per-row scalar reference; the fixture first asserts it can SEE the difference - with row 0's history
-    // copied to every row (the nearest well-defined stand-in for the old staging) some row must pick differently.
-    // Row t's own newest token (window[t]) is its favourite by a margin the presence penalty overturns.
     {
         auto greedy_pen = [](const std::vector<float>& l, const std::vector<int>& hist,
                              const strata::kernels::SamplerParams& p) {
@@ -967,14 +824,14 @@ int main(int argc, char** argv) {
             return best;
         };
         std::mt19937 rng(12); std::normal_distribution<float> g(0.0f, 1.0f);
-        const int TAIL = 5000;                           // longer than the widest window below
+        const int TAIL = 5000;
         std::vector<int32_t> tail((size_t) TAIL);
         for (auto& v : tail) v = (int32_t) (rng() % NV);
         int observable = 0, rows_checked = 0;
         for (int T : {1, 2, 4, 8}) {
             for (int H : {1, 64, 1024, 4096}) {
                 std::vector<int32_t> window((size_t) T);
-                for (int t = 0; t < T; ++t) window[(size_t) t] = (int32_t) (100 + 37 * t);   // distinct, in range
+                for (int t = 0; t < T; ++t) window[(size_t) t] = (int32_t) (100 + 37 * t);
                 std::vector<int32_t> rows((size_t) T * H);
                 strata::kernels::penalty_rows(tail.data(), TAIL, window.data(), T, H, rows.data());
                 std::vector<float> l((size_t) T * NV);
@@ -1009,9 +866,6 @@ int main(int argc, char** argv) {
         if (observable == 0) ++bad;
     }
 
-    // ---- fixture 13: HISTORY IDS OUTSIDE THE VOCABULARY ARE IGNORED.  The bitmap is sized for n_vocab bits;
-    // an id >= n_vocab used to set a bit past its end (a shared-memory write out of bounds - compute-sanitizer
-    // memcheck reports it).  They can never be a candidate, so the result equals the reference without them.
     {
         std::mt19937 rng(13); std::normal_distribution<float> g(0.0f, 1.0f);
         const int H = 16;
@@ -1026,7 +880,7 @@ int main(int argc, char** argv) {
                 hist[(size_t) t * H + j] = v;
                 if (!bogus) valid_only[(size_t) t * H + j] = v;
             }
-            l[(size_t) t * NV + hist[(size_t) t * H + 1]] = 4.0f;     // a penalised favourite, so penalties matter
+            l[(size_t) t * NV + hist[(size_t) t * H + 1]] = 4.0f;
         }
         strata::kernels::SamplerParams gp;
         gp.greedy = true; gp.temperature = 0.0f; gp.top_k = 0; gp.top_p = 1.0f;
@@ -1037,7 +891,7 @@ int main(int argc, char** argv) {
         for (int t = 0; t < NT; ++t) {
             const std::vector<float> lr(l.begin() + (size_t) t * NV, l.begin() + (size_t) (t + 1) * NV);
             const std::vector<int> ok(valid_only.begin() + (size_t) t * H, valid_only.begin() + (size_t) (t + 1) * H);
-            {   // the greedy reference with the penalty (reference_pick has none)
+            {
                 int best = 0; float bv = 0; bool first = true;
                 for (int v = 0; v < NV; ++v) {
                     int c = 0; for (int h : ok) if (h == v) ++c;
@@ -1053,13 +907,10 @@ int main(int argc, char** argv) {
         bad += run("out-of-vocab history ids (sampled)", l, NT, sp2, swant, hist, H);
     }
 
-    // ---- fixture 14: THE top_k CONTRACT.  1..64 as given; 0 ("off") and anything wider use the widest list the
-    // kernel keeps, 64 - and every row is written (the sampled kernel used to print an error for 0 and leave the
-    // row unwritten, which a verify window then read as a token; `run` pre-fills -1 so that fails here).
     {
         std::mt19937 rng(14); std::normal_distribution<float> g(0.0f, 1.0f);
         std::vector<float> l((size_t) NV * NT);
-        for (auto& v : l) v = g(rng) * 0.3f;             // flat: the 64-wide list matters to the draw
+        for (auto& v : l) v = g(rng) * 0.3f;
         strata::kernels::SamplerParams p64;
         p64.top_k = 64; p64.top_p = 1.0f; p64.temperature = 1.5f; p64.seed = 14;
         std::vector<int> want((size_t) NT);
@@ -1075,9 +926,6 @@ int main(int argc, char** argv) {
         bad += run("sampled top_k=-3 means 64", l, NT, pneg, want);
     }
 
-    // ---- fixture 15: `penalty_rows`, host only, against the plain definition: row t = the last h tokens of
-    // tail + window[0..t], -1 padded in front.  Covers a tail shorter than, equal to and longer than h, and row 0
-    // equal to the single row the engine staged before 0.1.19.
     {
         int wrong = 0, cases = 0;
         for (int n_tail : {0, 1, 5, 63, 64, 65, 300}) {
@@ -1097,7 +945,6 @@ int main(int argc, char** argv) {
                         if (!std::equal(expect.begin(), expect.end(), rows.begin() + (size_t) t * h)) ++wrong;
                         ++cases;
                     }
-                    // row 0 = the old single-row staging: consumed tail, then the fed-back head last
                     std::vector<int32_t> old((size_t) h, -1);
                     const int take0 = (int) std::min<int64_t>(h, (int64_t) n_tail + 1);
                     for (int j = 0; j < take0 - 1; ++j) old[(size_t) (h - take0 + j)] = tail[(size_t) (n_tail - (take0 - 1) + j)];
@@ -1112,7 +959,6 @@ int main(int argc, char** argv) {
         bad += wrong;
     }
 
-    // A continuous stream and individual decode calls consume the same draw counters.
     {
         constexpr int count = 32, vocab = 16;
         std::vector<float> uniform(count * vocab, 0.0f);
@@ -1124,12 +970,6 @@ int main(int argc, char** argv) {
         check(DPCT_CHECK_ERROR(output = sycl::malloc_device<int>(
                                    count, dpct::get_in_order_queue())),
               "counter output");
-        /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
-        */
         check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                   input, uniform.data(), uniform.size() * sizeof(float)).wait()),
               "counter upload");
@@ -1166,15 +1006,6 @@ int main(int argc, char** argv) {
             sycl::free(output, dpct::get_in_order_queue());
     }
 
-    // ---- fixture 16: THE WHOLE top_k LIST, POSITION BY POSITION, UNDER TIES.  A pick shows the list
-    // through one draw; this reads the list itself.  Every row holds a +inf logit, so the tail's arithmetic is NaN
-    // (inf - inf), no cut fires and no draw lands: the chain returns its LAST kept entry, sel_ids[k - 1].  Launching
-    // top_k = 1..64 then reads the list one position at a time - its set and its order.  The rows make the order
-    // rest on the tie rule: hundreds of logits share the top finite values, spread over every split block, warp and
-    // lane; -0 and +0 tie; -inf and NaN are mixed in; a row has fewer finite logits than 64 (the sentinel id 0 must
-    // come out); a penalised row lands its penalised tokens exactly on other tokens' values.  Vocabularies: the
-    // engine's 248,320 (a partial last split block), 100,003, 262,144 (the widest split), 262,145 (one more: the
-    // one-block fallback) and 1,000.
     {
         const float inf = std::numeric_limits<float>::infinity();
         const float qnan = std::numeric_limits<float>::quiet_NaN();
@@ -1184,30 +1015,24 @@ int main(int argc, char** argv) {
             std::mt19937 rng((unsigned) (1600 + nv));
             std::normal_distribution<float> g(0.0f, 1.0f);
             std::vector<float> l((size_t) nv * T);
-            for (auto& v : l) v = std::floor(g(rng) * 4.0f) / 4.0f;          // quarter steps: ties everywhere
+            for (auto& v : l) v = std::floor(g(rng) * 4.0f) / 4.0f;
             auto spread = [&](int j) { return (int) (((int64_t) j * 7919 + 13) % nv); };
-            // row 0: 20 logits at 6.25 and 300 at 6.0 over the whole row, two +inf
             float* r0 = l.data();
             for (int j = 0; j < 320; ++j) r0[spread(j)] = j < 20 ? 6.25f : 6.0f;
             r0[nv / 2] = inf;
             r0[nv - 1] = inf;
-            // row 1: nothing above 0, every zero signed by its id's parity (-0 at even ids), one +inf
             float* r1 = l.data() + (size_t) nv;
             for (int v = 0; v < nv; ++v) {
                 r1[v] = -std::fabs(r1[v]);
                 if (r1[v] == 0.0f) r1[v] = (v & 1) ? 0.0f : -0.0f;
             }
             r1[3] = inf;
-            // row 2: -inf everywhere but ten finite logits (two values), two NaN and a +inf: 11 candidates in all
             float* r2 = l.data() + (size_t) 2 * nv;
             for (int v = 0; v < nv; ++v) r2[v] = -inf;
             for (int j = 0; j < 10; ++j) r2[spread(j + 400)] = j < 5 ? 1.0f : 0.5f;
             r2[spread(500)] = qnan;
             r2[spread(501)] = qnan;
             r2[spread(502)] = inf;
-            // row 3: penalties.  Window ids on block and warp edges, repeats, and ids outside the vocabulary; the
-            // penalised tokens sit at 9.0, which repeat 2 / freq 0.25 / present 0.5 turns into 4.0 - 0.25 x count
-            // (3.75, 3.5, ...), values the quarter-step logits share.
             float* r3 = l.data() + (size_t) 3 * nv;
             std::vector<int> hist((size_t) T * H, -1);
             int* h3 = hist.data() + (size_t) 3 * H;
@@ -1216,14 +1041,14 @@ int main(int argc, char** argv) {
             for (int e : edges)
                 if (e < nv && e != nv / 2) {
                     h3[hn++] = e;
-                    if (hn % 3 == 0) h3[hn++] = e;                              // counted twice
+                    if (hn % 3 == 0) h3[hn++] = e;
                     r3[e] = 9.0f;
                 }
-            h3[hn++] = nv;                                                      // ignored: outside
+            h3[hn++] = nv;
             h3[hn++] = nv + 77;
             h3[hn++] = -5;
             for (int j = 0; j < 30; ++j) r3[spread(j + 600)] = j < 15 ? 3.75f : 3.5f;
-            r3[nv / 2] = inf;                                                   // not in the window
+            r3[nv / 2] = inf;
 
             strata::kernels::SamplerParams base;
             base.top_p = 1.0f; base.min_p = 0.0f; base.temperature = 0.8f; base.seed = 16;
@@ -1236,8 +1061,8 @@ int main(int argc, char** argv) {
             DeviceRows rows(l, T, hist, H);
             for (int top_k = 0; top_k <= 66; ++top_k) {
                 strata::kernels::SamplerParams p = base;
-                p.top_k = top_k == 65 ? 100 : top_k == 66 ? -3 : top_k;       // 0, 100 and -3 mean 64
-                p.top_p = (top_k & 1) ? 0.5f : 1.0f;                            // both tail branches (NaN: no cut)
+                p.top_k = top_k == 65 ? 100 : top_k == 66 ? -3 : top_k;
+                p.top_p = (top_k & 1) ? 0.5f : 1.0f;
                 p.counter = (uint64_t) top_k;
                 const int k = sampled_k(p.top_k, nv);
                 const std::vector<int> got =
@@ -1255,18 +1080,11 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        // the fixture must reach the sentinel (row 2 has 11 candidates) or it cannot see the "nothing left" rule
         std::printf("  %-34s %s (%d of %d positions differ; %d sentinel positions)\n", "top_k list under ties",
                     wrong || !sentinels ? "*** WRONG ***" : "matches", wrong, probes, sentinels);
         bad += wrong + (sentinels == 0);
     }
 
-    // ---- fixture 17: SAMPLED DRAWS UNDER TIES.  The realistic chain - finite logits on half steps,
-    // so dozens of tokens share each value near the top - through every stage: top_k 1 / 20 / 64, top_p 0.9 / 1,
-    // min_p 0 / 0.05, a hot temperature that spreads the draws over the whole list, penalties off and on (half of
-    // each window on the row's head, so they reorder it).  17 rows (the split's scratch is first sized for 16: this
-    // regrows it), on the legacy stream and on a created one.  Observability: some picks must be tokens that tie
-    // with another kept token, or the tie rule would go untested.
     {
         const int T = 17, H = 64;
         dpct::queue_ptr cs = &dpct::get_in_order_queue();
@@ -1280,7 +1098,7 @@ int main(int argc, char** argv) {
             std::vector<float> l((size_t) nv * T);
             for (auto& v : l) v = std::floor(g(rng) * 2.0f) / 2.0f;
             if (nv == 512)
-                for (auto& v : l) v = std::floor(v / 2.0f);                    // whole steps: a few big tie groups
+                for (auto& v : l) v = std::floor(v / 2.0f);
             std::vector<int> hist((size_t) T * H);
             for (int t = 0; t < T; ++t) {
                 const float* row = l.data() + (size_t) t * nv;
@@ -1343,11 +1161,6 @@ int main(int argc, char** argv) {
         bad += wrong + (tied == 0);
     }
 
-    // ---- fixture 18: THE DEFAULT PATH'S AUTOMATIC FALLBACKS.  (a) A stream under graph capture
-    // (ThreadLocal mode) gets the one-block kernel, penalty bitmap in dynamic shared memory, inside the graph: the
-    // capture must succeed and the replayed graph (twice) must pick the mirror's tokens; the same stream uncaptured
-    // then takes the split path (its scratch is first allocated after the capture) and picks the same.  (b) More
-    // rows than a split launch takes (64) fall back to one block; exactly 64 stay split.
     {
         int wrong = 0, draws = 0;
         const int H = 64;

@@ -1,4 +1,3 @@
-// src/spec/suffix_drafter.cpp - see include/strata/spec/suffix_drafter.hpp.
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <algorithm>
@@ -13,13 +12,13 @@ uint64_t mix(uint64_t x) {
     x *= 0xc4ceb9fe1a85ec53ull;
     return x ^ (x >> 33);
 }
-}  // namespace
+}
 
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)),
       sam_cap_(std::max<size_t>(capacity_tokens * 2 + 16, 2048)) {
     size_t cap = 1;
-    while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
+    while (cap < capacity_tokens * 2) cap <<= 1;
     table_.assign(cap, Slot{});
     mask_ = cap - 1;
     hist_.reserve(capacity_tokens);
@@ -68,11 +67,7 @@ void SuffixDrafter::sam_extend(int32_t tok, uint32_t pos) {
 }
 
 bool SuffixDrafter::sam_best_match(size_t cur, int& out_len, size_t& out_end) const {
-    // Walk backward from `cur` up to `max_match_` tokens using the SAM built over hist_[0..cur-1]
-    // (or the full SAM when cur == hist_.size()-1 and sam_last_ is at cur, where the link of
-    // sam_last_ is guaranteed to have end_pos < cur!).
     if (sam_.size() <= 1 || cur < (size_t) min_match_) return false;
-    // Direct O(1) check when matching the live history suffix (sam_last_ was just extended at cur):
     if (cur + 1 == hist_.size() && sam_[sam_last_].end_pos == (uint32_t) cur) {
         int st = sam_[sam_last_].link;
         if (st > 0 && sam_[st].end_pos < (uint32_t) cur) {
@@ -85,8 +80,6 @@ bool SuffixDrafter::sam_best_match(size_t cur, int& out_len, size_t& out_end) co
         }
         return false;
     }
-    // General fallback (e.g. propose_after with extra tokens, or after sam_cap_ reached):
-    // walk forward from the earliest window start [cur - max_match_ + 1 .. cur] through the SAM.
     const size_t start = (cur + 1 > (size_t) max_match_) ? (cur + 1 - (size_t) max_match_) : 0;
     int st = 0, len = 0;
     for (size_t i = start; i <= cur; ++i) {
@@ -120,7 +113,7 @@ bool SuffixDrafter::sam_best_match(size_t cur, int& out_len, size_t& out_end) co
 
 uint64_t SuffixDrafter::key_at(size_t end) const {
     const uint64_t a = (uint32_t) hist_[end - 2], b = (uint32_t) hist_[end - 1], c = (uint32_t) hist_[end];
-    return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;   // never 0
+    return mix(a * 0x9E3779B97F4A7C15ull ^ mix(b + 0x632BE59BD9B4E019ull) ^ (c << 1)) | 1ull;
 }
 
 SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
@@ -133,7 +126,7 @@ SuffixDrafter::Slot* SuffixDrafter::find_slot(uint64_t key, bool insert) {
             return &s;
         }
     }
-    return nullptr;                                         // table full: the history outgrew its capacity
+    return nullptr;
 }
 
 void SuffixDrafter::append(const int32_t* tokens, size_t n) {
@@ -161,14 +154,12 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     if (s != nullptr) {
         for (int w = 0; w < s->n; ++w) {
             const size_t p = s->pos[w];
-            if (p >= cur) continue;                             // the current suffix itself
+            if (p >= cur) continue;
             int len = 0;
             while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-            if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+            if (len > best_len) { best_len = len; best_end = p; }
         }
     }
-    // Exact Suffix Automaton check: recovers longer matches when common trigrams overflow the
-    // 4-way bucket in long (up to 1M-token) contexts; trigram table keeps recency on ties.
     int sam_len = 0;
     size_t sam_end = 0;
     if (sam_best_match(cur, sam_len, sam_end) && sam_len > best_len) {
@@ -178,14 +169,12 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     if (best_len < min_match_) return 0;
     last_match_ = best_len;
     int k = 0;
-    // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.
     for (size_t q = best_end + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
     return k;
 }
 
 int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out) {
     if (n_extra <= 0) return propose(max_k, out);
-    // the index holds the history's trigrams only: appended without indexing, the extra tokens just form the suffix
     const size_t n0 = hist_.size();
     hist_.insert(hist_.end(), extra, extra + n_extra);
     const int k = propose(max_k, out);
@@ -193,4 +182,4 @@ int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, i
     return k;
 }
 
-}  // namespace strata::spec
+}

@@ -1,33 +1,3 @@
-// src/kernels/mmvq_multi_parity.cpp - the multi_exact contract of native_mmvq, tested bitwise.
-//
-//     build/mmvq_multi_parity
-//
-// WHY IT EXISTS.  `include/strata/kernels/native_mmvq.hpp` says of `native_mmvq_set_multi_exact`:
-//
-//     "true (default): the ncols == 1 layout, every column bitwise equal to a single-column call"
-//
-// and `include/strata/core/verify.hpp` counts "multi-column MMVQ in exact mode" among the reasons the verify window
-// produces what greedy decode would, bit for bit.  Nothing tested that sentence: `iq_parity` calls `native_mmvq`
-// with two columns and compares against a float64 reference at 2e-2, which cannot see a difference between one
-// column and T columns.
-//
-// WHAT IT COMPARES.  The SAME Q8_1 bytes: one T-column call against T single-column calls, each reading column j
-// from the same buffer (the header: "its Q8_1 blocks at j * n_in / 32").  The quantization is shared, so the only
-// thing under test is how the columns are laid out.
-//
-// THE DATA.  The weights are random bytes, except each block's fp16 scales (`d`, and `dmin` where the format has
-// one), which are rewritten as normal fp16 values in +-[2^-10, 2^-5): random bytes there would put inf and NaN in
-// the outputs, and on the GPU every NaN comes out as the same canonical bit pattern, so a NaN output compares equal
-// whatever operations produced it and proves nothing.  With finite scales and finite normal activations (the
-// precondition the header puts on the input) every output is finite, and a non-finite one fails the test.
-//
-// THE NEGATIVE CONTROL.  The same comparison with `multi_exact` off must find differences, or the test has no power
-// and its pass means nothing.  Where it has power depends on T: in `native_mmvq.cu` the generic layout uses
-// `NW = NCOLS <= 4 ? 4 : 2` warps, and with `WARPS = 4` and `BPI = F::BPI * NW / WARPS` it coincides with the
-// exact layout at T <= 4.  So the control is ASSERTED on T > 4 for every case, and at T <= 4 its silence is
-// reported as that coincidence rather than skipped.  The control needs a row long enough for the two layouts to
-// group blocks differently: IQ4_XS takes 16 blocks per iteration with 4 warps and 8 with 2, so at n_in = 2048 (8
-// blocks of 256) each thread holds at most one block in both layouts and they coincide; its case uses n_in = 4096.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -46,32 +16,29 @@ namespace {
 
 struct Case {
     const char* name;
-    int type;          // stable GGML type id, from the list in native_mmvq.hpp
+    int type;
     int n_in;
     int n_out;
-    int block_elems;   // elements per weight block
+    int block_elems;
     int block_bytes;
-    int scale_at[2];   // byte offsets of the block's fp16 scales in native_mmvq.cu's block structs; -1 = none
+    int scale_at[2];
 };
 
-// the types a head or a projection can have in this model
 const Case CASES[] = {
-    {"Q4_0", 2, 2048, 512, 32, 18, {0, -1}},          // Q40Block: half d
-    {"Q8_0", 8, 2048, 512, 32, 34, {0, -1}},          // Q80Block: half d
-    {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},        // Q4KBlock: half2 dm
-    {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},        // Q5KBlock: half2 dm
-    {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},     // Q6KBlock: half d after ql, qh, scales
-    {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},     // IQ4XSBlock: half d; n_in 4096, see THE NEGATIVE CONTROL
+    {"Q4_0", 2, 2048, 512, 32, 18, {0, -1}},
+    {"Q8_0", 8, 2048, 512, 32, 34, {0, -1}},
+    {"Q4_K", 12, 2048, 512, 256, 144, {0, 2}},
+    {"Q5_K", 13, 2048, 512, 256, 176, {0, 2}},
+    {"Q6_K", 14, 2048, 512, 256, 210, {208, -1}},
+    {"IQ4_XS", 23, 4096, 512, 256, 136, {0, -1}},
     {"Q5_K wide", 13, 4096, 2048, 256, 176, {0, 2}},
 };
 
-// a normal fp16 in +-[2^-10, 2^-5): exponent field 5..9 (bias 15), any mantissa, either sign
 uint16_t sane_half(std::mt19937& rng) {
     const uint32_t r = rng();
     return (uint16_t) (((r >> 31) << 15) | ((5u + (r >> 10) % 5u) << 10) | (r & 0x3ffu));
 }
 
-// T = 4 is the last width where the two layouts coincide, T = 5 the first where they differ
 const int WIDTHS[] = {1, 2, 3, 4, 5, 6, 8};
 constexpr int COINCIDE_MAX_T = 4;
 
@@ -81,14 +48,12 @@ bool ck(cudaError_t e, const char* what) {
     return false;
 }
 
-// Returns the number of outputs that differ bit for bit; counts the non-finite outputs and the differences on
-// outputs that are finite in both paths.
 long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, long long& diff_finite, bool& ran) {
     ran = false;
     if (!strata::kernels::native_mmvq_supported(c.type)) return -1;
 
     const std::size_t wbytes = strata::kernels::native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
-    const std::size_t qcol = strata::kernels::native_q8_1_bytes(c.n_in, 1);   // Q8_1 bytes of ONE column
+    const std::size_t qcol = strata::kernels::native_q8_1_bytes(c.n_in, 1);
     const std::size_t qall = strata::kernels::native_q8_1_bytes(c.n_in, T);
     if (qall != qcol * (std::size_t) T) {
         std::printf("%-12s T=%d: the Q8_1 bytes of T columns (%zu) are not T times those of one (%zu): the test "
@@ -129,7 +94,6 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
         !ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "copy x"))
         return -1;
 
-    // ONE quantization, shared by both paths: the quantization is not under test
     strata::kernels::quantize_q8_1_rows(dx, T, c.n_in, xq, s);
     if (!ck(cudaStreamSynchronize(s), "quantize")) return -1;
 
@@ -169,9 +133,9 @@ long long compare(const Case& c, int T, cudaStream_t s, long long& nonfinite, lo
 }
 
 struct Totals {
-    long long checked = 0, diff = 0, diff_finite = 0, nonfinite = 0;   // all widths
-    long long diff_finite_wide = 0;                                     // T > COINCIDE_MAX_T only
-    int powerless_cases = 0;   // cases where the control found no difference at any T > COINCIDE_MAX_T
+    long long checked = 0, diff = 0, diff_finite = 0, nonfinite = 0;
+    long long diff_finite_wide = 0;
+    int powerless_cases = 0;
 };
 
 int sweep(bool exact, cudaStream_t s, Totals& t) {
@@ -208,19 +172,15 @@ int sweep(bool exact, cudaStream_t s, Totals& t) {
     return bad;
 }
 
-}  // namespace
+}
 
-// A11 STRATA_MMVQ_BUNCH: the q|k|v (three widths) and qkv|z (two widths) bundles against the sequential
-// native_mmvq calls on the SAME q8_1 bytes - bitwise, every output, 2-8 columns.  The MiMo v2 shapes ride
-// along (2026-11-05 dense-prefill design): q 12288 rows, k|v 768 (full) and 1536 (swa) rows, all at
-// n_in = 4096; the engine's verify windows reach T = 8, so the sweep does too.
 int bunch_parity(cudaStream_t s) {
     struct B { int n_out; };
     const struct { int n_in; int m; B b[3]; } cases[] = {
-        {2560, 3, {{2048}, {512}, {512}}},   // QSA q|k|v
-        {2560, 2, {{10240}, {640}, {0}}},    // GDN qkv|z
-        {4096, 3, {{12288}, {768}, {768}}},   // MiMo q|k|v, full-attention layer
-        {4096, 3, {{12288}, {1536}, {1536}}}, // MiMo q|k|v, SWA layer
+        {2560, 3, {{2048}, {512}, {512}}},
+        {2560, 2, {{10240}, {640}, {0}}},
+        {4096, 3, {{12288}, {768}, {768}}},
+        {4096, 3, {{12288}, {1536}, {1536}}},
     };
     int fails = 0;
     for (const auto& c : cases)
@@ -245,7 +205,7 @@ int bunch_parity(cudaStream_t s) {
                 hw[m].resize(wb);
                 for (auto& b : hw[m]) b = (uint8_t) (rng() & 0xff);
                 const std::size_t nb = (std::size_t) c.b[m].n_out * (std::size_t) (c.n_in / 32);
-                for (std::size_t k = 0; k < nb; ++k) {   // the Q80Block's half d at offset 0, finite scales
+                for (std::size_t k = 0; k < nb; ++k) {
                     const uint16_t h = sane_half(rng);
                     std::memcpy(&hw[m][k * 34], &h, 2);
                 }
@@ -284,20 +244,6 @@ int bunch_parity(cudaStream_t s) {
     return fails;
 }
 
-// ---- P2/P1 (2026-11-05 dense-prefill design) -------------------------------------------------------
-//
-// wide_parity covers, all bitwise on finite outputs:
-//   * native_q8_0_mmvq_wide at NCOLS 16/32 vs the engine's TODAY path (8-column native_mmvq tiles) on the
-//     SAME q8_1 image - the MiMo dense shapes q 12288, kv 768/1536 (n_in 4096) and o 4096 (n_in 8192), with
-//     bounded normals and a saturation-scale magnitude pass, every output column checked written (sentinel);
-//   * native_mmvq_bunch_wide (q|k|v, one launch) vs those same per-matrix tiles;
-//   * P1's shared image: quantizing 32 columns at once == 8 at a time == 1 at a time, byte for byte;
-//   * P1's decode fallback: quantize once + native_q8_0_mmvq(1) == native_q8_0_f32(1);
-//   * native_q8_0_f32_wide == native_quantize_q8_1 + native_q8_0_mmvq_wide (and its quantized bytes);
-//   * the decline guards: multi_exact off (a declined f32_wide leaves the caller's scratch UNTOUCHED - no
-//     enqueue happens before eligibility is decided), a Q8_0-packed-registered weight, wrong widths (8/24),
-//     and STRATA_TSUM=1 / a gfx906 wave build, where the wide entries MUST decline (the exact-layout
-//     comparisons run only where the exact layout is the baseline).
 namespace {
 
 bool wide_env_allows() {
@@ -305,7 +251,7 @@ bool wide_env_allows() {
     if (t && std::string(t) == "1") return false;
 #if defined(STRATA_HIP_GFX906)
     const char* w = std::getenv("STRATA_MMVQ_WAVE");
-    if (!(w && std::string(w) == "0")) return false;   // the wave kernels are the baseline there
+    if (!(w && std::string(w) == "0")) return false;
 #endif
     return true;
 }
@@ -315,14 +261,14 @@ std::vector<uint8_t> q8_0_weights(std::mt19937& rng, int n_in, int n_out) {
     std::vector<uint8_t> w(wb);
     for (auto& b : w) b = (uint8_t) (rng() & 0xff);
     const std::size_t nb = (std::size_t) n_out * (std::size_t) (n_in / 32);
-    for (std::size_t k = 0; k < nb; ++k) {   // Q80Block: a finite fp16 d at offset 0 (the file's data policy)
+    for (std::size_t k = 0; k < nb; ++k) {
         const uint16_t h = sane_half(rng);
         std::memcpy(&w[k * 34], &h, 2);
     }
     return w;
 }
 
-}  // namespace
+}
 
 int wide_parity(cudaStream_t s) {
     using strata::kernels::native_mmvq;
@@ -332,19 +278,18 @@ int wide_parity(cudaStream_t s) {
     using strata::kernels::native_q8_0_mmvq_wide;
     using strata::kernels::native_q8_1_bytes;
     using strata::kernels::native_quantize_q8_1;
-    constexpr uint32_t SENTINEL = 0x7f7f7f7fu;   // cudaMemset 0x7f: ~3.4e38, unreachable for this data
+    constexpr uint32_t SENTINEL = 0x7f7f7f7fu;
     int fails = 0;
     const bool allow = wide_env_allows();
     if (!allow)
         std::printf("\nwide: STRATA_TSUM=1 or a gfx906 wave build - the wide entries must DECLINE here; the "
                     "bitwise sections need the exact layout (on gfx906: STRATA_MMVQ_WAVE=0).\n");
 
-    // ---- the single-matrix wide launch vs today's 8-column tiles -------------------------------
     struct S { int n_in, n_out; const char* what; };
     std::vector<S> shapes = {{4096, 12288, "q"}, {4096, 768, "kv-full"}, {4096, 1536, "kv-swa"},
                              {8192, 4096, "o"}};
     const char* lm = std::getenv("STRATA_PARITY_LM");
-    if (lm && lm[0] == '1') shapes.push_back({4096, 152576, "lm_head"});   // ~633 MB of weights: opt-in
+    if (lm && lm[0] == '1') shapes.push_back({4096, 152576, "lm_head"});
     for (const S& sh : shapes)
         for (int ncols : {16, 32})
             for (float scale : {1.0f, 1000.0f}) {
@@ -353,7 +298,7 @@ int wide_parity(cudaStream_t s) {
                 const std::vector<uint8_t> w = q8_0_weights(rng, sh.n_in, sh.n_out);
                 std::vector<float> x((std::size_t) ncols * sh.n_in);
                 std::normal_distribution<float> nd(0.f, 1.f);
-                for (auto& v : x) v = nd(rng) * scale;   // bounded, then saturation-scale magnitudes
+                for (auto& v : x) v = nd(rng) * scale;
                 const std::size_t qall = strata::kernels::native_q8_1_wide_bytes(sh.n_in, ncols);
                 const std::size_t qcol = native_q8_1_bytes(sh.n_in, 1);
                 const std::size_t ybytes = (std::size_t) ncols * sh.n_out * 4;
@@ -371,8 +316,8 @@ int wide_parity(cudaStream_t s) {
                 if (!ck(cudaMemset(ywide, 0x7f, ybytes), "wide sentinel") ||
                     !ck(cudaMemset(ybase, 0x7f, ybytes), "base sentinel"))
                     return 1;
-                strata::kernels::native_quantize_q8_1_wide(dx, xq, sh.n_in, ncols, s);   // ONE image, shared by both paths
-                for (int r = 0; r < ncols; r += 8)   // today's engine loop: 8-column native_mmvq tiles
+                strata::kernels::native_quantize_q8_1_wide(dx, xq, sh.n_in, ncols, s);
+                for (int r = 0; r < ncols; r += 8)
                     native_mmvq(8, dw, (const uint8_t*) xq + (std::size_t) r * qcol,
                                 ybase + (std::size_t) r * sh.n_out, sh.n_in, sh.n_out, 8, s);
                 const bool ran = native_q8_0_mmvq_wide(dw, xq, ywide, sh.n_in, sh.n_out, ncols, s);
@@ -405,7 +350,6 @@ int wide_parity(cudaStream_t s) {
                 cudaFree(ybase);
             }
 
-    // ---- the q|k|v bundle at 16/32: one launch vs the same per-matrix 8-column tiles -------------
     const struct { int n_out[3]; const char* what; } bq[] = {{{12288, 768, 768}, "full"},
                                                              {{12288, 1536, 1536}, "swa"}};
     for (const auto& c : bq)
@@ -470,7 +414,6 @@ int wide_parity(cudaStream_t s) {
             cudaFree(dx);
         }
 
-    // ---- P1's shared image: 32 columns at once == 8 at a time == 1 at a time, byte for byte -------
     if (allow) {
         const int n_in = 4096, ncols = 32;
         std::mt19937 rng(31337u);
@@ -506,7 +449,6 @@ int wide_parity(cudaStream_t s) {
         cudaFree(q1);
     }
 
-    // ---- P1's decode fallback: quantize once + mmvq(1) == native_q8_0_f32(1) ---------------------
     if (allow)
         for (const S& sh : std::vector<S>{{4096, 12288, "q"}, {4096, 768, "k/v-full"}, {4096, 1536, "k/v-swa"},
                                           {8192, 4096, "o"}}) {
@@ -528,8 +470,8 @@ int wide_parity(cudaStream_t s) {
             if (!ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "nc1 copy w") ||
                 !ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "nc1 copy x"))
                 return 1;
-            strata::kernels::native_q8_0_f32(dw, dx, qa, ya, sh.n_in, sh.n_out, 1, s);   // today's call
-            native_quantize_q8_1(dx, qb, sh.n_in, 1, s);                                 // the shared quantization
+            strata::kernels::native_q8_0_f32(dw, dx, qa, ya, sh.n_in, sh.n_out, 1, s);
+            native_quantize_q8_1(dx, qb, sh.n_in, 1, s);
             strata::kernels::native_q8_0_mmvq(dw, qb, yb, sh.n_in, sh.n_out, 1, s);
             if (!ck(cudaStreamSynchronize(s), "nc1 sync")) return 1;
             std::vector<uint32_t> a((std::size_t) sh.n_out), b(a.size());
@@ -551,7 +493,6 @@ int wide_parity(cudaStream_t s) {
             cudaFree(yb);
         }
 
-    // ---- the composed entry == its parts, including the quantized image --------------------------
     if (allow) {
         const int n_in = 4096, n_out = 12288, ncols = 32;
         std::mt19937 rng(6060u);
@@ -599,10 +540,7 @@ int wide_parity(cudaStream_t s) {
         cudaFree(yb);
     }
 
-    // ---- decline guards ---------------------------------------------------------------------------
     {
-        // multi_exact off: every new entry declines, bunch_supported reports false, and a declined
-        // f32_wide does not even enqueue the quantize (the caller's scratch bytes stay as they were)
         native_mmvq_set_multi_exact(false);
         if (strata::kernels::native_mmvq_bunch_supported(8, 4096, 4)) {
             std::printf("guard: bunch_supported true under multi_exact off - FAIL\n");
@@ -650,8 +588,7 @@ int wide_parity(cudaStream_t s) {
         native_mmvq_set_multi_exact(true);
     }
     {
-        // a Q8_0-packed-registered weight (STRATA_Q8_PACKED): the wide entries and the bunch decline
-        const int n_in = 1024, n_out = 2048;   // inside native_q8_0_packed_eligible's window
+        const int n_in = 1024, n_out = 2048;
         std::mt19937 rng(78u);
         const std::vector<uint8_t> w = q8_0_weights(rng, n_in, n_out);
         const std::size_t qall = strata::kernels::native_q8_1_wide_bytes(n_in, 32);
@@ -683,9 +620,8 @@ int wide_parity(cudaStream_t s) {
         cudaFree(y1);
         cudaFree(y2);
     }
-    {   // misaligned pointers, n_out3 < 0 and a grid sum past dim3.x/int all decline BEFORE any enqueue -
-        // the bool contract, not a throw; odd pointers never reach the registry lookup or CUDA
-        void* odd = reinterpret_cast<void*>(0x10002);   // 2-byte aligned only
+    {
+        void* odd = reinterpret_cast<void*>(0x10002);
         void* aligned = reinterpret_cast<void*>(0x10000);
         float* odd_y = reinterpret_cast<float*>(0x1000a);
         const bool ok = !native_q8_0_mmvq_wide(odd, aligned, odd_y, 4096, 768, 32, s) &&
@@ -699,16 +635,16 @@ int wide_parity(cudaStream_t s) {
                         !native_mmvq_bunch_wide(8, aligned, aligned, nullptr, odd, odd_y, odd_y, nullptr, 4096,
                                                 768, 768, 0, 32, s) &&
                         !native_mmvq_bunch_wide(8, aligned, aligned, nullptr, aligned, odd_y, odd_y, nullptr,
-                                                4096, 768, 768, -1, 32, s) &&   // n_out3 < 0: rejected
-                        !native_q8_0_mmvq_wide(aligned, aligned, odd_y, 4096, 0, 32, s) &&   // n_out <= 0
+                                                4096, 768, 768, -1, 32, s) &&
+                        !native_q8_0_mmvq_wide(aligned, aligned, odd_y, 4096, 0, 32, s) &&
                         !native_q8_0_mmvq_wide(aligned, aligned, reinterpret_cast<float*>(aligned), 4096, 768,
-                                                32, nullptr) &&   // null stream
+                                                32, nullptr) &&
                         !native_mmvq_bunch_wide(8, aligned, aligned, aligned, aligned,
                                                 reinterpret_cast<float*>(0x10000),
                                                 reinterpret_cast<float*>(0x10000),
                                                 reinterpret_cast<float*>(0x10000), 4096, 2147483647,
                                                 2147483647, 2147483647, 32,
-                                                s);   // summed grid > dim3.x: rejected in 64 bits
+                                                s);
         if (!ok) {
             std::printf("guard: alignment / n_out3 / overflow rejections wrong - FAIL\n");
             ++fails;
@@ -716,9 +652,8 @@ int wide_parity(cudaStream_t s) {
             std::printf("guard: misaligned ptrs, n_out3 < 0, null stream and grid overflow all decline\n");
         }
     }
-    {   // the width table: 8 and 24 are not wide (the 1..8 cap elsewhere is untouched); bunch_supported
-        // answers its own table under the default layout
-        void* dummy = reinterpret_cast<void*>(16);   // eligibility-only calls never enqueue
+    {
+        void* dummy = reinterpret_cast<void*>(16);
         const bool widths_ok = !native_q8_0_mmvq_wide(dummy, dummy, nullptr, 4096, 768, 8, s) &&
                                !native_q8_0_mmvq_wide(dummy, dummy, nullptr, 4096, 768, 24, s);
         bool table_ok = widths_ok;
@@ -746,8 +681,8 @@ int main() {
     Totals on, off;
     const int bad = sweep(true, s, on);
     const int bad_off = sweep(false, s, off);
-    strata::kernels::native_mmvq_set_multi_exact(true);   // back to the default
-    const int bad_wide = wide_parity(s);   // the default layout restored: wide needs it
+    strata::kernels::native_mmvq_set_multi_exact(true);
+    const int bad_wide = wide_parity(s);
 
     std::printf("\nmulti_exact on:   %lld outputs compared, %lld differ bitwise, %lld non-finite\n",
                 on.checked, on.diff, on.nonfinite);
@@ -778,12 +713,7 @@ int main() {
                     bad, bad_off);
         return 1;
     }
-    // THE NEGATIVE CONTROL, asserted where it can see something: past T = 4 the generic layout is a different one,
-    // so if it still finds no difference the comparison cannot tell the layouts apart and the pass proves nothing.
 #if defined(STRATA_HIP_GFX906)
-    // gfx906: the wave64 layout (one wavefront per row) is the same kernel for every column count, so multi_exact
-    // has nothing to switch and the control cannot see a difference.  The control with power is the CUDA layout:
-    // ctest's mmvq_multi_parity_cuda_layout runs this with STRATA_MMVQ_WAVE=0.
     if (off.powerless_cases != 0 && !(std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0")) {
         std::printf("\nmmvq_multi_parity: ok (gfx906 wave64 layout: every column count runs the same exact kernel, "
                     "so the negative control has no other layout to find; mmvq_multi_parity_cuda_layout checks it).\n");

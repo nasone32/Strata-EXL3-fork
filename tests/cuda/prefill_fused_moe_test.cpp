@@ -1,14 +1,3 @@
-// prefill_fused_moe_test - #136: the fused int8 expert kernels of the prompt path (moe_fused.hpp, STRATA_PF_FUSED=1)
-// on random Strata Q2_0 expert blobs and random routing, against
-//   - a double-precision reference: the dequantized weights times the FP32 activations (gate/up, SwiGLU, down), and
-//   - the MMQ path in prefill.cpp's sequence (gather_strata_q2 into 16-expert groups, q8_1 of the slots' activations,
-//     gate/up, SwiGLU, q8_1 of H, down).
-// Both round the activations and H to int8 per 32 values, differently, so this is not a bitwise test: the fused
-// path's error against the reference has to be comparable to MMQ's own (at most 1.5x its RMS and 2x its worst row).
-// Part 1 (reference): 256 tokens over 64 experts, skewed routing - experts with 0 rows, with one, with several 64-row
-// tiles - an all-zero token, per-expert blobs at unrelated addresses, three launches of different expert ranges.
-// Part 2 (timing): one layer at a real chunk (2048 tokens, 512 experts, top 10) on both paths, with their agreement.
-// Exit 77 without a CUDA device of sm_80 or newer.
 #include "strata/prefill/moe_fused.hpp"
 #include "strata/prefill/moe_mmq.hpp"
 
@@ -32,7 +21,7 @@ namespace {
 namespace mmq = strata::prefill::mmq;
 namespace fused = strata::prefill::fused;
 
-constexpr int N = 2560, FF = 640, K = 10, GROUP = 16, Q2 = 42;   // GGML_TYPE_Q2_0
+constexpr int N = 2560, FF = 640, K = 10, GROUP = 16, Q2 = 42;
 constexpr size_t BLOB = 1382400, O_D_CODES = (size_t) 1280 * 640, O_GU_SC = O_D_CODES + (size_t) 2560 * 160,
                  O_D_SC = O_GU_SC + (size_t) 1280 * 40 * 2;
 
@@ -49,7 +38,6 @@ struct Dev {
     template <typename T> T* as() const { return (T*) p; }
 };
 
-// a Strata Q2_0 blob: random codes, scales in [0.004, 0.03] (a 2-bit expert's range)
 std::vector<uint8_t> make_blob(std::mt19937& rng) {
     std::vector<uint8_t> b(BLOB);
     std::uniform_int_distribution<int> byte(0, 255);
@@ -62,7 +50,6 @@ std::vector<uint8_t> make_blob(std::mt19937& rng) {
     return b;
 }
 
-// the blob's weights as floats: gate/up [1280][2560] (interleaved rows), down [2560][640]
 void dequant(const std::vector<uint8_t>& b, std::vector<float>& gu, std::vector<float>& dn) {
     auto row = [&](size_t codes, size_t ld, size_t scales, int nb, int r, float* out) {
         for (int k = 0; k < nb * 64; ++k) {
@@ -78,7 +65,6 @@ void dequant(const std::vector<uint8_t>& b, std::vector<float>& gu, std::vector<
     for (int r = 0; r < N; ++r) row(O_D_CODES, 160, O_D_SC, 10, r, dn.data() + (size_t) r * FF);
 }
 
-// activations: N(0, 1) with a few large values (the hidden state has outliers); token `zero` all zero
 std::vector<float> make_x(int T, std::mt19937& rng, int zero) {
     std::vector<float> x((size_t) T * N);
     std::normal_distribution<float> nd(0.0f, 1.0f);
@@ -88,7 +74,6 @@ std::vector<float> make_x(int T, std::mt19937& rng, int zero) {
     return x;
 }
 
-// K distinct experts per token; `hot` > 0 skews the first choices towards the lowest ids
 std::vector<int32_t> make_ids(int T, int E, std::mt19937& rng, int hot, int unused) {
     std::vector<int32_t> ids((size_t) T * K);
     std::uniform_int_distribution<int> any(0, E - 1 - unused);
@@ -107,8 +92,8 @@ std::vector<int32_t> make_ids(int T, int E, std::mt19937& rng, int hot, int unus
 }
 
 struct Routing {
-    std::vector<int32_t> cnt, off, src;   // per expert; sorted row -> token (rows in pair order within an expert)
-    std::vector<int32_t> row_of;          // pair -> sorted row
+    std::vector<int32_t> cnt, off, src;
+    std::vector<int32_t> row_of;
 };
 Routing sort_rows(const std::vector<int32_t>& ids, int E) {
     Routing r;
@@ -127,8 +112,6 @@ Routing sort_rows(const std::vector<int32_t>& ids, int E) {
     return r;
 }
 
-// MMQ, as prefill.cpp runs it: per group of 16 routed experts a gather, gate/up, SwiGLU, q8_1 of H, down.  Returns
-// Dm [rows][N] in sorted-row order.
 struct MmqBufs {
     Dev xq, gu, h, hq, dm, ident, bounds, grp_gu, grp_d;
     MmqBufs(int64_t rows, int E)
@@ -181,7 +164,6 @@ void run_mmq(mmq::Context& ctx, MmqBufs& b, const Routing& r, const float* x_dev
     }
 }
 
-// the fused path: quantize, group on the device, then launches over expert ranges `cuts` (e.g. {0, 20, 64})
 struct FusedBufs {
     Dev xa, ha, dm, scratch, slot, src, ids;
     FusedBufs(int T, int64_t rows, int E)
@@ -206,9 +188,8 @@ void run_fused(FusedBufs& b, const float* x_dev, int T, int E, const std::vector
 }
 
 struct Err {
-    double rms = 0, worst = 0;   // RMS error / RMS of the reference; the worst row's max |error| / its max |ref|
+    double rms = 0, worst = 0;
 };
-// y_a[row_a(i)] against y_b[row_b(i)] for every pair i (rows of N values)
 template <typename RA, typename RB>
 Err compare(const std::vector<float>& a, RA row_a, const std::vector<float>& b, RB row_b, size_t pairs) {
     double e2 = 0, r2 = 0;
@@ -226,7 +207,7 @@ Err compare(const std::vector<float>& a, RA row_a, const std::vector<float>& b, 
             mr = std::max(mr, (double) std::fabs(yb[o]));
         }
         if (mr > 0) out.worst = std::max(out.worst, me / mr);
-        else if (me > 0) out.worst = 1e30;   // a zero row must stay exactly zero
+        else if (me > 0) out.worst = 1e30;
     }
     out.rms = r2 > 0 ? std::sqrt(e2 / r2) : 0;
     return out;
@@ -243,7 +224,6 @@ std::vector<int32_t> download_i(const Dev& d, size_t n) {
     return h;
 }
 
-// part 1: against the double-precision reference
 void reference_part(cudaStream_t s) {
     constexpr int T = 256, E = 64, ZERO = 77;
     std::mt19937 rng(136);
@@ -252,13 +232,13 @@ void reference_part(cudaStream_t s) {
     std::vector<const uint8_t*> blob((size_t) E);
     for (int e = 0; e < E; ++e) {
         host[(size_t) e] = make_blob(rng);
-        dev.push_back(std::make_unique<Dev>(BLOB + 4096 * (size_t) (e % 3)));   // unrelated addresses
-        uint8_t* p = dev.back()->as<uint8_t>() + 256 * (size_t) (e % 3);       // 16-byte aligned, not 512
+        dev.push_back(std::make_unique<Dev>(BLOB + 4096 * (size_t) (e % 3)));
+        uint8_t* p = dev.back()->as<uint8_t>() + 256 * (size_t) (e % 3);
         ck(cudaMemcpy(p, host[(size_t) e].data(), BLOB, cudaMemcpyHostToDevice), "blob");
         blob[(size_t) e] = p;
     }
     const std::vector<float> x = make_x(T, rng, ZERO);
-    const std::vector<int32_t> ids = make_ids(T, E, rng, 2, 4);   // experts 0, 1 hot (several tiles), 60-63 unused
+    const std::vector<int32_t> ids = make_ids(T, E, rng, 2, 4);
     const int64_t rows = (int64_t) T * K;
     const Routing r = sort_rows(ids, E);
     std::printf("reference part: %d tokens, %d experts, rows per expert: max %d, experts without rows %d\n", T, E,
@@ -269,13 +249,11 @@ void reference_part(cudaStream_t s) {
     ck(cudaMemcpy(src_dev.p, r.src.data(), r.src.size() * 4, cudaMemcpyHostToDevice), "src");
     mmq::Context ctx;
     MmqBufs mb(rows, E);
-    // the uploads (legacy stream) must land before the non-blocking stream reads them (S20 found the kernels could run
-    // on all-zero routing otherwise - every pair on one expert: fast and wrong)
     ck(cudaDeviceSynchronize(), "uploads");
     run_mmq(ctx, mb, r, x_dev.as<float>(), src_dev.as<int32_t>(), blob, rows, s);
     FusedBufs fb(T, rows, E);
     ck(cudaMemcpy(fb.ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
-    ck(cudaMemset(fb.dm.p, 0xff, (size_t) rows * N * 4), "sentinel");   // an unwritten row is NaN
+    ck(cudaMemset(fb.dm.p, 0xff, (size_t) rows * N * 4), "sentinel");
     ck(cudaDeviceSynchronize(), "uploads");
     run_fused(fb, x_dev.as<float>(), T, E, {0, 1, 20, E}, blob, s);
     ck(cudaStreamSynchronize(s), "sync");
@@ -284,7 +262,6 @@ void reference_part(cudaStream_t s) {
     for (int64_t i = 0; i < rows; ++i)
         if (fsrc[(size_t) slot[(size_t) i]] != (int32_t) (i / K)) throw std::runtime_error("group: slot/src disagree");
 
-    // the reference, an expert at a time on all cores
     std::vector<float> ref((size_t) rows * N);
     std::vector<std::thread> th;
     const int nth = std::max(1, std::min(16, (int) std::thread::hardware_concurrency()));
@@ -332,17 +309,15 @@ void reference_part(cudaStream_t s) {
         throw std::runtime_error("the fused path's error is not comparable to MMQ's");
 }
 
-// part 2: one layer at a real chunk, timed
 void timing_part(cudaStream_t s) {
     constexpr int T = 2048, E = 512;
     std::mt19937 rng(1360);
     const int64_t rows = (int64_t) T * K;
-    // 512 distinct blobs (708 MB) - the products read each once per tile, as the engine does
     Dev blobs((size_t) E * BLOB);
     {
         std::vector<uint8_t> b = make_blob(rng);
         for (int e = 0; e < E; ++e) {
-            b[(size_t) e * 7919 % O_GU_SC] ^= (uint8_t) e;   // not all equal
+            b[(size_t) e * 7919 % O_GU_SC] ^= (uint8_t) e;
             ck(cudaMemcpy(blobs.as<uint8_t>() + (size_t) e * BLOB, b.data(), BLOB, cudaMemcpyHostToDevice), "blob");
         }
     }
@@ -358,7 +333,7 @@ void timing_part(cudaStream_t s) {
     MmqBufs mb(rows, E);
     FusedBufs fb(T, rows, E);
     ck(cudaMemcpy(fb.ids.p, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice), "ids");
-    ck(cudaDeviceSynchronize(), "uploads");   // the legacy-stream uploads before the timed non-blocking stream
+    ck(cudaDeviceSynchronize(), "uploads");
     cudaEvent_t a, b;
     ck(cudaEventCreate(&a), "event");
     ck(cudaEventCreate(&b), "event");
@@ -371,15 +346,14 @@ void timing_part(cudaStream_t s) {
             ck(cudaEventSynchronize(b), "sync");
             float t = 0;
             ck(cudaEventElapsedTime(&t, a, b), "elapsed");
-            if (rep > 0) ms.push_back(t);   // the first is the warm-up
+            if (rep > 0) ms.push_back(t);
         }
         std::sort(ms.begin(), ms.end());
         return ms[ms.size() / 2];
     };
-    // the engine's batches: up to 128 experts per launch (the streamed ring decides; 4 launches here)
     const float t_mmq = time([&] { run_mmq(ctx, mb, r, x_dev.as<float>(), src_dev.as<int32_t>(), blob, rows, s); });
     const float t_f = time([&] { run_fused(fb, x_dev.as<float>(), T, E, {0, E}, blob, s); });
-    const float t_f1 = time([&] {   // one launch per 16 experts, MMQ's group size
+    const float t_f1 = time([&] {
         std::vector<int> cuts;
         for (int e = 0; e <= E; e += 16) cuts.push_back(e);
         run_fused(fb, x_dev.as<float>(), T, E, cuts, blob, s);
@@ -398,7 +372,7 @@ void timing_part(cudaStream_t s) {
     cudaEventDestroy(b);
     if (efm.rms > 0.05) throw std::runtime_error("the paths disagree at the real shape");
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     try {

@@ -16,8 +16,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (ByteTokenizer, MockEngine, Service, allowed_hosts_of, host_allowed,  # noqa: E402
+from serve.frontend import ChatTemplate
+from serve.server import (ByteTokenizer, MockEngine, Service, allowed_hosts_of, host_allowed,
                           host_name, host_names_for, origin_allowed, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,9 +45,9 @@ class HostNames(unittest.TestCase):
 
     def test_names_from_the_bind_address(self):
         with mock.patch("serve.server.lan_addresses", return_value=["192.168.1.20"]):
-            self.assertEqual(host_names_for("127.0.0.1"), LOCAL)                 # this PC only: nothing else
+            self.assertEqual(host_names_for("127.0.0.1"), LOCAL)
             self.assertEqual(host_names_for("localhost"), LOCAL)
-            names = host_names_for("0.0.0.0")                                    # other devices too
+            names = host_names_for("0.0.0.0")
             self.assertIn(socket.gethostname().lower(), names)
             self.assertIn(socket.gethostname().lower() + ".local", names)
             self.assertIn("192.168.1.20", names)
@@ -64,7 +64,6 @@ class HostCheck(unittest.TestCase):
             self.assertTrue(host_allowed(host, LOCAL | {"box", ".example.org"}), host)
 
     def test_refused(self):
-        # a rebinding page sends its own name; lookalikes of allowed names stay out
         for host in ("evil.example.com", "evil.example.com:8095", "localhost.evil.com", "127.0.0.1.nip.io",
                      "box.evil.com", "xexample.org", "bad host", "a:b:c:d:e:f:g:h:i"):
             self.assertFalse(host_allowed(host, LOCAL | {"box", ".example.org"}), host)
@@ -76,14 +75,13 @@ class HostCheck(unittest.TestCase):
 class OriginCheck(unittest.TestCase):
     def test_accepted(self):
         names = LOCAL | {"box"}
-        self.assertTrue(origin_allowed("http://127.0.0.1:8095", "127.0.0.1:8095", names))      # Strata's own page
-        self.assertTrue(origin_allowed("http://192.168.1.20:8095", "192.168.1.20:8095", names))  # ... by LAN IP
-        self.assertTrue(origin_allowed("http://localhost:3000", "127.0.0.1:8095", names))      # a local app
+        self.assertTrue(origin_allowed("http://127.0.0.1:8095", "127.0.0.1:8095", names))
+        self.assertTrue(origin_allowed("http://192.168.1.20:8095", "192.168.1.20:8095", names))
+        self.assertTrue(origin_allowed("http://localhost:3000", "127.0.0.1:8095", names))
         self.assertTrue(origin_allowed("http://[::1]:3000/", "127.0.0.1:8095", names))
         self.assertTrue(origin_allowed("https://box", "127.0.0.1:8095", names))
         self.assertTrue(origin_allowed("https://chat.example.com", "x", names, ["https://chat.example.com"]))
-        self.assertTrue(origin_allowed("https://any.example.com", "x", names, ["*"]))           # cors_origins ["*"]
-        # browser extensions and desktop apps: no web site can send another scheme than http(s) (or "null")
+        self.assertTrue(origin_allowed("https://any.example.com", "x", names, ["*"]))
         for origin in ("chrome-extension://abcdef", "moz-extension://1234-5678", "app://."):
             self.assertTrue(origin_allowed(origin, "127.0.0.1:8095", names), origin)
 
@@ -134,7 +132,6 @@ class OverHttp(unittest.TestCase):
     def chat_body(self):
         return {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 64}
 
-    # --- Host
     def test_rebinding_name_is_refused_everywhere(self):
         self.start()
         for method, path in (("GET", "/status"), ("GET", "/metrics"), ("GET", "/"), ("GET", "/health"),
@@ -144,7 +141,7 @@ class OverHttp(unittest.TestCase):
             self.assertEqual(code, 403, path)
             if method != "OPTIONS":
                 self.assertIn("allowed_hosts", body["error"]["message"])
-            self.assertEqual(log.count("\n"), 1, path)                          # one log line each
+            self.assertEqual(log.count("\n"), 1, path)
             self.assertIn("evil.example.com", log)
 
     def test_local_names_and_ips_pass(self):
@@ -155,7 +152,7 @@ class OverHttp(unittest.TestCase):
 
     def test_no_host_header_passes(self):
         self.start()
-        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:      # an HTTP/1.0 client
+        with socket.create_connection(("127.0.0.1", self.port), timeout=10) as s:
             s.sendall(b"GET /health HTTP/1.0\r\n\r\n")
             raw = b""
             while chunk := s.recv(65536):
@@ -177,7 +174,6 @@ class OverHttp(unittest.TestCase):
         self.assertIn("api_key", message)
 
     def test_with_a_key_the_host_check_is_off(self):
-        # a rebinding page cannot authenticate; tunnels and proxies that pass their own name on keep working
         self.start(api_key="s3cret")
         tunnel = "random-words.trycloudflare.com"
         self.assertEqual(self.req("GET", "/status", host=tunnel)[0], 401)
@@ -192,10 +188,9 @@ class OverHttp(unittest.TestCase):
         self.start(trusted_origins=["https://strata.example.com"])
         self.assertEqual(self.req("GET", "/status", host="strata.example.com")[0], 200)
 
-    # --- Origin on /v1 without an API key
     def test_curl_and_sdks_without_origin(self):
         self.start()
-        for ctype in ("application/json", "text/plain", None):              # curl -d sends a form type
+        for ctype in ("application/json", "text/plain", None):
             code, body, _ = self.req("POST", "/v1/chat/completions", self.chat_body(),
                                      {"Content-Type": ctype} if ctype else {})
             self.assertEqual(code, 200, ctype)
@@ -219,7 +214,6 @@ class OverHttp(unittest.TestCase):
         for origin in (f"http://127.0.0.1:{self.port}", "http://localhost:3000", "chrome-extension://abcdef"):
             self.assertEqual(self.req("POST", "/v1/chat/completions", self.chat_body(),
                                       {**json_type, "Origin": origin})[0], 200, origin)
-        # a browser page sends JSON; text/plain from a page is the cross-site "simple request" shape
         self.assertEqual(self.req("POST", "/v1/chat/completions", self.chat_body(),
                                   {"Content-Type": "text/plain", "Origin": f"http://127.0.0.1:{self.port}"})[0], 415)
 
@@ -237,7 +231,6 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(self.req("POST", "/v1/chat/completions", self.chat_body(),
                                   {**headers, "Authorization": "Bearer s3cret"})[0], 200)
 
-    # --- /unload and /load
     def test_control_body_arrives_before_the_operation_and_reply(self):
         self.start()
         for body, expected in ((b"{}", 200), (b"{", 400)):
@@ -275,7 +268,6 @@ class OverHttp(unittest.TestCase):
         self.assertEqual(self.req("POST", "/load", {}, {"Content-Type": "application/json",
                                                         "Origin": f"http://127.0.0.1:{self.port}"})[0], 200)
 
-    # --- /slots/0?action=save|restore (session files)
     def test_slots_need_json_from_the_own_page(self):
         self.start()
         body = {"filename": "a.bin"}
@@ -287,7 +279,6 @@ class OverHttp(unittest.TestCase):
             for origin in ("http://evil.example.com", "null"):
                 self.assertEqual(self.req("POST", path, body, {"Content-Type": "application/json",
                                                                "Origin": origin})[0], 403, (path, origin))
-            # JSON without an Origin (curl, scripts) or from the own page reaches the slot API: off here, so 501
             self.assertEqual(self.req("POST", path, body, {"Content-Type": "application/json"})[0], 501, path)
             self.assertEqual(self.req("POST", path, body, {"Content-Type": "application/json",
                                                            "Origin": f"http://127.0.0.1:{self.port}"})[0], 501, path)

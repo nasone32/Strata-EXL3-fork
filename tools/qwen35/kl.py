@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 V = 248320
-EOS = 248046                                    # <|im_end|>
+EOS = 248046
 
 
 def ids(path: Path, key: str) -> list[int]:
@@ -64,7 +64,6 @@ def main() -> int:
         toks = ",".join(map(str, prompt))
         cache = Path(a.cache) if a.cache else out
         f = {k: (out if k == "strata" else cache) / f"{tag}.{k}.full" for k in ("gpu", "cpu", "strata")}
-        # llama.cpp's two runs depend only on the model and the sequence: kept in --out and reused (64 MB each)
         if not f["gpu"].exists():
             run([a.dump, "--model", a.model, "--tokens", toks, "--force", force, "--ngl", "99", "--dump-full-logits",
                  str(f["gpu"])], a.lock, cache / f"{tag}.gpu.log")
@@ -74,8 +73,6 @@ def main() -> int:
         run([a.ref, "--model", a.model, "--tokens", toks, "--force", force, "--dump-full-logits", str(f["strata"]),
              *shlex.split(a.ref_args)], a.lock, out / f"{tag}.strata.log")
         P = log_softmax(np.fromfile(f["gpu"], dtype=np.float32).reshape(-1, V))
-        # the answer: the steps up to and including the first <|im_end|> of the forced sequence (past it the context is
-        # one no chat reaches, and its distributions are the noisiest); "all" keeps every step
         ans = gen.index(EOS) + 1 if EOS in gen else len(P)
         line = f"{tag}: {len(P)} steps ({ans} answer)"
         per = {}

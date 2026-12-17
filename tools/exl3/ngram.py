@@ -56,8 +56,8 @@ def pack_row(states, scale, K: int) -> np.ndarray:
     """Inverse of unpack_row (states (dim,) -> packed ring), for tests and re-packing."""
     states = np.asarray(states, dtype=np.int64).reshape(-1)
     dim = states.shape[0]
-    new_bits = states & ((1 << K) - 1)                          # (dim,)
-    bits = (new_bits[:, None] >> np.arange(K, dtype=np.int64)) & 1   # (dim, K)
+    new_bits = states & ((1 << K) - 1)
+    bits = (new_bits[:, None] >> np.arange(K, dtype=np.int64)) & 1
     words = bits.reshape(dim * K // 16, 16)
     stream = (words << np.arange(16, dtype=np.int64)).sum(-1).astype(np.uint16)
     scale_word = np.array([np.float16(scale)], dtype=np.float16).view(np.int16)

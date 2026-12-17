@@ -154,12 +154,12 @@ def main():
             other = enc(tpl.render([{'role': 'user', 'content': doc('Second long conversation C', a.tokens) + '\n' +
                                      ask}], enable_thinking=False)) if a.mode == 'pair' else None
             for turn in range(1, a.turns + 1):
-                if other is not None and budget:   # C's turn first: A comes back from its snapshot after it
+                if other is not None and budget:
                     out_c = generate(other, a.gen if turn == 1 else 32, f'C{turn}')
                     other = other + out_c + follow[0]
                 if turn > 1:
                     if budget and a.mode == 'switch':
-                        generate(B, 1, f'B{turn}')   # parks A: this turn of A comes back from the snapshot
+                        generate(B, 1, f'B{turn}')
                     convo += follow[0]
                 out = generate(convo, a.gen, f'A{turn}')
                 convo += out[:-a.trim] if a.mode == 'same' and len(out) > a.trim else out

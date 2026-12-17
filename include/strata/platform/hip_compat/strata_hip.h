@@ -1,15 +1,3 @@
-// strata_hip.h - the CUDA runtime/cuBLAS names Strata uses, mapped onto HIP/hipBLAS for AMD GPUs (gfx906).
-//
-// This directory is put FIRST on the include path of a STRATA_ENABLE_HIP build only; its `cuda_runtime.h`,
-// `cuda_fp16.h` and `cublas_v2.h` include this header instead of the NVIDIA ones, so the engine's sources stay
-// one tree.  The mapping list follows llama.cpp's ggml-cuda/vendors/hip.h (MIT) where the two overlap.
-//
-// The warp contract: every Strata kernel is written for a 32-lane warp.  gfx906 runs 64-lane wavefronts, so
-// here a CUDA warp is a LOGICAL 32-lane half of a wavefront: every shuffle defaults to width 32 (a
-// `__shfl_down_sync(m, v, 1)` at lane 31 must not read lane 32), `__ballot_sync` returns the 32-bit mask of the
-// caller's own half, and `__syncwarp` is a wavefront barrier plus an LDS fence.  That keeps every kernel's
-// arithmetic, lane mapping and reduction order exactly as on NVIDIA; wave64-native rewrites of the hot kernels
-// are separate, measured changes.
 #pragma once
 
 #ifndef HIP_DISABLE_WARP_SYNC_BUILTINS
@@ -23,7 +11,6 @@
 
 #define STRATA_HIP_GFX906 1
 
-// ---- runtime: types and constants ------------------------------------------------------------------------
 #define cudaError_t hipError_t
 #define cudaSuccess hipSuccess
 #define cudaErrorNotReady hipErrorNotReady
@@ -66,8 +53,6 @@
 #define cudaDeviceMapHost hipDeviceMapHost
 #define cudaFuncAttributeMaxDynamicSharedMemorySize hipFuncAttributeMaxDynamicSharedMemorySize
 #define cudaFuncAttributePreferredSharedMemoryCarveout hipFuncAttributePreferredSharedMemoryCarveout
-// CUDA's cudaSharedmemCarveoutMaxShared is a percentage (100 = give the block all of the carveout); HIP has no
-// counterpart constant, so spell it out (the carveout attribute takes an int percentage).
 #define cudaSharedmemCarveoutMaxShared 100
 #define cudaDevAttrMultiProcessorCount hipDeviceAttributeMultiprocessorCount
 #define cudaDevAttrClockRate hipDeviceAttributeClockRate
@@ -77,7 +62,6 @@
 #define cudaDevAttrMemoryClockRate hipDeviceAttributeMemoryClockRate
 #define cudaDevAttrGlobalMemoryBusWidth hipDeviceAttributeMemoryBusWidth
 
-// ---- runtime: functions ----------------------------------------------------------------------------------
 #define cudaGetErrorString hipGetErrorString
 #define cudaGetErrorName hipGetErrorName
 #define cudaGetLastError hipGetLastError
@@ -86,8 +70,6 @@
 #define cudaSetDevice hipSetDevice
 #define cudaGetDeviceCount hipGetDeviceCount
 #define cudaGetDeviceProperties hipGetDeviceProperties
-// The shared-memory opt-in limit: some HIP versions report 0 for it on GCN cards; the real ceiling there is
-// the plain per-block limit (64 KB of LDS on gfx906).
 inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, int dev) {
     hipError_t e = hipDeviceGetAttribute(v, a, dev);
     if (e == hipSuccess && a == hipDeviceAttributeSharedMemPerBlockOptin && *v <= 0)
@@ -110,10 +92,6 @@ inline hipError_t strata_device_get_attribute(int* v, hipDeviceAttribute_t a, in
 #define cudaMemcpy2DAsync hipMemcpy2DAsync
 #define cudaMemset hipMemset
 #define cudaMemsetAsync hipMemsetAsync
-// Mapped host memory is how the GPU and the CPU talk inside a running graph (the doorbells, the CPU experts'
-// results, the verify flags): a kernel spins on a word the CPU writes, and the CPU on a word the kernel writes.
-// On AMD that needs FINE-GRAINED (coherent) memory - coarse-grained host memory may sit in the GPU's L2 for the
-// whole kernel and the spin never sees the other side.  So every mapped allocation is made coherent here.
 inline hipError_t strata_host_alloc(void** p, size_t bytes, unsigned int flags) {
     if (flags & hipHostMallocMapped) flags |= hipHostMallocCoherent;
     return hipHostMalloc(p, bytes, flags);
@@ -157,17 +135,12 @@ template <typename T> inline hipError_t strata_host_alloc(T** p, size_t bytes, u
 #define cudaKernelNodeParams hipKernelNodeParams
 #define cudaGraphKernelNodeGetParams hipGraphKernelNodeGetParams
 inline hipError_t cudaFuncGetName(const char** name, const void*) { *name = nullptr; return hipErrorNotSupported; }
-// A function, not a macro: the call sites pass kernels as cudaFuncSetAttribute(kernel<A, B, C>, ...) and a
-// function-like macro would split its arguments on the commas inside the template argument list (0.1.38's
-// hip_compat/cuda_runtime.h had this as a template function too; the macro broke fused_gr.cu on ROCm 7.2.1).
 template <typename Kernel>
 inline hipError_t cudaFuncSetAttribute(Kernel kernel, hipFuncAttribute attribute, int value) {
     return hipFuncSetAttribute(reinterpret_cast<const void*>(kernel), attribute, value);
 }
 #define cudaMemcpyToSymbol(sym, src, ...) hipMemcpyToSymbol(HIP_SYMBOL(sym), src, __VA_ARGS__)
 
-// CUDA 12 has a 3-argument cudaGraphInstantiate(exec, graph, flags) and the older 5-argument one; HIP spells
-// the first hipGraphInstantiateWithFlags.  Both are used in the tree.
 inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph, unsigned long long flags) {
     return hipGraphInstantiateWithFlags(exec, graph, flags);
 }
@@ -175,28 +148,22 @@ inline hipError_t cudaGraphInstantiate(hipGraphExec_t* exec, hipGraph_t graph, h
                                        char* log, size_t log_size) {
     return hipGraphInstantiate(exec, graph, err_node, log, log_size);
 }
-// cudaInitDevice(dev, deviceFlags, flags): initialise a device and its scheduling flags WITHOUT making it the
-// current device (CUDA's contract; the layer split relies on it - a changed current device put GPU 0's expert
-// cache on GPU 1).
-inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned int /*flags*/) {
+inline hipError_t cudaInitDevice(int device, unsigned int device_flags, unsigned int ) {
     int prev = 0;
     hipError_t e = hipGetDevice(&prev);
     if (e != hipSuccess) return e;
     e = hipSetDevice(device);
     if (e != hipSuccess) return e;
-    if (hipSetDeviceFlags(device_flags) != hipSuccess) (void) hipGetLastError();   // context already active
+    if (hipSetDeviceFlags(device_flags) != hipSuccess) (void) hipGetLastError();
     return hipSetDevice(prev);
 }
 
-// ---- device side -----------------------------------------------------------------------------------------
 #if defined(__HIP_DEVICE_COMPILE__) || defined(__HIPCC__)
 
-// Logical 32-lane warps (see the header comment).  The width argument, when given, wins.
 #define __shfl_sync(mask, var, lane, ...) __shfl(var, lane, STRATA_SHFL_W(__VA_ARGS__))
 #define __shfl_up_sync(mask, var, delta, ...) __shfl_up(var, delta, STRATA_SHFL_W(__VA_ARGS__))
 #define __shfl_down_sync(mask, var, delta, ...) __shfl_down(var, delta, STRATA_SHFL_W(__VA_ARGS__))
 #define __shfl_xor_sync(mask, var, lanemask, ...) __shfl_xor(var, lanemask, STRATA_SHFL_W(__VA_ARGS__))
-// STRATA_SHFL_W() -> 32, STRATA_SHFL_W(w) -> w
 #define STRATA_SHFL_W(...) STRATA_SHFL_W_I(dummy, ##__VA_ARGS__, STRATA_SHFL_W_GIVEN, STRATA_SHFL_W_DEFAULT)(__VA_ARGS__)
 #define STRATA_SHFL_W_I(d, a, b, ...) b
 #define STRATA_SHFL_W_GIVEN(w) (w)
@@ -218,8 +185,6 @@ static __device__ __forceinline__ void strata_syncwarp() {
 }
 #define __syncwarp(...) strata_syncwarp()
 
-// __nanosleep(ns): s_sleep counts 64 clocks per unit (~40 ns at the 1.7 GHz shader clock); a spin loop only
-// needs "back off a little", not an exact time.
 static __device__ __forceinline__ void strata_nanosleep(unsigned int ns) {
     if (ns >= 400) __builtin_amdgcn_s_sleep(8);
     else __builtin_amdgcn_s_sleep(1);
@@ -227,7 +192,6 @@ static __device__ __forceinline__ void strata_nanosleep(unsigned int ns) {
 #define __nanosleep(ns) strata_nanosleep(ns)
 #define __trap() __builtin_trap()
 
-// __dp4a(a, b, c): signed 8-bit dot product plus accumulator; gfx906 has v_dot4_i32_i8.
 static __device__ __forceinline__ int strata_dp4a(int a, int b, int c) {
 #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx942__) || defined(__GFX11__) || defined(__GFX12__)
     return __builtin_amdgcn_sdot4(a, b, c, false);
@@ -244,7 +208,6 @@ static __device__ __forceinline__ unsigned int strata_dp4a(unsigned int a, unsig
 }
 #define __dp4a strata_dp4a
 
-// SIMD-in-a-word byte ops (CUDA semantics: __vsub4 wraps per byte, __vsubss4 saturates, __vcmp*4 give 0xff)
 typedef int8_t strata_i8x4 __attribute__((ext_vector_type(4)));
 typedef uint8_t strata_u8x4 __attribute__((ext_vector_type(4)));
 static __device__ __forceinline__ unsigned int strata_vsub4(unsigned int a, unsigned int b) {
@@ -274,9 +237,6 @@ static __device__ __forceinline__ unsigned int strata_vcmpne4(unsigned int a, un
 #define __vcmpne4(a, b) strata_vcmpne4((unsigned int) (a), (unsigned int) (b))
 
 
-// __fmul_rn / __fadd_rn / __fsub_rn: on NVIDIA these are never contracted into an FMA (that is their point - the
-// engine uses them where a result must match a reference bit for bit).  HIP spells them as plain operators, which
-// clang's default -ffp-contract=fast-honor-pragmas may fuse.  The pragma keeps each one a separate rounding.
 static __device__ __forceinline__ float strata_fmul_rn(float a, float b) {
 #pragma clang fp contract(off)
     return a * b;
@@ -294,14 +254,10 @@ static __device__ __forceinline__ float strata_fsub_rn(float a, float b) {
 #define __fsub_rn(a, b) strata_fsub_rn((a), (b))
 
 
-// __byte_perm(x, y, s): HIP's own version builds an 8-byte array and indexes it - the array lands in SCRATCH
-// memory, and every IQ4 codebook lookup went through it (a 0.9 MB IQ4_NL GEMV took 290 us, ~3 GB/s).  gfx906 has
-// v_perm_b32, which selects bytes of {src0:src1} (src1 low) by byte selectors 0-7: the same operation, one
-// instruction.  CUDA reads the low 3 bits of each of the four low selector nibbles.
 static __device__ __forceinline__ unsigned int strata_byte_perm(unsigned int x, unsigned int y, unsigned int s) {
     const unsigned int sel = (s & 0x7u) | ((s & 0x70u) << 4) | ((s & 0x700u) << 8) | ((s & 0x7000u) << 12);
     return __builtin_amdgcn_perm(y, x, sel);
 }
 #define __byte_perm(x, y, s) strata_byte_perm((unsigned int) (x), (unsigned int) (y), (unsigned int) (s))
 
-#endif  // device side
+#endif

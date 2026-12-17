@@ -37,9 +37,6 @@
 namespace dpct {
 namespace detail {
 static void get_version(const sycl::device &dev, int &major, int &minor) {
-  // Version string has the following format:
-  // a. OpenCL<space><major.minor><space><vendor-specific-information>
-  // b. <major.minor>
   std::string ver;
   ver = dev.get_info<sycl::info::device::version>();
   std::string::size_type i = 0;
@@ -63,9 +60,8 @@ static void get_version(const sycl::device &dev, int &major, int &minor) {
   else
     minor = 0;
 }
-} // namespace detail
+}
 
-/// SYCL default exception handler
 inline auto exception_handler = [](sycl::exception_list exceptions) {
   for (std::exception_ptr const &e : exceptions) {
     try {
@@ -87,16 +83,12 @@ typedef char *device_ptr;
 
 using queue_callback = std::function<void (queue_ptr, int, void*)>;
 
-/// Destroy \p event pointed memory.
-///
-/// \param event Pointer to the sycl::event address.
 static void destroy_event(event_ptr event) {
     delete event;
 }
 
 class device_info {
 public:
-  // get interface
   const char *get_name() const { return _name; }
   char *get_name() { return _name; }
   template <typename WorkItemSizesTy = sycl::range<3>,
@@ -161,15 +153,10 @@ public:
   }
   size_t get_global_mem_size() const { return _global_mem_size; }
   size_t get_local_mem_size() const { return _local_mem_size; }
-  /// Returns the maximum clock rate of device's global memory in kHz. If
-  /// compiler does not support this API then returns default value 3200000 kHz.
   unsigned int get_memory_clock_rate() const { return _memory_clock_rate; }
-  /// Returns the maximum bus width between device and memory in bits. If
-  /// compiler does not support this API then returns default value 64 bits.
   unsigned int get_memory_bus_width() const { return _memory_bus_width; }
   uint32_t get_device_id() const { return _device_id; }
   std::array<unsigned char, 16> get_uuid() const { return _uuid; }
-  /// Returns global memory cache size in bytes.
   unsigned int get_global_mem_cache_size() const {
     return _global_mem_cache_size;
   }
@@ -179,7 +166,6 @@ public:
   auto get_image3d_max() const { return _image3d_max; }
   auto get_image3d_max() { return _image3d_max; }
 
-  // set interface
   void set_name(const char* name) {
     size_t length = strlen(name);
     if (length < 256) {
@@ -262,9 +248,7 @@ private:
   int _minor;
   int _integrated = 0;
   int _frequency;
-  // Set estimated value 3200000 kHz as default value.
   unsigned int _memory_clock_rate = 3200000;
-  // Set estimated value 64 bits as default value.
   unsigned int _memory_bus_width = 64;
   unsigned int _global_mem_cache_size;
   int _max_compute_units;
@@ -306,12 +290,8 @@ static void get_device_info(device_info &out, const sycl::device &dev) {
 
   prop.set_max_work_item_sizes(
 #if (__SYCL_COMPILER_VERSION && __SYCL_COMPILER_VERSION < 20220902)
-      // oneAPI DPC++ compiler older than 2022/09/02, where max_work_item_sizes
-      // is an enum class element
       dev.get_info<sycl::info::device::max_work_item_sizes>());
 #else
-      // SYCL 2020-conformant code, max_work_item_sizes is a struct templated by
-      // an int
       dev.get_info<sycl::info::device::max_work_item_sizes<3>>());
 #endif
   prop.set_host_unified_memory(dev.has(sycl::aspect::usm_host_allocations));
@@ -397,8 +377,6 @@ work groups is not supported."
                          max_registers_per_work_group>());
   else
 #endif
-    // Estimates max register size per work group, feel free to update the value
-    // according to device properties.
     prop.set_max_register_size_per_work_group(65536);
 
   prop.set_global_mem_cache_size(
@@ -419,7 +397,6 @@ work groups is not supported."
   out = prop;
 }
 
-/// Util function to check whether a device supports some kinds of sycl::aspect.
 inline void
 has_capability_or_fail(const sycl::device &dev,
                        const std::initializer_list<sycl::aspect> &props) {
@@ -462,7 +439,6 @@ has_capability_or_fail(const sycl::device &dev,
   }
 }
 
-/// dpct device extension
 class device_ext : public sycl::device {
   typedef std::mutex mutex_type;
 
@@ -490,7 +466,6 @@ public:
     return get_device_info().get_max_compute_units();
   }
 
-  /// Return the maximum clock frequency of this device in KHz.
   int get_max_clock_frequency() const {
     return get_device_info().get_max_clock_frequency();
   }
@@ -527,9 +502,6 @@ public:
 
   int get_max_pitch() const { return INT_MAX; }
 
-  /// Get the number of bytes of free and total memory on the SYCL device.
-  /// \param [out] free_memory The number of bytes of free memory on the SYCL device.
-  /// \param [out] total_memory The number of bytes of total memory on the SYCL device.
   void get_memory_info(size_t &free_memory, size_t &total_memory) {
 #if (defined(__SYCL_COMPILER_VERSION) && __SYCL_COMPILER_VERSION >= 20221105)
     if (!has(sycl::aspect::ext_intel_free_memory)) {
@@ -575,7 +547,7 @@ public:
     return out_of_order_queue();
 #else
     return in_order_queue();
-#endif // DPCT_USM_LEVEL_NONE
+#endif
   }
 
   void queues_wait_and_throw() {
@@ -586,7 +558,6 @@ public:
     for (const auto &q : current_queues) {
       q->wait_and_throw();
     }
-    // Guard the destruct of current_queues to make sure the ref count is safe.
     lock.lock();
   }
 
@@ -608,7 +579,6 @@ public:
         }(last_event);
       }
     }
-    // Guard the destruct of current_queues to make sure the ref count is safe.
     lock.lock();
     return last_events;
   }
@@ -618,7 +588,7 @@ public:
     return create_out_of_order_queue(enable_exception_handler);
 #else
     return create_in_order_queue(enable_exception_handler);
-#endif // DPCT_USM_LEVEL_NONE
+#endif
   }
 
   sycl::queue *create_in_order_queue(bool enable_exception_handler = false) {
@@ -673,7 +643,6 @@ private:
     _saved_queue = &default_queue();
   }
 
-  /// Caller should acquire resource \p m_mutex before calling this function.
   template <class... Properties>
   sycl::queue *create_queue_impl(bool enable_exception_handler,
                                  Properties... properties) {
@@ -712,7 +681,6 @@ static inline unsigned int get_tid() {
 #endif
 }
 
-/// device manager
 class dev_mgr {
 public:
   device_ext &current_device() { return get_device(current_device_id()); }
@@ -736,11 +704,7 @@ public:
     return _dev_stack.top();
   }
 
-  /// Select device with a device ID.
-  /// \param [in] id The id of the device which can
-  /// be obtained through get_device_id(const sycl::device).
   void select_device(unsigned int id) {
-    /// Replace the top of the stack with the given device id
     if (_dev_stack.empty()) {
       push_device(id);
     } else {
@@ -766,7 +730,6 @@ public:
         "list!");
   }
 
-  /// List all the devices with its id in dev_mgr.
   void list_devices() const {
     for (size_t i = 0; i < _devs.size(); ++i) {
       std::cout << "" << i << ": "
@@ -774,10 +737,6 @@ public:
     }
   }
 
-  /// Filter out devices; only keep the device whose name contains one of the
-  /// subname in \p dev_subnames.
-  /// May break device id mapping and change current device. It's better to be
-  /// called before other DPCT/SYCL APIs.
   void filter(const std::vector<std::string> &dev_subnames) {
     std::lock_guard<std::recursive_mutex> lock(m_mutex);
     auto iter = _devs.begin();
@@ -802,8 +761,6 @@ public:
         break;
       }
     }
-    /// Clear the device stack for all thread here. But we don't have access to
-    /// all threads current implementation.
 #ifdef DPCT_HELPER_VERBOSE
     list_devices();
 #endif
@@ -818,13 +775,11 @@ public:
     select_device(selected_device_id);
   }
 
-  /// Update the device stack for the current thread id
   void push_device(unsigned int id) {
     check_id(id);
     _dev_stack.push(id);
   }
 
-  /// Remove the device from top of the stack if it exist
   unsigned int pop_device() {
     if (_dev_stack.empty())
       throw std::runtime_error("can't pop an empty dpct device stack");
@@ -834,7 +789,6 @@ public:
     return id;
   }
 
-  /// Returns the instance of device manager singleton.
   static dev_mgr &instance() {
     static dev_mgr d_m;
     return d_m;
@@ -853,7 +807,6 @@ private:
 
     std::vector<sycl::device> sycl_all_devs =
         sycl::device::get_devices(sycl::info::device_type::all);
-    // Collect other devices except for the default device.
     if (default_device.is_cpu())
       _cpu_device = 0;
     for (auto &dev : sycl_all_devs) {
@@ -876,57 +829,39 @@ private:
     }
   }
   std::vector<std::shared_ptr<device_ext>> _devs;
-  /// stack of devices resulting from CUDA context change;
   static inline thread_local std::stack<unsigned int> _dev_stack;
-  /// DEFAULT_DEVICE_ID is used, if current_device_id() finds an empty
-  /// _dev_stack, which means the default device should be used for the current
-  /// thread.
   const unsigned int DEFAULT_DEVICE_ID = 0;
   int _cpu_device = -1;
 };
 
-/// Util function to get the default queue of current selected device depends on
-/// the USM config. Return the default out-of-ordered queue when USM-none is
-/// enabled, otherwise return the default in-ordered queue.
 static inline sycl::queue &get_default_queue() {
   return dev_mgr::instance().current_device().default_queue();
 }
 
-/// Util function to get the default in-ordered queue of current device in
-/// dpct device manager.
 static inline sycl::queue &get_in_order_queue() {
   return dev_mgr::instance().current_device().in_order_queue();
 }
 
-/// Util function to get the default out-of-ordered queue of current device in
-/// dpct device manager.
 static inline sycl::queue &get_out_of_order_queue() {
   return dev_mgr::instance().current_device().out_of_order_queue();
 }
 
-/// Util function to get the id of current device in
-/// dpct device manager.
 static inline unsigned int get_current_device_id() {
   return dev_mgr::instance().current_device_id();
 }
 
-/// Util function to get the current device.
 static inline device_ext &get_current_device() {
   return dev_mgr::instance().current_device();
 }
 
-/// Util function to get a device by id.
 static inline device_ext &get_device(unsigned int id) {
   return dev_mgr::instance().get_device(id);
 }
 
-/// Util function to get the context of the default queue of current
-/// device in dpct device manager.
 static inline sycl::context get_default_context() {
   return dpct::get_current_device().get_context();
 }
 
-/// Util function to get a CPU device.
 static inline device_ext &cpu_device() {
   return dev_mgr::instance().cpu_device();
 }
@@ -943,15 +878,10 @@ select_device(const DeviceSelector &selector = sycl::gpu_selector_v) {
   dev_mgr::instance().select_device(selector);
 }
 
-/// Filter out devices; only keep the device whose name contains one of the
-/// subname in \p dev_subnames.
-/// May break device id mapping and change current device. It's better to be
-/// called before other DPCT/SYCL APIs.
 static inline void filter_device(const std::vector<std::string> &dev_subnames) {
   dev_mgr::instance().filter(dev_subnames);
 }
 
-/// List all the devices with its id in dev_mgr.
 static inline void list_devices() { dev_mgr::instance().list_devices(); }
 
 static inline unsigned int get_device_id(const sycl::device &dev){
@@ -962,26 +892,14 @@ static inline unsigned int get_cpu_device_id() {
   return get_device_id(cpu_device());
 }
 
-/// Util function to do implicit sync among queues of the same device then
-/// insert a synchronize barrier in the queue. For USM, If the queue is the
-/// default in-order queue, try to sync with all queues available in the current
-/// device before inserting a barrier. For USM-none, If the queue is the default
-/// out-of-order queue, try to sync with all queues available in the current
-/// device before inserting a barrier, else try to sync in the current queue
-/// before inserting a barrier.
-/// \param [out] event_ptr The memory to store the event.
-/// \param [in] queue The queue specified to do synchronization.
 inline void sync_barrier(sycl::event *event_ptr,
                          sycl::queue *queue = &get_default_queue()) {
   if (*queue == get_default_queue()) {
-    // Wait all the kernel tasks in all the queues of current device completed.
     dpct::get_current_device().queues_wait_and_throw();
   }
 
 #ifdef DPCT_USM_LEVEL_NONE
   if (*queue != get_default_queue()) {
-    // For out-of-ordered queue, wait all the kernel tasks in \p queue
-    // completed.
     queue->wait();
   }
 #endif
@@ -1005,6 +923,6 @@ static inline unsigned int pop_device_for_curr_thread(void) {
 static inline unsigned int device_count() {
   return dev_mgr::instance().device_count();
 }
-} // namespace dpct
+}
 
-#endif // __DPCT_DEVICE_HPP__
+#endif

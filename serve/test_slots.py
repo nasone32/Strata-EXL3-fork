@@ -18,8 +18,8 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (ByteTokenizer, Service, StrataEngine, serve, slot_filename_problem,  # noqa: E402
+from serve.frontend import ChatTemplate
+from serve.server import (ByteTokenizer, Service, StrataEngine, serve, slot_filename_problem,
                           slot_save_dir)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,9 +37,7 @@ class FakeProc:
         self.sent.append(s)
         cmd, _, path = s.strip().partition(" ")
         script = self.engine.script
-        if script is not None:                      # a scripted answer: a list of lines, None = the process ends
-            # played by its own thread, like the real engine's output: write() returns at once, so the server's
-            # wait (and its deadline) is already running when a delayed line arrives
+        if script is not None:
             def play():
                 for line in script:
                     if self.killed:
@@ -118,10 +116,10 @@ class Slots(unittest.TestCase):
     def fresh_engine(self):
         self.engine.ended = False
         old = getattr(self.engine.proc, "player", None)
-        if old is not None:                          # the previous scripted engine has finished...
+        if old is not None:
             self.engine.proc.killed = True
             old.join(timeout=5)
-        while not self.engine.lines.empty():         # ...and left no line for the next exchange
+        while not self.engine.lines.empty():
             self.engine.lines.get_nowait()
         self.engine.proc = FakeProc(self.engine)
 
@@ -173,7 +171,6 @@ class Slots(unittest.TestCase):
 
     def test_filename_cannot_leave_the_directory(self):
         for bad in ("../x.bin", "/etc/passwd", "a/b.bin", "", ".", "..", "x\ny.bin",
-                    # Windows: another drive, a stream, devices with and without an extension, names Windows trims
                     "D:escape.bin", "C:\\x.bin", "a.bin:stream", "NUL", "nul.txt", "CON.bin", "com1.x", "LPT9",
                     "a.bin.", "a.bin ", ".hidden", ".a.bin.0123456789abcdef.tmp", "x\x7fy", "a*b", "a?b", 'a"b',
                     "a<b", "a>b", "a|b", "x" * 201, None, 5, ["a"]):
@@ -193,7 +190,7 @@ class Slots(unittest.TestCase):
             self.assertTrue(os.path.isabs(got) and os.path.isdir(got))
             if os.name != "nt":
                 self.assertEqual(os.stat(got).st_mode & 0o777, 0o700)
-            self.assertEqual(slot_save_dir(got, "/elsewhere"), got)     # an absolute path stays as it is
+            self.assertEqual(slot_save_dir(got, "/elsewhere"), got)
             cwd = os.getcwd()
             try:
                 os.chdir(base)
@@ -233,7 +230,7 @@ class Slots(unittest.TestCase):
         t0 = time.monotonic()
         s, b = self.post("/slots/0?action=save", {"filename": "long.bin"})
         self.assertEqual(s, 200, b)
-        self.assertGreater(time.monotonic() - t0, 0.5)       # the lines arrived during the wait, past its 0.3 s
+        self.assertGreater(time.monotonic() - t0, 0.5)
         self.assertEqual(b["n_written"], 1198691396)
         self.assertFalse(self.engine.ended)
 
@@ -254,9 +251,9 @@ class Slots(unittest.TestCase):
         t0 = time.monotonic()
         s, b = self.post("/slots/0?action=save", {"filename": "flush.bin"})
         self.assertEqual(s, 200, b)
-        self.assertGreater(time.monotonic() - t0, 1.3)       # longer than the silence limit, twice
+        self.assertGreater(time.monotonic() - t0, 1.3)
         self.assertFalse(self.engine.ended)
-        Path(self.dir.name, "flush.bin").write_bytes(b"x")    # the scripted engine wrote nothing; restore needs a file
+        Path(self.dir.name, "flush.bin").write_bytes(b"x")
         self.engine.script = ["SESSION 16777216 1198691396\n", 0.2, "SWAIT validate 1\n", 0.7, "SWAIT transfer 1\n", 0.7,
                               "RESTORED 63000 1198691396 900.0\n"]
         s, b = self.post("/slots/0?action=restore", {"filename": "flush.bin"})
@@ -265,7 +262,7 @@ class Slots(unittest.TestCase):
     def test_a_blocking_step_that_never_ends_is_ended(self):
         """B: the allowance is a bound, not a heartbeat: a step that outlives it ends the engine."""
         self.engine.silence_s = 0.3
-        self.engine.script = ["SWAIT flush 1\n"]               # then nothing
+        self.engine.script = ["SWAIT flush 1\n"]
         t0 = time.monotonic()
         s, b = self.post("/slots/0?action=save", {"filename": "stuck.bin"})
         took = time.monotonic() - t0
@@ -297,14 +294,14 @@ class Slots(unittest.TestCase):
 
     def test_a_silent_engine_is_ended_not_waited_for(self):
         self.engine.silence_s = 0.3
-        self.engine.script = []                      # the engine never answers
+        self.engine.script = []
         t0 = time.monotonic()
         s, b = self.post("/slots/0?action=save", {"filename": "silent.bin"})
         self.assertEqual(s, 500, b)
         self.assertLess(time.monotonic() - t0, 5)
         self.assertIn("said nothing", b["error"]["message"])
         self.assertTrue(self.engine.ended and self.engine.proc.killed)
-        self.assertTrue(self.svc.fifo.acquire(blocking=False))   # the FIFO was released
+        self.assertTrue(self.svc.fifo.acquire(blocking=False))
         self.svc.fifo.release()
         self.assertEqual(self.svc.status["queued"], 0)
         self.assertFalse(self.svc.status["busy"])
@@ -329,12 +326,12 @@ class Slots(unittest.TestCase):
             self.engine.proc = FakeProc(self.engine)
             s, b = self.post("/slots/0?action=save", {"filename": "m.bin"})
             self.assertEqual(s, 500, (script, b))
-            self.assertTrue(self.engine.ended, script)           # out of step: the engine is ended
+            self.assertTrue(self.engine.ended, script)
 
     def test_out_of_protocol_lines_end_the_engine(self):
         """R4: a line this exchange does not allow is not a heartbeat, and an answer must hold valid numbers."""
         for script in (["SESSION nonsense\n"], ["SESSION 5\n"], ["SESSION -1 10\n"], ["SESSION 11 10\n"],
-                       ["SESSION 8 10\n", "SESSION 4 10\n"],      # progress going back
+                       ["SESSION 8 10\n", "SESSION 4 10\n"],
                        ["SAVED -1 -2 nan\n"], ["SAVED 1 2 nan\n"], ["SAVED 1 2 inf\n"], ["SAVED 1 2 -5\n"],
                        ["SAVED +1 2 3\n"], ["ERR bare refusal\n"], ["SERR weird 0 x\n"], ["SERR io 2 x\n"],
                        ["SERR io\n"], ["garbage\n"]):
@@ -344,7 +341,7 @@ class Slots(unittest.TestCase):
             s, b = self.post("/slots/0?action=save", {"filename": "p.bin"})
             self.assertEqual(s, 500, (script, b))
             self.assertTrue(self.engine.ended and self.engine.proc.killed, script)
-            json.dumps(b, allow_nan=False)                        # standard JSON
+            json.dumps(b, allow_nan=False)
 
     def test_log_lines_are_not_answers(self):
         self.engine.script = ["INFO something\n", "SAVED 1 2 3.0\n"]
@@ -365,7 +362,7 @@ class Slots(unittest.TestCase):
             self.assertEqual(b["error"]["kind"], kind)
             self.assertEqual(b["error"]["message"], msg)
             self.assertNotIn("published", b["error"])
-            self.assertFalse(self.engine.ended)                   # a refusal keeps the engine
+            self.assertFalse(self.engine.ended)
 
     def test_published_failure_is_reported(self):
         """R3: the folder flush failed after the rename - the new file replaced the old one; the answer says so."""
@@ -404,7 +401,7 @@ class Slots(unittest.TestCase):
         self.assertGreater(self.svc.last_request_at, time.time() - 5)
         self.assertFalse(self.svc.status["busy"])
         self.assertEqual(self.svc.status["queued"], 0)
-        self.assertEqual(self.svc.unload(idle_for=60), "busy")        # just active: the idle unload waits
+        self.assertEqual(self.svc.unload(idle_for=60), "busy")
 
     def test_only_slot_zero_and_known_actions(self):
         self.assertEqual(self.post("/slots/1?action=save", {"filename": "d.bin"})[0], 400)

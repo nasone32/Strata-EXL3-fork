@@ -28,9 +28,8 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from gguf_reader import GGUF_MAGIC, GGUFFile  # noqa: E402
+from gguf_reader import GGUF_MAGIC, GGUFFile
 
-# ggml_type ids we can write. Values match GGML_TYPES in gguf_reader.py.
 TYPE_IDS = {"F32": 0, "F16": 1, "Q2_0": 42}
 DEFAULT_ALIGNMENT = 32
 
@@ -38,7 +37,6 @@ _META_IDS = {"u8": 0, "i8": 1, "u16": 2, "i16": 3, "u32": 4, "i32": 5, "f32": 6,
              "bool": 7, "string": 8, "array": 9, "u64": 10, "i64": 11, "f64": 12}
 
 
-# ------------------------------------------------------------------ Q2_0, per docs/q2_0-contract.md
 def quantize_q2_0(w: np.ndarray) -> bytes:
     """(n,) float32 -> concatenated 18-byte blocks. n must be a multiple of 64."""
     w = np.asarray(w, dtype=np.float32).reshape(-1)
@@ -49,14 +47,12 @@ def quantize_q2_0(w: np.ndarray) -> bytes:
     for b in blocks:
         amax = float(np.max(np.abs(b)))
         d = amax
-        # d = amax (NOT amax/2) - the grid is asymmetric, symbols land in {-1,0,+1,+2}.
         code = np.zeros(64, dtype=np.uint8) if d == 0 else \
             np.clip(np.rint(b / d).astype(np.int32) + 1, 0, 3).astype(np.uint8)
         packed = np.zeros(16, dtype=np.uint8)
-        # j -> byte j//4, bit (j%4)*2 ;  four codes per byte, least significant first.
         for j in range(64):
             packed[j // 4] |= np.uint8(code[j] << ((j % 4) * 2))
-        out += struct.pack("<e", d)      # fp16 scale
+        out += struct.pack("<e", d)
         out += packed.tobytes()
     return bytes(out)
 
@@ -74,11 +70,10 @@ def dequantize_q2_0(raw: bytes) -> np.ndarray:
     return out
 
 
-# ------------------------------------------------------------------ writer
 @dataclasses.dataclass
 class _Tensor:
     name: str
-    shape: list[int]          # GGUF order: dim 0 varies fastest
+    shape: list[int]
     type_name: str
     data: bytes
 
@@ -89,7 +84,6 @@ class GGUFWriter:
         self.metadata: dict[str, tuple[str, object]] = {}
         self.tensors: list[_Tensor] = []
 
-    # ---- metadata
     def add(self, key: str, value, type_name: str | None = None) -> None:
         if type_name is None:
             type_name = {bool: "bool", int: "i64", float: "f64", str: "string"}.get(type(value))
@@ -103,7 +97,6 @@ class GGUFWriter:
                 raise TypeError(f"cannot infer a GGUF type for {key}")
         self.metadata[key] = (type_name, value)
 
-    # ---- tensors
     def add_f32(self, name: str, arr: np.ndarray) -> None:
         a = np.ascontiguousarray(arr, dtype="<f4")
         self.tensors.append(_Tensor(name, list(a.shape), "F32", a.tobytes()))
@@ -120,10 +113,9 @@ class GGUFWriter:
             raise ValueError(f"{name}: expected (rows, {in_features}), got {a.shape}")
         if a.shape[0] * in_features != int(np.prod(shape)):
             raise ValueError(f"{name}: {a.shape} does not cover shape {shape}")
-        per_row = quantize_q2_0(a.reshape(-1))          # row-major: row 0 first
+        per_row = quantize_q2_0(a.reshape(-1))
         self.tensors.append(_Tensor(name, list(shape), "Q2_0", per_row))
 
-    # ---- serialisation
     def _kv_bytes(self, key: str, type_name: str, value) -> bytes:
         out = bytearray()
         out += struct.pack("<Q", len(key)) + key.encode("utf-8")
@@ -152,13 +144,12 @@ class GGUFWriter:
         path = pathlib.Path(path)
         body = bytearray()
         body += struct.pack("<I", GGUF_MAGIC)
-        body += struct.pack("<I", 3)                       # GGUF v3
+        body += struct.pack("<I", 3)
         body += struct.pack("<Q", len(self.tensors))
         body += struct.pack("<Q", len(self.metadata))
         for k, (t, v) in self.metadata.items():
             body += self._kv_bytes(k, t, v)
 
-        # Tensor directory: offsets are relative to the start of the data section.
         offset = 0
         infos = bytearray()
         for t in self.tensors:
@@ -182,7 +173,6 @@ class GGUFWriter:
         return path
 
 
-# ------------------------------------------------------------------ self-check
 def _selfcheck() -> int:
     rng = np.random.default_rng(7)
     w = GGUFWriter()
@@ -220,7 +210,6 @@ def _selfcheck() -> int:
         rel = float(np.abs(back - A.reshape(-1)).mean() / np.abs(A).mean())
         print(f"  Q2_0 round trip: max abs {err:.4f}  mean rel {rel*100:.2f}%  "
               f"(quantization error, not a write bug)")
-        # The real check: re-quantizing the DEQUANTIZED values must be a fixed point.
         again = dequantize_q2_0(quantize_q2_0(back))
         if not np.array_equal(again, back):
             print("  FAIL Q2_0 is not a fixed point under requantization"); ok = False

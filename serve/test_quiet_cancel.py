@@ -151,7 +151,6 @@ class QuietPromptCancel(unittest.TestCase):
         self.check_hangup('anthropic', True, 0)
 
     def test_batch_solo_stream(self):
-        # A batch-enabled engine runs an isolated request with more than one output token through GEN first.
         self.check_hangup('anthropic', True, 2, max_new=2)
 
     def test_other_http_modes(self):
@@ -175,7 +174,7 @@ class QuietWaitPolicy(unittest.TestCase):
         now = [0.0]
 
         def clock():
-            now[0] += .001                 # time also passes between calculating a wait and starting it
+            now[0] += .001
             return now[0]
 
         def get(timeout):
@@ -186,7 +185,7 @@ class QuietWaitPolicy(unittest.TestCase):
         with mock.patch.object(server.time, 'monotonic', clock):
             gen = engine.generate([], 10, {}, threading.Event())
             with self.assertRaises(server.EngineSilent):
-                next(gen)                  # must fail before yielding an overdue heartbeat to a slow consumer
+                next(gen)
         engine.proc.kill.assert_called_once()
         self.assertNotIn('STOP', engine.proc.stdin.getvalue())
 

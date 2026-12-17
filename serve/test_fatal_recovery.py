@@ -35,7 +35,7 @@ class FatalRecovery(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name);py=self.root/'native.py'
-        if os.name=='nt':   # no shebangs on Windows: a .cmd runs the same fake engine
+        if os.name=='nt':
             py.write_text(FAKE);self.script=self.root/'native.cmd'
             self.script.write_text(f'@"{sys.executable}" "{py}" %*\r\n')
         else:
@@ -91,12 +91,12 @@ class FatalRecovery(unittest.TestCase):
         old=e.proc;e.proc=P();e.lines=queue.Queue();e.slot_q=[queue.Queue() for _ in range(slots)];e.ended=False
         e._pump()
         self.assertTrue(e.ended);self.assertTrue(e.proc.terminated)
-        self.assertIsNone(e.lines.get_nowait());self.assertTrue(e.lines.empty())   # EOF, never the trailing DONE
+        self.assertIsNone(e.lines.get_nowait());self.assertTrue(e.lines.empty())
         e.proc=old
     def test_fatal_lines_are_checked_before_batch_routing(self):
         e=self.engine('fatal')
         self.feed(e,['ERR verify batch: timed out at layer 3\n','BDONE 0 1 0 1 error\n'],2)
-        self.assertTrue(all(q.get_nowait() is None and q.empty() for q in e.slot_q))   # only the EOF reached a slot, not the BDONE
+        self.assertTrue(all(q.get_nowait() is None and q.empty() for q in e.slot_q))
     def test_an_earlier_window_never_finished_is_fatal(self):
         e=self.engine('fatal')
         self.feed(e,['ERR verify: an earlier window never finished on the GPU (#267); restart the engine\n','DONE 0 1 0 1 error\n'],0)

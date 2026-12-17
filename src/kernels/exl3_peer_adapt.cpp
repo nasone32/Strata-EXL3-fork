@@ -38,7 +38,7 @@ struct Exl3PeerAdapt::Impl {
             std::fill(owned.begin(), owned.end(), 0);
             std::fill(incoming.begin(), incoming.end(), 0);
             primary.set_pending_elsewhere(nullptr);
-            return true; // the callback's full-primary failure fallback remains available
+            return true;
         }
         const auto start = std::chrono::steady_clock::now();
         if (!peer.apply_refill(wait, landed, err)) return false;
@@ -106,7 +106,7 @@ void Exl3PeerAdapt::observe(int layer, const int32_t* ids, int routes, float wei
 bool Exl3PeerAdapt::before_window(std::string& err) {
     auto& m = *impl_;
     if (!m.poll(false, err)) return false;
-    if (m.frozen) { ++m.windows; return true; }   // static placement: no planning, no submit, no decay
+    if (m.frozen) { ++m.windows; return true; }
     const bool due = m.windows > 0 && m.windows % m.options.every == 0;
     ++m.windows;
     if (!due || !m.peer.valid()) return true;
@@ -131,8 +131,6 @@ bool Exl3PeerAdapt::before_window(std::string& err) {
                                   ".mlp.experts." + std::to_string(s.in) + ".";
             auto load = [&](const char* name) {
                 const auto l = m.model.linear(b + name);
-                // The physical-layout tag travels with the packed pointers; the peer's refill
-                // guard matches it against the tier's open()-derived mode before any withdraw.
                 return Exl3Mat{l.trellis, l.suh, l.svh, l.ki, l.nj, l.bits, l.cb, l.frac, l.layout};
             };
             r.in.g = load("gate_proj"); r.in.u = load("up_proj"); r.in.d = load("down_proj");
@@ -142,9 +140,6 @@ bool Exl3PeerAdapt::before_window(std::string& err) {
             bytes += cost; m.batch.push_back(r);
         }
         if (!m.batch.empty()) {
-            // Preserve outgoing bytes BEFORE replace overwrites the slot and before
-            // unexcluding it on the main/CPU tier. Incoming RAM stays through DMA
-            // publication: the pending group's GPU scratch may still read it.
             if (m.options.resident_exchange && m.options.resident_exchange->active()) {
                 auto& ram = *m.options.resident_exchange;
                 for (const auto& r : m.batch) {
@@ -181,8 +176,8 @@ bool Exl3PeerAdapt::drain(std::string& err) { return impl_->poll(true, err); }
 bool Exl3PeerAdapt::freeze(std::string& err) {
     auto& m = *impl_;
     if (m.frozen) return true;
-    if (!m.poll(true, err)) return false;   // land every in-flight refill before freezing
-    if (m.peer.valid()) {                   // the same per-plan disjoint snapshot, at the freeze point
+    if (!m.poll(true, err)) return false;
+    if (m.peer.valid()) {
         m.primary.residency(m.layers, m.experts, m.primary_res);
         m.peer.residency(m.layers, m.experts, m.peer_res);
         for (size_t i = 0; i < m.primary_res.size(); ++i)
@@ -201,4 +196,4 @@ Exl3PeerAdapt::Counters Exl3PeerAdapt::counters() const {
 }
 int64_t Exl3PeerAdapt::swaps() const { return impl_->published; }
 int64_t Exl3PeerAdapt::upload_bytes() const { return impl_->bytes; }
-} // namespace strata::kernels
+}

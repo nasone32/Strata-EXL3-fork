@@ -17,7 +17,6 @@ for a in clang_args:
         root = a[2:]
 assert root, "need -I<repo>/include among the clang args"
 
-# ---- the undefined symbols (demangled), from ld64's report
 undef = []
 for m in re.finditer(r'^\s+"(.+)", referenced from:', open(log, errors="replace").read(), re.M):
     undef.append(m.group(1))
@@ -58,7 +57,6 @@ for u in undef:
     n, k = parse_demangled(u)
     wanted.setdefault(n, set()).add(k)
 
-# ---- declarations from the headers
 hdrs = []
 for d in ["kernels", "kernels/cpu", "prefill", "core", "platform", "ngram", "spec"]:
     p = os.path.join(root, "strata", d)
@@ -76,15 +74,13 @@ for h in bad: print("HEADER-SKIPPED", h)
 tu = tempfile.NamedTemporaryFile("w", suffix=".cpp", delete=False)
 for h in hdrs: tu.write('#include "%s"\n' % h)
 tu.close()
-decls = {}   # qualname -> list of (kind, type_str, params[(name,type)], is_const, is_static, file)
+decls = {}
 cmd = ["clang++", "-fsyntax-only", "-Xclang", "-ast-dump", "-Xclang", "-ast-dump-filter=strata", "-fno-color-diagnostics"] + clang_args + [tu.name]
 r = subprocess.run(cmd, capture_output=True, text=True)
 if r.returncode != 0: sys.stderr.write(r.stderr[-4000:])
-# the AST dump is a tree ("|-", "`-", "| " prefixes, two characters per level): walk it, keeping the enclosing
-# namespaces and records, and collect every function declaration that has no body
 FN = ("FunctionDecl", "CXXMethodDecl", "CXXConstructorDecl", "CXXDestructorDecl")
-stack = []   # (depth, kind, name)
-cur = None   # the function being read: [qual, kind, type, params, depth, has_body, rest]
+stack = []
+cur = None
 def flush():
     global cur
     if cur and not cur[5] and cur[0] in wanted:
@@ -129,13 +125,12 @@ def nx(ty):
 
 def ret_stmt(r):
     if r == "void": return ""
-    if r.endswith("&"):   # a reference: to a zero-initialised object of its own
+    if r.endswith("&"):
         return " static std::remove_cv_t<std::remove_reference_t<%s>> s{}; return s;" % r
     return " return {};"
 
 def ret_of(ty):
     d, i = 0, len(ty) - 1
-    # the function type is "R (P...)" [ const]; find the '(' that opens the parameter list
     s = re.sub(r"\)\s*(const)?\s*(noexcept)?\s*$", ")", ty)
     i = len(s) - 1; d = 0
     while i >= 0:

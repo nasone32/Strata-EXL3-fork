@@ -1,10 +1,3 @@
-// src/program/batch_groups_test.cpp - how many pipelined slot groups --batch runs with (header-only, CPU).
-//
-//   1. `auto` picks the most groups, at most one per stage, that divide the slots;
-//   2. a layer split with --batch >= 2 and no --batch-groups means `auto` (0.1.41);
-//   3. --batch-mtp (or --adapt-async 1) turns that default into one group, and says which feature did it;
-//   4. a number or `auto` given explicitly is honoured, with or without those features;
-//   5. no layer split: the number given (1) stays.
 #include "strata/program/batch_groups.hpp"
 
 #include <cstdio>
@@ -23,7 +16,7 @@ bg::Input in(int batch, int stages) {
     i.later_stages = stages;
     return i;
 }
-}  // namespace
+}
 
 int main() {
     std::printf("batch_groups_test\n");
@@ -33,7 +26,7 @@ int main() {
     check(bg::auto_groups(3, 8) == 4 && bg::auto_groups(3, 6) == 3 && bg::auto_groups(3, 2) == 2,
           "auto: at most one group per GPU, and a divisor of the slots");
 
-    {   // the 0.1.41 default
+    {
         const auto r = bg::resolve(in(2, 1));
         check(r.groups == 2 && r.from_auto && r.serial == bg::Serial::None, "layer split, --batch 2, nothing given: 2 groups");
     }
@@ -46,7 +39,7 @@ int main() {
         check(r.groups == 1 && !r.from_auto, "no layer split: one group");
     }
 
-    {   // the production shape: parallel 2 on a 2-GPU split with --batch-mtp
+    {
         bg::Input i = in(2, 1);
         i.batch_mtp = true;
         auto r = bg::resolve(i);
@@ -72,13 +65,13 @@ int main() {
         i.mtp_serial = true;
         check(bg::resolve(i).serial == bg::Serial::BatchMtp, "both with STRATA_BATCH_MTP_SERIAL: --batch-mtp is named");
     }
-    {   // nothing to give way: the slots do not divide, so auto is one group anyway and there is nothing to say
+    {
         bg::Input i = in(3, 1);
         i.batch_mtp = true;
         const auto r = bg::resolve(i);
         check(r.groups == 1 && r.serial == bg::Serial::None && r.would_be == 1, "auto would be 1 group anyway: no reason");
     }
-    {   // explicit values are honoured
+    {
         bg::Input i = in(4, 1);
         i.set = true;
         i.given = 2;
@@ -88,7 +81,7 @@ int main() {
         check(r.groups == 2 && !r.from_auto && r.serial == bg::Serial::None, "--batch-groups 2 with --batch-mtp: 2");
         i.given = 1;
         check(bg::resolve(i).groups == 1, "--batch-groups 1: 1 (the opt-out)");
-        i.given = 4;   // not checked here: generate.cpp refuses what does not divide
+        i.given = 4;
         check(bg::resolve(i).groups == 4, "--batch-groups 4 is returned as given");
     }
     {

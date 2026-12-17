@@ -1,4 +1,3 @@
-// Byte parity and event ordering for independent pinned-host expert uploads.
 #include "strata/core/dma_batch.hpp"
 #include <algorithm>
 #include <chrono>
@@ -53,8 +52,6 @@ int main(int argc, char** argv) {
         }
     }
     std::printf("PASS: %d byte-parity/event-order cases, CUDA %d\n",cases,CUDART_VERSION);
-    // Interleaved copy-only diagnostic at representative expert sizes/counts.
-    // Host enqueue cost and total wall time are separate, not additive.
     for(int n:{4,16,48}) {
         const size_t bytes=2*1024*1024;
         std::vector<const uint8_t*> src(n);

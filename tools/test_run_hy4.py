@@ -15,9 +15,9 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from gguf_reader import GGUF_MAGIC, GGUFFile           # noqa: E402
+from gguf_reader import GGUF_MAGIC, GGUFFile
 from run_hy4 import CONTROL, NORMAL, UNUSED, USER_DEFINED, Hy4Split, exl3_metadata, load_tokenizer, main
-from strata_tokenizer import BYTE_TO_UNICODE           # noqa: E402
+from strata_tokenizer import BYTE_TO_UNICODE
 
 
 class Hy4SplitTest(unittest.TestCase):
@@ -37,10 +37,6 @@ class Hy4SplitTest(unittest.TestCase):
                             "tokenizer.ggml.pre": "qwen35"})
 
 
-# ------------------------------------------------------------------ a tiny Hy4 Flash checkpoint, both shapes
-# The third split as the hy4-flash-exl3 checkpoint's tokenizer.json spells it, verbatim: `\\` written
-# before `\]` where Hy4Split writes it after, and the CR and LF as the characters themselves where
-# Hy4Split writes the `\r` and `\n` escapes.  The same regex, another string.
 CHECKPOINT_SPLIT = ("[!\"#$%&'()*+,\\-./:;<=>?@\\[\\\\\\]^_`{|}~][A-Za-z]+|[^\r\n\\p{L}\\p{P}\\p{S}]?[\\p{L}\\p{M}]+"
                     "| ?[\\p{P}\\p{S}]+[\r\n]*|\\s*[\r\n]+|\\s+(?!\\S)|\\s+")
 SPLIT_THIRD = Hy4Split.patterns[2].pattern
@@ -51,8 +47,8 @@ TEMPLATE = (
 )
 MERGES = [("Ġ", "t"), ("h", "e"), ("i", "n"), ("t", "he"), ("Ġ", "in"), ("Ġt", "he")]
 ADDED = [(262, "<|eos|>", True), (263, "<|start|>", True), (264, "<think>", False), (265, "</think>", False),
-         (266, "<\uff5cend\uff5c>", True)]      # outside the byte alphabet, like Hy4's own <｜hy_end…｜>
-VOCAB_SIZE = 270                                   # the embedding: three rows more than the tokenizer names
+         (266, "<\uff5cend\uff5c>", True)]
+VOCAB_SIZE = 270
 EOS, START, THINK, THINK_END, END = (i for i, _, _ in ADDED)
 
 
@@ -67,7 +63,7 @@ def write_gguf(path, metadata):
 
     def value(v):
         kind, put = kinds[type(v[0] if isinstance(v, list) else v)]
-        if isinstance(v, list):                       # an array: one element type, then the bare elements
+        if isinstance(v, list):
             return struct.pack("<IIQ", 9, kind, len(v)) + b"".join(put(x) for x in v)
         return struct.pack("<I", kind) + put(v)
 
@@ -90,7 +86,7 @@ class Checkpoint:
             self.tokens[i], self.types[i] = piece, NORMAL
         for i, piece, special in ADDED:
             self.tokens[i], self.types[i] = piece, CONTROL if special else USER_DEFINED
-        for i in range(END + 1, VOCAB_SIZE):                 # padding rows, named as a directory pads them
+        for i in range(END + 1, VOCAB_SIZE):
             self.tokens[i] = "<|reserved_%d|>" % i
         def split(pattern):
             return {"type": "Split", "pattern": {"Regex": pattern}, "behavior": "Isolated", "invert": False}
@@ -147,14 +143,14 @@ class Exl3DirectoryTest(unittest.TestCase):
         return exl3_metadata(self.ckpt.directory)
 
     def test_directory_is_the_tokenizer_the_gguf_carries(self):
-        self.assertNotEqual(CHECKPOINT_SPLIT, SPLIT_THIRD)                   # spelled differently...
-        self.assertEqual(self.metadata(), GGUFFile(self.ckpt.gguf).metadata)  # ...and read the same
+        self.assertNotEqual(CHECKPOINT_SPLIT, SPLIT_THIRD)
+        self.assertEqual(self.metadata(), GGUFFile(self.ckpt.gguf).metadata)
         tk = load_tokenizer(self.metadata())
         for text, ids in [("in the thing", [258, 261, 256, 104, 258, 103]), ("12345", [49, 50, 51, 52, 53]),
                           ("<think>in</think>", [THINK, 258, THINK_END])]:
             self.assertEqual(tk.encode(text, parse_special=True), ids, text)
             self.assertEqual(tk.encode(text), ids, text)
-        self.assertEqual(tk.encode("简体中文"), list("简体中文".encode("utf-8")))   # one CJK piece
+        self.assertEqual(tk.encode("简体中文"), list("简体中文".encode("utf-8")))
         self.assertEqual(tk.decode(tk.encode("in the thing")), "in the thing")
 
     def test_added_token_special_flag_sets_control_or_user_defined(self):
@@ -163,7 +159,7 @@ class Exl3DirectoryTest(unittest.TestCase):
         tk = load_tokenizer(self.metadata())
         self.assertEqual(tk.token_types[EOS:], [CONTROL, CONTROL, USER_DEFINED, USER_DEFINED, CONTROL,
                                                  UNUSED, UNUSED, UNUSED])
-        with self.assertRaises(KeyError):                     # not byte-level: the wrapper prints the literal
+        with self.assertRaises(KeyError):
             tk.token_bytes(END)
         self.assertEqual(tk.encode("a<|eos|>b", parse_special=True), [97, EOS, 98])
         self.assertEqual(tk.encode("a<|eos|>b"), [97, *b"<|eos|>", 98])
@@ -186,8 +182,8 @@ class Exl3DirectoryTest(unittest.TestCase):
         """Hy4Split's own spelling of each split, the checkpoint's, and the newline variants of those:
         nothing is done to the string but spelling a literal CR or LF as the escape."""
         self.assertEqual((CHECKPOINT_SPLIT.count("\r"), CHECKPOINT_SPLIT.count("\n"), CHECKPOINT_SPLIT.count("\\r")),
-                         (3, 3, 0))                               # the characters, as in the file
-        characters = lambda p: p.replace("\\r", "\r").replace("\\n", "\n")  # noqa: E731
+                         (3, 3, 0))
+        characters = lambda p: p.replace("\\r", "\r").replace("\\n", "\n")
         for index, spellings in ((0, [Hy4Split.patterns[0].pattern]),
                                  (1, [Hy4Split.patterns[1].pattern]),
                                  (2, [SPLIT_THIRD, CHECKPOINT_SPLIT, characters(SPLIT_THIRD),
@@ -204,20 +200,20 @@ class Exl3DirectoryTest(unittest.TestCase):
         refused = {
             0: [r"\p{N}{1,4}", r"\p{N}{1,3}?", r"\d{1,3}", r"\p{Nd}{1,3}", r"[0-9]{1,3}", r"\p{N}{1,3}|x",
                 r"(?i)\p{N}{1,3}", r" \p{N}{1,3}", r"\p{N}{1,3} "],
-            1: ["[぀-龥゠-ヿ一ゟ-]+",                 # the members of the real class, other range endpoints
-                "[぀-ゟ一-龥゠-ヿ]+",                 # the same ranges, another order
-                "[一-龥぀-ゟ゠-ヿ]{1,}",              # the same match, another quantifier
+            1: ["[぀-龥゠-ヿ一ゟ-]+",
+                "[぀-ゟ一-龥゠-ヿ]+",
+                "[一-龥぀-ゟ゠-ヿ]{1,}",
                 r"\p{Hani}+", "[㐀-䶵぀-ゟ゠-ヿ]+", "[一-龥぀-ゟ゠-ヿ]*"],
-            2: [third.replace(r"\^_", r"\^"),                      # a member less
-                third.replace(r"\^", r"\^¡"),                      # a member more
-                third.replace(r"[\r\n]*", r"[\n\r]*"),             # the same class, another order
-                third.replace(r"+,\-./", r"+,-./"),                # the same members, written as a range
+            2: [third.replace(r"\^_", r"\^"),
+                third.replace(r"\^", r"\^¡"),
+                third.replace(r"[\r\n]*", r"[\n\r]*"),
+                third.replace(r"+,\-./", r"+,-./"),
                 third.replace(r"[^\r\n", r"[^\n\r"),
-                third.replace(r"(?!\S)", r"(?!\s)"),               # another regex altogether
-                third.replace(r"\r", r"\x0d"),                     # the same characters, other escapes
-                third.replace(r"\r", "\\\r"),                      # an escaped CR where the escape belongs
+                third.replace(r"(?!\S)", r"(?!\s)"),
+                third.replace(r"\r", r"\x0d"),
+                third.replace(r"\r", "\\\r"),
                 third.replace(r"\n", "\\\n"),
-                third.replace(" ?", " {0,1}"),                     # the same match, another spelling
+                third.replace(" ?", " {0,1}"),
                 " " + third, third + "\n"],
         }
         for index, spellings in refused.items():
@@ -270,20 +266,20 @@ class Exl3DirectoryTest(unittest.TestCase):
                 self.ckpt = Checkpoint(self.root)
                 self.ckpt.files["tokenizer.json"]["added_tokens"][3].update(flags)
                 self.ckpt.write()
-                with self.assertRaisesRegex(ValueError, ", ".join(flags)):    # names what it will not carry
+                with self.assertRaisesRegex(ValueError, ", ".join(flags)):
                     self.metadata()
 
     def test_vocab_size_may_be_absent_or_smaller(self):
         del self.ckpt.files["config.json"]["text_config"]["vocab_size"]
         self.ckpt.write()
-        self.assertEqual(len(self.metadata()["tokenizer.ggml.tokens"]), END + 1)         # no padding rows
+        self.assertEqual(len(self.metadata()["tokenizer.ggml.tokens"]), END + 1)
         self.ckpt.files["config.json"]["text_config"]["vocab_size"] = 100
         self.ckpt.write()
-        self.assertEqual(len(self.metadata()["tokenizer.ggml.tokens"]), END + 1)        # the tokens still fit
+        self.assertEqual(len(self.metadata()["tokenizer.ggml.tokens"]), END + 1)
 
     def test_eos_from_any_of_the_three_files(self):
         for config, generation, tconfig in (
-                (None, None, "<|eos|>"),                       # only tokenizer_config.json names the token
+                (None, None, "<|eos|>"),
                 (EOS, None, None), ({"content": "<|eos|>"}, None, None), ([EOS, EOS], None, None),
                 (None, [EOS], None), (None, None, EOS)):
             with self.subTest(config=config, generation=generation, tconfig=tconfig):
@@ -298,7 +294,7 @@ class Exl3DirectoryTest(unittest.TestCase):
                 self.assertEqual(self.metadata()["tokenizer.ggml.eos_token_id"], EOS)
 
     def test_eos_has_to_be_one_token_the_files_agree_on(self):
-        cases = [   # (edit, the message the refusal has to carry)
+        cases = [
             (lambda c: c.files["generation_config.json"].update(eos_token_id=START), "agree"),
             (lambda c: c.files["generation_config.json"].update(eos_token_id=[EOS, START]), "agree"),
             (lambda c: c.files["tokenizer_config.json"].update(eos_token="<|start|>"), "agree"),
@@ -307,7 +303,7 @@ class Exl3DirectoryTest(unittest.TestCase):
                         c.files["tokenizer_config.json"].pop("eos_token")], "expected one EOS token id"),
             (lambda c: c.files["tokenizer_config.json"].update(eos_token="<|nope|>"), "not in tokenizer.json"),
             (lambda c: c.files["config.json"]["text_config"].update(eos_token_id=VOCAB_SIZE - 1),
-             "not a token tokenizer.json defines"),                      # a padding row
+             "not a token tokenizer.json defines"),
             (lambda c: c.files["config.json"]["text_config"].update(eos_token_id=VOCAB_SIZE),
              "not a token tokenizer.json defines"),
         ]
@@ -328,7 +324,7 @@ class Exl3DirectoryTest(unittest.TestCase):
         self.assertEqual(self.metadata()["tokenizer.chat_template"], embedded)
         self.ckpt.chat_template = "from the file"
         self.ckpt.write()
-        self.assertEqual(self.metadata()["tokenizer.chat_template"], "from the file")   # the file wins
+        self.assertEqual(self.metadata()["tokenizer.chat_template"], "from the file")
         self.ckpt.chat_template, self.ckpt.files["tokenizer_config.json"]["chat_template"] = None, [
             {"name": "default", "template": "x"}]
         self.ckpt.write()
@@ -339,17 +335,17 @@ class Exl3DirectoryTest(unittest.TestCase):
         self.ckpt.chat_template = None
         self.ckpt.write()
         self.assertNotIn("tokenizer.chat_template", self.metadata())
-        with self.assertRaises(KeyError):                                         # as for a GGUF without one
+        with self.assertRaises(KeyError):
             wrapper(str(self.ckpt.directory), "in the thing", "--engine", "unused")
         _, _, _, engine = wrapper(str(self.ckpt.directory), "in the thing", "--raw", "--engine", "unused")
         self.assertEqual(engine.ids, ["258 261 256 104 258 103"])
 
     def test_refuses_what_it_does_not_carry(self):
-        cases = [   # (edit, the message the refusal has to carry; None: it loads)
+        cases = [
             (lambda c: (c.files["config.json"].update(model_type="qwen3_moe"),
                         c.files["config.json"]["text_config"].update(model_type="qwen3_moe")), "hy_v4_flash"),
-            (lambda c: c.files["config.json"].pop("text_config"), None),                 # a text-only config
-            (lambda c: c.files["config.json"].update(model_type="vl_wrapper"), None),     # the text model is Hy4's
+            (lambda c: c.files["config.json"].pop("text_config"), None),
+            (lambda c: c.files["config.json"].update(model_type="vl_wrapper"), None),
 
             (lambda c: c.files["tokenizer.json"]["model"].update(type="Unigram"), "BPE"),
             (lambda c: c.files["tokenizer.json"]["model"].update(byte_fallback=True), "byte_fallback"),
@@ -361,7 +357,7 @@ class Exl3DirectoryTest(unittest.TestCase):
             (lambda c: c.files["tokenizer.json"]["pre_tokenizer"]["pretokenizers"][2].update(invert=True),
              "known spelling"),
             (lambda c: c.files["tokenizer.json"]["pre_tokenizer"]["pretokenizers"][1].update(
-                pattern={"String": Hy4Split.patterns[1].pattern}), "known spelling"),   # a literal, not a regex
+                pattern={"String": Hy4Split.patterns[1].pattern}), "known spelling"),
             (lambda c: c.files["tokenizer.json"]["pre_tokenizer"]["pretokenizers"][1].update(
                 pattern={"Regex": Hy4Split.patterns[1].pattern, "String": "x"}), None),
             (lambda c: c.files["tokenizer.json"]["pre_tokenizer"]["pretokenizers"][0].pop("behavior"),
@@ -401,12 +397,11 @@ class Exl3DirectoryTest(unittest.TestCase):
             (self.ckpt.directory / name).unlink()
         self.ckpt.chat_template = None
         self.ckpt.write()
-        metadata = exl3_metadata(str(self.ckpt.directory))             # config.json alone names the EOS
+        metadata = exl3_metadata(str(self.ckpt.directory))
         self.assertEqual(metadata["tokenizer.ggml.eos_token_id"], EOS)
         self.assertNotIn("tokenizer.chat_template", metadata)
 
 
-# ------------------------------------------------------------------ the wrapper, with the engine faked
 class Engine:
     """subprocess.Popen as main() uses it: records argv, takes the ids, streams `emitted` back."""
     emitted = ()
@@ -444,11 +439,9 @@ def wrapper(*argv, emitted=()):
 
 
 class WrapperTest(unittest.TestCase):
-    # "hello 123" through TEMPLATE, token by token: "hello" merges "he", the digit split isolates "123",
-    # "assistant" has no "in" to merge and the effort is spelled as text
     PROMPT = [START, 117, 115, 101, 114, 10, 257, 108, 108, 111, 32, 49, 50, 51, EOS, START]
     ASSISTANT = [97, 115, 115, 105, 115, 116, 97, 110, 116, 10]
-    CHAT = PROMPT + ASSISTANT + [104, 105, 103, 104, 10, THINK]                 # "<|start|>assistant\nhigh\n<think>"
+    CHAT = PROMPT + ASSISTANT + [104, 105, 103, 104, 10, THINK]
     CHAT_NO_THINK = PROMPT + ASSISTANT + [110, 111, 95, 116, 104, 258, 107, 10, THINK, THINK_END]
     EMITTED = (START, 104, 105, 228, 184, 173, EOS, THINK_END, END, 100, 111, 110, 101, EOS)
     FLAGS = ["--gpu", "0", "--peer", "1", "--expert-cache", "48", "--peer-cache", "80", "--warm-experts",
@@ -476,7 +469,7 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(engine.command, [str(self.engine), model, "--tokens", "-", "--threads", "16",
                                           "--generate", "32", "--prefill-batch", "2048"])
         self.assertEqual(engine.ids, [" ".join(map(str, self.CHAT))])
-        self.assertEqual((out, err, code), ("<|start|>hi中</think><\uff5cend\uff5c>done\n", "", 0))   # no EOS
+        self.assertEqual((out, err, code), ("<|start|>hi中</think><\uff5cend\uff5c>done\n", "", 0))
 
     def test_gguf_shard_takes_the_same_path(self):
         d, g = str(self.ckpt.directory), str(self.ckpt.gguf)
@@ -484,10 +477,10 @@ class WrapperTest(unittest.TestCase):
         b = wrapper(g, "hello 123", "--engine", str(self.engine), emitted=self.EMITTED)
         self.assertEqual(a[:3], b[:3])
         self.assertEqual(a[3].command[0], b[3].command[0])
-        self.assertEqual((a[3].command[1], b[3].command[1]), (d, g))                  # the model is the difference
+        self.assertEqual((a[3].command[1], b[3].command[1]), (d, g))
         self.assertEqual(a[3].command[2:], b[3].command[2:])
         self.assertEqual(a[3].ids, b[3].ids)
-        (self.ckpt.directory / "config.json").unlink()                # the shard needs nothing from a directory
+        (self.ckpt.directory / "config.json").unlink()
         self.assertEqual(wrapper(g, "hello 123", "--engine", str(self.engine), emitted=self.EMITTED)[:3], a[:3])
 
     def test_raw_prompt_and_show_ids(self):
@@ -497,7 +490,7 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual((out, err), ("\n", "Prompt IDs: 258 261 256 104 258 103\n"))
         out, err, _, engine = wrapper(str(self.ckpt.directory), "hello 123", "--reasoning-effort", "no_think",
                                       "--show-ids", "--engine", str(self.engine), emitted=self.EMITTED[:1])
-        self.assertEqual(engine.ids, [" ".join(map(str, self.CHAT_NO_THINK))])   # the template closes <think>
+        self.assertEqual(engine.ids, [" ".join(map(str, self.CHAT_NO_THINK))])
         self.assertEqual((out, err), ("<|start|>\n",
                                       "Prompt IDs: " + " ".join(map(str, self.CHAT_NO_THINK)) + "\n"))
 
@@ -516,7 +509,7 @@ class WrapperTest(unittest.TestCase):
         --expert-ram-mib follows --spec-threads and --exl3-cpu closes the line, on either kind of model.
         Which model uses them, and their range, is the engine's decision."""
         defaults = ["--threads", "16", "--generate", "32", "--prefill-batch", "2048"]
-        first_flag = self.ENGINE_FLAGS.index("--warm-experts")        # where the engine's bare flags begin
+        first_flag = self.ENGINE_FLAGS.index("--warm-experts")
         everything = ([*self.FLAGS, "--exl3-cpu", "--expert-ram-mib", "1024"],
                       [*self.ENGINE_FLAGS[:first_flag], "--expert-ram-mib", "1024",
                        *self.ENGINE_FLAGS[first_flag:], "--exl3-cpu"])
@@ -546,7 +539,7 @@ class WrapperTest(unittest.TestCase):
         sidecar file or the EXL3 checkpoint directory that bundles the drafter.  None has a default, so
         nothing is forwarded unless given, and the older flags keep their places."""
         defaults = ["--threads", "16", "--generate", "32", "--prefill-batch", "2048"]
-        first_flag = self.ENGINE_FLAGS.index("--warm-experts")        # where the engine's bare flags begin
+        first_flag = self.ENGINE_FLAGS.index("--warm-experts")
         arena = ["--expert-arena", "--expert-arena-keep-pages", "--expert-adapt"]
         everything = ([*self.FLAGS, "--exl3-cpu", "--expert-ram-mib", "1024", "--adapt-log", "adapt.log", *arena],
                       [*self.ENGINE_FLAGS[:first_flag], "--expert-ram-mib", "1024", "--adapt-log", "adapt.log",
@@ -560,14 +553,14 @@ class WrapperTest(unittest.TestCase):
                                        (["--no-expert-adapt"], [*defaults, "--no-expert-adapt"]),
                                        (["--adapt-log", "adapt.log"], [*defaults, "--adapt-log", "adapt.log"]),
                                        (["--adapt-log=adapt.log"], [*defaults, "--adapt-log", "adapt.log"]),
-                                        (["--adapt-log", "/log dir/adapt.log"],       # one entry, spaces and all
+                                        (["--adapt-log", "/log dir/adapt.log"],
                                         [*defaults, "--adapt-log", str(Path("/log dir/adapt.log"))]),
                                        (["--gpu", "0", "--expert-cache", "8", "--expert-arena", "--expert-adapt",
                                          "--adapt-log", "a.log", "--exl3-cpu"],
                                         [*defaults, "--gpu", "0", "--expert-cache", "8", "--adapt-log", "a.log",
                                          "--exl3-cpu", "--expert-arena", "--expert-adapt"]),
                                        (["--adapt-log", "a.log", "--expert-adapt", "--expert-arena-keep-pages",
-                                         "--expert-arena"],                       # the wrapper's order, not the line's
+                                         "--expert-arena"],
                                         [*defaults, "--adapt-log", "a.log", "--expert-arena",
                                          "--expert-arena-keep-pages", "--expert-adapt"]),
                                        (["--draft", "sidecar.safetensors", "--spec-block", "4"],
@@ -576,7 +569,7 @@ class WrapperTest(unittest.TestCase):
                                         [*defaults, "--draft", "drafter-dir", "--spec-block", "4"]),
                                        (["--draft", "drafter-dir", "--expert-arena", "--expert-adapt",
                                          "--gpu", "0", "--expert-cache", "16", "--peer", "1", "--peer-cache", "16",
-                                         "--adapt-log", "a.log"],   # the runtime placement under --draft
+                                         "--adapt-log", "a.log"],
                                         [*defaults, "--gpu", "0", "--peer", "1", "--expert-cache", "16",
                                          "--peer-cache", "16", "--draft", "drafter-dir", "--adapt-log", "a.log",
                                          "--expert-arena", "--expert-adapt"]),
@@ -647,14 +640,12 @@ class WrapperTest(unittest.TestCase):
 
     def test_cli_flags(self):
         out = io.StringIO()
-        # The help is rendered at a width of the test's own choosing: in a narrow terminal argparse breaks
-        # long words inside the help text, and the phrases below are compared as written.
         with patch.dict(os.environ, {"COLUMNS": "200"}), patch.object(sys, "argv", ["run_hy4.py", "--help"]), \
                 contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as stop:
             main()
         self.assertEqual(stop.exception.code, 0)
-        flags = re.findall(r"(?m)^  (-{1,2}[a-z][a-z0-9-]*)", out.getvalue())   # --exl3-cpu has a digit
-        self.assertEqual(flags.count("-h"), 1)                       # argparse places it where it pleases
+        flags = re.findall(r"(?m)^  (-{1,2}[a-z][a-z0-9-]*)", out.getvalue())
+        self.assertEqual(flags.count("-h"), 1)
         flags.remove("-h")
         self.assertEqual(flags, [
             "--engine", "--gpu", "--peer", "--peer-p2p", "--enable-p2p", "--expert-cache", "--peer-cache",
@@ -665,7 +656,7 @@ class WrapperTest(unittest.TestCase):
             "--expert-arena-keep-pages", "--expert-adapt",
             "--no-expert-adapt", "--adapt-log", "--draft", "--spec-block", "--spec-threads", "--threads",
              "--prefill-batch", "--kv", "--generate", "--raw", "--reasoning-effort", "--show-ids"])
-        help_text = " ".join(out.getvalue().split())                  # one line, however the terminal wraps it
+        help_text = " ".join(out.getvalue().split())
         self.assertIn("first Hy4 Flash GGUF shard, or its EXL3 model directory", help_text)
         self.assertIn("--vram-reserve-mib VRAM_RESERVE_MIB EXL3 directory: free VRAM in MiB to keep on the main GPU",
                       help_text)
@@ -688,7 +679,7 @@ class WrapperTest(unittest.TestCase):
         self.assertIn("--draft DRAFT opt-in DFly2 speculative decoding from the official BF16 sidecar file "
                       "(model-00148-of-00148.safetensors) or from the EXL3 checkpoint directory that bundles "
                       "the drafter", help_text)
-        for native in ("--check", "--verify-exl3"):                   # the engine's diagnostics, not the wrapper's
+        for native in ("--check", "--verify-exl3"):
             self.assertNotIn(native, flags)
             self.assertNotIn(native + " ", help_text)
 
@@ -724,7 +715,6 @@ class ServeHy4DryRunTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.ckpt = Checkpoint(self.root)
-        # Add a safetensors index declaring bundled DFly2 layers
         (self.ckpt.directory / "model.safetensors.index.json").write_text(
             json.dumps({"weight_map": {"model.dfly_layers.0.self_attn.q_a_proj.trellis": "model-00001.safetensors"}}),
             encoding="utf-8",

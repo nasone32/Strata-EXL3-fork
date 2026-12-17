@@ -1,8 +1,3 @@
-// metal/tests/gr_parity.cpp - the hyper-connection read (gr.metal) against a double-precision CPU reference
-// (fused_gr.hpp's formulas), and its speed.
-//
-//   gr_parity [--ntok N]             parity for N = 1, 3, 8 (or N), with and without the folded write
-//   gr_parity --bench [--ntok N]     per-kernel GPU time, 8 weight sets rotated (no cache reuse across calls)
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -23,7 +18,7 @@ struct Err {
     void add(double g, double r) { se += (g - r) * (g - r); sr += r * r; mx = std::max(mx, std::fabs(g - r)); mr = std::max(mr, std::fabs(r)); }
     double l2() const { return sr > 0 ? std::sqrt(se / sr) : std::sqrt(se); }
 };
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool bench = false;
@@ -37,9 +32,8 @@ int main(int argc, char** argv) {
     const int lib = cx.compile({"quant.metal", "units.metal", "gr.metal"});
     std::printf("device %s\n", cx.device_name().c_str());
     const int SETS = bench ? 48 : 1;
-    const bool q8 = std::getenv("GR_Q8") != nullptr;   // the Q8_0 form of the HC matrices (gr_down_q8_*, gr_up_q8)
+    const bool q8 = std::getenv("GR_Q8") != nullptr;
     const int wty = q8 ? ref::Q8_0 : ref::BF16;
-    // GR_INJ_F32 (with GR_Q8): the inject rows as F32 (the Unsloth files), read by gr_down_q8f_*
     const bool injf = q8 && std::getenv("GR_INJ_F32") != nullptr;
     const size_t wd_bytes = (size_t)LR * NIN * 2, wi_bytes = (size_t)HC * NIN * 4, wu_bytes = (size_t)NIN * LR * 2;
     const size_t set_bytes = wd_bytes + wi_bytes + wu_bytes + NIN * 4;
@@ -53,7 +47,6 @@ int main(int argc, char** argv) {
         float* wn = (float*)(b + wd_bytes + wi_bytes + wu_bytes);
         for (int i = 0; i < NIN; ++i) wn[i] = 1.0f + 0.1f * rng.sym();
         if (q8) {
-            // GR_Q8: the three matrices as Q8_0 (quantized from the BF16 values), each at its BF16 offset (it fits)
             const size_t offs[3] = {0, wd_bytes, wd_bytes + wi_bytes};
             const size_t ns[3] = {(size_t)LR * NIN, (size_t)HC * NIN, (size_t)NIN * LR};
             for (int m = 0; m < 3; ++m) {
@@ -65,7 +58,6 @@ int main(int argc, char** argv) {
         }
     }
     const int MAXT = 8;
-    // GR_DOWN=SG_KS selects gr_down's variant (default 8_8: 8 simdgroups split one row)
     const std::string grd = std::getenv("GR_DOWN") ? std::getenv("GR_DOWN") : "8_8";
     int grd_sg = 8, grd_ks = 8;
     std::sscanf(grd.c_str(), "%d_%d", &grd_sg, &grd_ks);
@@ -103,7 +95,7 @@ int main(int argc, char** argv) {
                     e.p = &pd;
                     e.args = {mtl::Arg::B(W, o), mtl::Arg::B(W, o + wd_bytes), mtl::Arg::B(xn), mtl::Arg::B(lo),
                               mtl::Arg::B(injo), mtl::Arg::V(a)};
-                    e.grid[0] = (LR + HC + grd_rs - 1) / grd_rs;   // RS = SG / KS rows per threadgroup
+                    e.grid[0] = (LR + HC + grd_rs - 1) / grd_rs;
                     e.tg[0] = 32 * grd_sg;
                     ds.push_back(e);
                 }
@@ -121,7 +113,6 @@ int main(int argc, char** argv) {
                 std::vector<mtl::Dispatch> ds;
                 enc(0, ds, 7);
                 cx.run(ds);
-                // reference
                 const uint8_t* b = W.as<uint8_t>();
                 std::vector<float> wd((size_t)LR * NIN), wi((size_t)HC * NIN), wu((size_t)NIN * LR);
                 ref::dequant(wty, b, wd.data(), wd.size());
@@ -160,14 +151,12 @@ int main(int argc, char** argv) {
                         double m = 0;
                         for (int c = 0; c < HC; ++c) {
                             double s = 0;
-                            // the up projection reads the GPU's lo, so the check isolates gr_up
                             for (int k = 0; k < LR; ++k) s += (double)wu[(size_t)(c * N + d) * LR + k] * lo.as<float>()[t * LR + k];
                             m += x[c * N + d] / (1.0 + std::exp(-s));
                         }
                         emix.add(xp.as<float>()[t * N + d], m / HC);
                     }
                 }
-                // the prepared planes must be bitwise xprep's of the raw plane
                 {
                     mtl::Dispatch d;
                     d.p = &pprep;

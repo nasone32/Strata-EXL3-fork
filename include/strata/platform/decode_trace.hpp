@@ -1,6 +1,3 @@
-// Optional decode-only ROCTX ranges for profiling. No ROCm dependency in normal
-// builds: Linux profilers preload the ROCTX library to resolve these weak APIs.
-// STRATA_TRACE_DECODE_REQUESTS=2,4 selects the warm requests of a two-prompt run.
 #pragma once
 #include <cstdint>
 #include <cstdio>
@@ -61,4 +58,4 @@ public:
     }
     ~DecodeTrace() { stop(); }
 };
-}  // namespace strata::platform
+}

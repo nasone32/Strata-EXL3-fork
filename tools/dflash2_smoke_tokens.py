@@ -14,24 +14,16 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "tools"))
-import strata_tokenizer as ST  # noqa: E402
+import strata_tokenizer as ST
 
 PROMPTS = {
-    # a CODE task with a pinned continuation (the function header is the last line): the greedy path
-    # is well-posed, and this prompt measured reproducible run to run on the target (5/5 identical)
     "code": ("Write a Python function binary_search(arr, target) that returns the index of target "
              "in a sorted array or -1 when it is absent. Include a short docstring and two asserts.\n\n"
              "def binary_search(arr, target):\n"),
-    # a PROSE task with a pinned continuation (a fact sheet whose next line is fixed by the pattern):
-    # also measured reproducible run to run (5/5 identical).  Free-form questions ("What is the
-    # capital of France?") and chat-template framing were measured NOT reproducible on this target -
-    # the greedy path walks near-tied special tokens - so the well-posed form is what the smoke uses.
     "prose": ("A short geography fact sheet, one country per line.\n"
               "France: the capital is Paris and the river through Paris is the Seine.\n"
               "Italy: the capital is Rome and the river through Rome is the Tiber.\n"
               "Japan: the capital is"),
-    # a > 2048-token context of varied, definite records (the conversation-cache parity tool's shape),
-    # ending exactly at the next record's number so the continuation is pinned by the list's pattern
     "long": ("Remember this list of records.\n" +
              "\n".join(f"Record {i}: blue square, green triangle, red circle." for i in range(190)) +
              "\nRecord 190:"),

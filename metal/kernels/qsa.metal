@@ -1,24 +1,3 @@
-// metal/kernels/qsa.metal - QSA (sparse full attention) decode for a window of tokens, between the projections.
-// Contract of include/strata/kernels/qsa.hpp / qsa_select.hpp / qsa_decode_attn.hpp / kv_q8.hpp (the engine's
-// native path), in a Metal layout (no paging: unified memory):
-//
-//   qsa_prep    per token t (cell pos0 + t): q heads rms_norm * q_norm, NEOX RoPE on 64 dims -> qcur;
-//               k rms_norm * k_norm, RoPE -> int8 KV append (fp16 scale per 64 = fp16(amax/127), rint, clamp);
-//               v -> int8 append; indexer q rms_norm * iq_norm, RoPE -> qidx.  The indexer KEYS (last
-//               threadgroup, all window tokens in order): raw tail [cell % 4]; on a block completion
-//               pooled[b] = rope(rms_norm(mean of the block's 4 raw keys) * ik_norm, pos of the block's first cell);
-//               cell 0 also sets dead = rms_norm(raw) * ik_norm (the tail block's key).
-//   qsa_score   per token, block b <= n_bid: sum over the 4 indexer heads of relu(qidx . key_b); key_b = pooled[b],
-//               the tail block n_bid scores `dead` and gets +1e9 when it has cells.
-//   qsa_topk    per token: width = min(n_kv, 2051) cells; n_kv <= 2051: all; else the width cells of largest
-//               score (a cell inherits its block's), ties to the lowest cell, emitted ascending (radix select).
-//   qsa_attn    split-K: (chunk of CH cells, kv head, token): 12 query heads; s = q.k / 16, chunk max m, sum l,
-//               acc = p . v  -> partials
-//   qsa_merge   per (head, token): log-sum-exp merge, * sigmoid(gate), written as prepared activations (xprep
-//               planes) for attn_output.
-//
-// RoPE: cos/sin from a host table [pos][32] (double precision, as build_rope_table).
-
 #define QH 24
 #define QKV 2
 #define QD 256
@@ -29,24 +8,16 @@
 #define QCH 64
 
 constant int QSA_NTOK [[function_constant(3)]];
-// QSA_MROPE (function constant 24): interleaved M-RoPE (the vision path; strata/kernels/mrope.hpp, ggml IMROPE,
-// sections 11/11/10): buffer 20 of qsa_prep is a table int32 [cells][3] (t, h, w), and rotary pair i (0..31) of the row
-// at (pos_base + cell) rotates by the cos/sin table's row tab[(pos_base + cell) * 3 + i % 3] instead of its own -
-// the pooled indexer keys too (position pos_base + 4 b of a block).  Off: exactly the plain RoPE.
 constant bool QSA_MROPE [[function_constant(24)]];
 constant bool qsa_mrope = is_function_constant_defined(QSA_MROPE) && QSA_MROPE;
 
 struct QsaArgs {
-    uint pos0;        // the window's first cell (relative to the sequence)
-    uint pos_base;    // absolute position of cell 0 (RoPE)
+    uint pos0;
+    uint pos_base;
     uint max_cells;
     uint n_tok;
     float eps;
 };
-
-// cache layout per layer
-//   kq/vq [cell][kv head][256] int8, ks/vs [cell][kv head][4] half
-//   tail [4][128] f32 (slot = cell % 4), dead [128], pooled [max_cells / 4 + 1][128]
 
 static inline float tg_sum256(float v, threadgroup float* part, ushort sg, ushort lane, ushort nsg) {
     v = simd_sum(v);
@@ -58,7 +29,6 @@ static inline float tg_sum256(float v, threadgroup float* part, ushort sg, ushor
     return t;
 }
 
-// one row (width w <= 256 = threads) : out = rope((rs * x) * g)  (RoPE on the first 64 dims, NEOX pairs i, i+32)
 static inline float norm_rope(float x, float xhi_unused, device const float* g, threadgroup float* row,
                               threadgroup float* part, ushort tid, ushort sg, ushort lane, int w, float eps,
                               device const float2* cs, uint absp, bool rope, device const int* mtab) {
@@ -80,8 +50,6 @@ static inline float norm_rope(float x, float xhi_unused, device const float* g, 
     return o;
 }
 
-// grid (32 rows + 1, n_tok): rows 0..23 q heads, 24..25 k heads, 26..27 v heads, 28..31 indexer q heads;
-// threadgroup 32 (x = 32, y = 0) is the indexer-key threadgroup.  256 threads.
 kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float* kcur [[buffer(1)]],
                      device const float* vcur [[buffer(2)]], device const float* iqraw [[buffer(3)]],
                      device const float* ikraw [[buffer(4)]], device const float* qn [[buffer(5)]],
@@ -99,7 +67,6 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     threadgroup float amax[8];
     const int r = int(tg.x);
     if (r == 32) {
-        // the indexer keys, every window token in order (only threadgroup (32, 0) works)
         if (tg.y != 0) return;
         for (int t = 0; t < int(a.n_tok); ++t) {
             const uint cell = a.pos0 + uint(t);
@@ -132,7 +99,6 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
         const int h = r - QH - (isv ? QKV : 0);
         float x = (isv ? vcur : kcur)[(t * QKV + h) * QD + tid];
         if (!isv) x = norm_rope(x, 0.0f, kn, row, part, tid, sg, lane, QD, a.eps, cs, absp, true, mtab);
-        // int8 with an fp16 scale per 64 values: groups = simdgroup pairs (64 threads)
         float m = simd_max(fabs(x));
         if (lane == 0) amax[sg] = m;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -153,7 +119,6 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     }
 }
 
-// scores [n_tok][max_blocks]; grid (ceil(max_blocks / 8), n_tok), 256 threads: a simdgroup per block.
 kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float* pooled [[buffer(1)]],
                       device const float* dead [[buffer(2)]], device float* scores [[buffer(3)]],
                       constant QsaArgs& a [[buffer(4)]],
@@ -177,9 +142,6 @@ kernel void qsa_score(device const float* qidx [[buffer(0)]], device const float
     if (lane == 0) scores[uint(t) * (a.max_cells / 4 + 2) + b] = s;
 }
 
-// ids [n_tok][QBUDGET], ascending.  One threadgroup of 1024 threads per token.  Order key of a float: larger score =
-// larger key; a radix select (4 passes of 8 bits) over the blocks with weights = their cell counts finds the
-// threshold key T and how many cells with key == T to take (the lowest cells first).
 static inline uint okey(float f) {
     const uint u = as_type<uint>(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -199,7 +161,6 @@ kernel void qsa_topk(device const float* scores [[buffer(0)]], device int* ids [
         for (uint c = tid; c < n_kv; c += 1024) out[c] = int(c);
         return;
     }
-    // radix select of the `need`-th largest cell key
     uint prefix = 0, pmask = 0, need = QBUDGET;
     for (int pass = 0; pass < 4; ++pass) {
         const int shift = 24 - 8 * pass;
@@ -229,8 +190,6 @@ kernel void qsa_topk(device const float* scores [[buffer(0)]], device int* ids [
         need = sel[1];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    // T = prefix; take every cell with key > T and the first `need` cells (lowest index) with key == T, ascending.
-    // Pass over blocks in order of index with a prefix scan of each block's selected cell count.
     const uint T = prefix;
     uint base = 0, eq_taken = 0;
     for (uint b0 = 0; b0 < nb; b0 += 1024) {
@@ -242,7 +201,6 @@ kernel void qsa_topk(device const float* scores [[buffer(0)]], device int* ids [
             if (k > T) w = cells;
             else if (k == T) weq = cells;
         }
-        // equal-key cells: the lowest first, `need` of them in total
         const uint eq_before = simd_prefix_exclusive_sum(weq);
         if (lane == 31) pref[sg] = eq_before + weq;
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -270,14 +228,13 @@ kernel void qsa_topk(device const float* scores [[buffer(0)]], device int* ids [
     }
 }
 
-// partials: [n_tok][chunks][QH][QD + 2] (acc, then m, l).  grid (chunks, QKV, n_tok), 256 threads.
 kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* kq [[buffer(1)]],
                      device const char* vq [[buffer(2)]], device const half* ksc [[buffer(3)]],
                      device const half* vsc [[buffer(4)]], device const int* ids [[buffer(5)]],
                      device float* part [[buffer(6)]], constant QsaArgs& a [[buffer(7)]],
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    constexpr int HPG = QH / QKV;   // 12 query heads per kv head
+    constexpr int HPG = QH / QKV;
     threadgroup float qs[HPG][QD];
     threadgroup float s[HPG][QCH];
     threadgroup int cid[QCH];
@@ -287,7 +244,6 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     const int nchunks = (QBUDGET + QCH - 1) / QCH;
     device float* pp = part + ((uint(t) * nchunks + chunk) * QH) * (QD + 2);
     if (uint(c0) >= width) {
-        // an empty chunk: m = -inf, l = 0 (the merge skips it)
         for (int h = 0; h < HPG; ++h)
             if (tid == 0) { pp[(g * HPG + h) * (QD + 2) + QD] = -INFINITY; pp[(g * HPG + h) * (QD + 2) + QD + 1] = 0.0f; }
         return;
@@ -296,7 +252,6 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     for (int h = 0; h < HPG; ++h) qs[h][tid] = qcur[(t * QH + g * HPG + h) * QD + tid];
     if (tid < QCH) cid[tid] = tid < nc ? ids[t * QBUDGET + c0 + tid] : 0;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // scores: 12 x 64 dots of 256; simdgroup sg takes cells sg, sg + 8, ...; lanes split the 256 dims (8 each)
     for (int c = sg; c < nc; c += 8) {
         const uint rowi = uint(cid[c]) * QKV + uint(g);
         device const char* kr = kq + rowi * QD;
@@ -311,7 +266,6 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // per head: max, exp, sum (simdgroup h % 8 handles heads h, h + 8)
     threadgroup float mh[HPG], lh[HPG];
     for (int h = sg; h < HPG; h += 8) {
         float m = -INFINITY;
@@ -327,7 +281,6 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
         if (lane == 0) { mh[h] = m; lh[h] = l; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // acc[h][j] = sum_c p[h][c] v[c][j]: thread = dim j
     float acc[HPG];
     for (int h = 0; h < HPG; ++h) acc[h] = 0.0f;
     for (int c = 0; c < nc; ++c) {
@@ -342,7 +295,6 @@ kernel void qsa_attn(device const float* qcur [[buffer(0)]], device const char* 
     }
 }
 
-// grid (QH, n_tok), 256 threads: out = merge * sigmoid(gate), as prepared activations of n = QH * QD per token
 kernel void qsa_merge(device const float* part [[buffer(0)]], device const float* qfull [[buffer(1)]],
                       device float* xp [[buffer(2)]], constant QsaArgs& a [[buffer(3)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]]) {
@@ -364,7 +316,6 @@ kernel void qsa_merge(device const float* part [[buffer(0)]], device const float
     o = o / L;
     const float gate = qfull[(t * QH + h) * 2 * QD + QD + tid];
     const float y = o * (1.0f / (1.0f + exp(-gate)));
-    // prepared planes (xprep layout) of the n = QH * QD vector
     const uint n = QH * QD, plane = a.n_tok * n, d = uint(h) * QD + tid;
     const int j = tid & 15;
     const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f, 0.00006103515625f};

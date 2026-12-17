@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import conversation_restore_speed as R  # noqa: E402
+import conversation_restore_speed as R
 
 
 def turn(name, ids, ms, reused=1):

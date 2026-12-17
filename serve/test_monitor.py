@@ -58,7 +58,7 @@ class Monitor(unittest.TestCase):
         self.tok = ByteTokenizer()
         self.engine = ReloadableEngine(self.tok, "Thought.</think>\nHello <script>alert(1)</script>.", max_context=16384)
         self.svc = Service(self.engine, self.tok, ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
-        self.svc.api_monitor = True                       # opt-in ("api_monitor": true / --api-monitor)
+        self.svc.api_monitor = True
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
@@ -78,7 +78,6 @@ class Monitor(unittest.TestCase):
             return response.status, json.loads(raw) if "application/json" in response.headers.get("Content-Type", "") else raw
 
     def chat(self, api="openai", **kwargs):
-        # Anthropic thinks only when asked (#278): "thinking" there, reasoning_effort for OpenAI
         think = {"thinking": {"type": "enabled", "budget_tokens": 1024}} if api == "anthropic" else             {"reasoning_effort": "low"}
         return self.request("/v1/messages" if api == "anthropic" else "/v1/chat/completions",
                             {"messages": [{"role": "user", "content": "Say hello."}],
@@ -144,7 +143,6 @@ class Monitor(unittest.TestCase):
             self.svc.begin_request("/v1/chat/completions", {"messages": []})
         self.assertEqual(len(self.request("/api/requests")[1]["requests"]), 100)
         self.assertEqual(self.request("/api/requests?id=" + first["id"])[0], 404)
-        # Exercise output capture without making a mock engine emit 262K tokens.
         handler = object.__new__(self.httpd.RequestHandlerClass)
         handler.record = self.svc.api_requests[-1]
         chunk = {"choices": [{"delta": {"content": huge, "reasoning_content": huge}}]}
@@ -208,7 +206,7 @@ class ConversationCacheCard(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "strata.log"
             log.write_text("an earlier run\n" + self.PARK, encoding="utf-8")
-            start = log.stat().st_size                 # this run starts here: the earlier run's park is not counted
+            start = log.stat().st_size
             c = ConvCacheLog()
             self.assertEqual(c.poll(str(log), start)["parked"], 0)
             with open(log, "a", encoding="utf-8") as f:
@@ -216,10 +214,10 @@ class ConversationCacheCard(unittest.TestCase):
             st = c.poll(str(log), start)
             self.assertEqual((st["parked"], st["bytes"], st["parks"], st["restores"]), (2, 209715200, 1, 1))
             self.assertEqual((st["last_event"], st["last_tokens"]), ("restored", 4000))
-            with open(log, "a", encoding="utf-8") as f:   # the cut line is read once it is whole
+            with open(log, "a", encoding="utf-8") as f:
                 f.write("che: dropped 1 superseded copy of this conversation; parked=1\n")
             self.assertEqual(c.poll(str(log), start)["parked"], 1)
-            self.assertEqual(c.poll(str(log), log.stat().st_size)["parked"], 0)   # the engine started again
+            self.assertEqual(c.poll(str(log), log.stat().st_size)["parked"], 0)
             self.assertEqual(c.poll(None, None)["parked"], 0)
 
     def test_metrics(self):
@@ -244,7 +242,7 @@ class ConversationCacheCard(unittest.TestCase):
             self.assertGreater(c["last_prompt"], 0)
             engine.info = {}
             with urllib.request.urlopen(base + "/metrics", timeout=10) as r:
-                self.assertFalse(json.loads(r.read())["conversation_cache"]["enabled"])   # off: the reuse lines only
+                self.assertFalse(json.loads(r.read())["conversation_cache"]["enabled"])
         finally:
             httpd.shutdown()
             httpd.server_close()

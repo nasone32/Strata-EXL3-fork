@@ -14,9 +14,9 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))   # runnable from the repo root too
-import exl3                                                 # noqa: E402
-from exl3.codebook import (_LOP3_IMM, _LOP3_MASK1, _LOP3_MASK2, CB_3INST,  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import exl3
+from exl3.codebook import (_LOP3_IMM, _LOP3_MASK1, _LOP3_MASK2, CB_3INST,
                            CB_MCG, CB_MUL1, _decode_mul1)
 
 
@@ -26,30 +26,25 @@ def h(bits: int) -> float:
 
 class CodebookTests(unittest.TestCase):
     def test_half_constants(self):
-        # codebook.cuh: 0x1eee = 1/147.7, 0xc931 = -10.39
         self.assertAlmostEqual(h(0x1EEE), 0.0067672, places=6)
         self.assertAlmostEqual(h(0xC931), -10.3828, places=3)
 
     def test_lop3_truth_table(self):
-        # SASS LOP3 with imm 0x6a has minterms {1,3,5,6} == c XOR (a AND b).
         r = exl3.codebook._lop3(np.array([0, 0, 0, 0, 1, 1, 1, 1], np.uint32),
                                 np.array([0, 0, 1, 1, 0, 0, 1, 1], np.uint32),
                                 np.array([0, 1, 0, 1, 0, 1, 0, 1], np.uint32),
                                 _LOP3_IMM)
         got = tuple(int(v) for v in r)
         self.assertEqual(got, (0, 1, 0, 1, 0, 1, 1, 0))
-        # the masks are the two others used by the codebooks
         self.assertEqual(_LOP3_MASK1, 0x8FFF8FFF)
         self.assertEqual(_LOP3_MASK2, 0x3B603B60)
 
     def test_mul1_value_range(self):
-        # byte sum of x in [0, 1020]; h = half(0x6400 + sum) in [1024, 2047]; affine -> about [-3.46, 3.47]
         vals = _decode_mul1(np.arange(0, 1 << 16, dtype=np.uint32))
         self.assertLessEqual(float(vals.min()), -3.3)
         self.assertGreaterEqual(float(vals.max()), 3.3)
-        self.assertLess(float(np.abs(vals).max()), 4.0)          # never explodes
+        self.assertLess(float(np.abs(vals).max()), 4.0)
         self.assertTrue(np.isfinite(vals.astype(np.float32)).all())
-        # the endpoint of the pre-affine range: 0x6400 -> 1024.0
         self.assertEqual(h(0x6400), 1024.0)
         self.assertAlmostEqual(h(0x67FF), 2047.0, places=0)
 
@@ -101,12 +96,11 @@ class BitstreamTests(unittest.TestCase):
 
     def test_stored_word_order(self):
         packed = np.tile(np.array([0x4567, 0x0123], dtype=np.uint16), 8)
-        # MSB-first bits of 0x01234567, wrapping to the preceding word.
         np.testing.assert_array_equal(exl3.windows_tile(packed, 1)[:4],
                                       [0x8ACE, 0x159C, 0x2B38, 0x5670])
 
     def test_unpack_tile_shape_and_order(self):
-        packed = np.arange(48, dtype=np.uint16)          # bits=3 -> 48 words
+        packed = np.arange(48, dtype=np.uint16)
         vals = exl3.unpack_tile(packed, 3, CB_MUL1)
         self.assertEqual(vals.shape, (256,))
         self.assertEqual(vals.dtype, np.float16)
@@ -115,8 +109,7 @@ class BitstreamTests(unittest.TestCase):
         for K in (1.5, 2.5, 3.5):
             self.assertTrue(exl3.bits_from_K(K).half)
         self.assertEqual(exl3.bits_from_K(3.5).bits, 3)
-        self.assertEqual(exl3.k2_from_K(3.5), 7)   # 2*3 + 1 half-bit
-        # 3.05 is the model's *average* bpw, not a per-tensor K: bits_from_K is per tensor and rejects it
+        self.assertEqual(exl3.k2_from_K(3.5), 7)
         with self.assertRaises(ValueError):
             exl3.bits_from_K(3.05)
         with self.assertRaises(ValueError):

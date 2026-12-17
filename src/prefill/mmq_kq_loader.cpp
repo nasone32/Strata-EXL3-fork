@@ -1,7 +1,3 @@
-// src/prefill/mmq_kq_loader.cpp - opens strata_kq (src/prefill/mmq_kq_lib.cu), the library with the K-quant MMQ prompt
-// kernels, from the engine's own folder - once, for the first model format that asks for it (moe_mmq.cu's supported()),
-// which the engine does before it sizes the expert cache (src/program/generate.cpp).  Without the library, or with an
-// interface of another version, the K-quants keep the FP16 prompt path and the engine says so once.
 #include "strata/prefill/mmq_kq_abi.hpp"
 
 #include <cuda_runtime.h>
@@ -78,7 +74,6 @@ Lib open_lib() {
         L.run = nullptr;
         return L;
     }
-    // every GPU this engine sees: each context loads the library's kernels now, while the VRAM is still free
     int n = 0, cur = 0;
     cudaGetDevice(&cur);
     if (cudaGetDeviceCount(&n) != cudaSuccess) n = 0;
@@ -103,7 +98,7 @@ const Lib& lib() {
     return L;
 }
 
-}  // namespace
+}
 
 bool wanted() {
     static const bool on = [] {
@@ -121,4 +116,4 @@ int run(int type, const void* args, void* stream) {
     return lib().ok ? lib().run(dev, type, args, stream) : -1;
 }
 
-}  // namespace strata::prefill::mmq::kq
+}

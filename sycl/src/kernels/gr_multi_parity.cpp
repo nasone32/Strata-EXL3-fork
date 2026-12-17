@@ -1,9 +1,3 @@
-// src/kernels/gr_multi_parity.cpp - the multi-token hyper-connection read and write (#783 PR-g: gr_read_multi,
-// gr_write_multi and the exact-T BF16 projections under them) against the single-token calls, memcmp.
-//
-// Real geometry (n_embd 2560, hc 4, hc_lr 320), the pinned native MMVF path, every T = 1..8, with and without an
-// injection weight (a layer read vs the final mixer), and the write both out of place and in place (R_out == R).
-// Each output of the multi call must equal the token-by-token one bit for bit. GPU, synthetic, no model.
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -28,12 +22,6 @@ T* up(const std::vector<T>& h) {
            p = (void *)sycl::malloc_device(h.size() * sizeof(T) + 64,
                                            dpct::get_in_order_queue())),
        "malloc");
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     ck(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
            p, h.data(), h.size() * sizeof(T)).wait()),
        "h2d");
@@ -64,7 +52,7 @@ uint16_t bf16_of(float f) {
     std::memcpy(&u, &f, 4);
     return (uint16_t) (u >> 16);
 }
-}  // namespace
+}
 
 int main() {
     const long long n_embd = 2560, hc = 4, hc_lr = 320, hc_dim = hc * n_embd;
@@ -131,7 +119,6 @@ int main() {
                 sycl::free(d_inject_s, dpct::get_in_order_queue());
         }
 
-        // the write: R_out[t] = R[t] + block_out[t] * 2 sigmoid(inject[t] / hc)
         std::vector<float> bo((size_t) T * n_embd), inj((size_t) T * hc);
         for (auto& x : bo) x = gauss(rng);
         for (auto& x : inj) x = gauss(rng) * 3.0f;

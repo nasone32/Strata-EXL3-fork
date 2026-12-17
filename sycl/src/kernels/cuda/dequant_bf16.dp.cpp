@@ -22,10 +22,8 @@ __dpct_inline__ float h2f(const uint8_t *p) {
 }
 __dpct_inline__ uint16_t f2bf(float f) {
     uint32_t u = sycl::bit_cast<unsigned int>(f);
-    // a NaN (a NaN scale in the block) stays a quiet NaN, as in ggml_compute_fp32_to_bf16 and `bf16_from_f32`:
-    // the rounding add below would carry it into -0 or inf
     if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 64u);
-    u += 0x7fffu + ((u >> 16) & 1u);          // round to nearest even
+    u += 0x7fffu + ((u >> 16) & 1u);
     return (uint16_t) (u >> 16);
 }
 __dpct_inline__ void put(uint16_t *o, int i, float v) { o[i] = f2bf(v); }
@@ -45,16 +43,9 @@ __dpct_inline__ void scale_min_k4(int j, const uint8_t *q, int &d, int &m) {
     else { d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
 }
 
-// One 32-element group `g` (row-major over the whole slice); `out` points at that group's 32 outputs.
 template <int TYPE, typename T>
-/*
-DPCT1110: The total declared local variable size in device function group32
-exceeds 128 bytes and may cause high register pressure. Consult with your
-hardware vendor to find the total register size available and adjust the code,
-or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
-    if constexpr (TYPE == 42) {                                   // Q2_0: 64 per block of 18 B
+    if constexpr (TYPE == 42) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 2) * 18;
         const float d = h2f(b);
         const int e0 = (gi_in_row % 2) * 32;
@@ -64,7 +55,7 @@ __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
             const int q = (b[2 + e / 4] >> ((e % 4) * 2)) & 3;
             put(out, j, (float) (q - 1) * d);
         }
-    } else if constexpr (TYPE == 2) {                              // Q4_0
+    } else if constexpr (TYPE == 2) {
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 18;
         const float d = h2f(b);
 #pragma unroll
@@ -72,7 +63,7 @@ __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
             put(out, j, (float) ((b[2 + j] & 0x0F) - 8) * d);
             put(out, j + 16, (float) ((b[2 + j] >> 4) - 8) * d);
         }
-    } else if constexpr (TYPE == 6) {                              // Q5_0
+    } else if constexpr (TYPE == 6) {
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 22;
         const float d = h2f(b);
         const uint32_t qh = (uint32_t) b[2] | ((uint32_t) b[3] << 8) | ((uint32_t) b[4] << 16) | ((uint32_t) b[5] << 24);
@@ -82,7 +73,7 @@ __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
             put(out, j, (float) (((b[6 + j] & 0x0F) | xh0) - 16) * d);
             put(out, j + 16, (float) (((b[6 + j] >> 4) | xh1) - 16) * d);
         }
-    } else if constexpr (TYPE == 7) {                              // Q5_1
+    } else if constexpr (TYPE == 7) {
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 24;
         const float d = h2f(b), m = h2f(b + 2);
         const uint32_t qh = (uint32_t) b[4] | ((uint32_t) b[5] << 8) |
@@ -93,12 +84,12 @@ __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
             put(out, j, (float) ((b[8 + j] & 15) | xh0) * d + m);
             put(out, j + 16, (float) ((b[8 + j] >> 4) | xh1) * d + m);
         }
-    } else if constexpr (TYPE == 8) {                              // Q8_0
+    } else if constexpr (TYPE == 8) {
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 34;
         const float d = h2f(b);
 #pragma unroll
         for (int j = 0; j < 32; ++j) put(out, j, (float)(int8_t)b[2 + j] * d);
-    } else if constexpr (TYPE == 20) {                             // IQ4_NL
+    } else if constexpr (TYPE == 20) {
         const uint8_t* b = row_blocks + (size_t) gi_in_row * 18;
         const float d = h2f(b);
 #pragma unroll
@@ -106,7 +97,7 @@ __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
             put(out, j, d * (float) kv_iq4nl[b[2 + j] & 0xf]);
             put(out, j + 16, d * (float) kv_iq4nl[b[2 + j] >> 4]);
         }
-    } else if constexpr (TYPE == 11) {                             // Q3_K: hmask[32] qs[64] scales[12] d
+    } else if constexpr (TYPE == 11) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 110;
         const int gi = gi_in_row % 8, n = gi / 4, jj = gi % 4;
         const uint8_t* hm = b;
@@ -128,7 +119,7 @@ __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
             const float dl = d_all * (float) (scales[is] - 32);
             put(out, t, dl * (float) ((int) ((q[t] >> shift) & 3) - ((hm[t] & m) ? 0 : 4)));
         }
-    } else if constexpr (TYPE == 12) {                             // Q4_K: d dmin scales[12] qs[128]
+    } else if constexpr (TYPE == 12) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 144;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -139,7 +130,7 @@ __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
 #pragma unroll
         for (int l = 0; l < 32; ++l)
             put(out, l, d1 * (float)(hi ? (q[l] >> 4) : (q[l] & 0xF)) - m1);
-    } else if constexpr (TYPE == 13) {                             // Q5_K: d dmin scales[12] qh[32] qs[128]
+    } else if constexpr (TYPE == 13) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 176;
         const int gi = gi_in_row % 8, j64 = gi / 2, hi = gi % 2;
         const float d = h2f(b), dmin = h2f(b + 2);
@@ -153,7 +144,7 @@ __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
             const int nib = hi ? (ql[l] >> 4) : (ql[l] & 0xF);
             put(out, l, d1 * (float) (nib + ((qh[l] & u) ? 16 : 0)) - m1);
         }
-    } else if constexpr (TYPE == 14) {                             // Q6_K: ql[128] qh[64] scales[16] d
+    } else if constexpr (TYPE == 14) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 210;
         const int gi = gi_in_row % 8, n = gi / 4, qu = gi % 4;
         const uint8_t* ql = b + 64 * n;
@@ -169,7 +160,7 @@ __dpct_inline__ void group32(const uint8_t *row_blocks, int gi_in_row, T *out) {
             else q = (ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4);
             put(out, l, d * (float) sc[is + 2 * qu] * (float) (q - 32));
         }
-    } else if constexpr (TYPE == 23) {                             // IQ4_XS: d scales_h scales_l[4] qs[128]
+    } else if constexpr (TYPE == 23) {
         const uint8_t* b = row_blocks + (size_t) (gi_in_row / 8) * 136;
         const int ib = gi_in_row % 8;
         const float d = h2f(b);
@@ -269,20 +260,10 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     case 42: STRATA_DQ(42);
     }
 #undef STRATA_DQ
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const dpct::err0 e = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
 }
 
-}  // namespace
+}
 
 bool dequant_bf16_supported(int ggml_type) noexcept {
     int a, b;
@@ -290,9 +271,8 @@ bool dequant_bf16_supported(int ggml_type) noexcept {
 }
 
 namespace {
-// plan v0.3 P6: the i-quant formats (llama.cpp's dequantizers, iq_kernels.cu)
 bool iq_only(int t) { return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 29; }
-}  // namespace
+}
 
 void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                   void* stream) {
@@ -327,4 +307,4 @@ void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
     launch<float>(ggml_type, blocks, row0, rows, cols, out, stream);
 }
 
-}  // namespace strata::kernels
+}

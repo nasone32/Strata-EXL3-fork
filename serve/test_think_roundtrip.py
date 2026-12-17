@@ -24,14 +24,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.frontend import (ChatTemplate, LITERAL_TAGS, OutputParser, THINK_OPEN,  # noqa: E402
+from serve.frontend import (ChatTemplate, LITERAL_TAGS, OutputParser, THINK_OPEN,
                             mark_think_literals, openai_to_messages)
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 CTX = 4096
-SELF_OPENING = ROOT / "serve/fixtures/self_opening_think_template.jinja"      # MiMo-style: no pre-written <think>
-PRE_OPENED = ROOT / "serve/chat_template.jinja"                              # Qwen-style: the prompt opens it
+SELF_OPENING = ROOT / "serve/fixtures/self_opening_think_template.jinja"
+PRE_OPENED = ROOT / "serve/chat_template.jinja"
 
 
 class ThinkTokenizer(ByteTokenizer):
@@ -70,14 +70,13 @@ class RoundTripCase:
 
     def setUp(self):
         self.tok = ThinkTokenizer()
-        self.engine = ScriptedEngine(self.tok, ["ok"])          # replaced by each test's scripts
+        self.engine = ScriptedEngine(self.tok, ["ok"])
         self.svc = Service(self.engine, self.tok, ChatTemplate(self.TEMPLATE))
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
         self.addCleanup(self.httpd.shutdown)
         self.addCleanup(self.httpd.server_close)
 
-    # ------------------------------------------------------------ what the engine holds
     def live(self, turn: int) -> list[int]:
         """The engine's committed tokens after `turn`: its prompt plus what it generated, without the end-of-turn
         token (the serial emission arm stops before live.push_back; a template's own <|im_end|> follows there)."""
@@ -95,7 +94,6 @@ class RoundTripCase:
                         f"{note}: the re-rendered history is not the engine's prefix "
                         f"(live {len(live)}, common {common}, prompt {len(ids)})")
 
-    # ------------------------------------------------------------ the APIs
     def post(self, path, body):
         req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
@@ -152,7 +150,7 @@ class SelfOpeningTemplate(RoundTripCase, unittest.TestCase):
     TEMPLATE = SELF_OPENING
     THOUGHT = "The user asks for two plus two. That is four."
     ANSWER = "Four it is."
-    SCRIPT = f"<think>{THOUGHT}</think>{ANSWER}"          # what the model writes, marker and all
+    SCRIPT = f"<think>{THOUGHT}</think>{ANSWER}"
     ASK = [{"role": "user", "content": "2+2?"}]
 
     def setUp(self):
@@ -190,7 +188,7 @@ class SelfOpeningTemplate(RoundTripCase, unittest.TestCase):
         each re-rendered from its own reasoning_content and content."""
         history = list(self.ASK)
         for turn in range(3):
-            c = self.chat(history)                     # sends request `turn`
+            c = self.chat(history)
             if turn:
                 self.assertTurnReuses(turn, f"turn {turn + 1} of three")
             history += [{"role": "assistant", "content": c["message"]["content"],
@@ -271,11 +269,9 @@ class SelfOpeningTemplate(RoundTripCase, unittest.TestCase):
         user = 'what does "<think>" mean?'
         ids, _, _ = self.svc.prepare(openai_to_messages({"messages": [{"role": "user", "content": user}]})[0],
                                      None, {})
-        self.assertIn(user, self.tok.decode(ids))               # the quoted tag is all there, as text
+        self.assertIn(user, self.tok.decode(ids))
         open_id = self.tok.encode(THINK_OPEN, parse_special=True)[0]
-        self.assertEqual(ids.count(open_id), 0)                 # none as the special: this template pre-writes none
-        # mid-reasoning markers are reasoning text, on both sides of the API: a <think> anywhere, and a
-        # #537-quoted </think> (quote or backtick before it, no newline after)
+        self.assertEqual(ids.count(open_id), 0)
         p = OutputParser(thinking=True)
         evs = []
         for piece in ("Start. ", "the tag <think> opens", ", and it wrote `</think>` in its text. ",
@@ -294,7 +290,7 @@ class PreOpenedTemplate(RoundTripCase, unittest.TestCase):
     TEMPLATE = PRE_OPENED
     THOUGHT = "Two and two make four.\n"
     ANSWER = "The answer is 4."
-    SCRIPT = f"{THOUGHT}</think>\n\n{ANSWER}"                   # no leading marker: the prompt pre-wrote it
+    SCRIPT = f"{THOUGHT}</think>\n\n{ANSWER}"
     ASK = [{"role": "user", "content": "2+2?"}]
 
     def setUp(self):
@@ -339,8 +335,8 @@ class ParserOpeningMarker(unittest.TestCase):
                 p.self_opened)
 
     def test_the_marker_is_consumed_at_every_split(self):
-        for at in range(1, len(THINK_OPEN) + 1):               # the marker split at every boundary...
-            for step in (1, 2, 3):                             # ...and the rest fed in varying pieces
+        for at in range(1, len(THINK_OPEN) + 1):
+            for step in (1, 2, 3):
                 chunks = [self.RAW[:at]]
                 rest = self.RAW[at:]
                 chunks += [rest[i:i + step] for i in range(0, len(rest), step)]
@@ -352,7 +348,7 @@ class ParserOpeningMarker(unittest.TestCase):
     def test_marker_only_then_close(self):
         self.assertEqual(self.joined([THINK_OPEN, "</think>", "Because."])[0],
                          {"reasoning": "", "content": "Because."})
-        self.assertEqual(self.joined([THINK_OPEN])[0], {"reasoning": "", "content": ""})  # an empty thinking
+        self.assertEqual(self.joined([THINK_OPEN])[0], {"reasoning": "", "content": ""})
 
     def test_a_partial_marker_at_the_end_is_reasoning_text(self):
         self.assertEqual(self.events(["<thi"]), [("reasoning", "<thi")])
@@ -403,7 +399,6 @@ class SelfOpenedNewlines(unittest.TestCase):
                     joined = {k: "".join(e.text for e in evs if e.kind == k) for k in ("reasoning", "content")}
                     self.assertEqual(joined, {"reasoning": "Reason.", "content": f"{nl}Answer."})
                     self.assertTrue(p.self_opened)
-                    # the events reconstruct the raw stream: marker + reasoning + close + the answer as written
                     self.assertEqual(THINK_OPEN + joined["reasoning"] + "</think>" + joined["content"], raw)
 
     def test_a_preopened_stream_still_drops_them(self):
@@ -442,7 +437,6 @@ class SelfOpenedNewlines(unittest.TestCase):
         self.assertTrue(p.self_opened)
 
     def test_newlines_only_then_the_end_of_the_stream(self):
-        # the answer never got past its blank lines: they are the answer the model wrote
         p, evs = self.parser(["<think>R.</think>", "\n", "\n"])
         joined = {k: "".join(e.text for e in evs if e.kind == k) for k in ("reasoning", "content")}
         self.assertEqual(joined, {"reasoning": "R.", "content": "\n\n"})
@@ -466,7 +460,6 @@ class UnwrapStoredReasoning(unittest.TestCase):
     def test_tags_inside_the_reasoning_stay(self):
         rc = 'the tag <think> opens and </think> ends'
         out = self.marked([{"role": "assistant", "content": "ok", "reasoning_content": THINK_OPEN + rc}])
-        # the wrapper is gone; the tags inside are kept as the literals they are (marked, rendered as text)
         self.assertEqual(out[0]["reasoning_content"],
                          'the tag \U000F0E01 opens and \U000F0E02 ends')
         self.assertNotIn(THINK_OPEN, out[0]["reasoning_content"])
@@ -480,10 +473,10 @@ class UnwrapStoredReasoning(unittest.TestCase):
 
     def test_user_text_and_content_are_not_unwrapped(self):
         msgs = [{"role": "user", "content": "<think>I wrote this</think>"},
-                {"role": "assistant", "content": "<think>\nplan\n</think>\n\nok"}]      # inline block, as #537 keeps it
+                {"role": "assistant", "content": "<think>\nplan\n</think>\n\nok"}]
         out = self.marked(msgs)
-        self.assertEqual(out[0]["content"], "\U000F0E01I wrote this\U000F0E02")   # marked as a literal, not removed
-        self.assertEqual(out[1]["content"], msgs[1]["content"])                    # its own block keeps its markers
+        self.assertEqual(out[0]["content"], "\U000F0E01I wrote this\U000F0E02")
+        self.assertEqual(out[1]["content"], msgs[1]["content"])
 
 
 def mimo_pack():
@@ -507,7 +500,7 @@ class RealMimoTemplate(RoundTripCase, unittest.TestCase):
 
     TEMPLATE = mimo_pack() / "chat_template.jinja"
     THOUGHT = "The user asks for two plus two. That is four.\n"
-    ANSWER = "\n\nThe answer is 4."                            # the model's own blank line after </think>
+    ANSWER = "\n\nThe answer is 4."
     SCRIPT = f"<think>{THOUGHT}</think>{ANSWER}"
     ASK = [{"role": "user", "content": "2+2?"}]
 
@@ -540,7 +533,6 @@ class RealMimoTemplate(RoundTripCase, unittest.TestCase):
                                "reasoning_content": first["reasoning_content"]},
                    {"role": "user", "content": "and 2+3?"}])
         self.assertTurnReuses(1, "the real pack, thinking on, blank line kept")
-        # and the engine's prompt is not just any prefix: the shared part is the model's own ids verbatim
         live, ids = self.live(0), self.engine.prompts[1]
         self.assertEqual(ids[:len(live)], live)
 
@@ -583,9 +575,6 @@ class McpLoopReasoning(unittest.TestCase):
         from serve.server import run_with_mcp
 
         tok = ThinkTokenizer()
-        # the shapes that used to be lost on the way back: the reasoning opens with a newline (models that
-        # write "<think>\n"), and the round's text carries the model's own blank lines around it - a stripped
-        # or trimmed copy would move the re-rendered turn off the engine's prefix at the very next token
         call = "<tool_call><function=get_time><parameter=tz>Europe/Berlin</parameter></function></tool_call>"
         engine = ScriptedEngine(tok, [f"<think>\nNeed the clock.</think>\n\nLet me check.\n{call}",
                                       "<think>Done.</think>It is 12:00."])
@@ -603,7 +592,7 @@ class McpLoopReasoning(unittest.TestCase):
         eos = tok.encode("<|im_end|>", parse_special=True)[0]
         gen = engine.generated[0]
         live = engine.prompts[0] + (gen[:-1] if gen and gen[-1] == eos else gen)
-        with self.subTest(turn=1):                       # round 2 continues on round 1's committed tokens
+        with self.subTest(turn=1):
             self.assertTrue(engine_criterion(live, engine.prompts[1]),
                             "round 2 re-reads the conversation (the engine's prefix is not kept)")
 

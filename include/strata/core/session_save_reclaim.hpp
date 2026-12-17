@@ -1,4 +1,3 @@
-// Optional SAVE admission: free reconstructible host caches, never the live device state.
 #pragma once
 
 #include "strata/core/conversation_file.hpp"
@@ -10,10 +9,6 @@ struct SessionSaveReclaimed {
     size_t checkpoints = 0, parked = 0, bytes = 0;
 };
 
-// Called BEFORE session_save_checkpoints selects a pointer into chain. Probe after each
-// eviction: freed capacity is not necessarily physical RAM returned by the allocator.
-// No allocation is needed here. Unknown telemetry / sizes cannot justify cache eviction.
-// Preserve every explicit pin and exactly the checkpoint the file would have selected.
 template<class Probe>
 SessionSaveReclaimed session_save_reclaim(std::vector<ConversationCheckpoint>& chain,
                                         ConversationCache& cache, const SessionSaveLive& live,
@@ -32,14 +27,13 @@ SessionSaveReclaimed session_save_reclaim(std::vector<ConversationCheckpoint>& c
     }
     while (true) {
         const size_t before = cache.bytes();
-        if (!cache.evict_oldest()) break; // pinned conversations stay parked
+        if (!cache.evict_oldest()) break;
         ++out.parked;
         out.bytes += before - cache.bytes();
         room = available();
         if (done()) return out;
     }
     size_t keep = selected ? size_t(selected - chain.data()) : chain.size();
-    // Erase from the back to preserve order, ties and the selected checkpoint's storage.
     for (size_t i = chain.size(); i-- > 0;) {
         if (i == keep || chain[i].pinned) continue;
         out.bytes += chain[i].bytes();
@@ -52,4 +46,4 @@ SessionSaveReclaimed session_save_reclaim(std::vector<ConversationCheckpoint>& c
     return out;
 }
 
-} // namespace strata::core
+}

@@ -1,9 +1,3 @@
-// src/artifact/safetensors_exl3_check.cpp - reconstruct one real EXL3 weight from a safetensors shard
-// with the CPU reference kernel, and print a deterministic checksum for cross-checking against
-// tools/exl3 (the numpy specification).  This is the real-model end-to-end path: reader -> decode ->
-// Hadamard -> signs.
-//
-// Usage: safetensors_exl3_check <shard.safetensors> <tensor_base_name>
 #include "strata/artifact/safetensors.hpp"
 #include "strata/kernels/cpu/exl3.hpp"
 
@@ -43,7 +37,6 @@ int main(int argc, char** argv) {
 
         int k = ki * 16, n = nj * 16;
         std::vector<uint16_t> w((size_t)k * n);
-        // suh/svh come as 16-bit values (fp16 or packed int16); the kernel reads fp16 bit patterns.
         const uint16_t* suh_p = (const uint16_t*)f.data(*suh);
         const uint16_t* svh_p = (const uint16_t*)f.data(*svh);
         const uint16_t* tr_p = (const uint16_t*)f.data(*tr);

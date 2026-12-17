@@ -1,41 +1,3 @@
-// src/program/hy4_dfly.cpp - the official Hy4 Flash DFly2 drafter, CPU/reference edition.
-//
-// Source of truth (the SGLang hy4_flash_squash branch, PR #51159 "introduce hy v4 flash", commit
-// ccb8d9c): hunyuan_v4_flash_dfly.py (the block, the slot0 fusion, the hidden correction, the greedy
-// walk), dfly_utils.py (what each draft row attends to: the target's valid top-k entries packed
-// first, then the block's own slots 0..j), dfly_worker_v2.py (which hidden is captured: the last
-// accepted row's post-final-norm hidden), configs/hy_v4_flash.py (parse_dfly_config's rules) and
-// hunyuan_v4.py / triton_sparse_mla.py (the gated MLA: absorbed scores (q_nope W_kc^T).c_kv +
-// q_rope.k_rope scaled by qk_head_dim^-0.5, the learnable sink as an extra softmax-denominator
-// entry in natural-log units, the sigmoid output gate before o_proj).
-//
-// The checkpoint is the official BF16 sidecar shard model-00148-of-00148.safetensors of
-// tencent/Hy4-flash - the only shard with DFly tensors: 87 BF16 tensors, 1,691,383,434 bytes.  The
-// loader validates the exact official names, dtypes and shapes (kSpecs below mirrors that header);
-// confidence_head.* is skipped the way the official loader skips it.  Upstream fuses q_a_proj with
-// kv_a_proj_with_mqa (torch.cat along the output rows) and gate with up - both are arithmetically
-// identical to keeping them apart, so this loader keeps the checkpoint-native tensors.
-//
-// The same arithmetic serves a second weight source (hy4_dfly.hpp): load_exl3() binds the DFly2
-// tensors of the Hy4 Flash EXL3 checkpoint directory, reconstructed once at load into an fp16
-// arena in the sidecar's [out][in] layout (hy4_dfly_exl3.hpp).  A Mat only says whether its words
-// are BF16 or fp16; both widen exactly, one value at a time.
-//
-// Scheduling: every projection of a phase is one batched pass over its weight matrix, all block
-// rows at once (one weight read per round instead of one per row), row-parallel over the outputs.
-// Each output element is the dot product it always was - the same FMA chain in the same order -
-// so the BF16 sidecar's results are bit for bit what the row-at-a-time schedule gave, and never
-// depend on the thread count (tools/tests/hy4_dfly_exl3 pins both).
-//
-// The rope is the sparse-layer rope the draft layers inherit (rope_for_layer_type of
-// deepseek_sparse_attention): theta 1e7 over 32 interleaved pairs of the 64-dim tail; mrope_section
-// [12,10,10] collapses to plain rope because every section carries the same text position.
-//
-// Layer math (HYV4FlashDFlyLayer.forward), with A the incoming hidden and B the returned residual:
-//   s = A + B (B = 0 before the first layer)  -> x = input_layernorm(s) -> gated MLA -> o
-//   B = s + o (the layer's `residual = hidden; hidden = x + residual`)  -> A = mlp(post_ln(B))
-// and the block ends with final_norm(A + B).  The MLP output is A alone: the next layer's add
-// recombines it with B (upstream passes (mlp_out, B) out and adds them on the way in).
 #include "hy4_dfly.hpp"
 #include "hy4_platform.hpp"
 
@@ -75,8 +37,6 @@
 #include <immintrin.h>
 #endif
 
-// The kernels use AVX2 for the BF16 widen and FMA for the accumulations (this file builds with the
-// engine's -mavx2;-mfma;-mf16c; without either flag a scalar path with the same semantics is used).
 #if defined(__AVX2__) && defined(__FMA__)
 #define HY4DFLY_VEC 1
 #endif
@@ -85,9 +45,6 @@ namespace strata::hy4dfly {
 namespace {
 
 #ifdef HY4DFLY_TRACE_HOOK
-// Fixture hook (tools/tests/hy4_dfly_exl3, compiled with -DHY4DFLY_TRACE_HOOK): FNV-1a over a
-// stage's f32 values, one line per call to the file the HY4DFLY_TRACE environment variable names.
-// Compiled out of every other build.
 void trace(const char* name, int a, int b, const float* p, size_t n) {
     static FILE* file = [] {
         const char* path = std::getenv("HY4DFLY_TRACE");
@@ -107,15 +64,8 @@ void trace(const char* name, int a, int b, const float* p, size_t n) {
 #define HY4DFLY_TRACE(name, a, b, p, n) ((void)0)
 #endif
 
-// ---------------------------------------------------------------- numeric kernels
-
-// How a weight matrix's uint16 words widen to f32: the sidecar's BF16 (a bit shift) or the
-// checkpoint's reconstructed fp16.  Both are exact, one value at a time.
 enum class MatKind : uint8_t { BF16 = 0, F16 = 1 };
 
-// A 16-bit weight matrix, row-major [rows][cols] (= [out][in]): the sidecar's mmap'd BF16 or the
-// checkpoint's reconstructed fp16 arena.  Named here, outside the private Impl, so the kernels
-// below can take one.
 struct WeightMat {
     const uint16_t* w = nullptr;
     int rows = 0, cols = 0;
@@ -125,8 +75,6 @@ struct WeightLayer {
     WeightMat q_a, q_b, kv_a, kv_b, o_proj, gate, mlp_gate, mlp_up, mlp_down;
     std::vector<float> input_ln, post_ln, q_ln, kv_ln, post_proj_norm, sinks;
 };
-// Every weight of the drafter, by role.  Drafter::Impl derives from it, so bind_weights() can
-// fill it without naming the private Impl.
 struct WeightSet {
     std::vector<WeightLayer> layers;
     WeightMat eh_proj, hc_gate, hc_up, hc_down;
@@ -140,8 +88,6 @@ inline float bf16_f32(uint16_t v) {
     return f;
 }
 
-// IEEE binary16 -> float, every value exactly: normals, subnormals, signed zeros, inf and nan
-// (the same construction as the reference decode's h2f in src/kernels/cpu/exl3.cpp).
 inline float f16_f32(uint16_t v) {
     const uint32_t sign = uint32_t(v >> 15) << 31;
     const uint32_t exp = (v >> 10) & 0x1Fu;
@@ -150,7 +96,7 @@ inline float f16_f32(uint16_t v) {
     if (exp == 0) {
         if (man == 0) {
             bits = sign;
-        } else {  // subnormal half -> a normal float
+        } else {
             uint32_t e = 127 - 15 + 1;
             while ((man & 0x400u) == 0) {
                 man <<= 1;
@@ -160,7 +106,7 @@ inline float f16_f32(uint16_t v) {
             bits = sign | (e << 23) | (man << 13);
         }
     } else if (exp == 0x1F) {
-        bits = sign | 0x7F800000u | (man << 13);  // inf / nan
+        bits = sign | 0x7F800000u | (man << 13);
     } else {
         bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
     }
@@ -174,7 +120,7 @@ inline float w_f32(uint16_t v) {
     return K == MatKind::BF16 ? bf16_f32(v) : f16_f32(v);
 }
 
-void widen(const uint8_t* src, float* dst, size_t n) {  // BF16 -> F32, exact
+void widen(const uint8_t* src, float* dst, size_t n) {
     const auto* w = reinterpret_cast<const uint16_t*>(src);
 #if defined(__AVX2__)
     size_t i = 0;
@@ -190,19 +136,12 @@ void widen(const uint8_t* src, float* dst, size_t n) {  // BF16 -> F32, exact
 }
 
 #if defined(HY4DFLY_VEC)
-// Eight uint16 words (128 bits) as eight exact floats.
 template <MatKind K>
 inline __m256 widen8(const uint16_t* p) {
     const __m256i v = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p)));
     if constexpr (K == MatKind::BF16) {
         return _mm256_castsi256_ps(_mm256_slli_epi32(v, 16));
     } else {
-        // Three cases by the 5-bit exponent.  Normal (1..30): (v & 0x7fff) << 13 plus the bias
-        // 0x38000000.  inf / nan (31): that once more, which lands on the f32 exponent 255 with
-        // the mantissa kept.  Zero and subnormal (0): the mantissa as an integer times 2^-24.
-        // Integer work except an exact int->float and an exact power-of-two product, so no
-        // conversion instruction and no flush-to-zero setting of the host can read a small
-        // weight as zero.
         const __m256i sign = _mm256_slli_epi32(_mm256_and_si256(v, _mm256_set1_epi32(0x8000)), 16);
         const __m256i exp = _mm256_and_si256(_mm256_srli_epi32(v, 10), _mm256_set1_epi32(0x1F));
         const __m256i low = _mm256_and_si256(v, _mm256_set1_epi32(0x7FFF));
@@ -236,14 +175,11 @@ float dot_f32(const float* a, const float* b, int n) {
 #endif
 }
 
-// x *= rsqrt(mean(x^2) + eps) * gamma, in place (SGLang RMSNorm: fp32 variance, no mean removal).
 void rmsnorm(float* x, int n, const float* gamma) {
     const float d = 1.f / std::sqrt(dot_f32(x, x, n) / float(n) + kEps);
     for (int i = 0; i < n; ++i) x[i] *= d * gamma[i];
 }
 
-// The sparse-layer rope: angle pos * theta^(-j/32) reduced in double (a large position keeps its
-// precision; dflash2's rope tables are double for the same reason).
 struct RopePair {
     float cs[kRope / 2], sn[kRope / 2];
     explicit RopePair(int64_t pos) {
@@ -253,7 +189,7 @@ struct RopePair {
             sn[j] = float(std::sin(t));
         }
     }
-    void apply(float* x) const {  // (a, b) -> (a cos - b sin, b cos + a sin), adjacent pairs
+    void apply(float* x) const {
         for (int j = 0; j < kRope / 2; ++j) {
             const float a = x[2 * j], b = x[2 * j + 1];
             x[2 * j] = a * cs[j] - b * sn[j];
@@ -264,10 +200,6 @@ struct RopePair {
 
 inline float silu(float x) { return x / (1.f + std::exp(-x)); }
 
-// ---------------------------------------------------------------- checkpoint map
-
-// Every official DFly tensor of the sidecar: the name leaf after "model.dfly_layers." (a {n} takes
-// each of 0..count-1) and the exact shape read from the real header.  cols == 1 means a 1-D tensor.
 struct TensorSpec {
     const char* leaf;
     int rows, cols, count;
@@ -301,7 +233,6 @@ constexpr TensorSpec kSpecs[] = {
     {"hidden_correction.down_proj.weight", kHidden, kCorrection, 1},
 };
 
-// Skipped exactly as upstream: "if name.startswith('confidence_head.'): continue".
 constexpr const char* kSkipped[] = {"confidence_head.proj.weight", "confidence_head.proj.bias"};
 constexpr const char* kPrefix = "model.dfly_layers.";
 
@@ -311,12 +242,8 @@ std::string spec_name(const char* leaf, int i) {
     return std::string(kPrefix) + l;
 }
 
-}  // namespace
+}
 
-// -------------------------------------------------------------------- the drafter
-
-// The absorbed query latent, shared by both weight kinds: q_lat[h] = W_k[h]^T q_nope[h] with
-// W_k[h] = kv_b rows [h*448, +192).  Per (row, head) parallel; identical arithmetic everywhere.
 template <MatKind K>
 void absorb_q(const uint16_t* kv_b, const float* q, float* dst, int width, int nt) {
 #if defined(_OPENMP)
@@ -339,11 +266,6 @@ void absorb_q(const uint16_t* kv_b, const float* q, float* dst, int width, int n
     }
 }
 
-// One layer's attention block, shared by both weight kinds: softmax over the target's
-// selected rows plus each row's own causal slots 0..j (build_draft_topk's order: history first,
-// own slots appended), the learnable sink in the denominator only, values from the absorbed v
-// half.  AL holds the absorbed queries [width][kHeads*kVLora], Q the roped q_b output
-// [width][kHeads*kQHead], V receives [width][kHeadsV].
 template <MatKind K>
 void attend_block(const uint16_t* kv_b, const float* sinks, const LayerKV& tkv, const float* own,
                   const float* AL, const float* Q, float* V, int width, int nt) {
@@ -379,7 +301,6 @@ void attend_block(const uint16_t* kv_b, const float* sinks, const LayerKV& tkv, 
         }
         const float inv = 1.f / denom;
         for (int c = 0; c < kVLora; ++c) u[c] *= inv;
-        // per-head values from the absorbed v half: W_v[h] = kv_b rows [h*448 + 192, +256)
         const uint16_t* wv = kv_b + (size_t(h) * (kNope + kV) + kNope) * kVLora;
         float* v = V + size_t(j) * kHeadsV + size_t(h) * kV;
         for (int r = 0; r < kV; ++r) {
@@ -392,27 +313,20 @@ void attend_block(const uint16_t* kv_b, const float* sinks, const LayerKV& tkv, 
 }
 
 struct Drafter::Impl : WeightSet {
-    using Mat = WeightMat;      // a 16-bit matrix, row-major [rows][cols] (= [out][in])
+    using Mat = WeightMat;
     using Layer = WeightLayer;
-    // Filled through accessors by both loaders (one table, two sources); the scratch is per-round.
     template <class MatFn, class VecFn>
     static void bind_weights(Impl& m, MatFn mat, VecFn vec);
     static void alloc_scratch(Impl& impl);
-    // The weights (WeightSet) are the sidecar's mapping, or the checkpoint's reconstructed arena
-    // (never both).
     std::unique_ptr<SafetensorsFile> file;
     std::unique_ptr<uint16_t[]> arena;
     Drafter::Source source = Drafter::Source::none;
-    uint64_t tensor_bytes = 0;   // the DFly2 tensors as stored
+    uint64_t tensor_bytes = 0;
     uint64_t arena_bytes = 0;
-    int attention_bits = 0, mlp_bits = 0;  // checkpoint only: quantization_config's declared rates
+    int attention_bits = 0, mlp_bits = 0;
     double reconstruct_seconds = 0;
     int nt = 1;
 #ifdef STRATA_HY4_DFLY_HIP
-    // The opt-in accelerator (Options::hip_device >= 0): persistent device arena for the 26
-    // major BF16 matrices, one batched group per projection cluster of a round.  kv_b stays on
-    // the host (its absorbed per-head use is not a [rows,cols] x [cols,batch] GEMM); the
-    // hidden-correction tail reads the mmap (no host clone).
     std::unique_ptr<HipProjections> hip;
     struct HipMats {
         const void *q_a = nullptr, *q_b = nullptr, *kv_a = nullptr, *o_proj = nullptr,
@@ -420,28 +334,22 @@ struct Drafter::Impl : WeightSet {
     };
     std::vector<HipMats> dm;
     const void* d_eh_proj = nullptr;
-    mutable std::vector<float> hip_ffn;  // [2][kMaxBlock][kFfn]: gate|up staging, then the
-                                         // combined activations overwrite the gate half in place
-    /// The accelerator round: the same block math as Drafter::propose with every major
-    /// projection routed through the device arena in batched groups.  No fallback.
+    mutable std::vector<float> hip_ffn;
     bool propose_hip(const DraftInputs& in, const TargetIO& io, int64_t mask_token,
                      int64_t* out_drafts, int width, std::string& err);
 #endif
 
-    // Per-round scratch.  propose() is const and every round re-drafts the block from the anchor,
-    // so none of this carries information between rounds; the causal draft slots (draft_kv) are
-    // this drafter's only "state", and they are rebuilt each round by design.
-    mutable std::vector<float> a, b;        // [kMaxBlock][kHidden]: hidden A, residual B (both raw)
-    mutable std::vector<float> x, xn;       // [kMaxBlock][kHidden]: the raw sum s = A + B, its norm
-    mutable std::vector<float> qlat;         // [kMaxBlock][kQLora]
-    mutable std::vector<float> qout;         // [kMaxBlock][kHeads * kQHead]
-    mutable std::vector<float> alat;         // [kMaxBlock][kHeads * kVLora] absorbed queries
-    mutable std::vector<float> vals, gates;  // [kMaxBlock][kHeadsV]
-    mutable std::vector<float> out;          // [kMaxBlock][kHidden]
-    mutable std::vector<float> ffn;          // [kMaxBlock][2 * kFfn] gate|up per row
-    mutable std::vector<float> hc;           // [2 * kCorrection] gate|up
-    mutable std::vector<float> stage;        // [3 * kHidden] fusion / correction staging
-    mutable std::vector<float> draft_kv;     // [kLayers][kMaxBlock][kLatent]
+    mutable std::vector<float> a, b;
+    mutable std::vector<float> x, xn;
+    mutable std::vector<float> qlat;
+    mutable std::vector<float> qout;
+    mutable std::vector<float> alat;
+    mutable std::vector<float> vals, gates;
+    mutable std::vector<float> out;
+    mutable std::vector<float> ffn;
+    mutable std::vector<float> hc;
+    mutable std::vector<float> stage;
+    mutable std::vector<float> draft_kv;
 };
 
 Drafter::Drafter() = default;
@@ -450,7 +358,6 @@ Drafter::~Drafter() { delete impl_; }
 
 uint64_t Drafter::weight_bytes() const {
     if (!impl_) return 0;
-    // The sidecar's file size, as before; the checkpoint's DFly2 payload.
     return impl_->file ? uint64_t(impl_->file->size()) : impl_->tensor_bytes;
 }
 
@@ -461,7 +368,6 @@ Drafter::Source Drafter::source() const { return loaded_ ? impl_->source : Draft
 std::string Drafter::describe() const {
     if (!loaded_) return "not loaded";
     if (impl_->source == Drafter::Source::checkpoint_exl3) {
-        // The bitrates are the checkpoint's own declaration (0 when it makes none).
         return "EXL3 checkpoint DFly2: 49 mul1 trellis linears (attention K" + std::to_string(impl_->attention_bits) +
                ", MLPs K" + std::to_string(impl_->mlp_bits) + "), " + std::to_string(impl_->tensor_bytes) +
                " bytes as stored, reconstructed to " + std::to_string(impl_->arena_bytes) + " bytes of fp16 in " +
@@ -488,7 +394,6 @@ uint64_t Drafter::hip_weight_bytes() const {
 
 namespace {
 
-// The option checks both loaders share.
 bool check_options(const Drafter::Options& options, std::string& err) {
     if (options.block < kMinBlock || options.block > kMaxBlock) {
         err = "Hy4 DFly2: block size " + std::to_string(options.block) +
@@ -501,7 +406,6 @@ bool check_options(const Drafter::Options& options, std::string& err) {
     }
 #ifndef STRATA_HY4_DFLY_HIP
     if (options.hip_device >= 0) {
-        // Refuse loudly rather than quietly drafting on the CPU: the opt-in asked for HIP.
         err = "Hy4 DFly2: Options::hip_device >= 0 needs a build with -DSTRATA_HY4_DFLY_HIP";
         return false;
     }
@@ -510,8 +414,6 @@ bool check_options(const Drafter::Options& options, std::string& err) {
 }
 
 #if defined(HY4DFLY_VEC)
-// One output row of a matrix against one activation row: 8 FMA lanes over 16 weights a step,
-// the lanes summed in order.  The only place a matrix product's summation order is defined.
 template <MatKind K>
 inline float row_dot(const uint16_t* wr, int cols, const float* x) {
     __m256 s = _mm256_setzero_ps();
@@ -537,13 +439,9 @@ inline float row_dot(const uint16_t* wr, int cols, const float* x) {
 }
 #endif
 
-// `nr` activation rows at stride xs through the matrix, outputs at stride ys: for each output
-// row r, y[t][r] = sum_c w[r][c] * x[t][c].  Row-parallel over r, with the accumulation order of
-// row_dot for every (r, t) - so one weight read serves every row and no result depends on the
-// thread count or on how many rows ride along.
 template <MatKind K>
 void gemv_batch_impl(const WeightMat& m, const float* x, size_t xs, float* y, size_t ys, int nr, int nt) {
-    (void)nt;  // only the OpenMP pragma consumes it
+    (void)nt;
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) num_threads(nt)
 #endif
@@ -553,24 +451,20 @@ void gemv_batch_impl(const WeightMat& m, const float* x, size_t xs, float* y, si
     }
 }
 
-// The batched product through whichever kind of words the matrix holds.
 void gemv_batch(const WeightMat& m, const float* x, size_t xs, float* y, size_t ys, int nr, int nt) {
     if (m.kind == MatKind::BF16) gemv_batch_impl<MatKind::BF16>(m, x, xs, y, ys, nr, nt);
     else gemv_batch_impl<MatKind::F16>(m, x, xs, y, ys, nr, nt);
 }
 
-// One activation row: y[r] = sum_c w[r][c] * x[c] (a batch of one).
 void gemv_rows(const WeightMat& m, const float* x, float* y, int nt) {
     gemv_batch(m, x, 0, y, 0, 1, nt);
 }
 
-// The absorbed per-head products of one layer's kv_b (absorb_q above).
 void absorb(const WeightMat& kv_b, const float* q, float* dst, int width, int nt) {
     if (kv_b.kind == MatKind::BF16) absorb_q<MatKind::BF16>(kv_b.w, q, dst, width, nt);
     else absorb_q<MatKind::F16>(kv_b.w, q, dst, width, nt);
 }
 
-// One layer's attention block over the selected rows (attend_block above).
 void attend(const WeightMat& kv_b, const float* sinks, const LayerKV& tkv, const float* own,
             const float* al, const float* q, float* v, int width, int nt) {
     if (kv_b.kind == MatKind::BF16)
@@ -579,7 +473,7 @@ void attend(const WeightMat& kv_b, const float* sinks, const LayerKV& tkv, const
         attend_block<MatKind::F16>(kv_b.w, sinks, tkv, own, al, q, v, width, nt);
 }
 
-}  // namespace
+}
 
 void Drafter::Impl::alloc_scratch(Impl& impl) {
     const size_t rows = size_t(kMaxBlock);
@@ -599,10 +493,6 @@ void Drafter::Impl::alloc_scratch(Impl& impl) {
     impl.draft_kv.assign(size_t(kLayers) * kMaxBlock * kLatent, 0.f);
 }
 
-// Binds the drafter's weights through two accessors over the official table: mat() for a
-// [rows][cols] matrix and vec() for an n-vector, each by the sidecar's leaf name and its layer
-// index.  One table serves both sources, so neither can map a weight the other does not.
-// (A member of Impl: it names the private Impl, like alloc_scratch.)
 template <class MatFn, class VecFn>
 void Drafter::Impl::bind_weights(Impl& m, MatFn mat, VecFn vec) {
     m.layers.resize(kLayers);
@@ -642,8 +532,6 @@ bool Drafter::load(const std::string& path, std::string& err) {
     if (!check_options(options_, err)) return false;
     try {
         auto file = std::make_unique<SafetensorsFile>(path);
-        // Unknown tensors are refused (upstream raises on an unexpected DFly weight); every known
-        // tensor must be BF16 with the official shape.
         std::map<std::string, std::pair<int, int>> expected;
         for (const auto& s : kSpecs)
             for (int i = 0; i < s.count; ++i)
@@ -662,7 +550,7 @@ bool Drafter::load(const std::string& path, std::string& err) {
                 return false;
             }
             const auto [er, ec] = it->second;
-            if (er != 0) {  // the skipped confidence_head tensors carry no shape contract
+            if (er != 0) {
                 const std::vector<int64_t> want =
                     ec == 1 ? std::vector<int64_t>{er} : std::vector<int64_t>{er, ec};
                 if (t.shape != want) {
@@ -754,8 +642,6 @@ bool Drafter::load_exl3(const std::string& dir, std::string& err) {
     return false;
 #else
     if (options_.hip_device >= 0) {
-        // The HIP projections (hy4_dfly_hip.*) upload the sidecar's BF16 rows; the checkpoint
-        // reconstructs to fp16 and has no device path.  Refused, never silently on the CPU.
         err = "Hy4 DFly2: the EXL3 checkpoint has no HIP path (its reconstruction is fp16, the "
               "accelerator uploads BF16 rows); use the CPU reference";
         return false;
@@ -775,7 +661,6 @@ bool Drafter::load_exl3(const std::string& dir, std::string& err) {
         auto impl = std::unique_ptr<Impl>(new Impl());
         std::map<std::string, const exl3::Linear*> linears;
         for (const exl3::Linear& L : w.linears) linears[L.name] = &L;
-        // The sidecar's leaf without ".weight" is the exllamav3 base name of the quantized linear.
         const auto base_name = [](const char* leaf, int i) {
             return exl3::spec_name(std::string(leaf, 0, std::strlen(leaf) - std::strlen(".weight")).c_str(), i);
         };
@@ -823,7 +708,7 @@ bool Drafter::load_exl3(const std::string& dir, std::string& err) {
         impl->reconstruct_seconds = w.seconds;
         impl->nt = threads;
         Impl::alloc_scratch(*impl);
-        options_.mask_token = w.mask_token;  // the checkpoint's dfly_mask_token_id
+        options_.mask_token = w.mask_token;
         delete impl_;
         impl_ = impl.release();
         block_ = options_.block;
@@ -872,33 +757,32 @@ bool Drafter::propose_width(const DraftInputs& in, const TargetIO& io, int width
             return false;
         }
 #ifdef STRATA_HY4_DFLY_HIP
-    if (impl_->hip)  // the explicit opt-in: propose() always accelerates once set up
+    if (impl_->hip)
         return impl_->propose_hip(in, io, options_.mask_token, out_drafts, width, err);
 #endif
     Impl& m = *impl_;
     const int nt = m.nt;
-    float* A = m.a.data();        // [width][kHidden] the residual stream's A side
-    float* B = m.b.data();        // [width][kHidden] the residual stream's B side
-    float* S1 = m.x.data();       // [width][kHidden] the raw sum s = A + B
-    float* XN = m.xn.data();      // [width][kHidden] input_layernorm(s): attention and gate only
-    float* QL = m.qlat.data();    // [width][kQLora]
-    float* Q = m.qout.data();     // [width][kHeads * kQHead]
-    float* AL = m.alat.data();    // [width][kHeads * kVLora]
-    float* V = m.vals.data();     // [width][kHeadsV]
-    float* GA = m.gates.data();   // [width][kHeadsV]
-    float* O = m.out.data();      // [width][kHidden]
-    float* F = m.ffn.data();      // [width][2 * kFfn]
-    float* S = m.stage.data();    // [3 * kHidden]
+    float* A = m.a.data();
+    float* B = m.b.data();
+    float* S1 = m.x.data();
+    float* XN = m.xn.data();
+    float* QL = m.qlat.data();
+    float* Q = m.qout.data();
+    float* AL = m.alat.data();
+    float* V = m.vals.data();
+    float* GA = m.gates.data();
+    float* O = m.out.data();
+    float* F = m.ffn.data();
+    float* S = m.stage.data();
     std::fill_n(B, size_t(width) * kHidden, 0.f);
 
-    // ---- the block: target embeddings, then the slot0-only fusion with the last accepted hidden.
     io.embed(io.ctx, in.anchor_token, A);
     if (width > 1) {
         io.embed(io.ctx, options_.mask_token, S + 2 * kHidden);
         for (int j = 1; j < width; ++j) std::copy_n(S + 2 * kHidden, kHidden, A + size_t(j) * kHidden);
     }
     {
-        float* cat = S;  // [enorm(anchor) | hnorm(target_hidden)], fused into S + 2 * kHidden
+        float* cat = S;
         std::copy_n(in.target_hidden, kHidden, cat + kHidden);
         rmsnorm(cat + kHidden, kHidden, m.hnorm.data());
         std::copy_n(A, kHidden, cat);
@@ -909,11 +793,8 @@ bool Drafter::propose_width(const DraftInputs& in, const TargetIO& io, int width
     }
     HY4DFLY_TRACE("embed", 0, 0, A, size_t(width) * kHidden);
 
-    // ---- five gated-MLA + dense-MLP layers.
     for (int il = 0; il < kLayers; ++il) {
         const Impl::Layer& l = m.layers[il];
-        // Phase A: the raw sum s = A + B per row and its norm - attention's input, and the output
-        // gate's later.  The residual keeps s, never norm(s).
 #if defined(_OPENMP)
 #pragma omp parallel for schedule(static) num_threads(nt)
 #endif
@@ -927,8 +808,6 @@ bool Drafter::propose_width(const DraftInputs& in, const TargetIO& io, int width
             rmsnorm(xn, kHidden, l.input_ln.data());
         }
         HY4DFLY_TRACE("xn", il, 0, XN, size_t(width) * kHidden);
-        // The block's own latent KV into the local causal slots, and the query latent: one pass
-        // over each weight for the whole block.
         float* dkv = m.draft_kv.data() + size_t(il) * kMaxBlock * kLatent;
         gemv_batch(l.kv_a, XN, kHidden, dkv, kLatent, width, nt);
         gemv_batch(l.q_a, XN, kHidden, QL, kQLora, width, nt);
@@ -954,15 +833,9 @@ bool Drafter::propose_width(const DraftInputs& in, const TargetIO& io, int width
         HY4DFLY_TRACE("q", il, 0, Q, size_t(width) * kHeads * kQHead);
         HY4DFLY_TRACE("ql", il, 0, QL, size_t(width) * kQLora);
         absorb(l.kv_b, Q, AL, width, nt);
-        // Phase B per (row, head): softmax over the target's selected rows plus this row's own
-        // causal slots 0..j (build_draft_topk: history first, own slots appended), with the
-        // learnable sink in the denominator only, in natural-log units.
         const LayerKV& tkv = in.kv[il];
         attend(l.kv_b, l.sinks.data(), tkv, dkv, AL, Q, V, width, nt);
         HY4DFLY_TRACE("al", il, 0, AL, size_t(width) * kHeads * kVLora);
-        // Phase C: the sigmoid output gate, o_proj, post_proj_norm, then B = s + attn (the RAW
-        // sum skips around attention - upstream's `hidden = x + residual` with `residual = hidden`
-        // set before the layernorm) and A = dense SwiGLU MLP(post_attention_layernorm(B)).
         gemv_batch(l.gate, XN, kHidden, GA, kHeadsV, width, nt);
         for (int j = 0; j < width; ++j) HY4DFLY_TRACE("gate", il, j, GA + size_t(j) * kHeadsV, kHeadsV);
 #if defined(_OPENMP)
@@ -979,17 +852,14 @@ bool Drafter::propose_width(const DraftInputs& in, const TargetIO& io, int width
 #pragma omp parallel for schedule(static) num_threads(nt)
 #endif
         for (int j = 0; j < width; ++j) {
-            // xn, the gate's input, stays in scope here on purpose: the residual-skip mutation
-            // check of tools/test_hy4_dfly.py rewrites s[i] to xn[i] on the line below.
             const float* xn = XN + size_t(j) * kHidden;
             (void)xn;
             float* o = O + size_t(j) * kHidden;
             rmsnorm(o, kHidden, l.post_proj_norm.data());
             float* b = B + size_t(j) * kHidden;
             const float* s = S1 + size_t(j) * kHidden;
-            // hy4-dfly residual skip: the raw pre-norm sum, never the normed input
             for (int i = 0; i < kHidden; ++i) b[i] = s[i] + o[i];
-            std::copy_n(b, kHidden, o);  // o becomes the MLP staging row
+            std::copy_n(b, kHidden, o);
             rmsnorm(o, kHidden, l.post_ln.data());
         }
         gemv_batch(l.mlp_gate, O, kHidden, F, 2 * kFfn, width, nt);
@@ -1010,7 +880,6 @@ bool Drafter::propose_width(const DraftInputs& in, const TargetIO& io, int width
         HY4DFLY_TRACE("S1", il, 0, S1, size_t(width) * kHidden);
     }
 
-    // ---- final norm, then the left-to-right greedy walk with the previous-token correction.
     for (int j = 0; j < width; ++j) {
         float* a = A + size_t(j) * kHidden;
         const float* b = B + size_t(j) * kHidden;
@@ -1019,7 +888,7 @@ bool Drafter::propose_width(const DraftInputs& in, const TargetIO& io, int width
     }
     HY4DFLY_TRACE("hidden", 0, 0, A, size_t(width) * kHidden);
     for (int step = 0; step < width - 1; ++step) {
-        float* h = A + size_t(step + 1) * kHidden;  // final-normed hidden of row step+1
+        float* h = A + size_t(step + 1) * kHidden;
         io.embed(io.ctx, step == 0 ? in.anchor_token : out_drafts[step - 1], S + kHidden);
         rmsnorm(S + kHidden, kHidden, m.hc_embed_norm.data());
         std::copy_n(h, kHidden, S);
@@ -1060,8 +929,6 @@ bool numeric_selftest(std::string* report) {
         return uint16_t(seed >> 33);
     };
 
-    // Every 16-bit pattern, through the scalar widening and through the vector lanes, against the
-    // repo's own converters.
     size_t bad_scalar[2] = {0, 0}, bad_lanes[2] = {0, 0};
     for (uint32_t v = 0; v < (1u << 16); ++v) {
         const uint16_t h = uint16_t(v);
@@ -1081,12 +948,10 @@ bool numeric_selftest(std::string* report) {
     note("BF16 vector lanes over all 65536 patterns", bad_lanes[0]);
     note("fp16 vector lanes over all 65536 patterns", bad_lanes[1]);
 
-    // The batched product against one row at a time, both kinds.  2057 columns is not a multiple
-    // of 16, so row_dot's scalar tail is exercised next to its FMA steps.
     for (int kind = 0; kind < 2; ++kind) {
         const int rows = 1000, cols = 2057, nr = 5;
         std::vector<uint16_t> w(size_t(rows) * cols);
-        for (auto& value : w) value = kind == 0 ? next() : uint16_t(next() & 0x7BFF);  // fp16: finite
+        for (auto& value : w) value = kind == 0 ? next() : uint16_t(next() & 0x7BFF);
         std::vector<float> x(size_t(nr) * cols);
         for (auto& value : x) value = float(int(next() % 513) - 256) / 16.f;
         const WeightMat m{w.data(), rows, cols, kind == 0 ? MatKind::BF16 : MatKind::F16};
@@ -1099,9 +964,6 @@ bool numeric_selftest(std::string* report) {
                  " batched product (5 rows, 7 threads) against one row at a time (3 threads)", bad);
     }
 #ifdef STRATA_HY4_EXL3
-    // The reconstruction's float -> fp16 rounding (exl3::f2h) against the repo's converter, on the
-    // hardest inputs: every finite fp16 value, the midpoint to its neighbour (an exact tie), and
-    // the floats on either side of that midpoint; then special values and a spread of magnitudes.
     size_t bad = 0, tested = 0;
     const auto check = [&](float f) {
         ++tested;
@@ -1109,9 +971,9 @@ bool numeric_selftest(std::string* report) {
     };
     for (uint32_t v = 0; v < (1u << 16) - 1; ++v) {
         const uint16_t h = uint16_t(v);
-        if ((h & 0x7C00u) == 0x7C00u) continue;  // inf / nan: below
+        if ((h & 0x7C00u) == 0x7C00u) continue;
         const float a = kernels::f32_from_f16(h), b = kernels::f32_from_f16(uint16_t(h + 1));
-        const float mid = (a + b) / 2;  // exact in f32
+        const float mid = (a + b) / 2;
         check(a);
         check(mid);
         check(std::nextafter(mid, a));
@@ -1136,4 +998,4 @@ bool numeric_selftest(std::string* report) {
     return ok;
 }
 
-}  // namespace strata::hy4dfly
+}

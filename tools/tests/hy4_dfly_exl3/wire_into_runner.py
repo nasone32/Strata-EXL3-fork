@@ -68,7 +68,7 @@ def main() -> int:
         return 0 if ok else 1
     out = args.out.resolve()
     inside = False
-    for forbidden in (source.parent, source.parents[1]):  # src/program and src
+    for forbidden in (source.parent, source.parents[1]):
         try:
             out.relative_to(forbidden)
             inside = True

@@ -1,9 +1,3 @@
-// metal/tests/qsa_parity.cpp - QSA decode (qsa.metal) stage by stage against a CPU reference, and its speed.
-//
-//   qsa_parity [P]          a context of P cells built by qsa_prep (default 3000: the selection is active above
-//                           2051), then a window of 3 tokens: prep, score, top-k, attention, merge.  Each stage is
-//                           checked against the CPU fed with the GPU's inputs to that stage; the ids exactly.
-//   qsa_parity --bench [P]  GPU time of the window's kernels at context P, 1 and 3 tokens
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -25,7 +19,7 @@ struct Err {
     double l2() const { return sr > 0 ? std::sqrt(se / sr) : std::sqrt(se); }
 };
 float h2f(uint16_t h) { return ref::f16_to_f32(h); }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool bench = false;
@@ -38,7 +32,6 @@ int main(int argc, char** argv) {
     const int MAXT = 8, MAXC = std::max(4096, (P + 64) / 4 * 4 + 64);
     mtl::Context cx;
     const int lib = cx.compile({"qsa.metal", "qsa2.metal"}, "#define NO_GGML_COMMON 1\n");
-    // QSA_TOPK=1: the v1 top-k; QSA_ATTN=1|2|3 (default 3): which attention (2 has its own chunking and merge)
     const int av = std::getenv("QSA_ATTN") ? std::atoi(std::getenv("QSA_ATTN")) : 1;
     const bool v2 = av == 2;
     mtl::Pipeline pprep = cx.pipeline(lib, "qsa_prep", mtl::Constants().b(24, std::getenv("QSA_MROPE") != nullptr)), pscore = cx.pipeline(lib, "qsa_score"),
@@ -46,7 +39,6 @@ int main(int argc, char** argv) {
                   pattn = cx.pipeline(lib, av == 1 ? "qsa_attn" : av == 2 ? "qsa_attn2" : "qsa_attn3"),
                   pmerge = cx.pipeline(lib, v2 ? "qsa_merge2" : "qsa_merge");
     const int MB = MAXC / 4 + 2;
-    // per-cell inputs for every cell (context + window)
     const int NC = P + MAXT;
     mtl::Buffer qfull = cx.alloc(4 * (size_t)NC * QH * 2 * QD), kc = cx.alloc(4 * (size_t)NC * QKV * QD),
                 vc = cx.alloc(4 * (size_t)NC * QKV * QD), iq = cx.alloc(4 * (size_t)NC * IH * ID),
@@ -66,9 +58,6 @@ int main(int argc, char** argv) {
     for (int i = 0; i < QD; ++i) { qn.as<float>()[i] = 1.0f + 0.2f * r.sym(); kn.as<float>()[i] = 1.0f + 0.2f * r.sym(); }
     for (int i = 0; i < ID; ++i) { iqn.as<float>()[i] = 1.0f + 0.2f * r.sym(); ikn.as<float>()[i] = 1.0f + 0.2f * r.sym(); }
     const uint32_t pos_base = 0;
-    // QSA_MROPE=1: qsa_prep with the M-RoPE table (function constant 24): random (t, h, w) positions per cell, the CPU
-    // reference rotating pair i by row tab[cell * 3 + i % 3]; QSA_MROPE=id: the identity table, checked bitwise
-    // against the plain kernel
     const char* mre = std::getenv("QSA_MROPE");
     const bool mrope = mre != nullptr, mid = mrope && std::string(mre) == "id";
     mtl::Buffer mtab = cx.alloc(4 * 3 * (size_t)(MAXC + 16));
@@ -131,7 +120,6 @@ int main(int argc, char** argv) {
         m.tg[0] = 256;
         ds.push_back(m);
     };
-    // the context, one cell at a time
     {
         std::vector<mtl::Dispatch> ds;
         for (int p = 0; p < P; ++p) ds.push_back(prep(p, 1));
@@ -162,10 +150,8 @@ int main(int argc, char** argv) {
     const int NT = 3;
     std::vector<mtl::Dispatch> ds;
     window(P, NT, ds);
-    // stage by stage, re-reading GPU state in between
     cx.run({ds[0]});
     int fails = 0;
-    // ---- prep: qcur, qidx, the window cells' KV codes and the pooled keys vs CPU
     {
         Err eq, ei, ekv, ep;
         auto normrope = [&](const float* x, const float* g, int w, int absp, bool rope, std::vector<double>& out) {
@@ -203,7 +189,6 @@ int main(int argc, char** argv) {
                 }
             }
         }
-        // pooled keys of the last few completed blocks
         const int nb = (P + NT) / 4;
         for (int b = std::max(0, nb - 8); b < nb; ++b) {
             std::vector<float> m(ID);
@@ -213,13 +198,11 @@ int main(int argc, char** argv) {
             normrope(m.data(), ikn.as<float>(), ID, 4 * b, true, o);
             for (int i = 0; i < ID; ++i) ep.add(pooled.as<float>()[b * ID + i], o[i]);
         }
-        // int8 quantization error is ~1/254 of max|x| per group: the KV check is a quantization tolerance
         const bool ok = eq.l2() < 1e-5 && ei.l2() < 1e-5 && ep.l2() < 1e-5 && ekv.l2() < 6e-3;
         fails += !ok;
         std::printf("prep: q rel L2 %.2e, indexer q %.2e, pooled keys %.2e, K int8 (vs float) %.2e  %s\n", eq.l2(),
                     ei.l2(), ep.l2(), ekv.l2(), ok ? "PASS" : "FAIL");
     }
-    // ---- score
     cx.run({ds[1]});
     {
         Err es;
@@ -234,7 +217,6 @@ int main(int argc, char** argv) {
                     s += std::max(d, 0.0);
                 }
                 if (b == n_bid && (n_kv & 3)) {
-                    // float(s + 1e9) keeps no bits of s: only check that the bias is there
                     if (!(scores.as<float>()[t * MB + b] >= 1e9f)) es.add(1.0, 0.0);
                 } else {
                     es.add(scores.as<float>()[t * MB + b], s);
@@ -245,7 +227,6 @@ int main(int argc, char** argv) {
         fails += !ok;
         std::printf("score: rel L2 %.2e (tail +1e9 checked separately)  %s\n", es.l2(), ok ? "PASS" : "FAIL");
     }
-    // ---- top-k (exact, from the GPU's scores)
     cx.run({ds[2]});
     {
         int bad = 0;
@@ -266,7 +247,6 @@ int main(int argc, char** argv) {
         std::printf("top-k: %d of %d ids differ (context %d: selection %s)  %s\n", bad, NT * std::min(P + 1, BUDGET), P,
                     P + 1 > BUDGET ? "active" : "identity", bad ? "FAIL" : "PASS");
     }
-    // ---- attention + merge (from the GPU's qcur, ids and KV codes)
     cx.run({ds[3], ds[4]});
     {
         Err eo;

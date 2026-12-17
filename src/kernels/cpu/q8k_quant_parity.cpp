@@ -1,10 +1,3 @@
-// src/kernels/cpu/q8k_quant_parity.cpp - the AVX-2 Q8_K activation quantizer (q8k_quant_avx2, iq_avx2.cpp) against
-// ggml's, byte for byte: the reference (ggml-base's from_float_ref) and what ggml-cpu runs (its from_float), over
-// rows of random, scaled, sparse and degenerate values; then the same through native_quant_act / native_quant_h with
-// an IQ3_S expert's format, which is what the engine calls.  No GPU, no model.
-//
-//     q8k_quant_parity            (STRATA_FORCE_ISA=avx: the AVX-2 copy is skipped, native_quant_* must equal ggml's)
-//     q8k_quant_parity --bench    ns per 2560-value row, ggml-cpu's and the AVX-2 copy
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
 #include "strata/kernels/cpu/iq_avx1.hpp"
@@ -26,8 +19,6 @@
 
 namespace cpu = strata::kernels::cpu;
 
-// ggml-quants.h (ggml-base): the scalar reference, which ggml-cpu's x86 quantize_row_q8_K calls.  Q8_K has no
-// from_float_ref in ggml's type traits, so it is declared here (block_q8_K* in ggml; the bytes are all this reads).
 extern "C" void quantize_row_q8_K_ref(const float* x, void* y, int64_t k);
 
 namespace {
@@ -48,28 +39,27 @@ std::vector<std::vector<float>> cases(int n) {
     add([&](int) { return nd(rng) * 1e-3f; });
     add([&](int) { return nd(rng) * 1e4f; });
     add([&](int) { return ud(rng); });
-    add([&](int) { return 0.f; });                                         // every block zero
-    add([&](int j) { return (j / kQK) % 2 ? nd(rng) : 0.f; });             // zero blocks between random ones
-    add([&](int j) { return j % kQK == 77 ? nd(rng) : 0.f; });             // one value per block
-    add([&](int j) {                                                       // the largest magnitude twice, the
-        const int k = j % kQK;                                             // FIRST one's sign wins
+    add([&](int) { return 0.f; });
+    add([&](int j) { return (j / kQK) % 2 ? nd(rng) : 0.f; });
+    add([&](int j) { return j % kQK == 77 ? nd(rng) : 0.f; });
+    add([&](int j) {
+        const int k = j % kQK;
         return k == 3 ? -5.f : k == 100 ? 5.f : nd(rng);
     });
     add([&](int j) {
         const int k = j % kQK;
         return k == 3 ? 5.f : k == 100 ? -5.f : nd(rng);
     });
-    add([&](int j) { return j % kQK == 9 ? 3e38f : nd(rng); });            // extremes beside ordinary values
+    add([&](int j) { return j % kQK == 9 ? 3e38f : nd(rng); });
     add([&](int j) { return j % kQK == 9 ? -3e38f : nd(rng) * 1e30f; });
-    add([&](int) { return nd(rng) * 1e-40f; });                            // denormals
-    add([&](int j) { return (float) ((j % 255) - 127) / 127.f; });         // the grid itself, and its ties
+    add([&](int) { return nd(rng) * 1e-40f; });
+    add([&](int j) { return (float) ((j % 255) - 127) / 127.f; });
     add([&](int j) { return ((float) ((j * 37) % 509) - 254.f) / 508.f; });
     add([&](int j) { return j % kQK == 5 ? std::numeric_limits<float>::quiet_NaN() : nd(rng); });
     add([&](int j) { return j % kQK == 5 ? std::numeric_limits<float>::infinity() : nd(rng); });
     return c;
 }
 
-// both outputs prefilled alike: a zero block leaves bsums unwritten in the reference, and so must the copy
 bool same(const char* tag, int n, int ci, ggml_from_float_t a, void (*b)(const float*, void*, int64_t),
           const std::vector<float>& x, size_t bytes) {
     std::vector<uint8_t> ya(bytes, 0xAB), yb(bytes, 0xAB);
@@ -86,7 +76,7 @@ const cpu::NativeFmt* g_fmt = nullptr;
 void via_act(const float* x, void* y, int64_t) { cpu::native_quant_act(*g_fmt, x, y); }
 void via_h(const float* x, void* y, int64_t) { cpu::native_quant_h(*g_fmt, x, y); }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -94,7 +84,7 @@ int main(int argc, char** argv) {
     const ggml_from_float_t ref = quantize_row_q8_K_ref;
     const ggml_from_float_t gcpu = ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float;
     const bool avx2 = cpu::cpu_avx2_ok();
-    const bool avx1 = !avx2 && cpu::cpu_avx1_ok();   // the older CPUs' copy (checked wherever AVX exists)
+    const bool avx1 = !avx2 && cpu::cpu_avx1_ok();
     int failures = 0, checked = 0;
     for (const int n : {256, 512, 2560, 6144}) {
         const size_t bytes = ggml_row_size(GGML_TYPE_Q8_K, n);
@@ -106,7 +96,6 @@ int main(int argc, char** argv) {
             ++checked;
         }
     }
-    // the engine's entry points: an IQ3_S expert (type 21) quantizes both of its activations to Q8_K
     cpu::NativeFmt f;
     std::string err;
     if (!cpu::native_fmt(21, 21, 2560, 512, f, err)) {

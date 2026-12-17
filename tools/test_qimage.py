@@ -21,8 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "tools" / "image"))
-import qimage as QI  # noqa: E402
-import setup  # noqa: E402
+import qimage as QI
+import setup
 
 
 def quiet(fn, *args, **kw):
@@ -59,10 +59,10 @@ class Choices(unittest.TestCase):
         self.assertEqual(QI.pick_backend(None, False), "cpu")
         self.assertEqual(QI.pick_backend({"vendor": "nvidia"}, True), "cuda")
         self.assertEqual(QI.pick_backend({"vendor": "amd"}, False), "hip")
-        self.assertEqual(QI.pick_backend({"vendor": "amd", "uma": True}, False), "vulkan")    # the 780M, Strix Halo
-        self.assertEqual(QI.pick_backend({"vendor": "amd"}, True), "vulkan")                  # AMD on Windows
+        self.assertEqual(QI.pick_backend({"vendor": "amd", "uma": True}, False), "vulkan")
+        self.assertEqual(QI.pick_backend({"vendor": "amd"}, True), "vulkan")
         self.assertEqual(QI.pick_backend({"vendor": "intel"}, False), "vulkan")
-        self.assertEqual(QI.pick_backend({"vendor": "amd", "arch": "gfx1103"}, False), "vulkan")   # no uma mark
+        self.assertEqual(QI.pick_backend({"vendor": "amd", "arch": "gfx1103"}, False), "vulkan")
         self.assertEqual(QI.pick_backend({"vendor": "amd", "arch": "gfx1100"}, False), "hip")
         self.assertTrue(QI.is_apu({"arch": "gfx1151:xnack-"}))
 
@@ -76,7 +76,7 @@ class Choices(unittest.TestCase):
                          ("cuda", "Q6_K"))
         self.assertEqual(quiet(setup.image_backend_choice, ns, {"vram_gb": 32.3, "uma": True, "arch": "gfx1103"},
                                True)[:2], ("vulkan", "Q8_0"))
-        ns.image_quant = "Q8_0"                      # more than recommended: kept, with a warning
+        ns.image_quant = "Q8_0"
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             r = setup.image_backend_choice(ns, {"vram_gb": 8.0, "arch": 86}, False)
@@ -117,7 +117,7 @@ class Build(unittest.TestCase):
             self.assertEqual((src / "ggml" / "CMakeLists.txt").read_text(), "project(ggml)")
             self.assertTrue(QI.source_ok(src))
             (src / ".strata-pin").write_text("0" * 40 + "\n" + QI.SD_GGML_COMMIT + "\n")
-            self.assertFalse(QI.source_ok(src))          # another pin: unpacked again
+            self.assertFalse(QI.source_ok(src))
 
     def test_build_is_skipped_when_the_stamp_matches(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "IMAGE_ENGINE", Path(d)):
@@ -130,7 +130,7 @@ class Build(unittest.TestCase):
             with mock.patch.object(setup, "cmake_build") as cb, mock.patch.object(setup, "get_sd_cpp"), \
                     mock.patch.object(setup, "apply_native_runner"), \
                     mock.patch.object(setup, "find_nvcc", return_value=(None, None)):
-                with self.assertRaises(SystemExit):     # another arch: compiled again (here: no nvcc, so it stops)
+                with self.assertRaises(SystemExit):
                     quiet(setup.build_image_engine, "cuda", {"arch": 89})
 
 
@@ -143,7 +143,7 @@ class Config(unittest.TestCase):
         self.assertEqual(c["gpu_policy"], "auto")
         from serve.images import ImageGen
         with tempfile.TemporaryDirectory() as d:
-            ImageGen({**c, "out_dir": d})              # serve accepts what setup writes
+            ImageGen({**c, "out_dir": d})
 
     def test_images_no_drops_the_section(self):
         with tempfile.TemporaryDirectory() as d:
@@ -154,7 +154,7 @@ class Config(unittest.TestCase):
             self.assertNotIn("images", cfg)
             self.assertEqual(cfg["mine"], 1)
             p.write_text(json.dumps({"exe": "x", "images": {"exe": "sd-cli"}}))
-            quiet(setup.write_setup_config, p, {"exe": "y"})      # not asked: carried over
+            quiet(setup.write_setup_config, p, {"exe": "y"})
             self.assertEqual(json.loads(p.read_text())["images"], {"exe": "sd-cli"})
 
     def test_flags(self):
@@ -194,7 +194,7 @@ class Native(unittest.TestCase):
             self.assertEqual(first[1].count("SD_QI_NATIVE"), 1)
             self.assertTrue((sd / "ggml/src/ggml-cuda/qi21-native.cu").is_file())
             (sd / "CMakeLists.txt").write_text("something else\n", encoding="utf-8")
-            with self.assertRaises(SystemExit):        # another sd.cpp: refused, not half-patched
+            with self.assertRaises(SystemExit):
                 A.apply(sd)
 
 

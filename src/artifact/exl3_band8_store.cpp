@@ -1,7 +1,3 @@
-// src/artifact/exl3_band8_store.cpp - persistent band-8 packed-expert cache (see header for the
-// contract). POSIX only, mirroring safetensors.hpp's mapping approach: the Windows branch throws
-// at open time instead of silently mapping nothing (no Windows machine was available to test).
-
 #include "strata/artifact/exl3_band8_store.hpp"
 
 #include <algorithm>
@@ -35,7 +31,6 @@
 namespace strata {
 namespace {
 
-// ---- platform shims ---------------------------------------------------------
 #if defined(_WIN32)
 [[noreturn]] void posix_only(const char* what) {
     throw std::runtime_error(std::string("exl3-band8: ") + what +
@@ -43,9 +38,6 @@ namespace {
 }
 #endif
 
-// FNV-1a 64, the same checksum family route_digest.hpp uses for route fingerprints. Not a
-// security primitive: it detects changed sources, truncated files and (when recorded) flipped
-// payload bytes at streaming speed, which is what this cache needs.
 constexpr uint64_t kFnvOffset = 14695981039346656037ull;
 constexpr uint64_t kFnvPrime = 1099511628211ull;
 uint64_t fnv1a(uint64_t h, const void* data, size_t n) {
@@ -55,11 +47,10 @@ uint64_t fnv1a(uint64_t h, const void* data, size_t n) {
 }
 uint64_t fnv_u64(uint64_t h, uint64_t v) {
     uint8_t b[8];
-    std::memcpy(b, &v, 8);   // little-endian hosts, same convention as the safetensors header
+    std::memcpy(b, &v, 8);
     return fnv1a(h, b, 8);
 }
 
-// Little-endian fixed-width encoding for the manifest (LE hosts, like safetensors.hpp's header).
 void put_u16(std::vector<uint8_t>& b, uint16_t v) { b.push_back(uint8_t(v)); b.push_back(uint8_t(v >> 8)); }
 void put_u32(std::vector<uint8_t>& b, uint32_t v) {
     b.push_back(uint8_t(v)); b.push_back(uint8_t(v >> 8)); b.push_back(uint8_t(v >> 16)); b.push_back(uint8_t(v >> 24));
@@ -77,7 +68,6 @@ uint64_t get_u64(const uint8_t* p) {
     return v;
 }
 
-// Checked size arithmetic: every record bound is proven before any pointer is formed.
 size_t checked_add(size_t a, size_t b, const char* what) {
     if (b > std::numeric_limits<size_t>::max() - a)
         throw std::runtime_error(std::string("exl3-band8: offset+bytes overflow in ") + what);
@@ -89,9 +79,6 @@ size_t checked_mul(size_t a, size_t b, const char* what) {
     return a * b;
 }
 
-// Two failure classes. CacheInvalid means "our artifact is unusable; rebuilding is safe".
-// CacheRefused means "do not touch it, and never fall back to native": a newer manifest format,
-// or a caller-requested expert that the cache does not cover.
 struct CacheInvalid : std::runtime_error { using std::runtime_error::runtime_error; };
 struct CacheRefused : std::runtime_error { using std::runtime_error::runtime_error; };
 
@@ -99,20 +86,16 @@ constexpr uint8_t kMagic[8] = {'S', 'T', 'R', 'B', '8', 0, 0, 0};
 constexpr uint32_t kManifestVersion = 1;
 constexpr size_t kHeaderBytes = 80;
 constexpr size_t kRecordBytes = 40;
-constexpr size_t kRecordAlign = 256;      // every record starts 256-byte aligned
+constexpr size_t kRecordAlign = 256;
 constexpr size_t kMaxNameLen = 512;
 constexpr size_t kMaxManifestBytes = 256u << 20;
 constexpr uint8_t kKindTrellis = 1, kKindSuh = 2, kKindSvh = 3;
 constexpr uint64_t kPayloadChecksumFlag = 1;
 
-// The four feasibility-verified rates (notes/EXL3-BAND8-FEASIBILITY-2026-11-06.md). Anything
-// else (K1, K8, unverified halves like 3.5) is refused, not silently packed. Shared with the
-// runtime in-memory repack through exl3_band8_permute.hpp (one formula, no drift copies).
 bool verified_rate(int bits, int frac) {
     return strata::exl3_band8_verified_rate(bits, frac);
 }
 
-// ---- POSIX file plumbing ----------------------------------------------------
 #if !defined(_WIN32)
 struct FileHandle {
     int fd = -1;
@@ -122,8 +105,6 @@ struct FileHandle {
     FileHandle& operator=(const FileHandle&) = delete;
 };
 
-// Immutable read-only mapping of one whole file: the same open/fstat/mmap/MAP_PRIVATE pattern
-// SafetensorsFile uses, factored out for the cache's plain byte payload.
 class MappedFile {
 public:
     explicit MappedFile(const std::string& path) {
@@ -160,22 +141,21 @@ ShardStat stat_file(const std::string& path) {
     return {(uint64_t)sb.st_size,
             (uint64_t)sb.st_mtim.tv_sec * 1000000000ull + (uint64_t)sb.st_mtim.tv_nsec};
 }
-#endif  // !defined(_WIN32)
+#endif
 
-// ---- manifest ---------------------------------------------------------------
 struct Record {
     uint64_t offset = 0, bytes = 0;
     uint32_t name_off = 0;
     uint16_t name_len = 0;
     uint8_t kind = 0, bits = 0, frac = 0;
     uint32_t ki = 0, nj = 0;
-    std::string name;                      // resolved from the pool
+    std::string name;
 };
 
 struct Manifest {
     uint32_t manifest_version = 0, flags = 0;
     uint64_t fingerprint = 0, record_count = 0, payload_bytes = 0, payload_fnv = 0;
-    std::vector<Record> records;           // sorted by name on disk; strictly increasing here
+    std::vector<Record> records;
 };
 
 std::vector<uint8_t> encode_manifest(const Manifest& m, const std::vector<std::string>& names) {
@@ -184,7 +164,7 @@ std::vector<uint8_t> encode_manifest(const Manifest& m, const std::vector<std::s
     size_t pool = 0;
     for (const std::string& n : names) pool += n.size() + 1;
     b.insert(b.end(), kMagic, kMagic + 7);
-    b.push_back(kExl3Band8FormatVersion);           // magic[7] = band8 format version
+    b.push_back(kExl3Band8FormatVersion);
     put_u32(b, m.manifest_version);
     put_u32(b, m.flags);
     put_u64(b, m.fingerprint);
@@ -192,7 +172,7 @@ std::vector<uint8_t> encode_manifest(const Manifest& m, const std::vector<std::s
     put_u64(b, m.payload_bytes);
     put_u64(b, m.payload_fnv);
     put_u64(b, pool);
-    put_u64(b, 0); put_u64(b, 0); put_u64(b, 0);   // reserved
+    put_u64(b, 0); put_u64(b, 0); put_u64(b, 0);
     size_t off = 0;
     for (size_t i = 0; i < m.records.size(); ++i) {
         const Record& r = m.records[i];
@@ -204,19 +184,17 @@ std::vector<uint8_t> encode_manifest(const Manifest& m, const std::vector<std::s
         b.push_back(r.kind);
         b.push_back(r.bits);
         b.push_back(r.frac);
-        b.push_back(0);                              // pad byte
-        put_u16(b, 0);                               // pad u16
+        b.push_back(0);
+        put_u16(b, 0);
         put_u32(b, r.ki);
         put_u32(b, r.nj);
-        put_u32(b, 0);                               // reserved
+        put_u32(b, 0);
         off += n.size() + 1;
     }
     for (const std::string& n : names) { b.insert(b.end(), n.begin(), n.end()); b.push_back(0); }
     return b;
 }
 
-// Parse + fully validate the manifest. Every bound below is proven BEFORE the payload is mapped,
-// so a corrupt record can never push pointer arithmetic out of the mapping.
 Manifest decode_manifest(const std::string& path, size_t payload_file_size) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw CacheInvalid("cannot open manifest " + path);
@@ -265,8 +243,6 @@ Manifest decode_manifest(const std::string& path, size_t payload_file_size) {
         const char* nm = reinterpret_cast<const char*>(pool_beg + r.name_off);
         if (nm[r.name_len] != 0) throw CacheInvalid("record name not NUL-terminated");
         r.name.assign(nm, r.name_len);
-        // Tile-level validation: same rules the packer enforced, so a stale or hand-edited
-        // manifest cannot describe a plane the kernels would misread.
         const std::string what = "record " + r.name;
         if (r.ki == 0 || r.nj == 0 || r.ki > (1u << 26) || r.nj > (1u << 26) ||
             r.ki % 8 != 0 || r.nj % 8 != 0)
@@ -288,12 +264,8 @@ Manifest decode_manifest(const std::string& path, size_t payload_file_size) {
         } else {
             throw CacheInvalid("unknown record kind");
         }
-        // Offset 0 is structurally illegal: the first 256 payload bytes are reserved so an
-        // unpatched zero offset is always caught here, before any pointer exists.
         if (r.offset < kRecordAlign || r.offset % kRecordAlign != 0)
             throw CacheInvalid("record offset is reserved/unaligned: " + r.name);
-        // Overflow-proof bound: payload_bytes equals a real file size, so compare against it
-        // instead of computing offset+bytes (a crafted wrap-around record lands here too).
         if (r.bytes > m.payload_bytes || r.offset > m.payload_bytes - r.bytes)
             throw CacheInvalid("record range outside payload: " + r.name);
     }
@@ -313,9 +285,6 @@ const Record* find_record(const Manifest& m, const std::string& name) {
     return (it != m.records.end() && it->name == name) ? &*it : nullptr;
 }
 
-// Every requested prefix must be covered by a COMPLETE triple with consistent metadata. This is
-// the constructor-time coverage check: a missing requested expert is an error (CacheRefused),
-// never a late native fallback at linear() time.
 void check_coverage(const Manifest& m, const std::vector<std::string>& prefixes) {
     for (const std::string& p : prefixes) {
         const Record* tr = find_record(m, p + ".trellis");
@@ -330,7 +299,6 @@ void check_coverage(const Manifest& m, const std::vector<std::string>& prefixes)
     }
 }
 
-// ---- source model access (metadata + pread offsets only) ---------------------
 std::string canonical_path(const std::string& p) {
     namespace fs = std::filesystem;
     std::error_code ec;
@@ -347,12 +315,6 @@ std::string read_file(const std::string& path) {
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
 }
 
-// The fingerprint changes on ANY input the packed bytes depend on: the schema/formula version,
-// the canonical model dir, the index.json bytes AND its size/mtime, every referenced shard's
-// canonical path/size/mtime, and the exact requested prefix list (order included). Changed
-// inputs are therefore EXPECTED to select a different generation. This is a fast, ordered
-// change detector, not a cryptographic identity: an adversarial edit that preserves every
-// hashed datum (e.g. payload bytes rewritten with size+mtime kept) can still alias.
 uint64_t compute_fingerprint(const std::string& model_dir, const std::vector<std::string>& prefixes,
                              const std::map<std::string, std::string>& weight_map) {
     uint64_t h = fnv1a(kFnvOffset, "strata/exl3-band8-store/1", 26);
@@ -362,7 +324,7 @@ uint64_t compute_fingerprint(const std::string& model_dir, const std::vector<std
     h = fnv1a(h, dir.data(), dir.size());
 
     const std::string index_path = model_dir + "/model.safetensors.index.json";
-    const std::string idx = read_file(index_path);   // missing file throws: no source, no cache
+    const std::string idx = read_file(index_path);
     h = fnv_u64(h, idx.size());
     h = fnv1a(h, idx.data(), idx.size());
 #if defined(_WIN32)
@@ -379,7 +341,7 @@ uint64_t compute_fingerprint(const std::string& model_dir, const std::vector<std
             if (it != weight_map.end()) shards.insert(it->second);
         }
     h = fnv_u64(h, shards.size());
-    for (const std::string& s : shards) {   // std::set iterates sorted: order-stable
+    for (const std::string& s : shards) {
         const ShardStat st = stat_file((model_dir + "/" + s));
         h = fnv_u64(h, s.size());
         h = fnv1a(h, s.data(), s.size());
@@ -398,15 +360,12 @@ uint64_t compute_fingerprint(const std::string& model_dir, const std::vector<std
     return h;
 }
 
-// ---- builder ----------------------------------------------------------------
 struct PlaneSpec {
     uint32_t ki = 0, nj = 0;
     uint8_t bits = 0, frac = 0;
     size_t trellis_bytes = 0, suh_bytes = 0, svh_bytes = 0;
 };
 
-// Validate one requested triple against the SOURCE metadata only (no payload read): dims, dtype,
-// verified rate, mul1 marker, no bias, bounded plane size.
 PlaneSpec validate_source(const Exl3Model& model,
                           const std::map<std::string, std::string>& wmap,
                           const std::string& p, const Exl3Band8BuildOptions& opts) {
@@ -443,7 +402,7 @@ PlaneSpec validate_source(const Exl3Model& model,
         suh->shape != std::vector<int64_t>{tr->shape[0] * 16} ||
         svh->shape != std::vector<int64_t>{tr->shape[1] * 16})
         throw std::runtime_error("exl3-band8: " + p + ": need F16 suh[in] and svh[out]");
-    const size_t P = (size_t)(16 * s.bits + 8 * s.frac);   // uint16 words per 256-weight tile
+    const size_t P = (size_t)(16 * s.bits + 8 * s.frac);
     const std::string what = "plane " + p;
     s.trellis_bytes = checked_mul(checked_mul(checked_mul((size_t)s.ki, s.nj, what.c_str()),
                                               P, what.c_str()), 2, what.c_str());
@@ -456,18 +415,11 @@ PlaneSpec validate_source(const Exl3Model& model,
     return s;
 }
 
-// Native -> band8 through the ONE shared permutation (exl3_band8_permute.hpp): the
-// offline pack and the runtime in-memory repack cannot drift apart.
 void permute_band8(const uint16_t* src, uint16_t* dst, uint32_t ki, uint32_t nj, size_t P) {
     strata::exl3_band8_permute(src, dst, ki, nj, P);
 }
 
 #if !defined(_WIN32)
-// Exclusive per-generation builder lock. A VALID owner pid that is alive (kill(pid,0) succeeds
-// or EPERM) blocks; a valid pid that is provably dead (ESRCH) is OUR stale artifact and is
-// removed. An EMPTY or unparseable lock is treated as BUSY and refused: the creator may be
-// mid-write of its own pid line, so blindly reclaiming it would race a live builder. Only an
-// explicit parseable dead pid is ever reclaimed.
 class BuildLock {
 public:
     explicit BuildLock(const std::string& path) : path_(path) {
@@ -494,7 +446,7 @@ public:
                                          "build crashed while locking");
             bool live = false;
             if (::kill((pid_t)other, 0) == 0) live = true;
-            else if (errno == EPERM) live = true;                  // exists, another user's
+            else if (errno == EPERM) live = true;
             if (live)
                 throw std::runtime_error("exl3-band8: another builder holds " + path +
                                          " (pid " + std::to_string(other) + "); not touching it");
@@ -506,12 +458,11 @@ public:
     }
     ~BuildLock() {
         if (fd_ >= 0) ::close(fd_);
-        if (held_) ::unlink(path_.c_str());   // our own artifact only
+        if (held_) ::unlink(path_.c_str());
     }
     BuildLock(const BuildLock&) = delete;
     BuildLock& operator=(const BuildLock&) = delete;
 private:
-    // false = empty/truncated/unparseable content: caller must treat the lock as busy.
     bool read_owner_pid(long* out) const {
         std::ifstream in(path_);
         char buf[64] = {0};
@@ -528,8 +479,6 @@ private:
     bool held_ = false;
 };
 
-// Bounded sequential writer with a streaming checksum. One projection's packed twin buffer is
-// written through it in io_block-sized write() calls; ENOSPC surfaces as a clean error.
 class PayloadWriter {
 public:
     PayloadWriter(const std::string& path, const Exl3Band8BuildOptions& opts)
@@ -576,11 +525,6 @@ private:
     uint64_t fnv_ = kFnvOffset;
 };
 
-// pread exactly `n` bytes at `off` (EINTR-safe, full-count): a source shard's expert payload
-// enters this build ONLY through this bounded buffer. (SafetensorsFile still maps each shard
-// file virtually to validate headers - those mappings are lazily populated, and nothing here
-// forces the OS page cache one way or the other; the claim is only that the BUILD's own
-// buffers are bounded, not that source pages are absent.)
 void pread_exact(int fd, uint8_t* dst, size_t n, uint64_t off, const std::string& what) {
     while (n > 0) {
         const ssize_t r = ::pread(fd, dst, n, (off_t)off);
@@ -601,7 +545,6 @@ uint64_t disk_free_bytes(const std::filesystem::path& dir, const Exl3Band8BuildO
     return (uint64_t)sv.f_bavail * (uint64_t)sv.f_frsize;
 }
 
-// Payload file size, as a rebuildable cache fault (a missing/damaged payload is OUR artifact).
 size_t payload_size_or_invalid(const std::filesystem::path& payload) {
     std::error_code e;
     if (!std::filesystem::exists(payload, e)) throw CacheInvalid("payload.bin missing while manifest exists");
@@ -610,11 +553,10 @@ size_t payload_size_or_invalid(const std::filesystem::path& payload) {
     if (sz > std::numeric_limits<size_t>::max()) throw CacheInvalid("payload.bin size overflow");
     return (size_t)sz;
 }
-#endif  // !defined(_WIN32)
+#endif
 
-}  // namespace
+}
 
-// ---- store impl -------------------------------------------------------------
 struct Exl3Band8Store::Impl {
     std::string payload_path;
 #if !defined(_WIN32)
@@ -653,7 +595,7 @@ bool Exl3Band8Store::linear(const std::string& base, Exl3Linear& out) const {
     out.nj = (int)tr->nj;
     out.bits = (int)tr->bits;
     out.frac = (int)tr->frac;
-    out.cb = 2;                                    // mul1-only store
+    out.cb = 2;
     out.layout = Exl3TrellisLayout::Band8;
     return true;
 }
@@ -668,7 +610,6 @@ bool Exl3Band8Store::locate(const std::string& tensor, std::string& path,
     return true;
 }
 
-// ---- build_or_open ----------------------------------------------------------
 std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
     const std::string& model_dir, const std::string& cache_dir,
     const std::vector<std::string>& expert_prefixes, const Exl3Band8BuildOptions& opts) {
@@ -677,7 +618,6 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
     posix_only("build_or_open");
 #else
     namespace fs = std::filesystem;
-    // Duplicate or absurd prefixes are refused up front: one cache, one meaning per name.
     {
         const std::set<std::string> uniq(expert_prefixes.begin(), expert_prefixes.end());
         if (uniq.size() != expert_prefixes.size())
@@ -687,27 +627,14 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
                 throw std::runtime_error("exl3-band8: prefix length out of range");
     }
 
-    // The index is parsed once here (fingerprint + completeness); Exl3Model supplies shard-header
-    // metadata (meta) and pread offsets (locate) during the build only.
     const std::string index_json = read_file(model_dir + "/model.safetensors.index.json");
     const std::map<std::string, std::string> wmap = exl3_detail::parse_weight_map(index_json);
     const Exl3Model model(model_dir);
     const uint64_t want = compute_fingerprint(model_dir, expert_prefixes, wmap);
 
-    // IMMUTABLE GENERATION NAMESPACE: every artifact of one fingerprint lives under
-    // cache_dir/<fingerprint-hex16>/ and no other generation ever replaces these bytes. This is
-    // the fix for the flat payload.bin+manifest.bin pair: a reader between two renames could
-    // previously pair the old manifest with a NEW same-sized payload and serve wrong weights.
-    // Different model / prefix order => different fingerprint => different directory. The
-    // generation directory is created empty by this builder (no clobber of foreign content);
-    // old generations are never deleted by this code.
     char gen_name[17];
     std::snprintf(gen_name, sizeof gen_name, "%016" PRIx64, want);
     const fs::path gen = fs::path(cache_dir) / gen_name;
-    // Read-only open (opts.allow_build=false): refuse BEFORE the first filesystem mutation -
-    // no cache_dir/generation creation, no partial cleanup, no build lock, no payload byte.
-    // Callers that must never write as a side effect (R1's microbench, inspection tools) get a
-    // hard refusal naming the missing generation instead of an implicit ~80 GiB pack job.
     auto readonly_refuse = [&](const std::string& why) {
         throw std::runtime_error("exl3-band8: read-only open refused (" + why + ") - generation " +
                                  gen.string() + " is not usable; build it explicitly, this "
@@ -720,10 +647,6 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
         if (!fs::exists(gen / "manifest.bin", e1) || e1 || !fs::exists(gen / "payload.bin", e2) || e2)
             readonly_refuse("no complete generation for this model/prefix list");
     }
-    // Directory creation is a BUILD-side effect: a read-only open never creates anything,
-    // so a directory removed between the precheck and here surfaces as the manifest/payload
-    // open failing below - the readonly contract cannot recreate the path underneath a
-    // racing deleter (no create-then-use TOCTOU).
     std::error_code ec;
     if (opts.allow_build) {
         fs::create_directories(fs::path(cache_dir), ec);
@@ -738,16 +661,12 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
     const fs::path lock_path = gen / "build.lock";
     const fs::path payload_partial = gen / "payload.bin.partial";
     const fs::path manifest_partial = gen / "manifest.bin.partial";
-    // Only names this builder itself creates are ever removed (stale partials from an
-    // interrupted run). payload.bin/manifest.bin are replaced by rename, never unlinked.
     auto clean_partials = [&]() {
         std::error_code e;
         fs::remove(payload_partial, e);
         fs::remove(manifest_partial, e);
     };
 
-    // 1) Reuse path: valid manifest + matching fingerprint + full requested coverage, no payload
-    //    byte scan (bounds + sizes + fingerprint only; checksum verify is explicit opt-in).
     if (fs::exists(manifest)) {
         bool rebuild = false;
         Manifest m{};
@@ -755,7 +674,7 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
             const size_t psz = payload_size_or_invalid(payload);
             m = decode_manifest(manifest.string(), psz);
         } catch (const CacheRefused&) {
-            throw;                                   // never overwrite/ignore what we do not understand
+            throw;
         } catch (const CacheInvalid& e) {
             if (!opts.allow_build) readonly_refuse(std::string("manifest invalid: ") + e.what());
             std::fprintf(stderr, "exl3-band8: generation %s invalid (%s); rebuilding\n",
@@ -763,8 +682,6 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
             rebuild = true;
         }
         if (!rebuild && m.fingerprint != want) {
-            // The directory name and the manifest disagree: treat as invalid, rebuild in place
-            // (same fingerprint => same deterministic layout => old readers keep valid paths).
             if (!opts.allow_build) readonly_refuse("manifest fingerprint mismatch");
             std::fprintf(stderr, "exl3-band8: generation %s manifest fingerprint mismatch; "
                                  "rebuilding\n", gen_name);
@@ -813,11 +730,9 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
         }
     } else {
         if (!opts.allow_build) readonly_refuse("no manifest for this generation");
-        clean_partials();   // interrupted earlier build: its partials are ours to clear
+        clean_partials();
     }
 
-    // 2) Build path. Validate EVERY requested triple against source metadata first; the
-    //    free-space preflight and the streaming pass then run on known sizes.
     std::vector<PlaneSpec> specs;
     specs.reserve(expert_prefixes.size());
     uint64_t need = 0;
@@ -827,7 +742,7 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
         need += (uint64_t)s.trellis_bytes + s.suh_bytes + s.svh_bytes + 3 * kRecordAlign;
     }
     const uint64_t free_bytes = disk_free_bytes(fs::path(cache_dir), opts);
-    if (free_bytes < need)   // report the gap in bytes; never an interactive approval flow
+    if (free_bytes < need)
         throw std::runtime_error("exl3-band8: not enough free space for the packed cache: need " +
                                  std::to_string(need) + " bytes, have " + std::to_string(free_bytes) +
                                  " (missing " + std::to_string(need - free_bytes) + " bytes)");
@@ -839,12 +754,11 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
         PayloadWriter out(payload_partial.string(), opts);
         std::vector<Record> records;
         records.reserve(expert_prefixes.size() * 3);
-        {   // Reserve the first 256 payload bytes so a zero record offset is structurally
-            // illegal and always caught in decode_manifest before any pointer exists.
+        {
             const uint8_t z[kRecordAlign] = {0};
             out.write_all(z, kRecordAlign);
         }
-        std::map<std::string, int> shard_fds;  // one read fd per source shard, closed at the end
+        std::map<std::string, int> shard_fds;
 
         auto shard_fd = [&](const std::string& path) -> int {
             const std::string shard = fs::path(path).filename().string();
@@ -873,13 +787,12 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
             records.push_back(r);
         };
 
-        std::vector<uint16_t> native, packed;  // reused per projection: ONE projection in RAM
+        std::vector<uint16_t> native, packed;
         std::vector<uint8_t> scales;
         uint64_t done_triples = 0;
         for (size_t i = 0; i < expert_prefixes.size(); ++i) {
             const std::string& p = expert_prefixes[i];
             const PlaneSpec s = specs[i];
-            // trellis: pread native -> permute -> append (byte-exact pure permutation)
             native.resize(s.trellis_bytes / 2);
             packed.resize(s.trellis_bytes / 2);
             std::string src_path;
@@ -889,7 +802,6 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
             pread_exact(shard_fd(src_path), (uint8_t*)native.data(), s.trellis_bytes, off, src_path);
             permute_band8(native.data(), packed.data(), s.ki, s.nj, (size_t)(16 * s.bits + 8 * s.frac));
             append(p + ".trellis", kKindTrellis, s, (const uint8_t*)packed.data(), s.trellis_bytes);
-            // scales: verbatim copies; after publish they are mapped from the CACHE, never the source
             scales.resize(std::max(s.suh_bytes, s.svh_bytes));
             for (int plane = 0; plane < 2; ++plane) {
                 const std::string tensor = p + (plane == 0 ? ".suh" : ".svh");
@@ -914,20 +826,11 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
         }
         for (auto& kv : shard_fds) ::close(kv.second);
 
-        // 3) Publish atomically, manifest LAST. A valid manifest is the single "complete"
-        //    marker for this generation. Within one generation the payload rename can pair with
-        //    an OLD manifest only during a same-fingerprint repair, where the deterministic
-        //    layout and identical sources make old and new payloads byte-identical - so the
-        //    pairing is always sound. Across generations nothing is shared, so a reader of any
-        //    other generation is never exposed to this publish at all.
         out.sync();
         if (::rename(payload_partial.c_str(), payload.c_str()) != 0)
             throw std::runtime_error("exl3-band8: publish rename failed for payload.bin: " +
                                      std::string(std::strerror(errno)));
         if (opts.after_payload_publish_for_tests) opts.after_payload_publish_for_tests();
-        // Source-stability recheck BEFORE stamping the manifest: if anything the fingerprint
-        // covers changed while we were packing, the payload mixes old and new source bytes and
-        // must not be published under `want`. Clean our partial and fail loudly.
         {
             const std::string idx2 = read_file(model_dir + "/model.safetensors.index.json");
             const uint64_t now = compute_fingerprint(model_dir, expert_prefixes,
@@ -976,12 +879,9 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
                                      std::string(std::strerror(errno)));
         {
             FileHandle df(::open(gen.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-            if (df.fd >= 0) (void)::fsync(df.fd);   // best-effort durability of the renames
+            if (df.fd >= 0) (void)::fsync(df.fd);
         }
 
-        // Final verification through the SAME open path a later launch takes, then hand out the
-        // mapped store. A failure here leaves a published-but-invalid generation; the next open
-        // classifies it via decode_manifest and rebuilds in place.
         const size_t psz = payload_size_or_invalid(payload);
         const Manifest verified = decode_manifest(manifest.string(), psz);
         check_coverage(verified, expert_prefixes);
@@ -996,10 +896,10 @@ std::shared_ptr<const Exl3Band8Store> Exl3Band8Store::build_or_open(
         for (const Record& r : verified.records) store->impl_->by_name.emplace(r.name, r);
         return store;
     } catch (...) {
-        clean_partials();   // only ever .partial names created by THIS builder
+        clean_partials();
         throw;
     }
 #endif
 }
 
-}  // namespace strata
+}

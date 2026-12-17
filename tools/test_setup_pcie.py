@@ -12,7 +12,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-import setup  # noqa: E402
+import setup
 
 
 class Link(unittest.TestCase):
@@ -23,7 +23,7 @@ class Link(unittest.TestCase):
             with mock.patch.object(setup, "out", return_value=bad):
                 self.assertIsNone(setup.pcie_link(0), bad)
 
-    def test_board_limit_and_slow_link(self):   # llmserver: RTX 4060 Ti (4.0 x8) on an X99 board (3.0)
+    def test_board_limit_and_slow_link(self):
         line, warn = setup.pcie_lines({"gen": 3, "gpu_gen": 4, "host_gen": 3, "width": 8, "max_width": 8})
         self.assertIn("PCIe: 3.0 x8 (the card supports 4.0, the board 3.0)", line)
         self.assertIn("~8 GB/s", line)
@@ -37,7 +37,7 @@ class Link(unittest.TestCase):
     def test_fewer_lanes_warns(self):
         _, warn = setup.pcie_lines({"gen": 3, "gpu_gen": 3, "host_gen": 3, "width": 4, "max_width": 16})
         self.assertIn("reads 4 of its 16 lanes right now", warn)
-        self.assertIn("narrow it when idle", warn)             # the width is read at idle: a hint, not a verdict
+        self.assertIn("narrow it when idle", warn)
 
 
 if __name__ == "__main__":

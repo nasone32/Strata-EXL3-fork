@@ -139,11 +139,6 @@ static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(I
 __dpct_inline__ float warp_sum(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         x += dpct::experimental::permute_sub_group_by_xor(
             0xffffffff, sycl::ext::oneapi::this_work_item::get_sub_group(), x,
             offset);
@@ -151,16 +146,12 @@ __dpct_inline__ float warp_sum(float x) {
     return x;
 }
 
-template <int SG> __dpct_inline__ float sg_sum(float x) {   // SYCL port: warp_sum for a SG-wide sub-group
+template <int SG> __dpct_inline__ float sg_sum(float x) {
 #pragma unroll
     for (int offset = SG / 2; offset > 0; offset >>= 1)
         x += sycl::permute_group_by_xor(sycl::ext::oneapi::this_work_item::get_sub_group(), x, offset);
     return x;
 }
-// SYCL port: the decode mmvq kernels as Xe2-native SIMD16 sub-groups (twice the registers per lane, same 128
-// threads per group) or as the CUDA-shaped 32-lane warp (default). STRATA_MMVQ_SG: 16 = all SIMD16, 1 = IQ4_XS
-// only, 2 = short outputs (n_out <= 1024) only, 3 = both. mmvq_sg_bench alone: SIMD16 wins on IQ4_XS (up to
-// 1.45x) and short outputs (up to 1.3x), loses 10-25% on the large K-quant projections.
 inline int mmvq_sg() {
     static const int v = std::getenv("STRATA_MMVQ_SG") ? std::atoi(std::getenv("STRATA_MMVQ_SG")) : 32;
     return v;
@@ -173,11 +164,6 @@ inline bool mmvq_sg16(bool iq4xs, int n_out) {
 __dpct_inline__ float warp_max(float x) {
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         x = sycl::fmax(x,
                        dpct::experimental::permute_sub_group_by_xor(
                            0xffffffff,
@@ -193,11 +179,11 @@ __dpct_inline__ void native_quantize_q8_1_kernel(const float *__restrict__ x,
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int i = int(item_ct1.get_group(2)) * QUANT_THREADS +
                   int(item_ct1.get_local_id(2));
-    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
+    if (i >= n_in) return;
     const float xi = x[i];
     const float amax = warp_max(sycl::fabs(xi));
     const float sum = warp_sum(xi);
-    const float d = q8_1_finite(amax / 127.0f);   // #606: q8_1_finite.hpp - the same bits for every finite block
+    const float d = q8_1_finite(amax / 127.0f);
     const int8_t q = q8_1_quant(xi, d, amax);
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
@@ -210,24 +196,17 @@ native_swiglu_quantize_q8_1_kernel(const float *__restrict__ gate,
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int i = int(item_ct1.get_group(2)) * QUANT_THREADS +
                   int(item_ct1.get_local_id(2));
-    if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
+    if (i >= n_in) return;
     const float gi = gate[i];
-    /*
-    DPCT1013: The rounding mode could not be specified and the generated
-    code may have different accuracy than the original code. Verify the
-    correctness. SYCL math built-in function rounding mode is aligned with
-    OpenCL C 1.2 standard.
-    */
     const float xi = gi / (1.0f + sycl::native::exp(-gi)) * up[i];
     const float amax = warp_max(sycl::fabs(xi));
     const float sum = warp_sum(xi);
-    const float d = q8_1_finite(amax / 127.0f);   // #606, as native_quantize_q8_1_kernel: finite blocks bit for bit
+    const float d = q8_1_finite(amax / 127.0f);
     const int8_t q = q8_1_quant(xi, d, amax);
     y[i / Q8K].qs[i % Q8K] = q;
     if (i % Q8K == 0) y[i / Q8K].ds = q8_1_ds(d, sum);
 }
 
-// Exact pinned vec_dot_q5_K_q8_1_impl_vmmq expression and integer dot order.
 __dpct_inline__ float
 q5_q8_dot_impl(const int *__restrict__ vl, const int *__restrict__ vh,
                const int *__restrict__ u, const uint8_t *__restrict__ sc,
@@ -253,12 +232,6 @@ q5_q8_dot_impl(const int *__restrict__ vl, const int *__restrict__ vh,
     return dm5f.x() * sumf_d - dm5f.y() * sumf_m;
 }
 
-/*
-DPCT1110: The total declared local variable size in device function
-q5_q8_dot exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ float q5_q8_dot(const Q5KBlock *__restrict__ bq5,
                                 const Q81Block *__restrict__ bq8, int iqs) {
     int vl[2];
@@ -298,8 +271,6 @@ __dpct_inline__ float q5_q8_dot(const Q5KBlock *__restrict__ bq5,
     return q5_q8_dot_impl(vl, vh, u, sc, m, bq5->dm, d8);
 }
 
-// The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
-// eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
 template <bool SmallK>
 __dpct_inline__ void native_q5_k_mmvq_kernel(const Q5KBlock *__restrict__ w,
                                              const Q81Block *__restrict__ x,
@@ -318,8 +289,6 @@ __dpct_inline__ void native_q5_k_mmvq_kernel(const Q5KBlock *__restrict__ w,
         const int kqs = VDR * (tid % (QI / VDR));
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
-            // The source assumes allocator padding for partial row groups. This
-            // guard preserves every valid row's math without an out-of-bounds read.
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
                 tmp[i] += q5_q8_dot(w + block, x + kby, kqs);
@@ -335,11 +304,6 @@ __dpct_inline__ void native_q5_k_mmvq_kernel(const Q5KBlock *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -353,9 +317,6 @@ __dpct_inline__ void native_q5_k_mmvq_kernel(const Q5KBlock *__restrict__ w,
     }
 }
 
-// Exact pinned vec_dot_q2_0_q8_1: each thread handles one 32-element chunk.
-// The weight block is only 2-byte aligned, so qs is intentionally loaded as
-// int16_t, unlike the naturally 4-byte aligned activation codes.
 __dpct_inline__ float q2_q8_dot(const Q20Block *__restrict__ w,
                                 const Q81Block *__restrict__ x, int iqs) {
     const float d2 = w->d;
@@ -379,8 +340,6 @@ __dpct_inline__ float q2_q8_dot(const Q20Block *__restrict__ w,
     return d2 * d8 * sumi;
 }
 
-// Q2_0 generic MMVQ: QK=64, QI=2, VDR=1, 64 blocks per iteration.
-// Preserve the same outer accumulation and cross-warp reduction as the oracle.
 template <bool SmallK>
 __dpct_inline__ void native_q2_0_mmvq_kernel(const Q20Block *__restrict__ w,
                                              const Q81Block *__restrict__ x,
@@ -414,11 +373,6 @@ __dpct_inline__ void native_q2_0_mmvq_kernel(const Q20Block *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -432,8 +386,6 @@ __dpct_inline__ void native_q2_0_mmvq_kernel(const Q20Block *__restrict__ w,
     }
 }
 
-// Q3_K's 110-byte stride gives alternate blocks only two-byte alignment.
-// Preserve the pinned helper's pair of 16-bit loads and little-endian combine.
 __dpct_inline__ int load_int_b2(const void *ptr, int i32) {
     const auto* x = static_cast<const uint16_t*>(ptr);
     int value = x[2 * i32] << 0;
@@ -482,7 +434,6 @@ __dpct_inline__ float q3_q8_dot(const Q3KBlock *__restrict__ w,
     return q3_q8_dot_impl(vl, vh, u, w->scales, scale_offset, d, d8);
 }
 
-// Q3_K generic MMVQ: QK=256, QI=16, VDR=1, eight blocks per iteration.
 template <bool SmallK>
 __dpct_inline__ void native_q3_k_mmvq_kernel(const Q3KBlock *__restrict__ w,
                                              const Q81Block *__restrict__ x,
@@ -516,11 +467,6 @@ __dpct_inline__ void native_q3_k_mmvq_kernel(const Q3KBlock *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -534,15 +480,12 @@ __dpct_inline__ void native_q3_k_mmvq_kernel(const Q3KBlock *__restrict__ w,
     }
 }
 
-// The pinned nonlinear IQ4 codebook and its CUDA two-stage byte lookup. The
-// explicit alignment satisfies the four 32-bit table loads; values are unchanged.
 inline dpct::global_memory<int8_t, 1>& iq4nl_values = *new dpct::global_memory<int8_t, 1>(sycl::range(16), {-127, -104, -83, -65, -49, -35, -22, -10, 1,
                                    13, 25, 38, 53, 69, 89, 113});
 
 static constexpr int8_t kIq4nlTable[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 __dpct_inline__ sycl::int2 iq4_table_lookup(int q4, int8_t *iq4nl_values) {
 #if defined(STRATA_HIP_GFX906)
-    // AMD: llama.cpp's HIP lookup (see iq_kernels.cu get_int_from_table_16): 4 v_perm_b32 per 8 values
     const uint32_t* v32 = reinterpret_cast<const uint32_t*>(iq4nl_values);
     const uint32_t q_even = (uint32_t) q4, q_odd = (uint32_t) q4 >> 4;
     const uint32_t el = __builtin_amdgcn_perm(v32[1], v32[0], q_even & 0x07070707u);
@@ -570,9 +513,6 @@ __dpct_inline__ sycl::int2 iq4_table_lookup(int q4, int8_t *iq4nl_values) {
 #endif
 }
 
-// Exact pinned vec_dot_iq4_xs_q8_1: a lane consumes one 32-element subblock,
-// computes integer dot products, applies signed scale in the integer domain,
-// then multiplies the two half scales and integer sum in the original order.
 __dpct_inline__ float iq4_xs_q8_dot(const IQ4XSBlock *__restrict__ w,
                                     const Q81Block *__restrict__ x, int iqs,
                                     int8_t *iq4nl_values) {
@@ -595,7 +535,6 @@ __dpct_inline__ float iq4_xs_q8_dot(const IQ4XSBlock *__restrict__ w,
     return d * sumi;
 }
 
-// IQ4_XS generic MMVQ: QK=256, QI=32, VDR=4,16 blocks per iteration.
 template <bool SmallK>
 __dpct_inline__ void
 native_iq4_xs_mmvq_kernel(const IQ4XSBlock *__restrict__ w,
@@ -629,11 +568,6 @@ native_iq4_xs_mmvq_kernel(const IQ4XSBlock *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -647,7 +581,6 @@ native_iq4_xs_mmvq_kernel(const IQ4XSBlock *__restrict__ w,
     }
 }
 
-// Exact pinned vec_dot_q4_K_q8_1_impl_vmmq expression and integer dot order.
 __dpct_inline__ float
 q4_q8_dot_impl(const int *__restrict__ v, const int *__restrict__ u,
                const uint8_t *__restrict__ sc, const uint8_t *__restrict__ m,
@@ -703,8 +636,6 @@ __dpct_inline__ float q4_q8_dot(const Q4KBlock *__restrict__ bq4,
     return q4_q8_dot_impl(v, u, sc, m, bq4->dm, d8);
 }
 
-// The generic ncols=1 oracle uses 4 warps and 1 row (or 4 rows for small K),
-// eight weight blocks per K iteration, warp-ascending shared sum, then XOR tree.
 template <bool SmallK>
 __dpct_inline__ void native_q4_k_mmvq_kernel(const Q4KBlock *__restrict__ w,
                                              const Q81Block *__restrict__ x,
@@ -723,8 +654,6 @@ __dpct_inline__ void native_q4_k_mmvq_kernel(const Q4KBlock *__restrict__ w,
         const int kqs = VDR * (tid % (QI / VDR));
 #pragma unroll
         for (int i = 0; i < ROWS; ++i) {
-            // The source assumes allocator padding for partial row groups. This
-            // guard preserves every valid row's math without an out-of-bounds read.
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
                 tmp[i] += q4_q8_dot(w + block, x + kby, kqs);
@@ -740,11 +669,6 @@ __dpct_inline__ void native_q4_k_mmvq_kernel(const Q4KBlock *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -758,8 +682,6 @@ __dpct_inline__ void native_q4_k_mmvq_kernel(const Q4KBlock *__restrict__ w,
     }
 }
 
-// Exact pinned vec_dot_q6_K_q8_1: keep signed per-16-element scales,
-// signed-byte subtraction, DP4A order, and the float accumulation sequence.
 __dpct_inline__ float q6_q8_dot_impl(int vl, int vh, const int *__restrict__ u,
                                      const int8_t *__restrict__ scales, float d,
                                      const float *__restrict__ d8) {
@@ -793,7 +715,6 @@ __dpct_inline__ float q6_q8_dot(const Q6KBlock *__restrict__ w,
     return q6_q8_dot_impl(vl, vh, u, w->scales + scale_offset, w->d, d8);
 }
 
-// Q6_K generic MMVQ: QK=256, QI=32, VDR=1, four blocks per iteration.
 template <bool SmallK>
 __dpct_inline__ void native_q6_k_mmvq_kernel(const Q6KBlock *__restrict__ w,
                                              const Q81Block *__restrict__ x,
@@ -827,11 +748,6 @@ __dpct_inline__ void native_q6_k_mmvq_kernel(const Q6KBlock *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -845,9 +761,6 @@ __dpct_inline__ void native_q6_k_mmvq_kernel(const Q6KBlock *__restrict__ w,
     }
 }
 
-// The four 32-element formats use native two-byte loads and VDR=2. The affine
-// Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
-// as the pinned CUDA dot does; a signed-integer code substitution would differ.
 __dpct_inline__ float small_q8_dot(const Q40Block *__restrict__ w,
                                    const Q81Block *__restrict__ x, int iqs,
                                    int8_t *iq4nl_values) {
@@ -926,8 +839,6 @@ __dpct_inline__ float small_q8_dot(const IQ4NLBlock *__restrict__ w,
     return d * sumi;
 }
 
-// QI=4 for Q4_0/Q5_0/IQ4_NL and QI=8 for Q8_0. With VDR=2 this preserves
-// the pinned 64/32-block iteration and 2048/1024-element small-K thresholds.
 template <typename Weight, int Qi, bool SmallK>
 __dpct_inline__ void native_small_mmvq_kernel(const Weight *__restrict__ w,
                                               const Q81Block *__restrict__ x,
@@ -960,11 +871,6 @@ __dpct_inline__ void native_small_mmvq_kernel(const Weight *__restrict__ w,
             partial[item_ct1.get_local_id(1) - 1][i][item_ct1.get_local_id(2)] =
                 tmp[i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
 #pragma unroll
@@ -978,21 +884,8 @@ __dpct_inline__ void native_small_mmvq_kernel(const Weight *__restrict__ w,
     }
 }
 
-// ============================ plan v0.3 P3: ncols = 2..8 (speculative verify, small batches) ============================
-//
-// One generic kernel for every format, parameterized by the format's iteration traits below, which are
-// transcribed from the ncols = 1 kernels above (same thread-to-block mapping, same blocks per iteration, same
-// small-K rule). Column j reads activation blocks x + j * (n_in / 32) and writes y + j * n_out. Each (column,
-// row) value is accumulated over kbx in the same order, summed across warps in the same order and reduced with
-// the same warp tree as the ncols = 1 kernel, so every column is BITWISE equal to a single-column call on that
-// column (checked by bench/micro/native_mmvq_multi.cpp). The ncols = 1 kernels are untouched.
 constexpr int MAX_NCOLS = 8;
 
-// Each format splits its dot product into `load` (everything that depends only on the weight block: codes,
-// unpacked scales, block scale) and `apply` (the activation loads and the original *_impl expression). `load` runs
-// once per (row, block) and `apply` once per column, so adding columns adds only activation work. `apply` calls
-// the same impl functions, in the same order, with the same values as the ncols = 1 dot, which is what keeps
-// every column bitwise equal to it.
 struct Q5KTraits {
     using Block = Q5KBlock;
     static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * WARP / QI;
@@ -1138,8 +1031,6 @@ struct Q6KTraits {
     using Block = Q6KBlock;
     static constexpr int DIV = 256, T = 32, KBY = 8, BPI = WARPS * WARP / 32;
     static int kqs(int tid) { return tid % 32; }
-    // SYCL port: the weight unpack (shifts, masks, the saturating byte subtract) is column-independent, so it is
-    // done once in load(); apply() is two dp4a and two fmas per column.
     struct W { int vi[2]; float dsc[2]; int bq8_offset; };
     static W load(const Block* __restrict__ w, int iqs) {
         W r;
@@ -1167,8 +1058,6 @@ struct Q6KTraits {
         }
         return sumf;
     }
-    // SYCL port, row-blocked kernel: the activation's part for this (block, lane), loaded once per column and
-    // reused across the warp's rows.
     struct A { int u[2]; float ds[2]; };
     static A acts(const Q81Block* __restrict__ x, int iqs) {
         A a;
@@ -1215,8 +1104,6 @@ struct IQ4XSTraits {
         return d * sumi;
     }
 };
-// The four 32-element formats: `load` decodes the two 32-bit weight chunks and block scale once per (row, block),
-// and `apply` runs the exact same STRATA_DP4A and scale arithmetic per activation column as `small_q8_dot`.
 template<typename Weight, int Qi>
 struct SmallTraits;
 
@@ -1346,28 +1233,15 @@ struct SmallTraits<IQ4NLBlock, 4> {
     }
 };
 
-// NW warps per block and ROWS rows per block. The EXACT layout (NW = 4, ROWS = 1, or 4 for small K) is the
-// ncols = 1 layout and keeps every column bitwise equal to a single-column call. The UPSTREAM layout is
-// llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,
-// equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
-bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
+bool g_multi_exact = true;
 
-// S26 STRATA_TSUM=1 (TS): warp 0's NCOLS x ROWS sums as one transposed butterfly (s26_tsum.cuh), bitwise the same
 static bool s26_tsum_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
     return on;
 }
 
-// S26 STRATA_LFUSE (PAIR): blocks n_out.. compute the same rows of w2 into y2 (two matrices of one shape on one
-// input in one launch; each output's code is the single matrix's)
 template <typename F, int NCOLS, int NW, int ROWS, bool TS = false,
           bool PAIR = false, int SG = WARP>
-/*
-DPCT1110: The total declared local variable size in device function
-native_mmvq_multi_kernel exceeds 128 bytes and may cause high register pressure.
-Consult with your hardware vendor to find the total register size available and
-adjust the code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void
 native_mmvq_multi_kernel(const typename F::Block *__restrict__ w,
                          const Q81Block *__restrict__ x, float *__restrict__ y,
@@ -1376,7 +1250,7 @@ native_mmvq_multi_kernel(const typename F::Block *__restrict__ w,
                          float *__restrict__ y2 = nullptr) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     constexpr int BPI =
-        F::BPI * NW * SG / (WARPS * WARP); // blocks per iteration scale with the thread count
+        F::BPI * NW * SG / (WARPS * WARP);
     const int tid =
         SG * int(item_ct1.get_local_id(1)) + int(item_ct1.get_local_id(2));
     int bxi = int(item_ct1.get_group(2));
@@ -1385,9 +1259,9 @@ native_mmvq_multi_kernel(const typename F::Block *__restrict__ w,
     }
     const int row0 = ROWS * bxi;
     const int blocks_per_row = n_in / F::DIV;
-    const int x_stride = n_in / Q8K;                   // Q8_1 blocks per activation column
+    const int x_stride = n_in / Q8K;
     float tmp[NCOLS][ROWS] = {};
-#pragma unroll STRATA_MMVQ_UNROLL   // SYCL port: several 256-blocks' loads in flight per warp (bytes in flight, not ALU)
+#pragma unroll STRATA_MMVQ_UNROLL
     for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
         const int kby = kbx * F::KBY;
         const int kqs = F::kqs(tid);
@@ -1395,15 +1269,10 @@ native_mmvq_multi_kernel(const typename F::Block *__restrict__ w,
         for (int i = 0; i < ROWS; ++i) {
             if (row0 + i < n_out) {
                 const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
-                /*
-                DPCT1084: The function call "Q5KTraits::load" has multiple
-                migration results in different template instantiations that
-                could not be unified. You may need to adjust the code.
-                */
                 const typename F::W wv =
-                    F::load(w + block, kqs); // once per (row, block)
+                    F::load(w + block, kqs);
 #pragma unroll
-                for (int j = 0; j < NCOLS; ++j)                         // then per column
+                for (int j = 0; j < NCOLS; ++j)
                     tmp[j][i] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
             }
         }
@@ -1419,11 +1288,6 @@ native_mmvq_multi_kernel(const typename F::Block *__restrict__ w,
                 partial[item_ct1.get_local_id(1) - 1][j][i]
                        [item_ct1.get_local_id(2)] = tmp[j][i];
     }
-    /*
-    DPCT1065: Consider replacing sycl::nd_item::barrier() with
-    sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
-    performance if there is no access to global memory.
-    */
     item_ct1.barrier();
     if (item_ct1.get_local_id(1) > 0) return;
     if constexpr (TS) {
@@ -1461,13 +1325,6 @@ native_mmvq_multi_kernel(const typename F::Block *__restrict__ w,
     }
 }
 
-// ---------------------------------------------------------------- SYCL port: row-blocked mmvq
-//
-// Measured on the B70 (mmvq_bench): the shared kernel above spends its time re-reading the activation - every
-// row's work-group loads all NCOLS columns of it again, and a 4-warp work-group per row ends in a barrier and an
-// SLM reduction for ten blocks of work. Here each warp owns RPW rows outright: per 256-block it loads the
-// activation parts once for all columns and the RPW weight parts once, does RPW x NCOLS dots, and reduces its
-// own lanes at the end. No barrier, no SLM. Only for traits with acts()/dot() (Q6_K so far).
 template <typename F, int NCOLS, int RPW>
 void native_mmvq_rowwarp_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                 float* __restrict__ y, int n_in, int n_out) {
@@ -1502,55 +1359,43 @@ void native_mmvq_rowwarp_kernel(const typename F::Block* __restrict__ w, const Q
         }
 }
 
-// ---------------------------------------------------------------- SYCL port: Q6_K with 16-byte loads
-//
-// bw probe on the B70: 4-byte loads per lane stream at 395 GB/s, 16-byte at 596; the shared kernel above does
-// 4-byte loads and measures 130-140 GB/s on the 8192-wide Q6_K projections. Here 8 lanes share a 256-block:
-// lane g takes positions iqs = 4g..4g+3, so its ql (16 B), qh (16 B) and each column's q8 ints (16 B) are one
-// vector load each; a 32-lane sub-group has four blocks in flight. One row per warp, WARPS rows per group.
-// SYCL port: a 16-byte load from a 2-byte aligned address as two aligned 16-byte loads and a shift. A Q6_K block
-// is 210 bytes, so its ql/qh runs start 2-byte aligned, and the B70 splits a misaligned vector load into pieces:
-// the wide kernel streamed 145 GB/s that way against 640 GB/s for the same blocks repacked at a 16-byte stride.
-// Both aligned loads stay inside the 210-byte block for the ql and qh runs (last byte read <= block + 207).
 __dpct_inline__ sycl::int4 load16_a2(const void* p) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     const sycl::int4* q = reinterpret_cast<const sycl::int4*>(a & ~uintptr_t(15));
-    const int k = int(a >> 2) & 3;          // dword offset within the first aligned chunk
-    const bool half = (a & 2) != 0;          // and a 2-byte shift (the address is always 2-byte aligned)
-    // the second chunk only when the address is unaligned: then it holds needed bytes, so (16-byte chunks never
-    // straddle a page) it cannot fault even at the very end of an allocation
+    const int k = int(a >> 2) & 3;
+    const bool half = (a & 2) != 0;
     const sycl::int4 lo = q[0], hi = (a & 15) ? q[1] : lo;
     const uint32_t d[8] = {(uint32_t) lo.x(), (uint32_t) lo.y(), (uint32_t) lo.z(), (uint32_t) lo.w(),
                            (uint32_t) hi.x(), (uint32_t) hi.y(), (uint32_t) hi.z(), (uint32_t) hi.w()};
     uint32_t w[5];
 #pragma unroll
-    for (int i = 0; i < 5; ++i)              // w = d[k .. k+4] by selects (no indexed register access)
+    for (int i = 0; i < 5; ++i)
         w[i] = k == 0 ? d[i] : k == 1 ? d[i + 1] : k == 2 ? d[i + 2] : d[(i + 3) & 7];
     uint32_t o[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i] = half ? (w[i] >> 16) | (w[i + 1] << 16) : w[i];
     return sycl::int4((int) o[0], (int) o[1], (int) o[2], (int) o[3]);
 }
-inline bool q6k_a2() {   // STRATA_MMVQ_A2=0 turns the aligned-load path off
+inline bool q6k_a2() {
     static const bool v = std::getenv("STRATA_MMVQ_A2") == nullptr || std::atoi(std::getenv("STRATA_MMVQ_A2")) != 0;
     return v;
 }
 
-template <int NCOLS, int RPW, int SG = WARP, int BS = (int) sizeof(Q6KBlock), bool A2 = false>   // BS: block stride
+template <int NCOLS, int RPW, int SG = WARP, int BS = (int) sizeof(Q6KBlock), bool A2 = false>
 void native_mmvq_q6k_wide_kernel(const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ x,
                                  float* __restrict__ y, int n_in, int n_out) {
     auto item = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
-    constexpr int NWG = WARPS * WARP / SG;              // sub-groups per work-group
+    constexpr int NWG = WARPS * WARP / SG;
     const int row0 = (int(item.get_group(2)) * NWG + warp) * RPW;
     if (row0 >= n_out) return;
     const int blocks_per_row = n_in / QK, x_stride = n_in / Q8K;
-    const int g = lane & 7, sub = lane >> 3;            // position group within the block, block within the iteration
+    const int g = lane & 7, sub = lane >> 3;
     const int vh_shift = 2 * ((g & 3) >> 1);
     const int qh4_idx = 2 * (g >> 2) + (g & 1);
     const int scale_offset = 8 * (g >> 2) + (g & 3);
     const int bq8_offset = 4 * (g >> 2) + ((g & 3) >> 1);
-    const int u_int4 = g & 1;                           // ints 4(g%2)..+3 of the q8 block = one int4
+    const int u_int4 = g & 1;
     float acc[RPW][NCOLS] = {};
     for (int kbx = sub; kbx < blocks_per_row; kbx += SG / 8) {
         const int kby = kbx * (QK / Q8K);
@@ -1569,13 +1414,12 @@ void native_mmvq_q6k_wide_kernel(const Q6KBlock* __restrict__ w, const Q81Block*
             const float d = b->d;
             dsc0[r] = d * (float) b->scales[scale_offset]; dsc1[r] = d * (float) b->scales[scale_offset + 4];
         }
-        // the activations once per column, shared by the RPW rows
         sycl::int4 u0[NCOLS], u1[NCOLS];
         float ds0[NCOLS], ds1[NCOLS];
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
             const Q81Block* xb = x + std::size_t(j) * x_stride + kby + bq8_offset;
-            if constexpr (A2) {   // Q8_1 qs sits at offset 4 of a 36-byte block: 4-byte aligned, so four int loads
+            if constexpr (A2) {
                 const int* p0 = reinterpret_cast<const int*>(xb[0].qs) + 4 * u_int4;
                 const int* p1 = reinterpret_cast<const int*>(xb[2].qs) + 4 * u_int4;
                 u0[j] = sycl::int4(p0[0], p0[1], p0[2], p0[3]);
@@ -1618,11 +1462,6 @@ void native_mmvq_q6k_wide_kernel(const Q6KBlock* __restrict__ w, const Q81Block*
             if (lane == 0 && row0 + r < n_out) y[std::size_t(j) * n_out + row0 + r] = v;
         }
 }
-// SYCL port: the wide Q6_K kernel with its weight loads issued U steps ahead. The wide kernel's 2560-wide rows
-// are ~3 steps of load -> wait -> dot per sub-group, so each sub-group has one 16-byte load per lane in flight
-// at a time and the kernel is latency-bound (~146 GB/s). Here a sub-group first issues the ql/qh/scale loads
-// of U steps (4U blocks), then does their dots; the activation reads stay inline (they are L1 hits, shared by
-// every row). One row per sub-group, WARPS rows per group.
 template <int NCOLS, int U, bool A2 = false>
 void native_mmvq_q6k_pf_kernel(const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ x,
                                float* __restrict__ y, int n_in, int n_out) {
@@ -1642,7 +1481,7 @@ void native_mmvq_q6k_pf_kernel(const Q6KBlock* __restrict__ w, const Q81Block* _
     for (int kb0 = 0; kb0 < blocks_per_row; kb0 += 4 * U) {
         sycl::int4 ql4[U], qh4[U]; float dsc0[U], dsc1[U]; bool ok[U];
 #pragma unroll
-        for (int u = 0; u < U; ++u) {      // all U steps' weight loads first
+        for (int u = 0; u < U; ++u) {
             const int kbx = kb0 + 4 * u + sub;
             ok[u] = kbx < blocks_per_row;
             const Q6KBlock* b = wr + (ok[u] ? kbx : 0);
@@ -1668,7 +1507,7 @@ void native_mmvq_q6k_pf_kernel(const Q6KBlock* __restrict__ w, const Q81Block* _
             for (int j = 0; j < NCOLS; ++j) {
                 const Q81Block* xb = x + std::size_t(j) * x_stride + kby + bq8_offset;
                 sycl::int4 a0, a1;
-                if constexpr (A2) {   // Q8_1 qs at offset 4 of a 36-byte block: four int loads (as the wide kernel)
+                if constexpr (A2) {
                     const int* p0 = reinterpret_cast<const int*>(xb[0].qs) + 4 * u_int4;
                     const int* p1 = reinterpret_cast<const int*>(xb[2].qs) + 4 * u_int4;
                     a0 = sycl::int4(p0[0], p0[1], p0[2], p0[3]);
@@ -1695,7 +1534,7 @@ void native_mmvq_q6k_pf_kernel(const Q6KBlock* __restrict__ w, const Q81Block* _
         if (lane == 0) y[std::size_t(j) * n_out + row] = v;
     }
 }
-inline int q6k_pf() {   // STRATA_MMVQ_PF: weight-load steps issued ahead in the wide Q6_K kernel (0 = off)
+inline int q6k_pf() {
     static const int v = std::getenv("STRATA_MMVQ_PF") ? std::atoi(std::getenv("STRATA_MMVQ_PF")) : 0;
     return v;
 }
@@ -1741,8 +1580,6 @@ void launch_q6k_wide(const void* weights, const void* x_q8_1, float* y, int n_in
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(16)]] { native_mmvq_q6k_wide_kernel<NCOLS, 1, 16>(w, x, y, n_in, n_out); });
         return;
     }
-    // RP rows per sub-group share each column's activation loads (the rows' own lanes, k order and butterfly: every
-    // output the same bits); with the aligned loads (A2) unless STRATA_MMVQ_A2=0
 #define STRATA_Q6W(RP) if (rpw == RP) { \
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS * RP - 1) / (WARPS * RP)); \
         if (q6k_a2()) { \
@@ -1762,14 +1599,7 @@ void launch_q6k_wide(const void* weights, const void* x_q8_1, float* y, int n_in
         sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { native_mmvq_q6k_wide_kernel<NCOLS, 1>(w, x, y, n_in, n_out); });
 }
-// ---------------------------------------------------------------- SYCL port: wide kernels for Q4_K, Q5_K, IQ4_XS
-//
-// The Q6_K wide kernel's shape for the other 256-element formats: 8 lanes share a block, each lane's weights are one
-// or two 16-byte loads, a 32-lane sub-group has four blocks in flight, one row per sub-group. The multi kernel these
-// replace does 4-byte loads (Q4_K/Q5_K, 230-280 GB/s) or global-memory codebook lookups (IQ4_XS, ~100 GB/s).
-// Lane g of a block: Q4_K/Q5_K take qs bytes [16g, 16g+16) = sub-blocks 2(g/2) (low nibbles) and 2(g/2)+1 (high
-// nibbles) at positions 16(g%2)..+15; IQ4_XS takes sub-block g (16 bytes, low nibbles = positions 0-15).
-__dpct_inline__ sycl::int4 ld_q8_16(const Q81Block* b, int half) {   // Q8_1 qs is 4-byte aligned: four int loads
+__dpct_inline__ sycl::int4 ld_q8_16(const Q81Block* b, int half) {
     const int* q = reinterpret_cast<const int*>(b->qs) + 4 * half;
     return sycl::int4(q[0], q[1], q[2], q[3]);
 }
@@ -1777,7 +1607,7 @@ __dpct_inline__ int dp4a4(const sycl::int4 a, const sycl::int4 b, int acc) {
     acc = strata::dp4a(a.x(), b.x(), acc); acc = strata::dp4a(a.y(), b.y(), acc);
     acc = strata::dp4a(a.z(), b.z(), acc); return strata::dp4a(a.w(), b.w(), acc);
 }
-__dpct_inline__ void k4_scale_min(const uint8_t* sc, int j, float& s, float& m) {   // ggml get_scale_min_k4
+__dpct_inline__ void k4_scale_min(const uint8_t* sc, int j, float& s, float& m) {
     if (j < 4) { s = (float) (sc[j] & 63); m = (float) (sc[j + 4] & 63); }
     else { s = (float) ((sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4)); m = (float) ((sc[j + 4] >> 4) | ((sc[j] >> 6) << 4)); }
 }
@@ -1786,7 +1616,7 @@ struct WideQ4K {
     struct W { sycl::int4 lo, hi; float dl, dh, ml, mh; int sb, half; };
     static W load(const Block* b, int g) {
         W r; r.sb = 2 * (g >> 1); r.half = g & 1;
-        const sycl::int4 q = reinterpret_cast<const sycl::int4*>(b->qs)[g];          // 16-byte aligned (144 = 9 x 16)
+        const sycl::int4 q = reinterpret_cast<const sycl::int4*>(b->qs)[g];
         r.lo = sycl::int4(q.x() & 0x0f0f0f0f, q.y() & 0x0f0f0f0f, q.z() & 0x0f0f0f0f, q.w() & 0x0f0f0f0f);
         r.hi = sycl::int4((q.x() >> 4) & 0x0f0f0f0f, (q.y() >> 4) & 0x0f0f0f0f, (q.z() >> 4) & 0x0f0f0f0f, (q.w() >> 4) & 0x0f0f0f0f);
         const sycl::float2 dm = b->dm.convert<float, sycl::rounding_mode::automatic>();
@@ -1794,7 +1624,7 @@ struct WideQ4K {
         r.dl = dm.x() * s0; r.ml = dm.y() * m0; r.dh = dm.x() * s1; r.mh = dm.y() * m1;
         return r;
     }
-    static float apply(const W& r, const Q81Block* xb) {   // xb = this column's Q8_1 blocks of the 256-block
+    static float apply(const W& r, const Q81Block* xb) {
         const Q81Block* a = xb + r.sb; const Q81Block* c = xb + r.sb + 1;
         const sycl::int4 ua = ld_q8_16(a, r.half), uc = ld_q8_16(c, r.half);
         const sycl::int4 ones(0x01010101, 0x01010101, 0x01010101, 0x01010101);
@@ -1802,7 +1632,6 @@ struct WideQ4K {
         return da * (r.dl * (float) dp4a4(r.lo, ua, 0) - r.ml * (float) dp4a4(ones, ua, 0)) +
                dc * (r.dh * (float) dp4a4(r.hi, uc, 0) - r.mh * (float) dp4a4(ones, uc, 0));
     }
-    // apply() in two parts for several rows of one sub-group: the activations depend on the lane alone (sb, half from g)
     struct A { sycl::int4 ua, uc; float da, dc; };
     static A act(const Q81Block* xb, int g) {
         const int sb = 2 * (g >> 1), half = g & 1;
@@ -1810,7 +1639,7 @@ struct WideQ4K {
         A v; v.ua = ld_q8_16(a, half); v.uc = ld_q8_16(c, half); v.da = (float) a->ds[0]; v.dc = (float) c->ds[0];
         return v;
     }
-    static float dot(const W& r, const A& v) {   // apply's expression, the same operations in the same order
+    static float dot(const W& r, const A& v) {
         const sycl::int4 ones(0x01010101, 0x01010101, 0x01010101, 0x01010101);
         return v.da * (r.dl * (float) dp4a4(r.lo, v.ua, 0) - r.ml * (float) dp4a4(ones, v.ua, 0)) +
                v.dc * (r.dh * (float) dp4a4(r.hi, v.uc, 0) - r.mh * (float) dp4a4(ones, v.uc, 0));
@@ -1821,8 +1650,8 @@ struct WideQ5K {
     using W = WideQ4K::W;
     static W load(const Block* b, int g) {
         W r; r.sb = 2 * (g >> 1); r.half = g & 1;
-        const sycl::int4 q = reinterpret_cast<const sycl::int4*>(b->qs)[g];          // qs at 48, 176 = 11 x 16
-        const sycl::int4 h = reinterpret_cast<const sycl::int4*>(b->qh)[r.half];     // qh bytes of positions 16h..+15
+        const sycl::int4 q = reinterpret_cast<const sycl::int4*>(b->qs)[g];
+        const sycl::int4 h = reinterpret_cast<const sycl::int4*>(b->qh)[r.half];
         const int sl = r.sb, sh = r.sb + 1;
         auto hb = [](int v, int bit) { return ((v >> bit) & 0x01010101) << 4; };
         r.lo = sycl::int4((q.x() & 0x0f0f0f0f) | hb(h.x(), sl), (q.y() & 0x0f0f0f0f) | hb(h.y(), sl),
@@ -1839,7 +1668,7 @@ struct WideQ5K {
     static A act(const Q81Block* xb, int g) { return WideQ4K::act(xb, g); }
     static float dot(const W& r, const A& v) { return WideQ4K::dot(r, v); }
 };
-__dpct_inline__ uint32_t iq4_lut4(uint32_t q4) {   // four nibbles -> four codebook bytes, codebook in registers
+__dpct_inline__ uint32_t iq4_lut4(uint32_t q4) {
     constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;
     uint32_t r = 0;
 #pragma unroll
@@ -1855,7 +1684,7 @@ struct WideIQ4XS {
     struct W { sycl::int4 lo, hi; float d; int sb; };
     static W load(const Block* b, int g) {
         W r; r.sb = g;
-        const sycl::int2* q2 = reinterpret_cast<const sycl::int2*>(b->qs + 16 * g);   // 8-byte aligned (136 = 17 x 8)
+        const sycl::int2* q2 = reinterpret_cast<const sycl::int2*>(b->qs + 16 * g);
         const sycl::int2 qa = q2[0], qb = q2[1];
         const uint32_t v[4] = {(uint32_t) qa.x(), (uint32_t) qa.y(), (uint32_t) qb.x(), (uint32_t) qb.y()};
         int lo[4], hi[4];
@@ -1878,10 +1707,6 @@ struct WideIQ4XS {
     }
     static float dot(const W& r, const A& v) { return r.d * v.ds * (float) dp4a4(r.hi, v.u1, dp4a4(r.lo, v.u0, 0)); }
 };
-// SYCL port: native_mmvq_wide_kernel with RPW rows per sub-group (STRATA_MMVQ_WIDE_K_RPW): each column's activations
-// are loaded once (act) and used by the RPW rows (dot); a row's lanes, its k order and its butterfly are the
-// one-row kernel's, so every output is the same bits. At 2-4 columns the one-row kernel reads ~5x its weight bytes
-// in activations (each row re-reads the whole vector per column).
 template <typename F, int NCOLS, int RPW>
 void native_mmvq_wide_rpw_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
                                  float* __restrict__ y, int n_in, int n_out) {
@@ -1917,7 +1742,7 @@ void native_mmvq_wide_rpw_kernel(const typename F::Block* __restrict__ w, const 
             if (lane == 0 && row0 + r < n_out) y[std::size_t(j) * n_out + row0 + r] = v;
         }
 }
-inline int wide_k_rpw() {   // STRATA_MMVQ_WIDE_K_RPW: rows per sub-group of the Q4_K / Q5_K / IQ4_XS wide kernel (1, 2, 4)
+inline int wide_k_rpw() {
     static const int v = std::getenv("STRATA_MMVQ_WIDE_K_RPW") ? std::atoi(std::getenv("STRATA_MMVQ_WIDE_K_RPW")) : 1;
     return v;
 }
@@ -1963,7 +1788,7 @@ void launch_wide(const void* weights, const void* x_q8_1, float* y, int n_in, in
         sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { native_mmvq_wide_kernel<F, NCOLS>(w, x, y, n_in, n_out); });
 }
-inline bool wide_k() {   // STRATA_MMVQ_WIDE_K=0: Q4_K/Q5_K/IQ4_XS through the multi kernel (the old path)
+inline bool wide_k() {
     static const bool v = std::getenv("STRATA_MMVQ_WIDE_K") == nullptr || std::atoi(std::getenv("STRATA_MMVQ_WIDE_K")) != 0;
     return v;
 }
@@ -1983,10 +1808,6 @@ bool try_wide(const void* weights, const void* x_q8_1, float* y, int n_in, int n
     }
 }
 
-// SYCL port: wide kernels for the 32-element formats Q8_0 (34-byte blocks) and IQ4_NL (18). Both are only 2-byte
-// aligned, so the weights come through load16_a2 (page-safe). Q8_0: 2 lanes per block (16 quants each), 16 blocks
-// per sub-group step; IQ4_NL: 1 lane per block (its 16 bytes = 32 nibbles), 32 blocks per step. One row per
-// sub-group. The multi/small kernels these replace measured 26 GB/s (IQ4_NL 640 -> 2560) to ~300 GB/s.
 struct Wide32Q8 {
     using Block = Q80Block;
     static constexpr int LPB = 2;
@@ -2024,7 +1845,7 @@ void native_mmvq_wide32_kernel(const typename F::Block* __restrict__ w, const Q8
     const int lane = int(item.get_local_id(2)), warp = int(item.get_local_id(1));
     const int row = int(item.get_group(2)) * WARPS + warp;
     if (row >= n_out) return;
-    constexpr int BPS = WARP / F::LPB;                  // blocks per sub-group step
+    constexpr int BPS = WARP / F::LPB;
     const int blocks_per_row = n_in / 32;
     const int l = lane % F::LPB, sub = lane / F::LPB;
     const typename F::Block* wr = w + std::size_t(row) * blocks_per_row;
@@ -2052,7 +1873,7 @@ void launch_wide32(const void* weights, const void* x_q8_1, float* y, int n_in, 
         sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { native_mmvq_wide32_kernel<F, NCOLS>(w, x, y, n_in, n_out); });
 }
-inline bool wide_32() {   // STRATA_MMVQ_WIDE_32=0: Q8_0/IQ4_NL through the small/multi kernels (the old path)
+inline bool wide_32() {
     static const bool v = std::getenv("STRATA_MMVQ_WIDE_32") == nullptr || std::atoi(std::getenv("STRATA_MMVQ_WIDE_32")) != 0;
     return v;
 }
@@ -2072,7 +1893,6 @@ bool try_wide32(const void* weights, const void* x_q8_1, float* y, int n_in, int
     }
 }
 
-// SYCL port: alignment experiment - Q6_K blocks repacked at a 224-byte stride (every block 16-byte aligned).
 template <int NCOLS>
 void launch_q6k_wide224(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, dpct::queue_ptr s) {
     const auto* w = static_cast<const Q6KBlock*>(weights);
@@ -2093,8 +1913,8 @@ void launch_rowwarp(const void* weights, const void* x_q8_1, float* y, int n_in,
         sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, WARPS, WARP), sycl::range(1, WARPS, WARP)),
         [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { native_mmvq_rowwarp_kernel<F, NCOLS, RPW>(w, x, y, n_in, n_out); });
 }
-inline int rowwarp_rpw() {   // STRATA_MMVQ_RPW: 0 = the shared kernel, 1/2/4 = rows per warp (bench knob)
-    static const int v = std::getenv("STRATA_MMVQ_RPW") ? std::atoi(std::getenv("STRATA_MMVQ_RPW")) : 0;   // default: the shared kernel (measured equal at warm clocks)
+inline int rowwarp_rpw() {
+    static const int v = std::getenv("STRATA_MMVQ_RPW") ? std::atoi(std::getenv("STRATA_MMVQ_RPW")) : 0;
     return v;
 }
 
@@ -2108,7 +1928,7 @@ void launch_multi_n(const void *weights, const void *x_q8_1, float *y, int n_in,
     dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
     if (!g_multi_exact) {
         constexpr int NW = NCOLS <= 4 ? 4 : 2;
-        constexpr int ROWS = 1;   // SYCL port: one row per work-group (more groups: the kernel is latency-bound here)
+        constexpr int ROWS = 1;
         const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
         s->parallel_for<dpct_kernel_name<
             class native_mmvq_multi_kernel_646c3d, F,
@@ -2122,7 +1942,7 @@ void launch_multi_n(const void *weights, const void *x_q8_1, float *y, int n_in,
             });
         return;
     }
-    if (mmvq_sg16(std::is_same_v<F, IQ4XSTraits>, n_out)) {   // same 128 threads as 8 SIMD16 sub-groups
+    if (mmvq_sg16(std::is_same_v<F, IQ4XSTraits>, n_out)) {
         constexpr int NW16 = WARPS * WARP / 16;
         const sycl::range<3> t16(1, NW16, 16);
         if (n_in / F::DIV < F::BPI) {
@@ -2142,8 +1962,6 @@ void launch_multi_n(const void *weights, const void *x_q8_1, float *y, int n_in,
         return;
     }
     const dpct::dim3 threads(WARP, WARPS);
-    // #783 PR-h (stuchapin909): two rows per block for every K, not only small K - each row keeps its own partial sums and
-    // reduction, so a row's result does not depend on its neighbour; STRATA_NO_MMVQ_ROWS2=1 keeps one row for large K
     static const bool rows1 = [] {
         const char* v = std::getenv("STRATA_NO_MMVQ_ROWS2");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -2228,25 +2046,8 @@ void validate_stream(void* stream) {
     if (!stream) throw std::invalid_argument("native MMVQ requires an explicit non-null CUDA stream");
 }
 void launch_check() {
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const auto error = 0;
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (error != 0) {
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         throw std::runtime_error(std::string("native MMVQ launch: ") +
                                  dpct::get_error_string_dummy(error));
     }
@@ -2254,11 +2055,6 @@ void launch_check() {
 
 
 #if defined(STRATA_HIP_GFX906)
-// ---- AMD (wave64) layout: one wavefront per R rows, four wavefronts per block, the row's blocks strided over the
-// 64 lanes exactly as the CUDA kernels stride them over a block (kbx = lane / T, stride 64 / T), and a 64-lane
-// butterfly instead of the LDS partials and __syncthreads of the one-block-per-row layout: on gfx906 a block per
-// 2 KB row spent most of its time being launched and joined.  The SAME kernel serves every column count 1..8, so a
-// column's sums do not depend on how many columns (verify tokens) ride along.  STRATA_MMVQ_WAVE=0: the CUDA layout.
 bool g_wave_off = std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0";
 template<typename F, int NCOLS, int R>
 __launch_bounds__(256)
@@ -2344,11 +2140,6 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         {
             iq4nl_values.init(*s);
 
@@ -2372,11 +2163,6 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
             });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         iq4nl_values.init(*s);
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -2415,44 +2201,15 @@ void small_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_mmvq<Weight, Qi>(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-// ============================ STRATA_Q8_PACKED=1: the packed Q8_0 decode layout (opt-in) ============================
-//
-// A lossless load-time repack of a Q8_0 matrix: the SAME int8 values in a qs plane (row-major, n_in bytes per row)
-// followed by the SAME fp16 scales in a d plane (row-major, n_in / 32 per row) - no requantization, same bytes.
-// The GGUF's 34-byte blocks leave every int 2-byte aligned (load_int_b2 = two 16-bit loads); the planes give each
-// thread one aligned 8-byte run, read with streaming (non-temporal) loads. Every thread owns exactly the bytes of
-// the ncols = 1 / multi-column EXACT layout (block kbx = tid / 4 + 32 i, ints 2 (tid % 4) and +1), accumulates them
-// in the same order with the same expression, and the cross-warp sum and XOR tree are the same: every output is
-// BITWISE equal to native_small_mmvq_kernel / native_mmvq_multi_kernel<SmallTraits<Q80Block, 8>, NC, 4, 1>.
-// Eligible: 1024 <= n_in <= 4096 and n_out >= 2048, run as 640 persistent workgroups (a grid-stride over rows, two
-// partial buffers). Measured on gfx1151 (S26, 8 real UD-IQ4_XS layers per shape, paired, 1-5 columns): 2560 ->
-// 6144/10240/12288 +10-12% per call (engine trace: -10.7% on those calls). 6144 -> 2560 (one workgroup per row)
-// was +2-4% standalone but -3% in the engine, and rows < 2048 lose: neither is packed.
 #if defined(__HIPCC__)
 #define STRATA_Q8P_LOAD(p) __builtin_nontemporal_load(p)
 #else
-/*
-DPCT1098: The '*' expression is used instead of the __ldcs call. These two
-expressions do not provide the exact same functionality. Check the generated
-code for potential precision and/or performance issues.
-*/
-/*
-DPCT1064: Migrated __ldcs call is used in a macro/template definition and
-may not be valid for all macro/template uses. Adjust the code.
-*/
 #define STRATA_Q8P_LOAD(p) (*(p))
 #endif
 constexpr int Q8P_PERSIST_GRID = 640;
 constexpr int Q8P_PERSIST_MAX_IN = 4096;
 
 template <int NCOLS, bool TS = false>
-/*
-DPCT1110: The total declared local variable size in device function
-native_q8_0_packed_kernel exceeds 128 bytes and may cause high register
-pressure. Consult with your hardware vendor to find the total register size
-available and adjust the code, or use smaller sub-group size to avoid high
-register pressure.
-*/
 __dpct_inline__ void
 native_q8_0_packed_kernel(const int8_t *__restrict__ qs,
                           const sycl::half *__restrict__ dpl,
@@ -2493,19 +2250,9 @@ native_q8_0_packed_kernel(const int8_t *__restrict__ qs,
                 partial[buf][item_ct1.get_local_id(1) - 1][j]
                        [item_ct1.get_local_id(2)] = tmp[j];
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         item_ct1.barrier();
         if (TS && item_ct1.get_local_id(1) ==
-                      0) { // S26 STRATA_TSUM=1: one transposed butterfly,
-                           // bitwise the same sums
+                      0) {
             constexpr int P = s26ts::pow2_ceil(NCOLS);
             float v[P];
 #pragma unroll
@@ -2568,10 +2315,7 @@ void q8_packed_launch(const Q8Packed &w, const Q81Block *x, float *y,
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
 
-        s->/*
-DPCT1050: The template argument of the dpct_kernel_name could not be
-deduced. You need to update this code.
-*/
+        s->
             parallel_for<
                 dpct_kernel_name<class native_q8_0_packed_kernel_56c826,
                                  dpct_kernel_scalar<NCOLS>,
@@ -2591,7 +2335,7 @@ deduced. You need to update this code.
 
 bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
     auto& registry = q8_packed_registry();
-    if (registry.empty() || (ncols > 1 && !g_multi_exact)) return false;   // packed = the EXACT layout only
+    if (registry.empty() || (ncols > 1 && !g_multi_exact)) return false;
     const auto found = registry.find(weights);
     if (found == registry.end() || found->second.n_in != n_in || found->second.n_out != n_out) return false;
     validate_shape(n_in, ncols, 32);
@@ -2616,15 +2360,7 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
 }
 
 
-// ============================ STRATA_Q6_PACKED=1: the packed Q6_K head layout (opt-in) ============================
-//
-// The output heads (the main head, 248320 rows, and the MTP draft head's row subset) are Q6_K matrices of 2560-wide
-// rows: 10 blocks of 210 bytes each, so every int load is 2-byte aligned and a row is 2100 bytes. The packed copy
-// holds the SAME bytes as four planes - ql (128 B per block), qh (64 B), scales (16 B), d (2 B) - so a thread's
-// two words are aligned dword loads (non-temporal). Thread ownership (block tid / 32 + 4 i, word tid % 32), the
-// q6_q8_dot_impl expression, the per-thread order and the reduction are those of native_q6_k_mmvq_kernel<false> /
-// native_mmvq_multi_kernel<Q6KTraits, NC, 4, 1>: every output is bitwise equal. Persistent workgroups.
-int g_q6p_grid_override = 0;   // the self-test's grid sweep (STRATA_Q6P_SELFTEST=2)
+int g_q6p_grid_override = 0;
 int q6p_grid() {
     if (g_q6p_grid_override > 0) return g_q6p_grid_override;
     static const int grid = [] {
@@ -2636,13 +2372,6 @@ int q6p_grid() {
 }
 
 template <int NCOLS, bool TS = false>
-/*
-DPCT1110: The total declared local variable size in device function
-native_q6_k_packed_kernel exceeds 128 bytes and may cause high register
-pressure. Consult with your hardware vendor to find the total register size
-available and adjust the code, or use smaller sub-group size to avoid high
-register pressure.
-*/
 __dpct_inline__ void native_q6_k_packed_kernel(
     const int *__restrict__ ql, const int *__restrict__ qh,
     const int8_t *__restrict__ sc, const sycl::half *__restrict__ dpl,
@@ -2691,19 +2420,9 @@ __dpct_inline__ void native_q6_k_packed_kernel(
                 partial[buf][item_ct1.get_local_id(1) - 1][j]
                        [item_ct1.get_local_id(2)] = tmp[j];
         }
-        /*
-        DPCT1118: SYCL group functions and algorithms must be encountered in
-        converged control flow. You may need to adjust the code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         item_ct1.barrier();
         if (TS && item_ct1.get_local_id(1) ==
-                      0) { // S26 STRATA_TSUM=1: one transposed butterfly,
-                           // bitwise the same sums
+                      0) {
             constexpr int P = s26ts::pow2_ceil(NCOLS);
             float v[P];
 #pragma unroll
@@ -2733,9 +2452,8 @@ __dpct_inline__ void native_q6_k_packed_kernel(
     }
 }
 
-bool g_q6_bypass = false;   // the load-time self-test times the GGUF-layout kernels with the copy registered
+bool g_q6_bypass = false;
 
-// the packed planes of one Q6_K matrix (owned: allocated by native_q6_k_pack, freed by native_q6_k_unpack)
 struct Q6Packed {
     void *base; const int * ql; const int * qh; const int8_t * sc;
     const sycl::half * d;
@@ -2772,10 +2490,7 @@ void q6_packed_launch(const Q6Packed &w, const Q81Block *x, float *y,
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
 
-        s->/*
-DPCT1050: The template argument of the dpct_kernel_name could not be
-deduced. You need to update this code.
-*/
+        s->
             parallel_for<
                 dpct_kernel_name<class native_q6_k_packed_kernel_ca2554,
                                  dpct_kernel_scalar<NCOLS>,
@@ -2817,7 +2532,7 @@ bool q6_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
     launch_check();
     return true;
 }
-} // namespace
+}
 
 bool native_q8_0_packed_enabled() {
     static const bool enabled = [] {
@@ -2871,16 +2586,11 @@ bool native_q6_k_pack(const void *weights, int n_in, int n_out,
     const std::size_t nb = std::size_t(n_in / 256) * std::size_t(n_out);
     const std::size_t bytes = nb * sizeof(Q6KBlock);
     std::vector<Q6KBlock> host(nb);
-    /*
-    DPCT1026: The call to cudaGetLastError was removed because this
-    functionality is redundant in SYCL.
-    */
     if (DPCT_CHECK_ERROR(dpct::get_in_order_queue()
                              .memcpy(host.data(), weights, bytes)
                              .wait()) != 0) {
         ; return false;
     }
-    // planes: ql | qh | scales | d, each 256-byte aligned
     const std::size_t o_qh = (nb * 128 + 255) & ~std::size_t(255);
     const std::size_t o_sc = (o_qh + nb * 64 + 255) & ~std::size_t(255);
     const std::size_t o_d = (o_sc + nb * 16 + 255) & ~std::size_t(255);
@@ -2893,26 +2603,12 @@ bool native_q6_k_pack(const void *weights, int n_in, int n_out,
         std::memcpy(packed.data() + o_d + b * 2, &host[b].d, 2);
     }
     void* dev = nullptr;
-    /*
-    DPCT1026: The call to cudaGetLastError was removed because this
-    functionality is redundant in SYCL.
-    */
     if (DPCT_CHECK_ERROR(dev = (void *)sycl::malloc_device(
                              total, dpct::get_in_order_queue())) != 0) {
         ; return false;
     }
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
-    the original code the source host memory is pageable memory. If the memory
-    is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     if (DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(dev, packed.data(),
                                                            total).wait()) != 0) {
-        /*
-        DPCT1026: The call to cudaGetLastError was removed because this
-        functionality is redundant in SYCL.
-        */
         sycl::free(dev, dpct::get_in_order_queue());; return false;
     }
     auto* base = static_cast<uint8_t*>(dev);
@@ -2926,13 +2622,8 @@ bool native_q6_k_pack(const void *weights, int n_in, int n_out,
                  n_out};
     std::fprintf(stderr, "strata: STRATA_Q6_PACKED=1 packed the %s (%d x %d, +%.1f MiB)\n", what, n_out, n_in,
                  total / 1048576.0);
-    // STRATA_Q6P_SELFTEST=1: bitwise check against the GGUF-layout kernels (1..4 columns) and paired timings
     if (const char* v = std::getenv("STRATA_Q6P_SELFTEST"); v && (v[0] == '1' || v[0] == '2')) {
         dpct::queue_ptr s = &dpct::get_in_order_queue();
-        /*
-        DPCT1025: The SYCL queue is created ignoring the flag and priority
-        options.
-        */
         s = dpct::get_current_device().create_queue(true);
         const int nq = n_in / Q8K;
         std::vector<Q81Block> hx(std::size_t(4) * nq);
@@ -2998,7 +2689,7 @@ bool native_q6_k_pack(const void *weights, int n_in, int n_out,
         }
         std::fprintf(stderr, "strata: Q6_K packed self-test %s: outputs %s (1-4 columns)\n", what,
                      same ? "BITWISE EQUAL" : "DIFFER");
-        if (v[0] == '2') {   // grid sweep of the packed kernel
+        if (v[0] == '2') {
             for (int grid : {160, 320, 640, 1280, 2560, 5120, 20480}) {
                 g_q6p_grid_override = grid;
                 for (int nc : {1, 2, 4}) {
@@ -3072,8 +2763,6 @@ void native_quantize_q8_1(const float* x, void* x_q8_1, int n_in, int ncols, voi
     validate_pointer(x);
     validate_pointer(x_q8_1);
     validate_stream(stream);
-    // Columns are contiguous and n_in is a multiple of 32, so ncols columns quantize as one vector of
-    // ncols * n_in elements: every 32-element block stays inside one column.
     const int n_total = n_in * ncols;
     const unsigned blocks = unsigned((std::size_t(n_total) + QUANT_THREADS - 1) / QUANT_THREADS);
     {
@@ -3150,11 +2839,6 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / QK < VDR * WARPS * WARP / QI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -3171,11 +2855,6 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
@@ -3194,7 +2873,6 @@ void native_q5_k_mmvq(const void* weights, const void* x_q8_1, float* y,
 
 void native_q5_k_f32(const void* weights, const float* x, void* scratch_q8_1,
                      float* y, int n_in, int n_out, int ncols, void* stream) {
-    // Validate all outputs before enqueueing the first operation.
     validate_shape(n_in, ncols, QK);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
     validate_pointer(weights);
@@ -3226,11 +2904,6 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 64 < WARPS * WARP / 2) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -3246,11 +2919,6 @@ void native_q2_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
@@ -3299,11 +2967,6 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -3319,11 +2982,6 @@ void native_q3_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
@@ -3373,11 +3031,6 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 256 < 4 * WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         {
             iq4nl_values.init(*s);
 
@@ -3401,11 +3054,6 @@ void native_iq4_xs_mmvq(const void* weights, const void* x_q8_1, float* y,
             });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         iq4nl_values.init(*s);
 
         auto exp_props = sycl::ext::oneapi::experimental::properties{
@@ -3464,11 +3112,6 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 16) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -3485,11 +3128,6 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
@@ -3521,11 +3159,7 @@ void native_q4_k_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int ncols, void* stream) {
-    if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q6_PACKED=1 heads
-    // SYCL port: 16-byte-load kernel for the decode shapes (ncols <= 4)
-    // With the aligned loads (load16_a2) the wide kernel wins on every Q6_K shape and window width: 2.6-3.4x the
-    // misaligned-load kernels in q6k_align_bench, decode 44.9 -> 54 tok/s on the Coder, output tokens identical.
-    // Without them (STRATA_MMVQ_A2=0) it won only on n_out >= 4096 at 1-4 columns, the old gate.
+    if (q6_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
     static const int wide_min = std::getenv("STRATA_MMVQ_WIDE_MIN") ? std::atoi(std::getenv("STRATA_MMVQ_WIDE_MIN")) : q6k_a2() ? 0 : 4096;
     static const int wide_maxc = std::getenv("STRATA_MMVQ_WIDE_MAXC") ? std::atoi(std::getenv("STRATA_MMVQ_WIDE_MAXC")) : q6k_a2() ? 8 : 4;
     if (g_q6k_wide && ncols >= 1 && ncols <= wide_maxc && n_in % 256 == 0 && n_out >= wide_min) {
@@ -3541,7 +3175,6 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
             default: launch_q6k_wide<8>(weights, x_q8_1, y, n_in, n_out, s); return;
         }
     }
-    // SYCL port: the row-blocked kernel for the decode shapes (ncols <= 4)
     if (ncols >= 1 && ncols <= 4 && rowwarp_rpw() > 0 && n_in % 256 == 0) {
         dpct::queue_ptr s = strata::q_of(stream);
         const int rpw = rowwarp_rpw();
@@ -3569,11 +3202,6 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const dpct::dim3 threads(WARP, WARPS);
     if (n_in / 256 < WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
@@ -3589,11 +3217,6 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
                     });
         }
     } else {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
@@ -3649,11 +3272,6 @@ void q8_0_pair_launch(const Q80Block *w1, const Q80Block *w2, const Q81Block *x,
     using F = SmallTraits<Q80Block, 8>;
     const dpct::dim3 threads(WARP, WARPS);
     if (s26_tsum_on())
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -3671,11 +3289,6 @@ void q8_0_pair_launch(const Q80Block *w1, const Q80Block *w2, const Q81Block *x,
                     w1, x, y1, n_in, n_out, w2, y2);
             });
     } else
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed
-    the limit. To get the device limit, query
-    info::device::max_work_group_size. Adjust the work-group size if needed.
-    */
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
@@ -3698,7 +3311,6 @@ void q8_0_pair_launch(const Q80Block *w1, const Q80Block *w2, const Q81Block *x,
 bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void* x_q8_1, float* y1, float* y2,
                       int n_in, int n_out, int ncols, void* stream) {
     using F = SmallTraits<Q80Block, 8>;
-    // only where both calls would run native_mmvq_multi_kernel<F, ncols, WARPS, 1> (exact layout, not packed)
     if (ggml_type != 8 || !g_multi_exact || ncols < 2 || ncols > 8 || n_out <= 0 || n_in <= 0 || n_in % 32 != 0 ||
         n_in / F::DIV < F::BPI || !w1 || !w2 || !x_q8_1 || !y1 || !y2 || !stream)
         return false;
@@ -3723,7 +3335,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
-    if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
+    if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;
     if (try_wide32<Wide32Q8>(weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -3798,4 +3410,4 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     }
 }
 
-} // namespace strata::kernels
+}

@@ -124,8 +124,6 @@ void check_mapped_release(strata::core::FileExpertSource& source, int64_t layer,
         require(resident(first), "reading the expert did not bring its interior page into the working set");
         const uint64_t released = source.release(layer, expert);
         require(released == (enabled ? end - first : 0), "release did not honor full pages or its opt-in switch");
-        // Off: the page stays.  On: Windows may keep a trimmed page on its standby list and map it back at once, so a
-        // page that is still valid is reported, not failed (the byte count above is the contract).
         if (!enabled) require(resident(first), "release trimmed pages with the switch off");
         else if (resident(first)) std::fprintf(stderr, "note: the trimmed page is already back in the working set\n");
         if ((uintptr_t) p < first)
@@ -280,7 +278,6 @@ void test_complement_plan() {
 
 void test_resident_lend_region() {
     using namespace strata::core::detail;
-    // four slots (sizes 5, 3, 3, 5); the experts no slot holds take 10 bytes
     const std::vector<uint64_t> slots{5, 3, 3, 5};
     require(choose_resident_keep_from(slots, 10, 9, 1) == -1, "a base larger than the budget was accepted");
     require(choose_resident_keep_from(slots, 10, 10, 1) == 4, "no room: the lend region must stay on the file");
@@ -295,16 +292,12 @@ void test_resident_lend_region() {
 
 void test_split_lend_regions() {
     using namespace strata::core::detail;
-    // two layers, three experts; a layer-0 blob is 5 bytes and a layer-1 blob 3.  The plan under
-    // construction already holds the (0,1) expert (an expert no cache holds); stage 0's region lends
-    // (0,2) and (0,1) from its highest slots, stage 1's lends (1,2), (1,0), (1,1) in that order.
     const std::vector<uint64_t> blobs{5, 3};
     const std::vector<std::vector<std::pair<int32_t, int32_t>>> regions = {{{0, 2}, {0, 1}}, {{1, 2}, {1, 0}, {1, 1}}};
     std::string err;
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
 
-    // room for everything: (0,1) is already in the copy and is passed over, not counted twice
     offsets = {kNoCacheComplement, 0, kNoCacheComplement, kNoCacheComplement, kNoCacheComplement, kNoCacheComplement};
     bytes = 5;
     require(append_stage_lend_regions(2, 3, blobs, offsets, bytes, 100, regions, err) == 4,
@@ -313,16 +306,12 @@ void test_split_lend_regions() {
                 offsets == std::vector<uint64_t>{kNoCacheComplement, 0, 5, 13, 16, 10},
             "the stage lend regions got wrong compact offsets");
 
-    // the cap is the whole copy's: the stage-0 walk fits (0,2) and stage 1 stops at the first pair that
-    // does not fit; that stage's rest stays on the file
     offsets = {kNoCacheComplement, 0, kNoCacheComplement, kNoCacheComplement, kNoCacheComplement, kNoCacheComplement};
     bytes = 5;
     require(append_stage_lend_regions(2, 3, blobs, offsets, bytes, 10, regions, err) == 1, "cap 10 keeps only (0,2)");
     require(bytes == 10 && offsets[2] == 5 && offsets[3] == kNoCacheComplement && offsets[5] == kNoCacheComplement,
             "the walk placed experts past the cap");
 
-    // (0,2)'s 5 bytes do not fit in the 4 left: stage 0 keeps nothing, and stage 1's own walk still runs -
-    // its (1,2) fits, its (1,0) stops that stage
     offsets = {kNoCacheComplement, 0, kNoCacheComplement, kNoCacheComplement, kNoCacheComplement, kNoCacheComplement};
     bytes = 5;
     require(append_stage_lend_regions(2, 3, blobs, offsets, bytes, 9, regions, err) == 1,
@@ -330,7 +319,6 @@ void test_split_lend_regions() {
     require(bytes == 8 && offsets[2] == kNoCacheComplement && offsets[5] == 5 && offsets[3] == kNoCacheComplement,
             "the refused stage's experts entered the copy, or the next stage's did not");
 
-    // a pair outside the geometry is an error, and the plan is left untouched: validate before appending
     offsets = {kNoCacheComplement, 0, kNoCacheComplement, kNoCacheComplement, kNoCacheComplement, kNoCacheComplement};
     bytes = 5;
     require(append_stage_lend_regions(2, 3, blobs, offsets, bytes, 100, {{{0, 2}, {2, 0}}}, err) == -1 &&
@@ -341,17 +329,14 @@ void test_split_lend_regions() {
 void test_resident_exchange() {
     using namespace strata::core;
     using namespace strata::core::detail;
-    // 2 layers x 3 experts; the GPU holds (0,1) and (1,2): the compact copy holds the other four
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     std::string error;
     require(make_cache_complement_plan(2, 3, {3, 5}, {{0, 1}, {1, 2}}, {}, offsets, bytes, error), error);
     const std::vector<uint64_t> before = offsets;
-    // (1,0) moves into the GPU, (1,2) leaves it: (1,2) takes (1,0)'s bytes' place
     require(exchange_cache_complement(offsets, 3, 5), "a valid exchange was refused");
     require(offsets[5] == before[3] && offsets[3] == kNoCacheComplement, "the exchange did not move the place");
     for (size_t i : {0u, 1u, 2u, 4u}) require(offsets[i] == before[i], "an exchange touched another expert");
-    // the copy's size and its set of places are unchanged
     std::vector<uint64_t> a, b;
     for (uint64_t o : before) if (o != kNoCacheComplement) a.push_back(o);
     for (uint64_t o : offsets) if (o != kNoCacheComplement) b.push_back(o);
@@ -364,16 +349,13 @@ void test_resident_exchange() {
     require(!exchange_cache_complement(offsets, 0, 0), "a self-exchange was accepted");
     require(!exchange_cache_complement(offsets, 0, 6), "an out-of-range `out` was accepted");
     require(offsets == after, "a refused exchange changed the offsets");
-    // and back: the copy is again what the plan makes for the original placement
     require(exchange_cache_complement(offsets, 5, 3), "the reverse exchange was refused");
     require(offsets == before, "exchanging back did not restore the plan");
 }
 
-// #1250: when the page-locked complement is registered in steps, and what a meminfo reading says
 void test_pin_pacing() {
     using namespace strata::core::detail;
     constexpr uint64_t GiB = 1ull << 30;
-    // the reporter's reading: 54 GiB available but 16 GiB really free for a 26 GiB complement
     require(pin_depends_on_reclaim(16 * GiB, 26 * GiB, 4 * GiB), "a complement bigger than the free pages was not flagged");
     require(!pin_depends_on_reclaim(40 * GiB, 26 * GiB, 4 * GiB), "a complement the free pages cover was flagged");
     require(pin_depends_on_reclaim(30 * GiB, 26 * GiB, 4 * GiB) == false, "exactly free = bytes + reserve is enough");
@@ -385,7 +367,6 @@ void test_pin_pacing() {
     require(meminfo_bytes(info, "MemFree") == 1284096ull * 1024, "MemFree was misread");
     require(meminfo_bytes(info, "MemAvailable") == 33463296ull * 1024, "MemAvailable was misread");
     require(meminfo_bytes(info, "Mem") == 0 && meminfo_bytes(info, "Shmem") == 0, "an absent key was not 0");
-    // 0.1.42 (dual-socket report): node 1 full of another model's cache, node 0 empty of it
     require(numa_pin_free(100 * GiB, {}) == 100 * GiB && numa_pin_free(100 * GiB, {100 * GiB}) == 100 * GiB,
             "a single-node host's figure changed");
     require(numa_pin_free(90 * GiB, {88 * GiB, 2 * GiB}) == 4 * GiB, "an emptied node did not lower the figure");
@@ -403,7 +384,6 @@ void test_resident_memory_budget() {
     using strata::core::detail::clamp_resident_budget;
     constexpr uint64_t GiB = 1ull << 30, margin = 256ull << 20, headroom = 4 * GiB;
     constexpr uint64_t unlimited = std::numeric_limits<uint64_t>::max();
-    // #730: RAM can hold the requested cache, but Windows cannot commit it.
     require(clamp_resident_budget(66 * GiB, 69 * GiB, 47 * GiB, headroom) == 43 * GiB - margin,
             "a RAM budget exceeded available commit capacity");
     require(clamp_resident_budget(66 * GiB, 47 * GiB, 69 * GiB, headroom) == 43 * GiB - margin,
@@ -472,10 +452,6 @@ void set_env(const char* name, const char* value) {
 #endif
 }
 
-// #286: the unbuffered file tier (Windows: FILE_FLAG_NO_BUFFERING; Linux: O_DIRECT + io_submit) hands out the same
-// bytes as the mapping - one blob at a time, a batch of adjacent experts (merged into one request), and copy_blob - and
-// never falls back to the mapping.  The pack lives in the working directory, not the temp directory: a tmpfs /tmp has
-// no O_DIRECT, and there the test says so and skips.
 void test_unbuffered_reads() {
     using namespace strata::core;
     using namespace strata::kernels::cpu;
@@ -516,7 +492,7 @@ void test_unbuffered_reads() {
 #endif
     require(source.unbuffered(), "set_unbuffered succeeded but the source is not unbuffered");
     const int64_t batch[experts] = {0, 1, 2};
-    source.prefetch(1, batch, experts);   // layer 1 in one batch: three adjacent blobs
+    source.prefetch(1, batch, experts);
     for (int64_t l = 0; l < layers; ++l)
         for (int64_t e = 0; e < experts; ++e) {
             const uint8_t* b = source.blob(l, e);
@@ -533,8 +509,6 @@ void test_unbuffered_reads() {
     source.close();
 }
 
-// #633: the host RAM probe with fake /proc and cgroup trees: v2 (a limit, "max", a missing or malformed limit), v1
-// (a limit, unlimited), and no cgroup line at all.  Elsewhere than Linux it reads the machine's RAM.
 void test_host_memory() {
     using namespace strata::core::detail;
     constexpr uint64_t GiB = 1ull << 30;
@@ -545,7 +519,7 @@ void test_host_memory() {
         fs::create_directories((t.path / rel).parent_path());
         std::ofstream(t.path / rel) << text;
     };
-    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");   // 100 GiB available
+    put("meminfo", "MemTotal: 134217728 kB\nMemAvailable: 104857600 kB\n");
     const std::string mi = (t.path / "meminfo").string(), cg = (t.path / "cgroup").string(),
                       root = (t.path / "fs").string();
     auto probe = [&](const std::string& self) {
@@ -555,9 +529,7 @@ void test_host_memory() {
         require(m.commit == ~0ull, "Linux memory probe retained a commit limit");
         return ok;
     };
-    // no cgroup line at all: MemAvailable alone (before #633: "cannot determine")
     require(probe("") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "no cgroup: MemAvailable alone");
-    // v2, a 48 GiB limit with 16 GiB charged, 4 GiB of it clean cache
     put("fs/cgroup.controllers", "memory\n");
     put("fs/box/memory.max", std::to_string(48 * GiB) + "\n");
     put("fs/box/memory.current", std::to_string(16 * GiB) + "\n");
@@ -569,16 +541,14 @@ void test_host_memory() {
     require(!probe("0::/box\n"), "v2 malformed limit accepted");
     fs::remove(t.path / "fs/box/memory.max");
     require(!probe("0::/box\n"), "v2 group without memory.max accepted");
-    // v1: the memory controller's group (a hybrid line list), a 32 GiB limit with 10 GiB used
     put("fs/memory/docker/abc/memory.limit_in_bytes", std::to_string(32 * GiB) + "\n");
     put("fs/memory/docker/abc/memory.usage_in_bytes", std::to_string(10 * GiB) + "\n");
-    put("fs/memory/memory.limit_in_bytes", "9223372036854771712\n");   // the root: unlimited
+    put("fs/memory/memory.limit_in_bytes", "9223372036854771712\n");
     put("fs/memory/memory.usage_in_bytes", std::to_string(50 * GiB) + "\n");
     require(probe("12:cpu,cpuacct:/docker/abc\n4:memory:/docker/abc\n1:name=systemd:/docker/abc\n") &&
             m.available == 22 * GiB && m.cgroup_limit == 32 * GiB, "v1 limit");
     put("fs/memory/docker/abc/memory.limit_in_bytes", "9223372036854771712\n");
     require(probe("4:memory:/docker/abc\n") && m.available == 100 * GiB && m.cgroup_limit == ~0ull, "v1 unlimited");
-    // a v1 group not visible here (another namespace): MemAvailable alone
     require(probe("4:memory:/elsewhere\n") && m.available == 100 * GiB, "v1 group not mounted");
 #else
     require(host_available_memory(m) && m.available > 0 && m.cgroup_limit == ~0ull, "this PC's RAM");
@@ -591,8 +561,6 @@ void test_host_memory() {
 #endif
 }
 
-// STRATA_IO_PREFETCH: the experts.bin file tier hands out the same bytes with the Linux I/O path on (whole-blob
-// preads, the read-ahead workers, the mapping for cached blobs), however the reads and the predictions interleave.
 void test_io_prefetch() {
     using namespace strata::core;
     using namespace strata::kernels::cpu;
@@ -619,7 +587,6 @@ void test_io_prefetch() {
     source.set_io_prefetch(true, 3);
 #if defined(__linux__)
     require(source.io_prefetch() && source.warms(), "io prefetch did not turn on");
-    // predictions for the next layers, some of them wrong or repeated, while the layers are read
     for (int round = 0; round < 20; ++round)
         for (int64_t l = 0; l < layers; ++l) {
             const int64_t pred[5] = {(round + l) % experts, (round * 3 + 1) % experts, (round + 2 * l + 5) % experts,
@@ -682,7 +649,6 @@ void test_rotating_source(bool rotate, bool pin) {
         require(slot >= 0 && cache.fill_slot_blocking(slot, truth[e].data(), err), err);
     }
     const std::vector<std::pair<int32_t, int32_t>> rank{{0,0},{0,1},{0,2},{0,3},{0,4}};
-    // Keep expert 4 on the file tier to check that the fallback survives rotation.
     require(src.pin_cache_complement(cache, err, pin, {}, -1, 0, 2 * bytes, &rank), err);
     require(src.reserve_exchanges(2, err), err);
     require(src.exchange_rotation() == (rotate && pin), "rotation activation/fallback wrong");
@@ -701,7 +667,7 @@ void test_rotating_source(bool rotate, bool pin) {
                     "D2H eviction failed");
             require(src.stage_exchange(0, incoming[q], outgoing[q], q), "stage rejected");
             require(!std::memcmp(src.blob(0, outgoing[q]), truth[outgoing[q]].data(), bytes), "staged override wrong");
-            require(cache.fill_slot_blocking(q, prior[q], err), err); // H2D completed before commit
+            require(cache.fill_slot_blocking(q, prior[q], err), err);
         }
         require(!src.stage_exchange(0, incoming[0], outgoing[0], 0), "duplicate stage accepted");
         require(!src.stage_exchange(0, incoming[0], 5, 0), "invalid expert accepted");
@@ -739,9 +705,6 @@ void test_rotating_source(bool rotate, bool pin) {
     require(!src.has_resident(0, 0) && !src.exchange_rotation(), "reopen retained residency");
 }
 
-// #2134: a Foresight slot copied from an expert's RAM place before an exchange rewrote that place is never served; the
-// experts an exchange moves get no copy between commit_copies and commit_flip; and a dropped slot that a window may
-// still read waits `depth` finished windows before it is refilled.
 void test_foresight_exchange(bool two_phase) {
     using namespace strata::core;
     using namespace strata::kernels::cpu;
@@ -778,7 +741,7 @@ void test_foresight_exchange(bool two_phase) {
     int dev = 0;
     cudaGetDevice(&dev);
     ForesightSwap fs;
-    require(fs.init(1, 1, 5, {0}, {dev}, err), err);   // one slot, depth 4
+    require(fs.init(1, 1, 5, {0}, {dev}, err), err);
     fs.verify = true;
     src.set_foresight_swap(&fs);
     unsigned long long ptr = 0;
@@ -789,16 +752,15 @@ void test_foresight_exchange(bool two_phase) {
         }
         return false;
     };
-    fs.note_miss(&src, 0, 0);                                    // expert 0 -> the slot, from its RAM place
+    fs.note_miss(&src, 0, 0);
     require(landed(0) && fs.verify_ok == 1, "the first copy did not land");
-    // the adaptive tier swaps expert 0 into cache slot 0 and evicts expert 2 into the exchange buffer
     uint8_t* eviction = src.exchange_buffer(0);
     const uint8_t* prior = src.blob(0, 0);
     require(cudaMemcpy(eviction, cache.device_slot(0), bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "D2H eviction failed");
     require(src.stage_exchange(0, 0, 2, 0), "stage rejected");
     require(cache.fill_slot_blocking(0, prior, err), err);
     if (two_phase) {
-        src.commit_copies();                                     // 0's place holds 2's bytes from here on
+        src.commit_copies();
         const uint64_t c0 = fs.copies;
         fs.completed.fetch_add(8);
         fs.note_miss(&src, 0, 2);
@@ -811,14 +773,14 @@ void test_foresight_exchange(bool two_phase) {
     }
     require(fs.dropped == 1, "the exchange did not drop the slot");
     require(!fs.take(0, 0, ptr), "a slot copied before the exchange was served");
-    if (!two_phase) {   // the slot was served at window 0: no refill before window 0 + depth
+    if (!two_phase) {
         const uint64_t c0 = fs.copies, b0 = fs.busy;
         fs.note_miss(&src, 0, 2);
         require(fs.copies == c0 && fs.busy == b0 + 1, "a dropped slot was refilled while a window may still read it");
         fs.completed.fetch_add(4);
     }
     require(src.has_resident(0, 2) && !src.has_resident(0, 0), "residency wrong");
-    fs.note_miss(&src, 0, 2);                                    // expert 2, now at 0's old place
+    fs.note_miss(&src, 0, 2);
     require(landed(2), "the copy after the exchange did not land");
     std::vector<uint8_t> back(bytes);
     require(cudaMemcpy(back.data(), (const void*) ptr, bytes, cudaMemcpyDeviceToHost) == cudaSuccess && back == truth[2],
@@ -830,7 +792,7 @@ void test_foresight_exchange(bool two_phase) {
     src.close();
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     try {

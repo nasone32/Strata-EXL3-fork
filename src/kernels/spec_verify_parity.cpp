@@ -1,13 +1,3 @@
-// src/kernels/spec_verify_parity.cpp - the GPU verifier of probabilistic draft acceptance (sample_tokens_spec) against
-// the host reference (include/strata/core/spec_prob.hpp), token for token.
-//
-// Random logits at three vocabulary sizes (one block, a few blocks, the engine's 248,320), windows of 2..8 rows,
-// chains with top_k / top_p / min_p / temperature and repetition penalties over a per-row history, drafts taken from
-// the row's own top tokens, outside them, and from q; q lists cut by a DIFFERENT chain than p's; n_q from 0 (every
-// row a point mass) to all rows.  The host computes p the sampler's way (penalties on the raw logits, top_k with
-// ties to the lowest index, top_p's cut in double, min_p in logit space, temperature), the Philox draws of the kernel
-// (u_pick = pos, u_accept = pos | 1<<62, u_resid = pos | 1<<63), and judges every row with spec_verify_row /
-// spec_sample.  Every out[t] must match, accepted or not.  Needs a GPU.
 #include "strata/core/spec_prob.hpp"
 #include "strata/kernels/sampler.hpp"
 
@@ -55,7 +45,6 @@ struct PList {
     std::vector<float> pf;
 };
 
-// the sampler's chain over one row (penalties over `hist`), as sampled_reference in sampler_parity.cpp
 PList chain_list(const std::vector<float>& l, const std::vector<int>& hist, const SamplerParams& p) {
     auto penal = [&](float logit, int count) {
         if (count <= 0) return logit;
@@ -117,7 +106,7 @@ PList chain_list(const std::vector<float>& l, const std::vector<int>& hist, cons
     return L;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     (void) argc; (void) argv;
@@ -157,7 +146,6 @@ int main(int argc, char** argv) {
                 std::vector<float> flat((size_t) T * nv);
                 for (int t = 0; t < T; ++t) {
                     for (int v = 0; v < nv; ++v) logits[(size_t) t][(size_t) v] = nd(g);
-                    // a few clustered peaks, so top_p / min_p cut at interesting places
                     for (int j = 0; j < 6; ++j) logits[(size_t) t][g() % nv] += 4.0f + (float) (g() % 100) / 25.0f;
                     std::copy(logits[(size_t) t].begin(), logits[(size_t) t].end(), flat.begin() + (size_t) t * nv);
                 }
@@ -169,19 +157,17 @@ int main(int argc, char** argv) {
                         rowhist[(size_t) t].clear();
                         for (int i = 0; i < 32; ++i) {
                             const int v = (int) (g() % 200);
-                            hist[(size_t) t * 64 + 32 + (size_t) i] = v;   // the last 32 slots
+                            hist[(size_t) t * 64 + 32 + (size_t) i] = v;
                             rowhist[(size_t) t].push_back(v);
                         }
                     }
-                // host: p lists, q lists, drafts
                 std::vector<PList> P((size_t) T), Q((size_t) T);
-                const int n_q = (int) (g() % (T));   // 0 .. T-1 rows with a list
+                const int n_q = (int) (g() % (T));
                 std::vector<int32_t> dtok((size_t) (T - 1), 0);
                 std::vector<int32_t> qbuf((size_t) T * strata::core::kSpecQStride, -1);
                 for (int t = 0; t < T; ++t) P[(size_t) t] = chain_list(logits[(size_t) t], rowhist[(size_t) t], p);
                 for (int t = 0; t < T - 1; ++t) {
                     if (t < n_q) {
-                        // the drafter's own chain: a perturbed copy, its own top_k / top_p / temperature, no penalties
                         std::vector<float> lq = logits[(size_t) t];
                         for (float& x : lq) x += 0.7f * nd(g) / 2.5f;
                         SamplerParams q;
@@ -190,7 +176,6 @@ int main(int argc, char** argv) {
                         int32_t* row = qbuf.data() + (size_t) t * strata::core::kSpecQStride;
                         float* prow = (float*) (row + strata::core::kSpecQEntries);
                         for (size_t i = 0; i < Q[(size_t) t].id.size(); ++i) { row[i] = Q[(size_t) t].id[i]; prow[i] = Q[(size_t) t].pf[i]; }
-                        // the draft: drawn from q
                         const float u = (float) (g() >> 40) * (1.0f / 16777216.0f);
                         double cum = 0.0;
                         int32_t d = Q[(size_t) t].id.back();

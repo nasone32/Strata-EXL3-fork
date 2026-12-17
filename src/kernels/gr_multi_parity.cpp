@@ -1,9 +1,3 @@
-// src/kernels/gr_multi_parity.cpp - the multi-token hyper-connection read and write (#783 PR-g: gr_read_multi,
-// gr_write_multi and the exact-T BF16 projections under them) against the single-token calls, memcmp.
-//
-// Real geometry (n_embd 2560, hc 4, hc_lr 320), the pinned native MMVF path, every T = 1..8, with and without an
-// injection weight (a layer read vs the final mixer), and the write both out of place and in place (R_out == R).
-// Each output of the multi call must equal the token-by-token one bit for bit. GPU, synthetic, no model.
 #include "strata/kernels/gr.hpp"
 
 #include <cuda_runtime.h>
@@ -49,7 +43,7 @@ uint16_t bf16_of(float f) {
     std::memcpy(&u, &f, 4);
     return (uint16_t) (u >> 16);
 }
-}  // namespace
+}
 
 int main() {
     const long long n_embd = 2560, hc = 4, hc_lr = 320, hc_dim = hc * n_embd;
@@ -108,7 +102,6 @@ int main() {
             cudaFree(d_mixed_m); cudaFree(d_mixed_s); cudaFree(d_inject_m); cudaFree(d_inject_s);
         }
 
-        // the write: R_out[t] = R[t] + block_out[t] * 2 sigmoid(inject[t] / hc)
         std::vector<float> bo((size_t) T * n_embd), inj((size_t) T * hc);
         for (auto& x : bo) x = gauss(rng);
         for (auto& x : inj) x = gauss(rng) * 3.0f;

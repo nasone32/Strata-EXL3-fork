@@ -30,10 +30,6 @@ enum class image_type {
 class image_channel;
 class image_wrapper_base;
 namespace detail {
-/// Image object type traits, with accessor type and sampled data type defined.
-/// The data type of an image accessor must be one of sycl::int4, sycl::uint4,
-/// sycl::float4 and sycl::half4. The data type of accessors with 8bits/16bits
-/// channel width will be 32 bits. sycl::half is an exception.
 template <class T> struct image_trait {
   using acc_data_t = sycl::vec<T, 4>;
   template <int dimensions>
@@ -100,7 +96,6 @@ struct image_trait<sycl::vec<T, 4>> : public image_trait<T> {
   static constexpr int channel_num = 4;
 };
 
-/// Functor to fetch data from read result of an image accessor.
 template <class T> struct fetch_data {
   using return_t = typename image_trait<T>::data_t;
   using acc_data_t = typename image_trait<T>::acc_data_t;
@@ -132,17 +127,14 @@ template <class T> struct fetch_data<sycl::vec<T, 4>> {
   }
 };
 
-/// Create image according with given type \p T and \p dims.
 template <class T> static image_wrapper_base *create_image_wrapper(int dims);
 
-/// Create image with given data type \p T, channel order and dims
 template <class T>
 static image_wrapper_base *create_image_wrapper(unsigned channel_num, int dims);
 
-/// Create image with channel info and specified dimensions.
 static image_wrapper_base *create_image_wrapper(image_channel channel, int dims);
 
-} // namespace detail
+}
 
 struct image_matrix_desc {
   size_t width = 0;
@@ -153,18 +145,13 @@ struct image_matrix_desc {
   unsigned num_channels = 0;
 };
 
-/// Image channel info, include channel number, order, data width and type
 class image_channel {
   image_channel_data_type _type = image_channel_data_type::signed_int;
-  /// Number of channels.
   unsigned _channel_num = 0;
-  /// Total size of all channels in bytes.
   unsigned _total_size = 0;
-  /// Size of each channel in bytes.
   unsigned _channel_size = 0;
 
 public:
-  /// Create image channel info according to template argument \p T.
   template <class T> static image_channel create() {
     image_channel channel;
     channel.set_channel_size(detail::image_trait<T>::channel_num,
@@ -187,12 +174,6 @@ public:
     _total_size = _channel_size * _channel_num;
   }
 
-  /// image_channel constructor.
-  /// \param r Channel r width in bits.
-  /// \param g Channel g width in bits. Should be same with \p r, or zero.
-  /// \param b Channel b width in bits. Should be same with \p g, or zero.
-  /// \param a Channel a width in bits. Should be same with \p b, or zero.
-  /// \param data_type Image channel data type: signed_nt, unsigned_int or fp.
   image_channel(int r, int g, int b, int a, image_channel_data_type data_type) {
     _type = data_type;
     if (a) {
@@ -290,12 +271,8 @@ public:
       return sycl::image_channel_order::r;
     }
   }
-  /// Get the size for each channel in bits.
   unsigned get_channel_size() const { return _channel_size * 8; }
 
-  /// Set channel size.
-  /// \param in_channel_num Channels number to set.
-  /// \param channel_size Size for each channel in bits.
   void set_channel_size(unsigned in_channel_num,
                         unsigned channel_size) {
     if (in_channel_num < _channel_num)
@@ -306,14 +283,12 @@ public:
   }
 };
 
-/// 2D or 3D matrix data for image.
 class image_matrix {
   image_channel _channel;
   int _range[3] = {1, 1, 1};
   int _dims = 0;
   void *_host_data = nullptr;
 
-  /// Set range of each dimension.
   template <int dimensions> void set_range(sycl::range<dimensions> range) {
     for (int i = 0; i < dimensions; ++i)
       _range[i] = range[i];
@@ -326,7 +301,6 @@ class image_matrix {
   }
 
 public:
-  /// Constructor with channel info and dimension size info.
   template <int dimensions>
   image_matrix(image_channel channel, sycl::range<dimensions> range,
                image_type type = image_type::standard)
@@ -354,11 +328,9 @@ public:
       : image_matrix(desc->channel_type, desc->num_channels, desc->width,
                      desc->height) {}
 
-  /// Construct a new image class with the matrix data.
   template <int dimensions> sycl::image<dimensions> *create_image() {
     return create_image<dimensions>(_channel);
   }
-  /// Construct a new image class with the matrix data.
   template <int dimensions>
   sycl::image<dimensions> *create_image(image_channel channel) {
     return new sycl::image<dimensions>(
@@ -367,15 +339,11 @@ public:
         sycl::property::image::use_host_ptr());
   }
 
-  /// Get channel info.
   inline image_channel get_channel() { return _channel; }
-  /// Get range of the image.
   sycl::range<3> get_range() {
     return sycl::range<3>(_range[0], _range[1], _range[2]);
   }
-  /// Get matrix dims.
   inline int get_dims() { return _dims; }
-  /// Convert to pitched data.
   pitched_data to_pitched_data() {
     return pitched_data(_host_data, _range[0] * _channel.get_total_size(),
                         _range[0], _range[1]);
@@ -397,7 +365,6 @@ class image_mem_wrapper;
 }
 #endif
 
-/// Image data info.
 class image_data {
 public:
   image_data() { _type = image_data_type::unsupport; }
@@ -485,29 +452,19 @@ private:
   image_channel _channel;
 };
 
-/// Image sampling info, include addressing mode, filtering mode and
-/// normalization info.
 class sampling_info {
   sycl::addressing_mode _addressing_mode =
       sycl::addressing_mode::clamp_to_edge;
   sycl::filtering_mode _filtering_mode = sycl::filtering_mode::nearest;
   sycl::coordinate_normalization_mode _coordinate_normalization_mode =
       sycl::coordinate_normalization_mode::unnormalized;
-  // Dictates the method in which sampling between mipmap levels is performed.
   sycl::filtering_mode _mipmap_filtering = sycl::filtering_mode::nearest;
-  // Defines the minimum mipmap level from which we can sample, with the minimum
-  // value being 0.
   float _min_mipmap_level_clamp = 0.f;
-  // Defines the maximum mipmap level from which we can sample. This value
-  // cannot be higher than the number of allocated levels.
   float _max_mipmap_level_clamp = 0.f;
-  // Dictates the anisotropic ratio used when sampling the mipmap with
-  // anisotropic filtering.
   float _max_anisotropy = 0.f;
 
 public:
   sycl::addressing_mode get_addressing_mode() const noexcept {
-    // Make sure the return value is legal addressing_mode when using memset.
     if ((unsigned)_addressing_mode == 0)
       return sycl::addressing_mode::clamp_to_edge;
     return _addressing_mode;
@@ -517,7 +474,6 @@ public:
   }
 
   sycl::filtering_mode get_filtering_mode() const noexcept {
-    // Make sure the return value is legal filtering_mode when using memset.
     return _filtering_mode == sycl::filtering_mode::linear
                ? sycl::filtering_mode::linear
                : sycl::filtering_mode::nearest;
@@ -545,54 +501,30 @@ public:
                       : sycl::coordinate_normalization_mode::unnormalized;
   }
 
-  /// Get the method in which sampling between mipmap levels is performed.
-  /// \returns The method in which sampling between mipmap levels is performed.
   sycl::filtering_mode get_mipmap_filtering() const noexcept {
-    // Make sure the return value is legal filtering_mode when using memset.
     return _mipmap_filtering == sycl::filtering_mode::linear
                ? sycl::filtering_mode::linear
                : sycl::filtering_mode::nearest;
   }
-  /// Set the method in which sampling between mipmap levels is performed.
-  /// \param [in] filtering_mode The method in which sampling between mipmap
-  /// levels is performed.
   void set_mipmap_filtering(sycl::filtering_mode filtering_mode) noexcept {
     _mipmap_filtering = filtering_mode;
   }
 
-  /// Get the minimum mipmap level from which we can sample
-  /// \returns The minimum mipmap level from which we can sample.
   float get_min_mipmap_level_clamp() const noexcept {
     return _min_mipmap_level_clamp;
   }
-  /// Set the minimum mipmap level from which we can sample
-  /// \param [in] min_mipmap_level_clamp The minimum mipmap level from which we
-  /// can sample.
   void set_min_mipmap_level_clamp(float min_mipmap_level_clamp) noexcept {
     _min_mipmap_level_clamp = min_mipmap_level_clamp;
   }
 
-  /// Get the maximum mipmap level from which we can sample.
-  /// \returns The maximum mipmap level from which we can sample.
   float get_max_mipmap_level_clamp() const noexcept {
     return _max_mipmap_level_clamp;
   }
-  /// Set the maximum mipmap level from which we can sample.
-  /// \param [in] max_mipmap_level_clamp The maximum mipmap level from which we
-  /// can sample.
   void set_max_mipmap_level_clamp(float max_mipmap_level_clamp) noexcept {
     _max_mipmap_level_clamp = max_mipmap_level_clamp;
   }
 
-  /// Get the anisotropic ratio used when sampling the mipmap with
-  // anisotropic filtering.
-  /// \returns The anisotropic ratio used when sampling the mipmap with
-  // anisotropic filtering.
   float get_max_anisotropy() const noexcept { return _max_anisotropy; }
-  /// Set the anisotropic ratio used when sampling the mipmap with
-  // anisotropic filtering.
-  /// \param [in] max_anisotropy The anisotropic ratio used when sampling the
-  /// mipmap with anisotropic filtering.
   void set_max_anisotropy(float max_anisotropy) noexcept {
     _max_anisotropy = max_anisotropy;
   }
@@ -618,7 +550,6 @@ public:
   }
 };
 
-/// Image base class.
 class image_wrapper_base {
   sampling_info _sampling_info;
   image_data _data;
@@ -627,37 +558,30 @@ public:
   virtual ~image_wrapper_base() = 0;
 
   void attach(image_data data) { set_data(data); }
-  /// Attach matrix data to this class.
   void attach(image_matrix *matrix) {
     detach();
     image_wrapper_base::set_data(image_data(matrix));
   }
-  /// Attach matrix data to this class.
   void attach(image_matrix *matrix, image_channel channel) {
     attach(matrix);
     image_wrapper_base::set_channel(channel);
   }
-  /// Attach linear data to this class.
   void attach(const void *ptr, size_t count) {
     attach(ptr, count, get_channel());
   }
-  /// Attach linear data to this class.
   void attach(const void *ptr, size_t count, image_channel channel) {
     detach();
     image_wrapper_base::set_data(image_data(const_cast<void *>(ptr), count, channel));
   }
-  /// Attach 2D data to this class.
   void attach(const void *data, size_t x, size_t y, size_t pitch) {
     attach(data, x, y, pitch, get_channel());
   }
-  /// Attach 2D data to this class.
   void attach(const void *data, size_t x, size_t y, size_t pitch,
               image_channel channel) {
     detach();
     image_wrapper_base::set_data(
         image_data(const_cast<void *>(data), x, y, pitch, channel));
   }
-  /// Attach device_ptr data to this class.
   void attach(const image_matrix_desc *desc, device_ptr ptr, size_t pitch) {
     detach();
     image_channel channel;
@@ -666,7 +590,6 @@ public:
     image_wrapper_base::set_data(
         image_data(ptr, desc->width, desc->height, pitch, channel));
   }
-  /// Detach data.
   virtual void detach() {}
 
   sampling_info get_sampling_info() { return _sampling_info; }
@@ -748,7 +671,6 @@ public:
 
   sycl::sampler get_sampler() {
     sycl::sampler smp = _sampling_info.get_sampler();
-    /// linear memory only used for sycl::filtering_mode::nearest.
     if (_data.get_data_type() == image_data_type::linear) {
       smp = sycl::sampler(smp.get_coordinate_normalization_mode(),
                           smp.get_addressing_mode(),
@@ -762,7 +684,6 @@ using image_wrapper_base_p = image_wrapper_base *;
 
 template <class T, int dimensions, bool IsImageArray> class image_accessor_ext;
 
-/// Image class, wrapper of sycl::image.
 template <class T, int dimensions, bool IsImageArray = false> class image_wrapper : public image_wrapper_base {
   sycl::image<dimensions> *_image = nullptr;
 
@@ -821,13 +742,11 @@ public:
   image_wrapper() { set_channel(image_channel::create<T>()); }
   ~image_wrapper() override { detach(); }
 
-  /// Get image accessor.
   accessor_t get_access(sycl::handler &cgh) {
     assert(_image != nullptr && "Image not created");
     return accessor_t(*_image, cgh);
   }
 
-  /// Detach data.
   void detach() override {
     if (_image)
       delete _image;
@@ -835,7 +754,6 @@ public:
   }
 };
 
-/// Wrap sampler and image accessor together.
 template <class T, int dimensions, bool IsImageArray = false>
 class image_accessor_ext {
 public:
@@ -849,14 +767,12 @@ public:
   image_accessor_ext(sycl::sampler sampler, accessor_t acc)
       : _sampler(sampler), _img_acc(acc) {}
 
-  /// Read data from accessor.
   template <bool Available = dimensions == 3>
   typename std::enable_if<Available, data_t>::type read(float x, float y,
                                                         float z) {
     return detail::fetch_data<T>()(
         _img_acc.read(sycl::float4(x, y, z, 0), _sampler));
   }
-  /// Read data from accessor.
   template <class Coord0, class Coord1, class Coord2,
             bool Available = dimensions == 3 &&
                              std::is_integral<Coord0>::value
@@ -867,13 +783,11 @@ public:
     return detail::fetch_data<T>()(
         _img_acc.read(sycl::int4(x, y, z, 0), _sampler));
   }
-  /// Read data from accessor.
   template <bool Available = dimensions == 2>
   typename std::enable_if<Available, data_t>::type read(float x, float y) {
     return detail::fetch_data<T>()(
         _img_acc.read(sycl::float2(x, y), _sampler));
   }
-  /// Read data from accessor.
   template <class Coord0, class Coord1,
             bool Available = dimensions == 2 &&
                              std::is_integral<Coord0>::value
@@ -882,26 +796,22 @@ public:
     return detail::fetch_data<T>()(
         _img_acc.read(sycl::int2(x, y), _sampler));
   }
-  /// Read data from accessor.
   template <bool Available = dimensions == 1>
   typename std::enable_if<Available, data_t>::type read(float x) {
     return detail::fetch_data<T>()(_img_acc.read(x, _sampler));
   }
-  /// Read data from accessor.
   template <class CoordT,
             bool Available = dimensions == 1 && std::is_integral<CoordT>::value>
   typename std::enable_if<Available, data_t>::type read(CoordT x) {
     return detail::fetch_data<T>()(_img_acc.read(x, _sampler));
   }
 
-  /// Read data from accessor.
   template <bool Available = dimensions == 3>
   typename std::enable_if<Available, data_t>::type read_byte(float x, float y,
                                                              float z) {
     return detail::fetch_data<T>()(
         _img_acc.read(sycl::float4(x / sizeof(T), y, z, 0), _sampler));
   }
-  /// Read data from accessor.
   template <class Coord0, class Coord1, class Coord2,
             bool Available = dimensions == 3 &&
                              std::is_integral<Coord0>::value
@@ -913,7 +823,6 @@ public:
         _img_acc.read(sycl::int4(x / sizeof(T), y, z, 0), _sampler));
   }
 
-  /// Read data from accessor.
   template <class Coord0, class Coord1,
             bool Available = dimensions == 2 &&
                              std::is_integral<Coord0>::value
@@ -923,20 +832,17 @@ public:
     return detail::fetch_data<T>()(
         _img_acc.read(sycl::int2(x / sizeof(T), y), _sampler));
   }
-  /// Read data from accessor.
   template <bool Available = dimensions == 2>
   typename std::enable_if<Available, data_t>::type read_byte(float x, float y) {
     return detail::fetch_data<T>()(
         _img_acc.read(sycl::float2(x / sizeof(T), y), _sampler));
   }
-  /// Read data from accessor.
   template <class CoordT,
             bool Available = dimensions == 1 && std::is_integral<CoordT>::value>
   typename std::enable_if<Available, data_t>::type read_byte(CoordT x) {
     return detail::fetch_data<T>()(_img_acc.read(x / sizeof(T), _sampler));
   }
 
-  /// Read data from accessor.
   template <bool Available = dimensions == 1>
   typename std::enable_if<Available, data_t>::type read_byte(float x) {
     return detail::fetch_data<T>()(_img_acc.read(x / sizeof(T), _sampler));
@@ -955,26 +861,22 @@ public:
   image_accessor_ext(sycl::sampler sampler, accessor_t acc)
       : _sampler(sampler), _img_acc(acc) {}
 
-  /// Read data from accessor.
   template <bool Available = dimensions == 2>
   typename std::enable_if<Available, data_t>::type read(int index, float x,
                                                         float y) {
     return detail::fetch_data<T>()(
         _img_acc[index].read(sycl::float2(x, y), _sampler));
   }
-  /// Read data from accessor.
   template <bool Available = dimensions == 2>
   typename std::enable_if<Available, data_t>::type read(int index, int x, int y) {
     return detail::fetch_data<T>()(
         _img_acc[index].read(sycl::int2(x, y), _sampler));
   }
-  /// Read data from accessor.
   template <bool Available = dimensions == 1>
   typename std::enable_if<Available, data_t>::type read(int index, float x) {
     return detail::fetch_data<T>()(
         _img_acc[index].read(x, _sampler));
   }
-  /// Read data from accessor.
   template <bool Available = dimensions == 1>
   typename std::enable_if<Available, data_t>::type read(int index, int x) {
     return detail::fetch_data<T>()(
@@ -982,11 +884,6 @@ public:
   }
 };
 
-/// Create image wrapper according to image data and sampling info.
-/// \return Pointer to image wrapper base class.
-/// \param data Image data used to create image wrapper.
-/// \param info Image sampling info used to create image wrapper.
-/// \returns Pointer to base class of created image wrapper object.
 static inline image_wrapper_base *create_image_wrapper(image_data data,
                               sampling_info info = {}) {
   image_channel channel;
@@ -1015,7 +912,6 @@ static inline pitched_data to_pitched_data(image_matrix *image) {
   return image->to_pitched_data();
 }
 
-/// Create image according with given type \p T and \p dims.
 template <class T> static image_wrapper_base *create_image_wrapper(int dims) {
   switch (dims) {
   case 1:
@@ -1028,7 +924,6 @@ template <class T> static image_wrapper_base *create_image_wrapper(int dims) {
     return nullptr;
   }
 }
-/// Create image with given data type \p T, channel order and dims
 template <class T>
 static image_wrapper_base *create_image_wrapper(unsigned channel_num, int dims) {
   switch (channel_num) {
@@ -1045,7 +940,6 @@ static image_wrapper_base *create_image_wrapper(unsigned channel_num, int dims) 
   }
 }
 
-/// Create image with channel info and specified dimensions.
 static image_wrapper_base *create_image_wrapper(image_channel channel, int dims) {
   switch (channel.get_channel_type()) {
   case sycl::image_channel_type::fp16:
@@ -1068,8 +962,8 @@ static image_wrapper_base *create_image_wrapper(image_channel channel, int dims)
     return nullptr;
   }
 }
-} // namespace detail
+}
 
-} // namespace dpct
+}
 
-#endif // !__DPCT_IMAGE_HPP__
+#endif

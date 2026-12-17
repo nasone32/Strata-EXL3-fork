@@ -1,17 +1,10 @@
-// S26: several warp sums at once (P per-lane values -> P sums), bitwise equal to P separate xor-butterfly warp sums
-// (`for (o = 16; o > 0; o >>= 1) v += shfl_xor(v, o)`).  At offset 16 a lane keeps half of its P values and adds the
-// partner's copy of that half, at 8 half again, ... until one value is left, then plain xor steps for the remaining
-// offsets.  Every level adds the same pair of values as the butterfly does (fp add commutes, so x + y == y + x
-// bitwise), only each lane carries fewer of them: P - 1 + (5 - log2 P) cross-lane moves instead of 5 P.  Value j's sum
-// ends in the lanes whose bits 4, 3, .. (MSB first) spell j: tsum_lane<P>(j) is one of them.  On AMD the moves are
-// DPP row_xmask / permlanex16 instead of ds_bpermute.
 #pragma once
 
-#include <cuda_runtime.h>   // (before the first use of __forceinline__ / __float_as_int: a gfx906 build gets them from its shim)
+#include <cuda_runtime.h>
 
 namespace strata::kernels::s26ts {
 
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)   // (permlanex16 / DPP row_xmask: gfx10+ only)
+#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 __device__ __forceinline__ float xmov16(float v) {
     return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u,
                                                        false, false));
@@ -34,7 +27,6 @@ __device__ __forceinline__ float tplain(float x) {
     if constexpr (O >= 1) { x += xmov<O>(x); return tplain<O / 2>(x); }
     else return x;
 }
-// v[0..CNT) (CNT a power of two <= 32): this lane's values; returns the sum of value tsum_token<CNT>(lane)
 template <int CNT, int O = 16>
 __device__ __forceinline__ float tsum(float* v, int lane) {
     if constexpr (CNT > 1) {
@@ -68,4 +60,4 @@ __device__ __forceinline__ int tsum_lane(int k) {
     return lane;
 }
 
-}  // namespace strata::kernels::s26ts
+}

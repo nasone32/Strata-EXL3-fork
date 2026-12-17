@@ -1,7 +1,3 @@
-// metal/tests/qsa_prompt_parity.cpp - qsa_attn_mm (qsa_prompt.metal, the matrix units, fp16 operands) against qsa_attn
-// (fp32, itself checked by qsa_parity), both followed by qsa_merge: the attention output of T query tokens on random
-// int8 caches, within the budget (all cells, causal) and past it (2051 selected cells per token); then the speed.
-//   qsa_prompt_parity [--bench]
 #include "coop_probe.h"
 #include "mtl_rt.h"
 #include "ref_quant.h"
@@ -18,7 +14,7 @@ namespace {
 constexpr int QH = 24, QKV = 2, QD = 256, QB = 2051, NCH = 33;
 struct QsaArgs { uint32_t pos0, pos_base, max_cells, n_tok; float eps; };
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
@@ -45,7 +41,6 @@ int main(int argc, char** argv) {
                 pmm.static_tg_mem, pf.max_threads, pf.static_tg_mem);
     int fails = 0;
     for (uint32_t pos0 : {0u, 30000u}) {
-        // ids: within the budget the identity; past it 2051 distinct ascending cells < n_kv
         for (int t = 0; t < T; ++t) {
             const uint32_t n_kv = pos0 + t + 1;
             int* o = ids.as<int>() + (size_t)t * QB;
@@ -81,10 +76,9 @@ int main(int argc, char** argv) {
             continue;
         }
         cx.run(ref_ds);
-        std::fill(part.as<float>(), part.as<float>() + part.bytes / 4, std::nanf(""));   // a kernel that writes nothing shows
+        std::fill(part.as<float>(), part.as<float>() + part.bytes / 4, std::nanf(""));
         cx.run(mm_ds);
         if (std::getenv("QSA_DEBUG")) {
-            // how much of the partials the matrix-unit kernel wrote, and token 5's first chunk (m, l, acc[0..3])
             size_t written = 0, nonfinite = 0;
             const float* pp = part.as<float>();
             for (size_t i = 0; i < (size_t)T * NCH * QH * (QD + 2); ++i) {
@@ -117,7 +111,6 @@ int main(int argc, char** argv) {
         fails += !okf;
         std::printf("pos0 %5u, T %d: qsa_flash (fp16 out) vs qsa_attn + merge rel L2 %.2e  %s\n", pos0, T, relf, okf ? "PASS" : "FAIL");
     }
-    // qsa_score_mm vs qsa_score at pos0 30000: the scores of every block <= n_bid
     {
         const uint32_t pos0 = 30000, MB = MAXC / 4 + 2, nb = (pos0 + T) / 4 + 1;
         mtl::Buffer qidx = cx.alloc(4 * (size_t)T * 4 * 128), pooled = cx.alloc(4 * (size_t)MB * 128), dead = cx.alloc(4 * 128),
@@ -147,7 +140,7 @@ int main(int argc, char** argv) {
                 const uint32_t nbid = (pos0 + t + 1) / 4;
                 for (uint32_t b = 0; b <= nbid; ++b) {
                     const double x = sa.as<float>()[(size_t)t * MB + b], y = sb.as<float>()[(size_t)t * MB + b];
-                    worst = std::max(worst, std::fabs(x - y) / (std::fabs(x) + 1.0));   // scores are O(10)
+                    worst = std::max(worst, std::fabs(x - y) / (std::fabs(x) + 1.0));
                 }
             }
             const bool ok = worst < 1e-5;

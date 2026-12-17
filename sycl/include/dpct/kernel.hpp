@@ -72,10 +72,6 @@ namespace fs = std::filesystem;
 namespace fs = std::experimental::filesystem;
 #endif
 
-/// Write data to temporary file and return absolute path to temporary file.
-/// Temporary file is created in a temporary directory both of which have random
-/// names with only the user having access permissions.  Only one temporary file
-/// will be created in the temporary directory.
 static inline fs::path write_data_to_file(char const *const data, size_t size) {
   std::error_code ec;
 
@@ -83,17 +79,14 @@ static inline fs::path write_data_to_file(char const *const data, size_t size) {
       size > (std::numeric_limits<std::streamsize>::max)())
     throw std::runtime_error("data file too large");
 
-  // random number generator
   std::random_device dev;
   std::mt19937 prng(dev());
   std::uniform_int_distribution<uint64_t> rand(0);
 
-  // find temporary directory
   auto tmp_dir = fs::temp_directory_path(ec);
   if (ec)
     throw std::runtime_error("could not find temporary directory");
 
-  // create private directory
   std::stringstream directory;
   fs::path directory_path;
   constexpr int max_attempts = 5;
@@ -109,12 +102,10 @@ static inline fs::path write_data_to_file(char const *const data, size_t size) {
   if (i == max_attempts)
     throw std::runtime_error("could not create directory");
 
-  // only allow owner permissions to private directory
   fs::permissions(directory_path, fs::perms::owner_all, ec);
   if (ec)
     throw std::runtime_error("could not set directory permissions");
 
-  // random filename in private directory
   std::stringstream filename;
   filename << std::hex << rand(prng);
 #ifdef _WIN32
@@ -123,10 +114,8 @@ static inline fs::path write_data_to_file(char const *const data, size_t size) {
   auto filepath = directory_path / filename.str();
 #endif
 
-  // write data to temporary file
   auto outfile = std::ofstream(filepath, std::ios::out | std::ios::binary);
   if (outfile) {
-    // only allow program to write file
     fs::permissions(filepath, fs::perms::owner_write, ec);
     if (ec)
       throw std::runtime_error("could not set permissions");
@@ -136,7 +125,6 @@ static inline fs::path write_data_to_file(char const *const data, size_t size) {
       throw std::runtime_error("could not write data");
     outfile.close();
 
-    // only allow program to read/execute file
     fs::permissions(filepath, fs::perms::owner_read | fs::perms::owner_exec,
                     ec);
     if (ec)
@@ -144,7 +132,6 @@ static inline fs::path write_data_to_file(char const *const data, size_t size) {
   } else
     throw std::runtime_error("could not write data");
 
-  // check temporary file contents
   auto infile = std::ifstream(filepath, std::ios::in | std::ios::binary);
   if (infile) {
     bool mismatch = false;
@@ -206,8 +193,6 @@ static inline uint64_t extract64(unsigned char const *const ptr) {
 
 static inline uint64_t get_lib_size(char const *const blob) {
 #ifdef _WIN32
-  ///////////////////////////////////////////////////////////////////////
-  // Analyze DOS stub
   unsigned char const *const ublob =
       reinterpret_cast<unsigned char const *const>(blob);
   if (ublob[0] != 0x4d || ublob[1] != 0x5a) {
@@ -215,36 +200,27 @@ static inline uint64_t get_lib_size(char const *const blob) {
   }
   uint32_t pe_header_offset = extract32(ublob + 0x3c);
 
-  ///////////////////////////////////////////////////////////////////////
-  // Ananlyze PE-header
   unsigned char const *const pe_header = ublob + pe_header_offset;
 
-  // signature
   uint32_t pe_signature = extract32(pe_header + 0);
   if (pe_signature != 0x00004550) {
     throw std::runtime_error("PE-header signature is not 0x00004550");
   }
 
-  // machine
   uint16_t machine = extract16(pe_header + 4);
   if (machine != 0x8664) {
     throw std::runtime_error("Only DLLs for x64 supported");
   }
 
-  // number of sections
   uint16_t number_of_sections = extract16(pe_header + 6);
 
-  // sizeof optional header
   uint16_t sizeof_optional_header = extract16(pe_header + 20);
 
-  // magic
   uint16_t magic = extract16(pe_header + 24);
   if (magic != 0x10b && magic != 0x20b) {
     throw std::runtime_error("MAGIC is not 0x010b or 0x020b");
   }
 
-  ///////////////////////////////////////////////////////////////////////
-  // Analyze tail of optional header
   constexpr int coff_header_size = 24;
 
   unsigned char const *const tail_of_optional_header =
@@ -253,8 +229,6 @@ static inline uint64_t get_lib_size(char const *const blob) {
     throw std::runtime_error("Optional header not zero-padded");
   }
 
-  ///////////////////////////////////////////////////////////////////////
-  // Analyze last section header
   constexpr int section_header_size = 40;
   unsigned char const *const last_section_header =
       tail_of_optional_header + section_header_size * (number_of_sections - 1);
@@ -304,7 +278,6 @@ public:
     FreeLibrary(static_cast<HMODULE>(library));
     fs::permissions(path, fs::perms::owner_all);
     if (fs::remove_all(path.remove_filename(), ec) != 2 || ec)
-      // one directory and one temporary file should have been deleted
       throw std::runtime_error("Directory delete failed");
 
     lib_to_path.erase(library);
@@ -315,7 +288,7 @@ private:
 };
 #endif
 
-} // namespace detail
+}
 
 class kernel_library {
 public:
@@ -351,19 +324,15 @@ static inline kernel_library load_dl_from_data(char const *const data,
 #else
   std::error_code ec;
 
-  // Windows DLL cannot be deleted while in use
   if (fs::remove_all(filename.remove_filename(), ec) != 2 || ec)
-    // one directory and one temporary file should have been deleted
     throw std::runtime_error("Directory delete failed");
 #endif
 
   return so;
 }
 
-} // namespace detail
+}
 
-/// Load kernel library and return a handle to use the library.
-/// \param [in] name The name of the library.
 static inline kernel_library load_kernel_library(const std::string &name) {
   std::ifstream ifs;
   ifs.open(name, std::ios::in | std::ios::binary);
@@ -375,17 +344,12 @@ static inline kernel_library load_kernel_library(const std::string &name) {
   return detail::load_dl_from_data(buffer_string.c_str(), buffer_string.size());
 }
 
-/// Load kernel library whose image is alreay in memory and return a handle to
-/// use the library.
-/// \param [in] image A pointer to the image in memory.
 static inline kernel_library load_kernel_library_mem(char const *const image) {
   const size_t size = detail::get_lib_size(image);
 
   return detail::load_dl_from_data(image, size);
 }
 
-/// Unload kernel library.
-/// \param [in,out] library Handle to the library to be closed.
 static inline void unload_kernel_library(const kernel_library &library) {
 #ifdef _WIN32
   detail::path_lib_record::remove_lib(library);
@@ -414,9 +378,6 @@ private:
   dpct::kernel_functor ptr;
 };
 
-/// Find kernel function in a kernel library and return its address.
-/// \param [in] library Handle to the kernel library.
-/// \param [in] name Name of the kernel function.
 static inline dpct::kernel_function
 get_kernel_function(const kernel_library &library, const std::string &name) {
 #ifdef _WIN32
@@ -432,15 +393,6 @@ get_kernel_function(const kernel_library &library, const std::string &name) {
   return fn;
 }
 
-/// Invoke a kernel function.
-/// \param [in] function kernel function.
-/// \param [in] queue SYCL queue used to execute kernel
-/// \param [in] groupRange SYCL group range
-/// \param [in] localRange SYCL local range
-/// \param [in] localMemSize The size of local memory required by the kernel
-///             function.
-/// \param [in] kernelParams Array of pointers to kernel arguments.
-/// \param [in] extra Extra arguments.
 static inline void invoke_kernel_function(const dpct::kernel_function &function,
                                           sycl::queue &queue,
                                           sycl::range<3> groupRange,
@@ -451,31 +403,6 @@ static inline void invoke_kernel_function(const dpct::kernel_function &function,
            localMemSize, kernelParams, extra);
 }
 
-/// Utility class for launching SYCL kernels through kernel
-/// function wrapper.
-/// For example:
-/// A SYCL kernel function:
-///   void kernel_func(int *ptr, sycl::nd_item<3> item);
-/// Kernel function wrapper:
-///   void kernel_func_wrapper(int *ptr) {
-///     sycl::queue queue = *dpct::kernel_launcher::_que;
-///     unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
-///     sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
-///     queue.parallel_for(
-///       nr,
-///       [=](sycl::nd_item<3> item_ct1) {
-///         kernel_func(ptr, item_ct1);
-///       });
-///   }
-/// Then launch the kernel through wrapper like:
-///   typedef void(*fpt)(int *);
-///   fpt fp = kernel_func_wrapper;
-///   dpct::kernel_launcher::launch(fp, dpct::dim3(1), dpct::dim3(1), 0, 0,
-///   device_ptr);
-/// If the origin function type is erased, then need to register it first:
-///   void *fp = (void *)wrapper_register(&kernel_func_wrapper).get();
-///   dpct::kernel_launcher::launch(fp, dpct::dim3(1), dpct::dim3(1), args, 0,
-///   0);
 class kernel_launcher {
   template <typename FuncT, typename ArgSelector, std::size_t... Index>
   static void launch_helper(FuncT &&func, ArgSelector &selector,
@@ -497,20 +424,14 @@ class kernel_launcher {
   static inline std::mutex kernel_function_ptr_map_mutex;
 
 public:
-  /// Variables for storing execution configuration.
   static inline thread_local sycl::queue *_que = nullptr;
   static inline thread_local sycl::nd_range<3> _nr = sycl::nd_range<3>();
   static inline thread_local unsigned int _local_mem_size = 0;
-  /// Map for retrieving launchable functor from a raw pointer.
   static inline std::map<
       const void *,
       std::function<void(dim3, dim3, void **, unsigned int, queue_ptr)>>
       kernel_function_ptr_map = {};
 
-  /// Registers a kernel function pointer with a corresponding launchable
-  /// functor.
-  /// \param [in] func Pointer to the kernel function.
-  /// \param [in] launcher Functor to handle kernel invocation.
   static void register_kernel_ptr(
       const void *func,
       std::function<void(dim3, dim3, void **, unsigned int, queue_ptr)>
@@ -518,17 +439,6 @@ public:
     std::lock_guard<std::mutex> lock(kernel_function_ptr_map_mutex);
     kernel_function_ptr_map[func] = std::move(launcher);
   }
-  /// Launches a kernel function with arguments provided directly through
-  /// kernel function wrapper.
-  /// \tparam FuncT Type of the kernel function wrapper.
-  /// \tparam ArgsT Types of kernel arguments.
-  /// \param [in] func Pointer to the kernel function wrapper.
-  /// \param [in] group_range SYCL group range.
-  /// \param [in] local_range SYCL local range.
-  /// \param [in] local_mem_size The size of local memory required by the kernel
-  /// function.
-  /// \param [in] que SYCL queue used to execute kernel.
-  /// \param [in] args Kernel arguments.
   template <typename FuncT, typename... ArgsT>
   static std::enable_if_t<std::is_invocable_v<FuncT *, ArgsT...>, void>
   launch(FuncT *func, dim3 group_range, dim3 local_range,
@@ -536,14 +446,6 @@ public:
     set_execution_config(group_range, local_range, local_mem_size, que);
     func(args...);
   }
-  /// Launches a kernel function through registered kernel function wrapper.
-  /// \param [in] func Pointer to the registered kernel function wrapper.
-  /// \param [in] group_range SYCL group range.
-  /// \param [in] local_range SYCL local range.
-  /// \param [in] args Array of pointers to kernel arguments.
-  /// \param [in] local_mem_size The size of local memory required by the kernel
-  /// function.
-  /// \param [in] que SYCL queue used to execute kernel.
   static void launch(const void *func, dim3 group_range, dim3 local_range,
                      void **args, unsigned int local_mem_size, queue_ptr que) {
     std::lock_guard<std::mutex> lock(kernel_function_ptr_map_mutex);
@@ -554,16 +456,6 @@ public:
     }
     (Iter->second)(group_range, local_range, args, local_mem_size, que);
   }
-  /// Launches a kernel function with packed arguments through kernel
-  /// function wrapper.
-  /// \tparam FuncT Type of the kernel function wrapper.
-  /// \param [in] func Pointer to the kernel function wrapper.
-  /// \param [in] group_range SYCL group range.
-  /// \param [in] local_range SYCL local range.
-  /// \param [in] args Array of pointers to kernel arguments.
-  /// \param [in] local_mem_size The size of local memory required by the kernel
-  /// function.
-  /// \param [in] que SYCL queue used to execute kernel.
   template <typename FuncT>
   static std::enable_if_t<std::is_function_v<FuncT>, void>
   launch(FuncT *func, dim3 group_range, dim3 local_range, void **args,
@@ -575,44 +467,26 @@ public:
   }
 };
 
-/// Helper class to register and invoke kernel functions through a wrapper.
 template <typename F> class wrapper_register;
 template <typename Ret, typename... Args>
 class wrapper_register<Ret (*)(Args...)> {
 public:
   typedef Ret (*FT)(Args...);
   FT func;
-  /// Constructor to register a kernel function pointer.
-  /// \param [in] fp Pointer to the kernel function.
   wrapper_register(FT fp) : func(fp) {
     kernel_launcher::register_kernel_ptr((void *)func, *this);
   }
-  /// Invokes the kernel function through the stored kernel function wrapper.
-  /// \param [in] group_range SYCL group range.
-  /// \param [in] local_range SYCL local range.
-  /// \param [in] args Array of pointers to kernel arguments.
-  /// \param [in] local_mem_size The size of local memory required by the kernel
-  /// function.
-  /// \param [in] que SYCL queue used to execute kernel.
   void operator()(dim3 group_range, dim3 local_range, void **args,
                   unsigned int local_mem_size, queue_ptr que) {
     kernel_launcher::launch(func, group_range, local_range, args,
                             local_mem_size, que);
   }
-  /// Retrieves the original kernel function pointer.
-  /// \return The original kernel function pointer.
   const FT &get() const noexcept { return func; }
-  /// Implicit conversion to the original kernel function pointer.
-  /// \return The original kernel function pointer.
   operator FT() const noexcept { return func; }
 };
-/// Deduction guide for wrapper_register.
 template <typename Ret, typename... Args>
 wrapper_register(Ret (*)(Args...)) -> wrapper_register<Ret (*)(Args...)>;
 
-/// Find image wrapper in a kernel library and return its address.
-/// \param [in] library Handle to the kernel library.
-/// \param [in] name Name of the target image wrapper.
 static inline dpct::image_wrapper_base_p
 get_image_wrapper(dpct::kernel_library &library, const std::string &name) {
 #ifdef _WIN32
@@ -628,5 +502,5 @@ get_image_wrapper(dpct::kernel_library &library, const std::string &name) {
   return fn;
 }
 
-} // namespace dpct
-#endif // __DPCT_KERNEL_HPP__
+}
+#endif

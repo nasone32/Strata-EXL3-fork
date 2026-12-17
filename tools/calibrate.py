@@ -34,17 +34,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 
-MIN_GAIN = 0.03                    # a setting must beat the default by this much to be kept
-PCIE_FRACS = (0.0, 0.2, 0.35, 0.55, 0.75, 0.9, 1.0)   # 1.0: every miss over PCIe, the CPU pool gets no expert
+MIN_GAIN = 0.03
+PCIE_FRACS = (0.0, 0.2, 0.35, 0.55, 0.75, 0.9, 1.0)
 SPEC_MIN_PS = (0.3, 0.5, 0.7)
-SWEEP_ROUNDS = 3                   # how many times the sweep visits each value (see `sweep`)
-# the adaptive tier's candidates (every, swaps, decay) against the engine's own (None): swapping more and remembering
-# longer, the rest of the set as the engine has it
+SWEEP_ROUNDS = 3
 ADAPT_CANDIDATES = (None, ("1", "80", "0.97"), ("1", "160", "0.97"))
 ADAPT_FLAGS = ("--adapt-every", "--adapt-swaps", "--adapt-decay")
 MAX_NEW = 128
-# the expert tier follows a text over some windows: 128-token answers end before it shows (on a Xeon E5-2673 v3 with
-# DDR3, every 1 / 160 / 0.97 measured +0.7% with 128 tokens and +7.9% with 512-token answers), so its step uses these
 TIER_MAX_NEW = 512
 PROMPTS = (
     "Write a Python function that merges two sorted lists into one sorted list, with a docstring and two tests.",
@@ -203,7 +199,7 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
     t0 = time.time()
     report: dict = {}
     say("  Loading the model for the measurements ...")
-    base_args = apply(base_args, {})                   # the product defaults: what the measurements must beat
+    base_args = apply(base_args, {})
     eng = start_engine(base_args)
     try:
         info = dict(getattr(eng, "info", {}) or {})
@@ -212,15 +208,12 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
         d_workers = int(info.get("pool_workers", 0)) or None
         s = Session(eng, ids_list)
         s.warm_up()
-        # 1. the PCIe share, at the default draft floor
         by_pcie = sweep(s, sorted(set(PCIE_FRACS) | {round(d_pcie, 2)}), {"spec_min_p": d_minp}, "pcie_frac",
                         "PCIe share", say)
         best_pcie = max(by_pcie, key=lambda k: statistics.median(by_pcie[k]))
-        # 2. the draft floor, at that share
         by_minp = sweep(s, sorted(set(SPEC_MIN_PS) | {round(d_minp, 2)}), {"pcie_frac": best_pcie}, "spec_min_p",
                         "draft floor", say)
         best_minp = max(by_minp, key=lambda k: statistics.median(by_minp[k]))
-        # 3. the winner against the default, interleaved, the same number of rounds
         dflt, cand = (round(d_pcie, 2), round(d_minp, 2)), (best_pcie, best_minp)
         confirm = {dflt: [], cand: []}
         if cand != dflt:
@@ -239,7 +232,6 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
         settings["--pcie-frac"] = f"{chosen[0]:.2f}"
         settings["--spec-min-p"] = f"{chosen[1]:.2f}"
     base_rate = statistics.median(confirm[chosen]) if confirm.get(chosen) else None
-    # 4. fewer CPU workers (a restart each), with the chosen settings
     if d_workers and len(worker_candidates(d_workers, extra_workers)) > 1:
         tuned = with_arg(with_arg(base_args, "--pcie-frac", f"{chosen[0]:.2f}"), "--spec-min-p", f"{chosen[1]:.2f}")
         by_workers = {}
@@ -263,7 +255,6 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, extra_worke
             base_rate = statistics.median(by_workers[w_best])
         elif by_workers.get(d_workers):
             base_rate = statistics.median(by_workers[d_workers])
-    # 5. the adaptive expert tier (a restart each), with everything chosen so far
     tuned = apply(base_args, settings)
     by_adapt = {}
     for cand in ADAPT_CANDIDATES:
@@ -302,7 +293,7 @@ def restart(start_engine, args, what, say, report):
     nothing measured.)"""
     try:
         return start_engine(args)
-    except Exception as e:  # noqa: BLE001 - whatever the start raised (RuntimeError, EngineDied, OSError ...)
+    except Exception as e:
         why = str(e).strip().splitlines()[0][:300] if str(e).strip() else type(e).__name__
         say(f"    the engine did not start for {what}: {why} - this candidate is dropped, the earlier results are kept")
         report.setdefault("failed_starts", {})[what] = why
@@ -322,7 +313,7 @@ def close(eng):
         proc.kill()
 
 
-DEFAULTS = {"--pcie-frac": None, "--spec-min-p": "0.5", "--pool-workers": None,   # None: the engine's own choice
+DEFAULTS = {"--pcie-frac": None, "--spec-min-p": "0.5", "--pool-workers": None,
             "--adapt-every": None, "--adapt-swaps": None, "--adapt-decay": None}
 
 

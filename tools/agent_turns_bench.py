@@ -30,7 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ab_engine import wait_ready  # noqa: E402
+from ab_engine import wait_ready
 
 SYSTEM = ("You are an autonomous coding agent working in the user's repository. You can read files, search the code, "
           "edit files and run commands with the tools below. Work step by step: read the code you need before changing "
@@ -55,7 +55,6 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}},
 ]
 
-# (name, task, [(tool, argument, what the assistant says before the call)])
 SESSIONS = [
     ("server-option",
      "Add a `--max-queue N` option to the HTTP server that rejects new chat requests with HTTP 503 when N requests are "

@@ -24,10 +24,9 @@ import sys
 from pathlib import Path
 
 ALIGN = 16384
-SYNC_EVERY = 1 << 30      # the output is flushed to the disk every GiB: at most this much (plus a chunk) is ever dirty
+SYNC_EVERY = 1 << 30
 CHUNK = 64 << 20
-LOCK_SUFFIX = ".repack.lock"   # <out>.repack.lock holds the repack's pid while it runs (setup_mac.py and the engine look)
-# GGML type -> (bytes per block, values per block)
+LOCK_SUFFIX = ".repack.lock"
 TYPE_SIZE = {0: (4, 1), 1: (2, 1), 30: (2, 1), 2: (18, 32), 3: (20, 32), 6: (22, 32), 7: (24, 32), 8: (34, 32),
              10: (84, 256), 11: (110, 256), 12: (144, 256), 13: (176, 256), 14: (210, 256), 16: (66, 256),
              17: (74, 256), 18: (98, 256), 19: (50, 256), 20: (18, 32), 21: (110, 256), 22: (82, 256), 23: (136, 256),
@@ -70,7 +69,7 @@ class Reader:
         magic, self.version, nt, nkv = struct.unpack("<4sIQQ", self.f.read(24))
         if magic != b"GGUF":
             sys.exit(f"{path}: not a GGUF file")
-        self.kv = []                                    # (key, raw bytes of the whole entry)
+        self.kv = []
         self.align = 32
         for _ in range(nkv):
             start = self.f.tell()
@@ -100,7 +99,7 @@ class Reader:
             t["bytes"] = ne // q * b
             t["src"] = self
             t["abs"] = self.data + t["off"]
-        nocache(self.f)                                 # the header is read; the tensors' bytes are read once, uncached
+        nocache(self.f)
 
     def _str(self) -> str:
         n = struct.unpack("<Q", self.f.read(8))[0]
@@ -141,7 +140,7 @@ def verify(out: Path, data0: int, order: list) -> list[str]:
     bad = []
     with open(out, "rb") as o:
         nocache(o)
-        r = Reader(out)                                # the output's own table, as a reader sees it
+        r = Reader(out)
         table = {t["name"]: t for t in r.tensors}
         for i, t in enumerate(order):
             mine = table.get(t["name"])
@@ -195,8 +194,6 @@ def main() -> int:
     lock = a.out.with_name(a.out.name + LOCK_SUFFIX)
     lock.write_text(str(os.getpid()))
     atexit.register(lambda: lock.unlink() if lock.exists() else None)
-    # unbuffered writes (a write() is a write), uncached, flushed every SYNC_EVERY bytes: the dirty pages stay a chunk or two,
-    # wherever the other programs' memory stands (the old buffered, cached write left 2+ GB dirty and filled the RAM)
     with open(tmp, "wb", buffering=0) as o:
         nocache(o)
         write_all(o, head)

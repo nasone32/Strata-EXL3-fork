@@ -1,13 +1,3 @@
-// src/kernels/cpu/pool_stress.cpp - issue #29: the expert pool under the load a big-VRAM card gives it.
-//
-// With most experts resident on the GPU, many layers hand the pool nothing, the workers go to sleep in the middle
-// of a request, and the next tiny batch (one or two experts) is often finished by the host and the awake workers
-// before a sleeper has even woken.  That late wake-up is what the park/claim protocol has to survive.  This drives
-// hundreds of thousands of such batches - 0-4 jobs, run() and run_split(), with pauses long enough for the workers
-// to sleep - and checks that every batch returns, with every job's output written.  A watchdog thread turns a
-// hang into a failure instead of a frozen test.
-//
-//   pool_stress [seconds]        (default 20)
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 
@@ -46,7 +36,6 @@ int main(int argc, char** argv) {
     cpu::ExpertPool pool;
     std::printf("pool_stress: %d workers + host, %.0f s\n", pool.workers(), seconds);
 
-    // the watchdog: a batch that does not return within 10 s is a hang
     std::atomic<long long> beat{0};
     std::atomic<bool> finished{false};
     std::thread dog([&] {
@@ -70,7 +59,6 @@ int main(int argc, char** argv) {
     long long batches = 0, sleeps = 0, missed = 0;
     const auto t0 = std::chrono::steady_clock::now();
     while (std::chrono::steady_clock::now() - t0 < std::chrono::duration<double>(seconds)) {
-        // now and then a gap long enough for every worker to go to sleep (the pool sleeps after 20 ms)
         if (rng() % 64 == 0) {
             std::this_thread::sleep_for(std::chrono::milliseconds(21 + (int) (rng() % 10)));
             ++sleeps;

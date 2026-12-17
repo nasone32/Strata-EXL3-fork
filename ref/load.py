@@ -24,14 +24,12 @@ import sys
 import numpy as np
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent / "tools"))
-from gguf_reader import GGUFFile                     # noqa: E402
-from gguf_writer import dequantize_q2_0              # noqa: E402
+from gguf_reader import GGUFFile
+from gguf_writer import dequantize_q2_0
 
-# gguf-py names differ from our reader's names in a few places; map only what differs.
 _GGUF_PY_NAME = {"Q4_0": "Q4_0", "Q8_0": "Q8_0", "Q4_K": "Q4_K", "Q5_K": "Q5_K", "Q6_K": "Q6_K",
                  "Q3_K": "Q3_K", "IQ4_NL": "IQ4_NL", "IQ4_XS": "IQ4_XS", "Q5_0": "Q5_0"}
 
-# (elements per block, bytes per block) - mirrors block_geometry() in src/artifact/gguf_reader.cpp
 GEOM = {"F32": (1, 4), "F16": (1, 2), "BF16": (1, 2),
         "Q4_0": (32, 18), "Q5_0": (32, 22), "Q8_0": (32, 34), "IQ4_NL": (32, 18),
         "Q3_K": (256, 110), "Q4_K": (256, 144), "Q5_K": (256, 176), "Q6_K": (256, 210),
@@ -76,10 +74,6 @@ def _discover_shards(path) -> list[pathlib.Path]:
         return [pathlib.Path(p) for p in path]
     p = pathlib.Path(path)
     if p.is_dir():
-        # A directory is ambiguous in practice: the project root holds BOTH the model shards (in a
-        # subdirectory) and an unrelated `mmproj-*.gguf`.  Globbing `*.gguf` there silently loaded
-        # the multimodal projector instead of the model.  So prefer an explicit shard set, accept a
-        # single unambiguous file, and REFUSE to guess otherwise.
         shards = sorted(p.glob("*-[0-9][0-9][0-9][0-9][0-9]-of-[0-9][0-9][0-9][0-9][0-9].gguf"))
         if shards:
             totals = {re.match(r"^.*-(\d{5})-of-(\d{5})\.gguf$", s.name).group(2) for s in shards}
@@ -124,9 +118,8 @@ class Gguf:
                 if t.name in self._by_name:
                     raise ValueError(f"{sp.name}: duplicate tensor {t.name} across shards")
                 self._by_name[t.name] = (i, t)
-        self.g = self.shards[0][0]           # metadata / directory / alignment live in shard 1
+        self.g = self.shards[0][0]
 
-    # ---- raw bytes
     def _raw(self, name: str, nbytes: int, byte_offset: int = 0) -> bytes:
         i, t = self._by_name[name]
         gf, fh = self.shards[i]
@@ -140,7 +133,6 @@ class Gguf:
         el, by = GEOM[t.type_name]
         return t.shape[0] // el * by
 
-    # ---- full tensors
     def tensor(self, name: str) -> np.ndarray:
         """Dequantize a whole tensor to FP32, shape as GGUF order reversed to (out, in[, experts])."""
         t = self.info(name)
@@ -149,10 +141,8 @@ class Gguf:
             raise ValueError(f"{name}: {t.elements} not a multiple of block {el}")
         raw = np.frombuffer(self._raw(name, t.elements // el * by), dtype=np.uint8)
         flat = _dequant_flat(t.type_name, raw)
-        # GGUF dim 0 varies fastest; numpy's last axis does, so reverse and transpose to (out, in).
         return flat.reshape(tuple(reversed(t.shape)))
 
-    # ---- the lazy row path
     def rows(self, name: str, idx) -> np.ndarray:
         """Gather specific ROWS of a 2-D tensor without decoding the rest of it.
 
@@ -182,7 +172,6 @@ class Gguf:
             out[k] = _dequant_flat(t.type_name, raw)
         return out
 
-    # ---- the lazy path
     def expert(self, name: str, expert_id: int) -> np.ndarray:
         """One expert out of a fused `[in, out, experts]` tensor, WITHOUT touching the others.
 
@@ -201,7 +190,6 @@ class Gguf:
         per_expert = in_f * out_f
         if per_expert % el:
             raise ValueError(f"{name}: per-expert element count {per_expert} not a multiple of {el}")
-        # byte offset of expert e: whole experts before it, in blocks
         start = expert_id * (per_expert // el) * by
         raw = np.frombuffer(self._raw(name, per_expert // el * by, start), dtype=np.uint8)
         flat = _dequant_flat(t.type_name, raw)

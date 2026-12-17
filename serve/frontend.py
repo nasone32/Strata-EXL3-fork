@@ -31,7 +31,6 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 LOGGER = logging.getLogger(__name__)
 
 
-# ------------------------------------------------------------------------------------------------ template
 class TemplateRequestError(jinja2.exceptions.TemplateError, ValueError):
     """The template refused the request's messages (e.g. "No user query found in messages."): a ValueError, so the
     client gets a 400 with the template's message instead of a dropped connection (#365)."""
@@ -56,8 +55,6 @@ class ChatTemplate:
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
-        # Do not use completed empty assistant turns as examples for the next reply. Keep the final message.
-        # (#843.  STRATA_KEEP_EMPTY_TURNS=1 renders them as before.)
         messages = [m for i, m in enumerate(messages)
                     if i == len(messages) - 1 or os.environ.get("STRATA_KEEP_EMPTY_TURNS") == "1" or not (isinstance(m, dict) and m.get("role") == "assistant"
                                                       and not _text_of(m.get("content")).strip()
@@ -71,9 +68,7 @@ class ChatTemplate:
         def render(messages, tools=None):
             try:
                 return self.render(messages, tools=tools)
-            except Exception as exc:                # noqa: BLE001 - a hint only: never stop the server for a probe
-                # A template may reject a role or feature (a custom one may fail in any way): the feature is off,
-                # discovery still answers for the others, and the start-up goes on.
+            except Exception as exc:
                 LOGGER.debug("chat template capability probe failed: %s", exc, exc_info=True)
                 return ""
 
@@ -91,8 +86,6 @@ class ChatTemplate:
             replies = [f"strata_caps_result_{i}" for i in range(count)]
             messages += [{"role": "tool", "content": reply} for reply in replies] + [user]
             prompt = render(messages, tools)
-            # Instructions include example XML and literal tag names, which are not model output. Parse only
-            # complete calls to our probe functions, using the same body parser as OutputParser.
             bodies = re.findall(r"<tool_call>\s*(<function=strata_caps_call_\d+>.*?</function>)\s*</tool_call>",
                                 prompt, re.S)
             try:
@@ -113,8 +106,6 @@ class ChatTemplate:
                 "supports_preserve_reasoning": "strata_caps_reasoning" in render(history)}
 
 
-# ------------------------------------------------------------------------------------------------ requests
-# The content-part types the readers take as text (a part with no type that has a "text" field reads as text too)
 TEXT_PARTS = ("text", "input_text", None)
 
 
@@ -129,8 +120,6 @@ def _text_of(content) -> str:
 
 IMAGE_PARTS = ("image_url", "input_image", "image")
 
-# Thinking levels.  The model's template knows low, medium and xhigh (its default; "high" means xhigh), and
-# enable_thinking=false for none.  Clients spell these many ways; everything maps onto those four.
 EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false": None,
           "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 
@@ -193,10 +182,6 @@ def _parts_of(content):
     return items
 
 
-# The blocks a messages request may carry: text, the image parts, thinking, tool_use and tool_result.
-# redacted_thinking is allowed only to be dropped without an error: another server's encrypted reasoning, which
-# carries nothing this server can read - the same reason responses.py's _reasoning_text gives for another server's
-# encrypted_content.
 ANTHROPIC_BLOCKS = ("text",) + IMAGE_PARTS + ("thinking", "tool_use", "tool_result", "redacted_thinking")
 
 
@@ -232,28 +217,15 @@ def images_of(messages: list[dict]) -> list[str]:
             for item in m["content"] if item.get("type") == "image"]
 
 
-# #537: a literal <think> / </think> inside a message's text is plain text, not the model's reasoning markers.  The
-# tokenizer matches those two strings as their special tokens everywhere (GGUF token type 4, as llama.cpp does), so
-# a user quoting "</think>" used to hand the model a real end-of-reasoning token.  Before the template is rendered
-# they are swapped for these private-use characters, and the server encodes the spans they mark as ordinary text.
 THINK_TAGS = {"<think>": "\U000F0E01", "</think>": "\U000F0E02"}
 THINK_OPEN = "<think>"
-# #554: the vision markers the same way.  They are special tokens only where the template writes them for an image
-# item; the same strings in a message's text (an agent reading chat_template.jinja, a tool result quoting it) became
-# the same special ids, so text with <|vision_start|><|image_pad|> before a picture took that picture's embeddings
 VISION_TAGS = {"<|vision_start|>": "\U000F0E03", "<|image_pad|>": "\U000F0E04", "<|vision_end|>": "\U000F0E05",
                "<|video_pad|>": "\U000F0E06"}
-# #2026: `</tool_call>` the same way.  A user asking for the string verbatim handed the model the real end-of-call token
-# (type 4, matched everywhere); it copied that token into its answer and the reply came back empty.  An assistant
-# message keeps its own: a client replaying the model's raw call text sends the tokens the model wrote.
-# 0.1.44: `<tool_call>`, `<tool_response>` and `</tool_response>` are type 4 too (ids 248058, 248066, 248070), so a quoted
-# one handed the model the real call / tool-result marker in the same way (found by 47Hunter47 in #2026).  The template
-# writes the tool-result markers around a tool message itself; only the text inside a message is marked.
 TOOL_LITERAL_TAGS = {"</tool_call>": "\U000F0E07", "<tool_call>": "\U000F0E08", "<tool_response>": "\U000F0E09",
                      "</tool_response>": "\U000F0E0A"}
 LITERAL_TAGS = {**THINK_TAGS, **VISION_TAGS, **TOOL_LITERAL_TAGS}
 THINK_MARKS = {v: k for k, v in LITERAL_TAGS.items()}
-CONTROL_MARK0 = 0xF0E10      # the control tokens' marks start here, clear of the two sets above
+CONTROL_MARK0 = 0xF0E10
 
 
 def literal_tags(controls) -> dict[str, str]:
@@ -322,7 +294,7 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
     if not (len(body) >= len(o) + len(c) and body.startswith(o) and body.endswith(c)):
         return None
     if not (texts[0].lstrip().startswith(o) and texts[-1].rstrip().endswith(c)):
-        return None          # the pair is split across parts: mark it all, as before
+        return None
     if len(content) == 1:
         return [{**content[0], "text": wrap(texts[0], True, True)}]
     return ([{**content[0], "text": wrap(texts[0], True, False)}] +
@@ -358,7 +330,7 @@ def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: di
     if not _has_tag(messages, tags) and not _has_tag(tools, tags):
         return messages, tools, False
     out = []
-    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
+    own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}
     for m in messages:
         m = dict(m)
         content = m.get("content")
@@ -402,11 +374,6 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
     return "".join(out), spans
 
 
-# Config "env_to_user" (opt-in): opencode writes its <env> block (working directory, today's date) near the START of
-# the system message, before ~40K characters of instructions and tool definitions that are the same in every session.
-# The prefix cache only reuses a prompt's start, so a new folder or a new day read all of it again (~14K tokens, 8-11 s).
-# Moved to the front of the first user message, the system turn (and the tools the template writes into it) is the same
-# for every session and the disk prefix cache restores it.  The model still sees the same lines, one turn later.
 ENV_TO_USER = False
 _ENV_BLOCK = re.compile(r"(?:[^\n]*environment you are running in:\n)?<env>\n.*?\n</env>\n?", re.S)
 
@@ -463,7 +430,7 @@ def _object_list(value, name: str) -> list[dict]:
     return value
 
 
-_TOOL_ORDERS: "OrderedDict[frozenset, tuple]" = OrderedDict()   # a set of tool names -> the order it first came in
+_TOOL_ORDERS: "OrderedDict[frozenset, tuple]" = OrderedDict()
 _TOOL_ORDERS_LOCK = threading.Lock()
 _TOOL_ORDERS_MAX = 64
 
@@ -516,8 +483,6 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
             raise ValueError(f"tools[{i}] has no name: each tool must be {shape}")
         schema = fn.get(key)
         if schema is not None and not isinstance(schema, dict):
-            # it reached parse_tool_call and the stream parser as the tool's schema, whose .get("properties") raised
-            # AttributeError in the request thread - after the 200 and whatever the model had said before the call
             raise ValueError(f'tools[{i}] ({fn["name"]}): "{key}" must be an object (the JSON schema of its '
                              f"parameters), not {type(schema).__name__}")
     return _stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
@@ -547,7 +512,6 @@ def openai_to_messages(req: dict, *, keep_tool_ids: bool = False) -> tuple[list[
         role = m.get("role")
         if role == "developer":
             role = "system"
-        # an image is read in a user, tool or assistant message; the system prompt takes text only, as _text_of reads
         images = role in ("user", "tool", "assistant")
         content = _check_parts(m.get("content"), f"messages[{i}].content",
                                TEXT_PARTS + IMAGE_PARTS if images else TEXT_PARTS)
@@ -570,12 +534,9 @@ def openai_to_messages(req: dict, *, keep_tool_ids: bool = False) -> tuple[list[
     tools = [t.get("function", t) if t.get("type") == "function" else t
              for t in _tool_list(req.get("tools"), "function")] or None
     kwargs = {}
-    # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     given = req.get("reasoning_effort")
-    # `false` is a level (thinking off, effort_kwargs): an `or` between the two fields dropped it
     kwargs.update(effort_kwargs(given if given is not None and given != "" else reasoning.get("effort")))
-    # the vLLM / llama.cpp convention: {"chat_template_kwargs": {"enable_thinking": false, "reasoning_effort": "low"}}
     for k, v in (req.get("chat_template_kwargs") or {}).items():
         if k == "enable_thinking" and not v:
             kwargs = {"enable_thinking": False}
@@ -647,14 +608,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, *,
                 if keep_tool_ids and block.get("id"):
                     calls[-1]["id"] = block["id"]
             elif kind == "tool_result":
-                # A tool's image (Claude Code's Read of a picture) reaches the encoder like a user's, as the OpenAI
-                # path's tool messages already do; a text-only result is one string, as before.
                 messages.append({"role": "tool", "content": _parts_of(_check_parts(
                     block.get("content"), f"messages[{i}].content[{j}].content", TEXT_PARTS + IMAGE_PARTS))})
                 if keep_tool_ids and block.get("tool_use_id"):
                     messages[-1]["tool_call_id"] = block["tool_use_id"]
         if text or calls or reasoning or parts:
-            # an image sent beside tool results stays in this turn instead of being dropped
             out = {"role": m["role"], "content": _parts_of(parts) if _has_image(parts) else "".join(text)}
             if reasoning:
                 out["reasoning_content"] = "".join(reasoning)
@@ -664,8 +622,6 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, *,
     tools = [{"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}
              for t in _tool_list(req.get("tools"), None)] or None
     kwargs = {}
-    # Anthropic: "thinking": {"type": "disabled"} or {"type": "enabled", "budget_tokens": N};
-    # "output_config": {"effort": "low" | "medium" | "high"}
     thinking = req.get("thinking")
     effort = (req.get("output_config") or {}).get("effort") if isinstance(req.get("output_config"), dict) else None
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
@@ -675,17 +631,10 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True, *,
     elif isinstance(thinking, dict) and thinking.get("budget_tokens"):
         kwargs.update(budget_effort(thinking["budget_tokens"]))
     elif thinking is None and not req.get("reasoning_budget_tokens") and not think_unasked:
-        # Opt-in (the config's "anthropic_thinking": "on_request"; the default thinks as 0.1.31 did, since a
-        # client that never asks would otherwise lose the thinking on every turn).  Anthropic's thinking is
-        # opt-in there. Claude Code's helper calls (a session title, a topic check) ask for none
-        # and allow a few dozen tokens, which the model otherwise spent thinking and answered with no text at all.
-        # A config's reasoning_effort still applies: Service.with_shared sets output_config before this runs.  A
-        # request that gives its own reasoning_budget_tokens (#123) asks for thinking, so it thinks as before.
         kwargs["enable_thinking"] = False
     return _env_to_user(_late_system_to_user(messages)), tools, kwargs
 
 
-# ------------------------------------------------------------------------------------------------ output parser
 @dataclass
 class ToolCall:
     name: str
@@ -695,7 +644,7 @@ class ToolCall:
 
 @dataclass
 class Event:
-    kind: str                     # "reasoning" | "content" | "tool_call"
+    kind: str
     text: str = ""
     call: ToolCall | None = None
 
@@ -802,7 +751,7 @@ def forced_call(tool_choice, tools: list[dict] | None, *, hy4_tools: bool = Fals
     names = {t.get("name") for t in tools or [] if isinstance(t, dict)}
     if kind in ("auto", "none"):
         return None
-    if kind == "required" and len(names) == 1:     # one tool to call: name it, the model cannot invent another
+    if kind == "required" and len(names) == 1:
         kind, name = "named", next(iter(names))
     if kind == "required" and names:
         return HY4_CALLS_START + HY4_CALL_START if hy4_tools else CALL_START + "\n<function="
@@ -880,7 +829,7 @@ def parse_tool_call(body: str, schema: dict | None = None) -> ToolCall:
     body = body.strip()
     if not body.startswith("<function=") or ">" not in body:
         raise ValueError("malformed tool call: " + body[:80])
-    name = body[len("<function="):body.index(">")].strip()      # `<function= capture>`: the model's stray space
+    name = body[len("<function="):body.index(">")].strip()
     rest = body[body.index(">") + 1:]
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
     args = {}
@@ -943,7 +892,7 @@ def parse_hy4_calls(body: str, schemas: dict) -> list[ToolCall]:
     return calls if not body else []
 
 
-RCALL_MAX = 32768        # the most of a `<tool_call>` inside the reasoning that is held while waiting for its end (#804)
+RCALL_MAX = 32768
 
 
 class OutputParser:
@@ -955,39 +904,19 @@ class OutputParser:
         self.state = "reasoning" if thinking else "content"
         self.buf = ""
         self.lead = False
-        # a template that does not pre-write the opening <think> (MiMo's generation prompt is only
-        # <|im_start|>assistant\n) has the model open its own thinking with that marker.  While this is True the
-        # stream's first tag is still allowed to arrive: it is structural (every template writes its own around
-        # reasoning_content again) and is consumed in feed(), never emitted as reasoning text - a client that
-        # sends the reasoning back must re-render the turn the model wrote, not "<think><think>".
         self.opener = thinking
-        # set when that marker was actually consumed: the model opened its own thinking.  Such a family's
-        # template renders the answer straight after </think> (no blank line of its own), so the parser keeps
-        # the model's own leading newlines - after </think>, around a call - as the answer's text instead of
-        # dropping them for the template to re-write (a template that PRE-wrote the marker re-writes that blank
-        # line, and for those streams nothing changes).
         self.self_opened = False
         self.schemas = {t.get("name"): t for t in tools or []}
         self.hy4_tools = hy4_tools
         self.call_start = HY4_CALLS_START if hy4_tools else CALL_START
-        # stream_tools: a tool call is also reported while it is being written - "tool_start" (its name and id) as
-        # soon as the name is known, then "tool_args" pieces of its JSON arguments (string parameters character by
-        # character; other types whole, once complete) - before the final "tool_call".  Without it, a client sees
-        # nothing until the call is complete, which for a large file write can be many minutes.
         self.stream_tools = stream_tools
-        # #804/#1058: calls found inside the reasoning wait here as [raw text, ToolCall | None] until the turn shows
-        # they were acts: only whitespace (or more calls) after them, then the end of the turn or `</think>`.  The
-        # reasoning text before them is tracked (code fence, inline code, current line) to tell an act from a quote.
         self.pending: list[list] = []
-        self.rescued = 0             # calls delivered from the reasoning
-        self.refused = 0             # declared calls kept as reasoning text (quoted, or the turn was cut)
+        self.rescued = 0
+        self.refused = 0
         self.fence, self.line, self.ticks = "", "", 0
-        # recover (opt-in, the config's "tool_call_recovery"): a declared tool's call written next to the template's
-        # form is the call - `<parameter=NAME>` as the opener, JSON inside <tool_call>, a bare <function=NAME> at the
-        # start of a line outside code, or a second call in the same <tool_call> (which otherwise merges into one).
         self.recover = recover and not hy4_tools
-        self.bare = False            # the call being read opened with <function= alone (no <tool_call> around it)
-        self.batch = False           # the call being finished is followed by another in the same wrapper
+        self.bare = False
+        self.batch = False
         self._reset_scan()
 
     def _ok_at(self, p: int) -> bool:
@@ -1011,7 +940,6 @@ class OutputParser:
         if after.startswith("{"):
             return "json" if self.schemas else "text"
         if after.startswith("```") or (after and "```".startswith(after)):
-            # #2037: the JSON call inside a Markdown fence (```json ... ```) in the explicit wrapper
             m = _JSON_FENCE.match(after)
             if m:
                 rest = after[m.end():]
@@ -1057,14 +985,10 @@ class OutputParser:
     def _track(self, text: str) -> str:
         """Follow the reasoning text that has gone out: the open code fence, the current line, and the backticks of
         the current paragraph.  Returns the text."""
-        # Most token fragments stay on the current line. Fence and paragraph
-        # bookkeeping happens only when a newline completes that line.
         if "\n" not in text:
             if text:
                 self._line_parts.append(text)
                 if len(self._line_parts) == 64:
-                    # Release small fragment objects in bounded groups. Completed
-                    # blocks are never recopied until the full line is requested.
                     if self._line_blocks is None:
                         self._line_blocks = []
                     self._line_blocks.append("".join(self._line_parts))
@@ -1142,9 +1066,9 @@ class OutputParser:
         return out
 
     def _reset_scan(self):
-        self.sp = 0                  # how much of self.buf (the call body) the scanner has consumed
-        self.ss = "name"             # name -> between -> str|raw -> ... -> done
-        self.scall = None            # the ToolCall being streamed (its id is reused by the final event)
+        self.sp = 0
+        self.ss = "name"
+        self.scall = None
         self.sfirst = True
         self.sval_started = False
         self.sdeclared = {}
@@ -1192,12 +1116,12 @@ class OutputParser:
                     self.sp += len("</function>")
                     self.ss = "done"
                 else:
-                    return out          # a tag still arriving (or trailing text): wait
+                    return out
             elif self.ss == "str":
                 if not self.sval_started:
                     if not rest:
                         return out
-                    if rest[0] == "\n":          # the value's leading newline is not part of it
+                    if rest[0] == "\n":
                         self.sp += 1
                         rest = rest[1:]
                     self.sval_started = True
@@ -1210,9 +1134,8 @@ class OutputParser:
                     self.sp += end + len(PARAM_END)
                     self.ss = "between"
                     continue
-                # an undecided </parameter> (-2) is held from its start, like a tag still arriving
                 safe = rest.find(PARAM_END) if end == -2 else len(rest) - self._hold(rest, (PARAM_END,))
-                if safe > 0 and rest[safe - 1] == "\n":   # may be the trailing newline before </parameter>
+                if safe > 0 and rest[safe - 1] == "\n":
                     safe -= 1
                 if safe > 0:
                     args(json.dumps(rest[:safe])[1:-1])
@@ -1292,8 +1215,6 @@ class OutputParser:
                 else:
                     return out
             elif self.state == "rcall":
-                # #804: a `<tool_call>` inside the reasoning, with tools declared.  It is held whole (never streamed
-                # as a call) until it ends: a declared name is then a tool call, anything else stays reasoning text.
                 body = self.buf[len(CALL_START):]
                 end, think = call_end(body), body.find(THINK_END)
                 if end >= 0 and (think < 0 or think >= end):
@@ -1306,17 +1227,17 @@ class OutputParser:
                         pass
                     raw = self.buf[:len(CALL_START) + end + len(CALL_END)]
                     if call is not None or self.pending:
-                        self.pending.append([raw, call])    # settled by what follows it (see __init__)
+                        self.pending.append([raw, call])
                     else:
                         out.append(Event("reasoning", self._track(raw)))
                     self.buf = body[end + len(CALL_END):]
                     self.state = "reasoning"
-                elif think >= 0:                     # the thinking ended inside it: it never was a call
+                elif think >= 0:
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf[:len(CALL_START) + think])))
                     self.buf = body[think:]
                     self.state = "reasoning"
-                elif len(body) > RCALL_MAX:          # a tag in the prose that never closes: stop holding the thinking back
+                elif len(body) > RCALL_MAX:
                     out += self._release(False)
                     out.append(Event("reasoning", self._track(self.buf)))
                     self.buf = ""
@@ -1325,22 +1246,14 @@ class OutputParser:
                     return out
             elif self.state == "reasoning":
                 if self.opener:
-                    # The thinking's structural opening (#537's round trip): a template that does not pre-write the
-                    # <think> has the model write it as the stream's first tag, and that one is consumed here - the
-                    # template writes its own around reasoning_content again.  Held while the marker may still arrive
-                    # (it can be split across deltas); any other start (a template that pre-wrote it, or a quoted
-                    # tag - a quote or backtick first) opens the reasoning as it is, and a <think> written LATER in
-                    # the reasoning is the text it is.
                     if self.buf.startswith(THINK_OPEN):
                         self.buf, self.opener = self.buf[len(THINK_OPEN):], False
                         self.self_opened = True
                         continue
                     if THINK_OPEN.startswith(self.buf):
-                        return out                     # still deciding: the marker may be split across deltas
+                        return out
                     self.opener = False
                 if self.pending:
-                    # calls wait for what follows: more calls or whitespace keep them, `</think>` makes them acts,
-                    # any other text means they were quoted
                     stripped = self.buf.lstrip()
                     if len(stripped) < len(self.buf):
                         self.pending[-1][0] += self.buf[:len(self.buf) - len(stripped)]
@@ -1364,7 +1277,7 @@ class OutputParser:
                     if self._opener_ok():
                         self.buf = self.buf[tool:]
                         self.state = "rcall"
-                    else:                            # mid-sentence, in a fence or in inline code: a quote
+                    else:
                         out.append(Event("reasoning", self._track(self.call_start)))
                         self.buf = self.buf[tool + len(self.call_start):]
                     continue
@@ -1375,12 +1288,12 @@ class OutputParser:
                         self.buf = self.buf[len(self.buf) - keep:]
                     return out
                 quoted = self._quoted_think_end(i)
-                if quoted is None:                   # held like a partial tag until the character after it is here
+                if quoted is None:
                     if i:
                         out.append(Event("reasoning", self._track(self.buf[:i])))
                         self.buf = self.buf[i:]
                     return out
-                if quoted:                           # #537: a quoted `</think>` is reasoning text
+                if quoted:
                     out.append(Event("reasoning", self._track(self.buf[:i + len(THINK_END)])))
                     self.buf = self.buf[i + len(THINK_END):]
                     continue
@@ -1388,21 +1301,19 @@ class OutputParser:
                     out.append(Event("reasoning", self._track(self.buf[:i])))
                 self.buf = self.buf[i + len(THINK_END):]
                 self.state, self.lead = "content", True
-                self.fence, self.line, self.ticks = "", "", 0     # the answer's own text starts here
+                self.fence, self.line, self.ticks = "", "", 0
             elif self.state == "content":
-                if self.lead:                                   # newlines right after </think> or a call
-                    if not self.self_opened:                    # a template that pre-wrote the marker re-writes
-                        stripped = self.buf.lstrip("\n")        # this blank line itself; one that did not (the
-                        if not stripped:                        # model opened its own thinking) renders the answer
-                            self.buf = ""                       # straight after the tag: its newlines are the
-                            return out                          # answer's own text and stay in it
+                if self.lead:
+                    if not self.self_opened:
+                        stripped = self.buf.lstrip("\n")
+                        if not stripped:
+                            self.buf = ""
+                            return out
                         self.buf = stripped
                     self.lead = False
                 i = self.buf.find(self.call_start) if self.schemas or not self.hy4_tools else -1
                 b, decided = self._bare_opener() if self.recover and self.schemas else (-1, False)
                 if b >= 0 and (i < 0 or b < i):
-                    # recover: <function=NAME> alone at the start of a line - the call without its <tool_call>.
-                    # Until the name has arrived it is held.
                     j = b
                     while j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
@@ -1415,11 +1326,8 @@ class OutputParser:
                     self.state, self.bare = "call", True
                     continue
                 if i < 0:
-                    # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
-                    # so emitting them early would make streamed and whole outputs differ.  (self_opened keeps
-                    # them - such a template writes nothing before a call - so they can go out at once.)
                     j = len(self.buf) - self._hold(self.buf, (self.call_start,))
-                    if self.recover and self.schemas:            # a line that may be becoming a bare <function=
+                    if self.recover and self.schemas:
                         k = self.buf.rfind("\n") + 1
                         tail = self.buf[k:]
                         if tail and FUNC_START.startswith(tail) and self._ok_at(k):
@@ -1431,8 +1339,6 @@ class OutputParser:
                         out.append(Event("content", self._track(self.buf[:j])))
                         self.buf = self.buf[j:]
                     return out
-                # #1058: an opener inside a code fence or inline code is text (a quoted example), never a call.  The
-                # text before it decides, so streamed and whole outputs agree.  Mid-sentence openers still count.
                 snap = (self.fence, self.line, self.ticks)
                 self._track(self.buf[:i])
                 in_code = self._in_code()
@@ -1447,9 +1353,6 @@ class OutputParser:
                     self.buf = self.buf[i:]
                     self.state = "hy4_call"
                     continue
-                # A call is `<tool_call>` and then (after whitespace) `<function=`; the tag with anything else after
-                # it is prose that names the format ("I'll use a <tool_call> block") - content, not a malformed call
-                # that ends the request.  Until its follower has arrived it is held, like a partial tag.
                 after = self.buf[i + len(CALL_START):].lstrip()
                 kind = self._follower(after) if self.recover else None
                 if kind in ("param", "json"):
@@ -1457,7 +1360,7 @@ class OutputParser:
                         out.append(Event("content", self._track(
                             self.buf[:i] if self.self_opened else self.buf[:i].rstrip("\n"))))
                     rest = self.buf[i + len(CALL_START):]
-                    if kind == "param":                  # <parameter=NAME> as the opener: the call's <function=NAME>
+                    if kind == "param":
                         at = len(rest) - len(after)
                         rest = rest[:at] + FUNC_START + after[len(PARAM_START):]
                     self.buf = rest
@@ -1471,8 +1374,8 @@ class OutputParser:
                     continue
                 if not after.startswith(FUNC_START):
                     j = i
-                    if not self.self_opened:                     # a pre-written template puts its own blank
-                        while j > 0 and self.buf[j - 1] == "\n":  # line before a call; a self-opened one does not
+                    if not self.self_opened:
+                        while j > 0 and self.buf[j - 1] == "\n":
                             j -= 1
                     if j > 0:
                         out.append(Event("content", self._track(self.buf[:j])))
@@ -1484,8 +1387,6 @@ class OutputParser:
                 self.buf = self.buf[i + len(CALL_START):]
                 self.state = "call"
             elif self.state == "json":
-                # recover: `{"name": ..., "arguments": {...}}` inside the wrapper is the call once its </tool_call> has
-                # arrived and it names a declared tool; anything else is the text it is
                 i = self.buf.find(CALL_END)
                 if i < 0:
                     return out
@@ -1498,8 +1399,8 @@ class OutputParser:
                 self.state, self.lead = "content", call is not None
             else:
                 drop = None
-                if self.bare:                       # no wrapper: the call ends at its </function>; a stray
-                    i = function_end(self.buf)      # </tool_call> after it is the wrapper's closer, dropped
+                if self.bare:
+                    i = function_end(self.buf)
                     if i >= 0:
                         after = self.buf[i:].lstrip()
                         if after.startswith(CALL_END):
@@ -1510,8 +1411,8 @@ class OutputParser:
                     i = call_end(self.buf)
                     if i >= 0:
                         drop = len(CALL_END)
-                    if self.recover:                # a batch in one wrapper: the next call follows this one's
-                        f = function_end(self.buf)  # </function> (or opens as <parameter=NAME>)
+                    if self.recover:
+                        f = function_end(self.buf)
                         nxt = self.buf[f:].lstrip() if f >= 0 else ""
                         if nxt.startswith(PARAM_START) and self._follower(nxt) == "param":
                             at = len(self.buf) - len(nxt)
@@ -1521,7 +1422,7 @@ class OutputParser:
                             i, drop, self.batch = f, 0, True
                 if self.stream_tools:
                     if i >= 0:
-                        whole, self.buf = self.buf, self.buf[:i]     # scan only the body
+                        whole, self.buf = self.buf, self.buf[:i]
                         out += self._scan()
                         out += self._close_scan()
                         self.buf = whole
@@ -1545,7 +1446,7 @@ class OutputParser:
         if self.pending:
             out += self._release(reason in (None, "stop") and self.state == "reasoning" and not self.buf)
         if self.state == "call" and self.bare and function_end(self.buf) >= 0:
-            i = function_end(self.buf)          # recover: a bare call is whole at its </function>
+            i = function_end(self.buf)
             body, rest = self.buf[:i], self.buf[i:].strip()
             self.buf = ""
             out += self._finish_call(body)
@@ -1553,16 +1454,15 @@ class OutputParser:
                 out.append(Event("content", self._track(rest)))
             return out
         if self.state == "call" and self.stream_tools and self.scall is not None:
-            out += self._scan()                 # the output ended inside a call that was already announced
-            if self.ss == "done":               # only its </tool_call> is missing: the call itself is whole
+            out += self._scan()
+            if self.ss == "done":
                 out.append(Event("tool_call", call=self.scall))
             self.buf = ""
             self._reset_scan()
             return out
-        if self.state == "reasoning" and self.buf == THINK_END:   # the output ends on a held `</think>`: its end
+        if self.state == "reasoning" and self.buf == THINK_END:
             self.buf, self.state = "", "content"
         if self.buf:
-            # an unfinished call inside the reasoning (#804) is reasoning text, never a call
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
             text = CALL_START + self.buf if self.state in ("call", "json") and not self.bare else self.buf
             out.append(Event(kind, text))

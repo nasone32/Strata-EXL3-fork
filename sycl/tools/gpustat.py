@@ -19,7 +19,7 @@ resizable BAR - a little above what the runtime reports as usable).
 import collections, glob, json, os, subprocess, time
 
 OUT = "/run/gpustat.json"
-INTERVAL = float(os.environ.get("GPUSTAT_INTERVAL", "3"))   # each sample scans /proc/*/fd; keep it modest
+INTERVAL = float(os.environ.get("GPUSTAT_INTERVAL", "3"))
 NAMES = {"e223": "Intel(R) Arc(TM) Pro B70 Graphics"}
 
 
@@ -40,7 +40,7 @@ PCI = os.environ.get("GPUSTAT_PCI") or find_card() or "0000:00:00.0"
 def vram_total_mb():
     if os.environ.get("GPUSTAT_VRAM_MB"):
         return int(os.environ["GPUSTAT_VRAM_MB"])
-    try:                                   # with resizable BAR the largest BAR maps all of VRAM
+    try:
         sizes = [int(e, 16) - int(s, 16) + 1 for s, e, _ in
                  (l.split() for l in open(f"/sys/bus/pci/devices/{PCI}/resource") if l.strip())]
         return max(sizes) // 2**20
@@ -77,7 +77,7 @@ def pcie_link():
     for i, p in enumerate(chain):
         cur = link(p, "current")
         if cur["width"] > 1:
-            root = chain[-1]                                  # the CPU's root port: what the slot can do
+            root = chain[-1]
             return {"cur": cur, "card_max": link(p, "max"), "slot_max": link(root, "max")}
     return None
 
@@ -130,7 +130,7 @@ def main():
     dev_id = (rd(f"/sys/bus/pci/devices/{PCI}/device", "0x0") or "0x0")[2:]
     name = card_name(dev_id)
     prev = {}; t_prev = time.time()
-    ring = collections.deque()                  # (t, card uJ, pkg uJ) over the last POWER_WINDOW s
+    ring = collections.deque()
     link = pcie_link(); link_t = time.time()
     while True:
         now = time.time(); dt = max(now - t_prev, 1e-3)
@@ -149,7 +149,7 @@ def main():
         span = now - t0
         power = (e - ea) / 1e6 / span if span >= 2.5 and e >= ea else None
         pkg_power = (e2 - eb) / 1e6 / span if span >= 2.5 and e2 >= eb else None
-        if now - link_t > 30:                   # the link can retrain (power saving, errors): re-read it
+        if now - link_t > 30:
             link = pcie_link(); link_t = now
         temps = hw_temps(h) if h else {}
         vram_ch = [v for k, v in temps.items() if k.startswith("vram_ch_")]
@@ -167,7 +167,7 @@ def main():
             "temp_pcie": temps.get("pcie"), "temp_mctrl": temps.get("mctrl"),
             "pcie": link,
             "host_load1": round(os.getloadavg()[0], 2), "host_cpus": os.cpu_count(),
-            "energy_j": round(e / 1e6, 1),           # cumulative card energy (hwmon energy1 = "card", uJ)
+            "energy_j": round(e / 1e6, 1),
             "fan_rpm": int(rd(f"{h}/fan1_input", "0") or 0) if h else None,
             "freq_mhz": int(rd(glob.glob(f"/sys/bus/pci/devices/{PCI}/tile0/gt0/freq0/act_freq")[0], "0") or 0)
                         if glob.glob(f"/sys/bus/pci/devices/{PCI}/tile0/gt0/freq0/act_freq") else None,

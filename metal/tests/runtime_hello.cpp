@@ -1,10 +1,3 @@
-// metal/tests/runtime_hello.cpp - the Metal runtime end to end, with the shared src/core/graph.cpp built unchanged:
-//   1. gpu::malloc_device / host_alloc (mapped) / memcpy_async / a kernel through metal::dispatch / events / D2H
-//   2. the SHARED host file src/core/graph.cpp (CapturedGraph / GraphRegistry), compiled unchanged for Metal:
-//      capture a 3-kernel "window", replay it 5 times, wait with wait_ms (event query polling), check the data path
-//      is live (each replay reads the buffers' current contents, as a CUDA graph does)
-//   3. host_device_pointer: a kernel writes a mapped host buffer that the host reads without a copy
-//   4. the cost of replaying a 1,000-dispatch window
 #include "strata/core/graph.hpp"
 #include "strata/gpu/metal.hpp"
 #include "strata/gpu/runtime.hpp"
@@ -58,18 +51,17 @@ int main() {
     CHECK(gpu::host_alloc((void**) &hx, N * 4, gpu::kHostAllocMapped) == gpu::kSuccess, "host_alloc");
     CHECK(gpu::host_view(dx) != nullptr && gpu::host_view(dx) != (void*) dx, "a device pointer is a GPU address, not the CPU view");
 
-    // ---- 1. copies, a kernel, an event across two streams, D2H
     std::vector<float> x(N), y(N, 1.0f), got(N);
     for (uint32_t i = 0; i < N; ++i) x[i] = (float) (i % 1000);
     std::memcpy(hx, x.data(), N * 4);
-    gpu::memcpy_async(dx, hx, N * 4, gpu::kHostToDevice, s);   // mapped host buffer -> device: a blit
-    gpu::memcpy_async(dy, y.data(), N * 4, gpu::kHostToDevice, s);   // pageable -> device
+    gpu::memcpy_async(dx, hx, N * 4, gpu::kHostToDevice, s);
+    gpu::memcpy_async(dy, y.data(), N * 4, gpu::kHostToDevice, s);
     Axpy a{(uint64_t) dx, (uint64_t) dy, 2.0f, N};
     gpu::metal::dispatch(s, p_axpy, &a, sizeof a, groups, threads);
     gpu::Event ev = nullptr;
     gpu::event_create(&ev, gpu::kEventDisableTiming);
     gpu::event_record(ev, s);
-    gpu::stream_wait_event(s2, ev);   // s2's kernel runs after s's
+    gpu::stream_wait_event(s2, ev);
     Axpy a2{(uint64_t) dx, (uint64_t) dy, 1.0f, N};
     gpu::metal::dispatch(s2, p_axpy, &a2, sizeof a2, groups, threads);
     gpu::memcpy_async(got.data(), dy, N * 4, gpu::kDeviceToHost, s2);
@@ -79,7 +71,6 @@ int main() {
     CHECK(bad == 0, "step 1: %d wrong values", bad);
     std::printf("1. copies + kernel + cross-stream event + D2H: %s\n", bad ? "FAIL" : "OK");
 
-    // ---- 2. the shared CapturedGraph from src/core/graph.cpp
     {
         float one = 1.0f;
         gpu::memcpy_sync(ds, &one, 4, gpu::kHostToDevice);
@@ -92,12 +83,11 @@ int main() {
         gpu::metal::dispatch(s, p_axpy, &w, sizeof w, groups, threads);
         CHECK(g.end(s, err), "end: %s", err.c_str());
         CHECK(g.nodes() == 3, "nodes %zu", g.nodes());
-        // host model of y
         std::vector<float> m(N);
         for (uint32_t i = 0; i < N; ++i) m[i] = got[i];
         bool all = true;
         for (int rep = 0; rep < 5; ++rep) {
-            const float f = rep % 2 ? 0.5f : 2.0f;   // the per-step value changes as DATA between replays
+            const float f = rep % 2 ? 0.5f : 2.0f;
             float* sv = (float*) gpu::host_view(ds);
             gpu::stream_synchronize(s);
             *sv = f;
@@ -122,7 +112,6 @@ int main() {
         std::printf("   GraphRegistry: body captured once over 4 records, launch+wait: %s\n", bodies == 1 ? "OK" : "FAIL");
     }
 
-    // ---- 3. a mapped host buffer written by a kernel, read by the host with no copy
     {
         float* dview = nullptr;
         CHECK(gpu::host_device_pointer((void**) &dview, hx) == gpu::kSuccess, "host_device_pointer");
@@ -136,7 +125,6 @@ int main() {
         std::printf("3. kernel -> mapped host buffer, host reads it in place: %s\n", wrong ? "FAIL" : "OK");
     }
 
-    // ---- 4. replay cost of a 1,000-dispatch window
     {
         strata::core::CapturedGraph g;
         Axpy w{(uint64_t) dx, (uint64_t) dy, 0.0f, 256};

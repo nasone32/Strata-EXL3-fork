@@ -1,5 +1,3 @@
-// Hy4 MLA shares one latent between K and V. Store it in a rotated basis;
-// rotate Q into that basis and rotate the attention result back before v_b.
 #pragma once
 
 #include "hy4_gpu.hpp"
@@ -41,12 +39,11 @@ __device__ __forceinline__ float rotate(float x, int lane) {
         const float other = __shfl_xor(x, step, Block);
         x = (lane & step) ? other - x : x + other;
     }
-    x *= 0.1767766952966369f;  // 1 / sqrt(32)
+    x *= 0.1767766952966369f;
     if constexpr (Inverse) x *= sign(lane);
     return x;
 }
 
-// One wave per block of 32; a row has 16 independently scaled blocks.
 __device__ __forceinline__ void pack_block(Row* dst, const float* src, int i) {
     const int lane = i % Block;
     const float x = rotate<false>(src[i], lane);
@@ -60,7 +57,6 @@ __device__ __forceinline__ void pack_block(Row* dst, const float* src, int i) {
     if (lane == 0) dst->scales[i / Block] = bits(scale);
 }
 
-// Both KV writers have 256 threads and share the same row format.
 __device__ __forceinline__ void store(uint16_t* dst, const float* src, int thread) {
     auto* row = reinterpret_cast<Row*>(dst);
     pack_block(row, src, thread);
@@ -68,7 +64,6 @@ __device__ __forceinline__ void store(uint16_t* dst, const float* src, int threa
     if (thread < R) row->rope[thread] = bits(src[Kr + thread]);
 }
 
-// Pack the dot-product queries once per head/row, rather than once per key split.
 [[maybe_unused]] static __global__ void pack_queries(const float* query, int stride, int heads, Row* out) {
     const int row = int(blockIdx.y), head = int(blockIdx.x), i = int(threadIdx.x);
     const float* src = query + size_t(row) * stride + head * Kr;
@@ -96,4 +91,4 @@ static __global__ void rotate_heads(float* data, int stride) {
     if (threadIdx.x < R) dst[Kr + threadIdx.x] = row.rope[threadIdx.x];
 }
 
-} // namespace strata::hy4g::kv8
+}

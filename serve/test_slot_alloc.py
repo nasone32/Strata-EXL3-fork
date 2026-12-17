@@ -10,11 +10,11 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve.server import StrataEngine  # noqa: E402
+from serve.server import StrataEngine
 
 
 def engine(batch, groups, pipelined=True):
-    e = object.__new__(StrataEngine)          # pick_slot reads only the slot tables
+    e = object.__new__(StrataEngine)
     gs = batch // groups
     e.batch = batch
     e.slot_order = [g * gs + t for t in range(gs) for g in range(groups)]
@@ -36,10 +36,9 @@ class Pipelined(unittest.TestCase):
         self.assertEqual(got, [0, 2, 4, 1, 3, 5])
 
     def test_fills_a_leading_hole_first(self):
-        # #793's report: a group left as [_ B] costs a whole row; the next request goes into that hole
         e = engine(6, 3)
-        e.slot_busy[3] = True                       # group 1 = [_ B]
-        e.slot_used[0] = 0.0                        # least recently used: what the LRU fallback picked
+        e.slot_busy[3] = True
+        e.slot_used[0] = 0.0
         e.slot_used[2] = 99.0
         self.assertEqual(e.pick_slot([1]), 2)
 
@@ -50,7 +49,7 @@ class Pipelined(unittest.TestCase):
             for _ in range(2000):
                 busy = [b for b in range(batch) if e.slot_busy[b]]
                 if busy and (rng.random() < 0.45 or len(busy) == batch):
-                    e.slot_busy[rng.choice(busy)] = False          # a request ends, anywhere
+                    e.slot_busy[rng.choice(busy)] = False
                     continue
                 b = e.pick_slot([7])
                 g0 = b - b % gs
@@ -60,7 +59,6 @@ class Pipelined(unittest.TestCase):
                 e.slot_busy[b] = True
 
     def test_held_tokens_are_ignored(self):
-        # the engine keeps no pipelined slot as a cache: a held prefix must not pull a request into a hole-making slot
         e = engine(6, 3)
         e.slot_held[5] = [1, 2]
         self.assertEqual(e.pick_slot([1, 2, 3]), 0)
@@ -70,13 +68,13 @@ class OneGroup(unittest.TestCase):
     def test_reuse_then_least_recently_used(self):
         e = engine(4, 1, pipelined=False)
         e.slot_held[2] = [1, 2]
-        self.assertEqual(e.pick_slot([1, 2, 3]), 2)        # its conversation's next turn
+        self.assertEqual(e.pick_slot([1, 2, 3]), 2)
         e.slot_held[2] = [9]
         e.slot_held = [[5], [], [9], [6]]
-        self.assertEqual(e.pick_slot([1, 2, 3]), 1)        # an empty slot before evicting a held one
+        self.assertEqual(e.pick_slot([1, 2, 3]), 1)
         e.slot_held[1] = [8]
         e.slot_used = [5.0, 3.0, 9.0, 1.0]
-        self.assertEqual(e.pick_slot([1, 2, 3]), 3)        # else the least recently used
+        self.assertEqual(e.pick_slot([1, 2, 3]), 3)
 
 
 if __name__ == "__main__":

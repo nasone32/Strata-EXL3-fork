@@ -15,7 +15,7 @@ except ImportError:
 
 try:
     from exl3.vision_gpu import PackedVisionOps, SCRATCH_ELEMENTS
-except ImportError:                                    # no PyTorch
+except ImportError:
     PackedVisionOps = None
 
 
@@ -63,7 +63,7 @@ def _case(rng, codebook, bits, frac, inputs=240, out_features=368):
 def _check(test, actual, expected, dtype):
     """HIP and PyTorch paths may differ from the fp32 reference by fp16 GEMM/Hadamard rounding only."""
     scale = float(np.abs(expected).max())
-    tolerance = 1e-2 if dtype == torch.float16 else 1e-4            # relative to the largest output
+    tolerance = 1e-2 if dtype == torch.float16 else 1e-4
     np.testing.assert_allclose(actual.numpy(), expected, atol=scale * tolerance, rtol=tolerance)
 
 
@@ -87,7 +87,7 @@ class PackedVision(unittest.TestCase):
     def test_codebooks_bitrates_and_dtypes(self):
         rng = np.random.default_rng(7)
         for codebook in (CB_3INST, CB_MCG, CB_MUL1):
-            for bits, frac in ((6, 0), (8, 0), (2, 1)):             # 2.5 bpw: 40 words per tile
+            for bits, frac in ((6, 0), (8, 0), (2, 1)):
                 for dtype in (torch.float16, torch.float32):
                     with self.subTest(codebook=codebook, bits=bits, frac=frac, dtype=dtype):
                         tensors, expected = _case(rng, codebook, bits, frac)
@@ -133,8 +133,6 @@ def _hip_ops():
         return None, "no HIP compiler or kernel library for this GPU"
     return ops, None
 
-
-
 @unittest.skipIf(torch is None, "packed vision requires PyTorch")
 class PackedVisionHip(unittest.TestCase):
     """The compiled vision_hip.hip kernels (procedural decode, fused Hadamard) against the CPU reference."""
@@ -146,7 +144,7 @@ class PackedVisionHip(unittest.TestCase):
 
     def test_procedural_decode_matches_lut_reference(self):
         rng = np.random.default_rng(5)
-        reference = PackedVisionOps("cpu", columns=128)            # the LUT path is the reference
+        reference = PackedVisionOps("cpu", columns=128)
         worst = 0.0
         for codebook in (CB_3INST, CB_MCG, CB_MUL1):
             for bits, frac in ((6, 0), (8, 0), (2, 1)):
@@ -160,7 +158,6 @@ class PackedVisionHip(unittest.TestCase):
                         _check(self, actual.cpu(), expected, dtype)
                         lut = reference.linear(tensors[0].to(dtype), *tensors[1:4], codebook, 368,
                                                bias=tensors[4]).numpy()
-                        # against the LUT path itself: one fp16 GEMM rounding, 1e-5 in fp32
                         gap = float(np.abs(actual.cpu().numpy() - lut).max()) / float(np.abs(lut).max())
                         limit = 1e-2 if dtype == torch.float16 else 1e-5
                         self.assertLess(gap, limit, "HIP vs LUT relative gap %.2e" % gap)
@@ -185,7 +182,6 @@ class PackedVisionHip(unittest.TestCase):
         self.assertEqual(actual.shape, (3, 4608))
         np.testing.assert_allclose(actual.cpu().numpy(), expected.cpu().numpy(),
                                    atol=float(expected.float().abs().max()) * 1e-2, rtol=1e-2)
-        # the two halves come from different strips: corrupt the second half's tile columns only
         broken = trellis.clone()
         broken[:, 144:] = 0
         changed = self.ops.linear(x, broken, suh, svh, CB_MUL1, 4608, bias=bias)
@@ -204,7 +200,6 @@ class PackedVisionHip(unittest.TestCase):
                     svh = torch.rand(tiles_out * 16, device="cuda", dtype=torch.float16) + 0.5
                     bias = torch.randn(out_features, device="cuda", dtype=torch.float16)
                     actual = self.ops.linear(x, words, suh, svh, CB_MUL1, out_features, bias=bias)
-                    # reference: decode on the GPU with the LUT path in narrow strips
                     narrow = PackedVisionOps("cuda:0", columns=128)
                     narrow._hip = None
                     expected = narrow.linear(x, words, suh, svh, CB_MUL1, out_features, bias=bias)
@@ -220,19 +215,17 @@ class PackedVisionHip(unittest.TestCase):
         gpu = [t.cuda() for t in tensors[1:4]]
         self.ops.linear(x, *gpu, CB_MUL1, 368)
         acts, scratch = self.ops._acts, self.ops._scratch
-        self.assertEqual(tuple(acts.shape), (3, 256))              # rows x stored_in
+        self.assertEqual(tuple(acts.shape), (3, 256))
         for _ in range(5):
             self.ops.linear(x, *gpu, CB_MUL1, 368)
         self.assertIs(self.ops._acts, acts)
         self.assertIs(self.ops._scratch, scratch)
-        self.assertEqual(scratch.numel(), 256 * 384)              # stored_in x strip columns
-        # a 4608-wide layer grows the strip to its bound (20.3 MiB) and no further
+        self.assertEqual(scratch.numel(), 256 * 384)
         big = torch.randint(-32768, 32767, (288, 288, 96), dtype=torch.int16).cuda()
         ones = torch.ones(4608, device="cuda", dtype=torch.float16)
         self.ops.linear(torch.zeros(2, 4608, device="cuda", dtype=torch.float16), big, ones, ones, CB_MUL1, 4608)
         self.assertEqual(self.ops._scratch.numel(), SCRATCH_ELEMENTS)
         self.assertLess(self.ops._scratch.numel() * 2, 21 * 1024 ** 2)
-        # a kernel error is reported, not ignored
         real = self.ops._hip.unpack
         try:
             self.ops._hip.unpack = lambda *a: 999

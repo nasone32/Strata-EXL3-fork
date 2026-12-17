@@ -83,7 +83,7 @@ def main() -> int:
     rows, found = [], 0
     for L in a.lengths.split(","):
         tokens = int(float(L.lower().rstrip("k")) * 1024) if L.lower().endswith("k") else int(L)
-        tokens = int(tokens * 0.98)                        # "128k" fits a 128K context with room to answer
+        tokens = int(tokens * 0.98)
         if ctx and tokens + 200 > ctx:
             print(f"{L:>5}: skipped (the server's context is {ctx})")
             continue
@@ -91,7 +91,7 @@ def main() -> int:
         for d in (int(x) for x in a.depths.split(",")):
             word = f"{rnd.choice(WORDS)}-{rnd.choice(WORDS)}-{rnd.randint(100, 999)}"
             cut = int(len(text) * d / 100)
-            cut = text.rfind("\n", 0, cut) + 1 or cut          # at a line start
+            cut = text.rfind("\n", 0, cut) + 1 or cut
             needle = f"\nThe secret code word for this text is: {word}. Remember it.\n"
             prompt = (text[:cut] + needle + text[cut:] +
                       "\n\nWhat is the secret code word mentioned in the text above? Reply with the code word only.")

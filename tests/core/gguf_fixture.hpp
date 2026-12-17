@@ -1,7 +1,3 @@
-// tests/core/gguf_fixture.hpp - synthetic GGUF v3 files for the loader tests (no gguf-py, no model, no GPU).
-//
-// A file is a header, metadata (strings, integers, f32, and arrays of u32 or strings), a tensor directory whose offsets are 32-byte aligned
-// in the data section, and the tensors' payloads, each filled with a pattern the test can recognise.
 #pragma once
 
 #include "strata/artifact/gguf_reader.hpp"
@@ -18,15 +14,14 @@ namespace fixture {
 
 struct Kv {
     std::string key;
-    uint32_t type = 8;         ///< GGUF value type: 8 string, 2 u16, 4 u32, 5 i32, 6 f32, 9 array
+    uint32_t type = 8;
     std::string s;
     uint64_t u = 0;
     float f = 0;
-    uint32_t elem = 4;                 ///< arrays: 4 u32 (`arr`) or 8 string (`sarr`)
+    uint32_t elem = 4;
     std::vector<uint64_t> arr;
     std::vector<std::string> sarr;
 };
-// fields set by name: a braced Kv{...} that stops short warns under -Wmissing-field-initializers (clang -Wextra)
 inline Kv make_kv(const std::string& k, uint32_t type) {
     Kv r;
     r.key = k;
@@ -49,25 +44,23 @@ inline Kv str_array(const std::string& k, std::vector<std::string> v) { return s
 
 struct Tensor {
     std::string name;
-    std::vector<uint64_t> shape;   ///< GGUF order: dim 0 varies fastest
+    std::vector<uint64_t> shape;
     uint32_t type = 0;
-    uint8_t seed = 1;              ///< payload byte i is (seed * 131 + i * 7 + i / 4093) & 0xff
+    uint8_t seed = 1;
 };
 
 inline uint8_t pattern(uint8_t seed, uint64_t i) { return (uint8_t) ((seed * 131u + i * 7u + i / 4093u) & 0xffu); }
 
-/// The split keys llama.cpp's gguf-split writes (u16 split.no / split.count, i32 split.tensors.count).
 inline std::vector<Kv> split_keys(uint64_t no, uint64_t count, uint64_t tensors) {
     return {u16("split.no", no), u16("split.count", count), i32("split.tensors.count", tensors)};
 }
 
 struct Written {
     uint64_t data_start = 0;
-    std::vector<uint64_t> offsets;   ///< per tensor, from data_start
+    std::vector<uint64_t> offsets;
     uint64_t size = 0;
 };
 
-/// Writes `path`; `cut` bytes are dropped from the end (a truncated download).
 inline Written write(const std::filesystem::path& path, const std::vector<Kv>& kv, const std::vector<Tensor>& ts,
                      uint64_t cut = 0) {
     std::vector<uint8_t> b;
@@ -129,4 +122,4 @@ inline Written write(const std::filesystem::path& path, const std::vector<Kv>& k
     return w;
 }
 
-}  // namespace fixture
+}

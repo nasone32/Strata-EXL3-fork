@@ -1,6 +1,3 @@
-// metal/src/engine/mmvq_host.cpp - the host-side helpers of src/kernels/cuda/native_mmvq.cu the shared host code reads
-// (which GGUF types the dense projections take, their byte sizes).  Copied from native_mmvq.cu; keep in step.  The
-// kernels are not ported: on Metal the decode window runs mac-kern's GEMVs (metal/src/engine/window.cpp).
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 
@@ -12,13 +9,13 @@
 namespace strata::kernels {
 namespace {
 constexpr int Q8K = 32;
-constexpr std::size_t kQ81Block = 4 + 32;   // half2 ds + int8 qs[32]
+constexpr std::size_t kQ81Block = 4 + 32;
 void validate_shape(int n_in, int ncols, int block_elems = Q8K) {
     if (n_in <= 0 || n_in % block_elems != 0)
         throw std::invalid_argument("native MMVQ requires n_in > 0 and divisible by its block element count");
     if (ncols < 1 || ncols > 8) throw std::invalid_argument("native MMVQ requires 1 <= ncols <= 8");
 }
-}  // namespace
+}
 
 bool native_mmvq_supported(int ggml_type) noexcept {
     return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
@@ -63,4 +60,4 @@ bool native_q8_0_packed_eligible(int, int) { return false; }
 bool native_q8_0_packed_enabled() { return false; }
 bool native_q6_k_packed_enabled() { return false; }
 
-}  // namespace strata::kernels
+}

@@ -39,7 +39,6 @@ class ClockedThinkingEngine(ThinkingEngine):
                 if self.cancel_continuation and not first and generated == 3:
                     cancel.set()
         finally:
-            # The continuation reuses the original prompt plus the generated thinking.
             reused = self.REUSED if first else len(self.prompts[0]) + self.done[0]["generated"]
             self.last = dict(prompt_tokens=len(ids), generated=generated, reused=reused,
                              prompt_read=len(ids) - reused, finish="stop" if stopped else "cancel",
@@ -205,18 +204,15 @@ class SlotLegAccounting(unittest.TestCase):
         self.assertNotIn("prompt_read", total)
 
     def test_prompt_n_is_what_was_read(self):
-        # the slot already held the whole prompt: 1 token read, the conversation cache off (reused 0)
         last = {"prompt_ms": 563.5, "decode_ms": 700.0, "generated": 30, "reused": 0, "prompt_read": 1, "finish": "stop"}
         t = request_timings(43086, 30, last)
         self.assertEqual((t["prompt_n"], t["cache_n"]), (1, 43085))
         self.assertEqual(t["prompt_n"] + t["cache_n"], 43086)
         self.assertLess(t["prompt_per_second"], 10)
-        # a cold read, and an older engine without the field: unchanged
         cold = request_timings(2052, 10, {**last, "prompt_read": 2052})
         self.assertEqual((cold["prompt_n"], cold["cache_n"]), (2052, 0))
         old = request_timings(2052, 10, {k: v for k, v in last.items() if k != "prompt_read"})
         self.assertEqual((old["prompt_n"], old["cache_n"]), (2052, 0))
-        # the conversation cache's own count still counts when larger
         both = request_timings(1000, 10, {**last, "reused": 900, "prompt_read": 100})
         self.assertEqual((both["prompt_n"], both["cache_n"]), (100, 900))
 

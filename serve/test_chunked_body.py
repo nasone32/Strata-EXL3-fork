@@ -87,7 +87,7 @@ class ChunkedBody(unittest.TestCase):
         old = server.CHUNKED_BODY_MAX
         server.CHUNKED_BODY_MAX = 1000
         try:
-            status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, b"FFFFFFFF" + CRLF)   # announces 4 GiB
+            status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, b"FFFFFFFF" + CRLF)
             self.assertEqual(status, 413, body)
             status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, chunked(b"x" * 3000, size=500))
             self.assertEqual(status, 413, body)
@@ -111,7 +111,7 @@ class ChunkedBody(unittest.TestCase):
 
     def test_incomplete_chunked_trailers_do_not_change_settings(self):
         body = json.dumps({"defaults": {"temperature": 0.5}}).encode()
-        prefix = chunked(body)[:-len(CRLF)]                 # the zero chunk, without the terminating blank line
+        prefix = chunked(body)[:-len(CRLF)]
         for tail in (b"", b"X-Trailer: 1", b"X-Trailer: 1" + CRLF, b"\r", b"\n", b" " + CRLF):
             with self.subTest(tail=tail):
                 self.assert_settings_body_rejected(b"Transfer-Encoding: chunked" + CRLF, prefix + tail)

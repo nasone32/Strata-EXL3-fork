@@ -1,36 +1,20 @@
-// metal/kernels/gr2.metal - the hyper-connection read in TWO dispatches (after quant/units/gr.metal), for BF16 HC
-// weights (the exact path) or a Q8_0 copy of them (the STRATA_HC_Q8 option):
-//
-//   gr_down3  grid (row blocks, hc streams).  The RMSNorm is per stream, so a threadgroup owns one stream c: it forms
-//             R'_c = R_c + bo * 2 sigmoid(inj_prev_c / hc) (10 KB a token), its sum of squares and rs_c itself,
-//             stages xn_c = (R'_c * w_norm_c) * rs_c in threadgroup memory once, and every simdgroup dots its rows'
-//             stream-c quarter with it: D[t][row][c].  Row block 0 also writes R'_c to R_out (ping-pong, never in
-//             place) and rs_c.  Rows 0..hc_lr-1 are w_down, hc_lr.. the inject rows.
-//   gr_up3    lo[k] = silu(sum_c D[t][k][c] / hc) formed in threadgroup memory, then as gr_up with xn = R' * w_norm
-//             * rs on the fly, writing the prepared activations.
-//   inj_prev of the NEXT read = sum_c D[t][hc_lr + c'][c] of this one (gr_down3 sums it, in c order).
-//
-// Per element the arithmetic is gr_norm's (fma(bo, g, R), then (R' * w) * rs); the K order differs (per stream, then
-// the 4 streams in order).
-
 #ifndef P_TOKENT
-#define P_TOKENT 532   // moe.metal's plan layout
+#define P_TOKENT 532
 #endif
 
 struct GrArgs3 {
     uint n_embd;
     uint hc;
     uint hc_lr;
-    uint n_tok;      // the prepared planes' row count (the plane stride)
+    uint n_tok;
     uint apply;
     float eps;
-    uint rb_down;    // bytes per row of w_down / w_inject
-    uint rb_up;      // bytes per row of w_up
-    uint comb;       // 1: bo is not given; it is the MoE combine (moe_combine_sh's arithmetic) of buffers 10..13
+    uint rb_down;
+    uint rb_up;
+    uint comb;
     uint topk;
 };
 
-// bo[t][d], given or the MoE combine: sum_k ye[entry(t, k)][d] (k in order) + sigmoid(sg[t]) * ysh[t][d]
 static inline float bo_at(device const float* bo, device const int* plan, device const float* ye,
                           device const float* ysh, device const float* sg, constant GrArgs3& a, int t, int d) {
     const int n = int(a.n_embd);
@@ -96,7 +80,6 @@ kernel void gr_down3(device const uchar* w_down [[buffer(0)]], device const ucha
         for (int t = 0; t < T; ++t)
             for (int d = tid; d < n; d += 256) xs_tg[t][d] = xs_tg[t][d] * wn[c * n + d] * rs_tg[t];
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        // the rows: simdgroup sg holds RPS rows; lanes split the stream's units
         int rows[RPS];
         device const uchar* wr[RPS];
         for (int k = 0; k < RPS; ++k) {
@@ -127,7 +110,6 @@ kernel void gr_down3(device const uchar* w_down [[buffer(0)]], device const ucha
     }
 }
 
-// grid (n_embd / 16), 256 threads.
 template <int F>
 kernel void gr_up3(device const uchar* w_up [[buffer(0)]], device const float* D [[buffer(1)]],
                    device const float* Rn [[buffer(2)]], device float* xp [[buffer(3)]],
@@ -204,8 +186,6 @@ GD3(8, 1, 1) GD3(8, 2, 1) GD3(8, 3, 1) GD3(8, 1, 2) GD3(8, 2, 2) GD3(8, 3, 2)
 template [[host_name("gr_up3_30")]] kernel decltype(gr_up3<T_BF16>) gr_up3<T_BF16>;
 template [[host_name("gr_up3_8")]] kernel decltype(gr_up3<T_Q8_0>) gr_up3<T_Q8_0>;
 
-// BF16 only: as gr_down3, but each lane loads its rows' weights (5 units of 16 per row and lane: 2560 = 160 units)
-// into registers before the norm phase, so the weight stream is in flight while the threadgroup forms xn.
 template <int TT, int RPS>
 kernel void gr_down3b(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
                       device const float* Rin [[buffer(2)]], device float* Rout [[buffer(3)]],
@@ -302,9 +282,6 @@ kernel void gr_down3b(device const uchar* w_down [[buffer(0)]], device const uch
 #define GD3B(T, R) template [[host_name("gr_down3b_" #T "_" #R)]] kernel decltype(gr_down3b<T, R>) gr_down3b<T, R>;
 GD3B(1, 1) GD3B(2, 1) GD3B(3, 1) GD3B(1, 2) GD3B(2, 2) GD3B(3, 2)
 
-// gr_norm_comb: gr_norm (gr.metal) with the sublayer output bo formed on the fly as the MoE combine - bo[t][d] =
-// sum_k ye[entry(t, k)][d] (k in order) + sigmoid(sg[t]) * ysh[t][d], moe_combine_sh's arithmetic - so the combine's
-// dispatch goes away; R', xn bitwise gr_norm's after moe_combine_sh.  One threadgroup per (stream c, token t).
 kernel void gr_norm_comb(device float* R [[buffer(0)]], device const float* ye [[buffer(1)]],
                          device const float* inj [[buffer(2)]], device const float* w_norm [[buffer(3)]],
                          device float* xn [[buffer(4)]], constant GrArgs& a [[buffer(5)]],

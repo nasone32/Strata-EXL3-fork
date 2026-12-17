@@ -71,7 +71,7 @@ def source_state(output_dir):
             {'scope': 'engine runtime sources (src/, include/, CMakeLists.txt), tracked + untracked',
              'head': head, 'aggregate_sha256': agg.hexdigest(), 'files': manifest}, indent=1))
         return head, agg.hexdigest()
-    except Exception as e:  # not a repo / git missing: say so, do not fail the benchmark
+    except Exception as e:
         return f'unknown ({e})', 'unknown'
 
 
@@ -89,7 +89,7 @@ def main():
     p.add_argument('--rocm-lib', type=Path, default=None,
                    help='ROCm lib dir prepended to the engine\'s LD_LIBRARY_PATH (omit to inherit)')
     a = p.parse_args()
-    a.output.mkdir(parents=True, exist_ok=False)  # never clobber a result
+    a.output.mkdir(parents=True, exist_ok=False)
     tk = bench.load_tokenizer(a.tokenizer)
     short = lambda text: tk.encode('<|im_start|>user\n' + text +
         '<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\n\n', parse_special=True)
@@ -104,13 +104,11 @@ def main():
             for arm in ('mtp', 'dflash2'):
                 out = a.output / (quant + '-' + arm)
                 out.mkdir()
-                # Discard inherited tuning, not the runtime library search path (as the release
-                # comparison does); tested runtime defaults stay on.
                 env = {k: v for k, v in os.environ.items() if not k.startswith('STRATA_')}
                 env.update(HIP_VISIBLE_DEVICES='0,1', STRATA_AUX_CPUS='off',
                            STRATA_EXL3_CPU_TIER='0', STRATA_EXL3_PEER_ADAPT='0',
                            STRATA_EXL3_RESIDENT='all')
-                if a.rocm_lib:   # prepend, keep whatever the caller already had
+                if a.rocm_lib:
                     env['LD_LIBRARY_PATH'] = str(a.rocm_lib) + (
                         ':' + env['LD_LIBRARY_PATH'] if env.get('LD_LIBRARY_PATH') else '')
                 args = ['--exl3', str(model), '--ple-exl3', str(model / 'ngram_embedding.safetensors'),
@@ -121,8 +119,6 @@ def main():
                         '--prefill', '8192', '--max-context', '65536', '--kv', 'int8',
                         '--ple-io', 'direct', '--prompt-cache', '0',
                         '--conversation-cache-slots', '0', '--prompt-cache-every', '0',
-                        # the cap-4 window for BOTH arms; the suffix drafter (+2) and the lookup
-                        # chain are off explicitly so MTP does not silently run width 6
                         '--suffix-draft', '0', '--lookup-chain', '0',
                         *arm_args(arm, a)]
                 recorded_env = {k: v for k, v in env.items()
@@ -138,7 +134,6 @@ def main():
                 inherited = os.environ.copy()
                 eng = None
                 try:
-                    # Engine merges env onto the inherited one; keep it sanitized during construction.
                     try:
                         os.environ.clear(); os.environ.update(env)
                         eng = bench.Engine(command, cfg, out)
@@ -185,7 +180,6 @@ def main():
                 finally:
                     if eng is not None:
                         eng.close()
-                    # the memory story of this arm, as the engine itself reported it
                     mem = {}
                     try:
                         log = (out / 'engine.stderr.log').read_text(errors='replace')

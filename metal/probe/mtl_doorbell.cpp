@@ -1,8 +1,3 @@
-// mtl_doorbell.cpp - can Strata's doorbell protocol run on Metal?
-//  A. in-kernel spin: a running kernel polls a shared-memory word that the CPU writes later (the CUDA doorbell model)
-//  B. MTLSharedEvent ping-pong: the GPU signals "routing ready" (value 2l+1), the host sees it, does its part, sets
-//     2l+2 from the CPU, and the GPU (encodeWait inside the same, already committed command buffer) goes on.
-//     Measures the round trip per "layer".
 #define NS_PRIVATE_IMPLEMENTATION
 #define MTL_PRIVATE_IMPLEMENTATION
 #include <Foundation/Foundation.hpp>
@@ -52,7 +47,6 @@ int main() {
     volatile uint32_t* flag = (volatile uint32_t*) bf->contents();
     uint32_t* out = (uint32_t*) bo->contents();
 
-    // ---- A: in-kernel spin on a word the CPU writes 5 ms after commit
     for (int rep = 0; rep < 3; ++rep) {
         *flag = 0; out[0] = out[1] = 0;
         SpinArgs a{bf->gpuAddress(), bo->gpuAddress(), 7, 200000000u};
@@ -74,7 +68,6 @@ int main() {
         (void) t0;
     }
 
-    // ---- B: shared-event ping-pong, L "layers" in ONE committed command buffer
     for (int rep = 0; rep < 3; ++rep) {
         const int L = 48;
         MTL::SharedEvent* ev = dev->newSharedEvent();
@@ -88,8 +81,8 @@ int main() {
             enc->setBytes(&ta, sizeof ta, 0);
             enc->dispatchThreads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
             enc->endEncoding();
-            cb->encodeSignalEvent(ev, 2 * l + 1);   // "the miss list of layer l is ready"
-            cb->encodeWait(ev, 2 * l + 2);          // "the host has answered layer l"
+            cb->encodeSignalEvent(ev, 2 * l + 1);
+            cb->encodeWait(ev, 2 * l + 2);
         }
         std::vector<double> rt;
         const double t0 = now_us();

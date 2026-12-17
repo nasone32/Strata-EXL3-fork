@@ -1,5 +1,3 @@
-// mkfile.c - write a dense test file of N GiB with F_NOCACHE (so it is not left in the page cache):
-// the first uint32 of every 4 KiB is (offset >> 12) ^ 0x5a5a5a5a, the rest is a cheap pattern.
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>

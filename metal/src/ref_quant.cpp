@@ -1,6 +1,3 @@
-// metal/src/ref_quant.cpp - see ref_quant.h.  The i-quant loops are transcribed from ggml-quants.c
-// (dequantize_row_iq2_xxs / iq2_xs / iq2_s / iq3_xxs / iq3_s / iq4_nl / iq4_xs) at 3cf03257; the K-quants and the
-// 32-blocks from Strata's include/strata/artifact/dequant.hpp (themselves transcribed from the same commit).
 #include "ref_quant.h"
 
 #include <algorithm>
@@ -134,7 +131,7 @@ static void deq_block(int t, const uint8_t* b, float* y) {
             }
             return;
         }
-        case Q5_1: {   // ggml dequantize_row_q5_1: y = x * d + m
+        case Q5_1: {
             const float d = f16_to_f32(rd16(b)), m = f16_to_f32(rd16(b + 2));
             uint32_t h;
             std::memcpy(&h, b + 4, 4);
@@ -422,7 +419,6 @@ void random_blocks(int t, uint8_t* dst, int rows, int cols, uint64_t seed, float
     for (size_t i = 0; i < nb; ++i) {
         uint8_t* b = dst + i * bb;
         for (int k = 0; k < bb; ++k) b[k] = (uint8_t)r.next();
-        // the scale fields: magnitude so that |w| ~ scale.  Typical code magnitudes differ per type.
         const float u = 0.5f + r.uni();
         switch (t) {
             case Q2_0: put16(b, f32_to_f16(scale * u)); break;
@@ -442,4 +438,4 @@ void random_blocks(int t, uint8_t* dst, int rows, int cols, uint64_t seed, float
     }
 }
 
-}  // namespace ref
+}

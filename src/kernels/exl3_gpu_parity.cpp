@@ -1,6 +1,3 @@
-// src/kernels/exl3_gpu_parity.cpp - GPU EXL3 reconstruct against the CPU reference (docs/EXL3.md).
-//
-// Synthetic trellises, no model: the GPU kernel must reproduce strata::kernels::cpu::exl3_reconstruct_weight.
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -75,17 +72,15 @@ int run(int ki, int nj, int bits, int cb, uint32_t seed) {
     return (rel < 5e-3 && mism == 0) ? 0 : 1;
 }
 
-}  // namespace
+}
 
 int main() {
     int fails = 0;
     fails += run(8, 8, 3, 2, 1);
-    fails += run(40, 160, 3, 2, 2);      // the real expert down_proj shape
-    fails += run(16, 24, 4, 1, 3);       // mcg
-    fails += run(16, 16, 2, 0, 4);       // 3inst
-    // LM heads have >65535 output columns. The Hadamard row pass must not put n in grid.y.
-    fails += run(8, 4104, 2, 2, 5);     // 128 x 65664, just beyond CUDA's grid.y limit
-    // Every released EXL3 branch uses integer K only; cover every integer bitrate.
+    fails += run(40, 160, 3, 2, 2);
+    fails += run(16, 24, 4, 1, 3);
+    fails += run(16, 16, 2, 0, 4);
+    fails += run(8, 4104, 2, 2, 5);
     for (int K = 1; K <= 8; ++K) fails += run(8, 8, K, 2, 100 + K);
     std::printf("%s\n", fails ? "FAIL" : "OK");
     return fails ? 1 : 0;

@@ -1,15 +1,3 @@
-// src/spec/suffix_drafter_test.cpp - plan v0.3 P6: suffix-lookup drafter tests and an offline simulation.
-//
-//   suffix_drafter_test                      unit tests
-//   suffix_drafter_test --simulate [--k K] FILE.ids ...
-//
-// The simulation replays text as if a model had produced it: each step drafts up to K tokens, accepts the
-// prefix that matches the true next tokens, and commits that prefix plus one model token (the verify pass's
-// bonus). tokens/step is the lookup drafter's ceiling speedup on that text when a K+1-token verify costs the same
-// as a 1-token step. Two regimes per file:
-//   continue  history = first half of the prompt; generate its second half (natural continuation)
-//   copy      history = the whole prompt; generate its middle third again (output quoting input: edits)
-// No model runs; this measures the drafter on text, not on the model's own outputs.
 #include "strata/spec/suffix_drafter.hpp"
 
 #include <cstdio>
@@ -61,7 +49,7 @@ Sim simulate(const std::vector<int32_t>& history, const std::vector<int32_t>& ta
 }
 
 void unit_tests() {
-    {   // a repeated passage is proposed verbatim
+    {
         SuffixDrafter d;
         const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
         d.append(doc.data(), doc.size());
@@ -72,14 +60,14 @@ void unit_tests() {
         check(n == 5 && out[0] == 13 && out[4] == 17, "repeat proposes the continuation");
         check(d.last_match() == 3, "match length is the shared suffix");
     }
-    {   // no earlier occurrence: nothing proposed
+    {
         SuffixDrafter d;
         const std::vector<int32_t> doc = {1, 2, 3, 4, 5, 6, 7};
         d.append(doc.data(), doc.size());
         int32_t out[4];
         check(d.propose(4, out) == 0, "no match proposes nothing");
     }
-    {   // two occurrences of the trigram: the longer match wins even though it is older
+    {
         SuffixDrafter d;
         const std::vector<int32_t> doc = {7, 8, 1, 2, 3, 100, 101, 9, 1, 2, 3, 200, 201, 50, 7, 8, 1, 2, 3};
         d.append(doc.data(), doc.size());
@@ -88,14 +76,14 @@ void unit_tests() {
         check(n == 2 && out[0] == 100 && out[1] == 101, "longest match preferred over most recent");
         check(d.last_match() == 5, "longest match length 5");
     }
-    {   // a match shorter than min_match is ignored (only a bigram in common)
+    {
         SuffixDrafter d(4);
         const std::vector<int32_t> doc = {1, 2, 3, 9, 5, 2, 3};
         d.append(doc.data(), doc.size());
         int32_t out[2];
         check(d.propose(2, out) == 0, "min_match respected");
     }
-    {   // periodic text: the continuation may run into the current suffix
+    {
         SuffixDrafter d;
         const std::vector<int32_t> doc = {1, 2, 3, 1, 2, 3, 1, 2, 3};
         d.append(doc.data(), doc.size());
@@ -103,7 +91,7 @@ void unit_tests() {
         const int n = d.propose(6, out);
         check(n >= 3 && out[0] == 1 && out[1] == 2 && out[2] == 3, "periodic continuation");
     }
-    {   // bounded memory: appending beyond the nominal capacity does not crash and still works
+    {
         SuffixDrafter d(3, 32, 1024);
         std::vector<int32_t> doc;
         for (int i = 0; i < 5000; ++i) doc.push_back(i % 997);
@@ -112,7 +100,6 @@ void unit_tests() {
         check(d.propose(4, out) > 0, "propose after overflow of nominal capacity");
     }
     {
-        // --lookup-chain: the match continues from the drafts appended to the history, which stays unchanged
         SuffixDrafter d(3, 32, 256);
         const int32_t hist[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 50, 51, 52, 1, 2};
         d.append(hist, sizeof(hist) / sizeof(hist[0]));
@@ -124,13 +111,12 @@ void unit_tests() {
         check(d.size() == sizeof(hist) / sizeof(hist[0]), "propose_after leaves the history unchanged");
         const int32_t miss[] = {99, 98, 97};
         check(d.propose_after(miss, 3, 3, out) == 0, "propose_after without a match proposes nothing");
-        // the plain proposal is unaffected: the history's own suffix (52, 1, 2) has no earlier occurrence
         check(d.propose(3, out) == 0, "propose after propose_after");
         check(d.propose_after(nullptr, 0, 3, out) == d.propose(3, out), "propose_after with no drafts == propose");
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc > 1 && std::strcmp(argv[1], "--simulate") == 0) {

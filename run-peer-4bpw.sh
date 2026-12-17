@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# Same hardware-aware entry point; select the downloaded 4.05 bpw model directory.
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 PYTHON="${STRATA_EXL3_PYTHON:-$ROOT/.venv/bin/python}"

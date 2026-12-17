@@ -1,4 +1,3 @@
-// cublas_v2.h for a STRATA_ENABLE_HIP build: the cuBLAS names src/prefill/gemm.cu uses, on hipBLAS.
 #pragma once
 #include "strata_hip.h"
 #ifndef HIPBLAS_V2
@@ -20,7 +19,6 @@
 #define CUDA_R_32F HIP_R_32F
 #define CUDA_R_16F HIP_R_16F
 #define CUDA_R_16BF HIP_R_16BF
-// rocBLAS picks its own math and workspace; the NVIDIA-only knobs are accepted and ignored
 #define CUBLAS_DEFAULT_MATH 0
 #define cublasSetMathMode(handle, mode) HIPBLAS_STATUS_SUCCESS
 #define cublasSetWorkspace(handle, ptr, bytes) HIPBLAS_STATUS_SUCCESS

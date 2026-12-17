@@ -39,9 +39,6 @@ bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
     auto x = reinterpret_cast<uintptr_t>(a), y = reinterpret_cast<uintptr_t>(b);
     return x <= y ? y - x < an : x - y < bn;
 }
-// TAB (#280, STRATA_ROPE_TABLE=1): the angles from the session's float64 table.  The host launches <false> whenever
-// no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
-// with it merely skipped at run time, the compiled default path changed its results).
 template <bool TAB>
 __global__ void apply(const float* x, float* out, int rows, int width,
                       int n_rot, float theta_scale, float freq_scale, float corr_low, float corr_high,
@@ -124,7 +121,6 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
     }
 }
 }
-// one table per device (a layer split runs the rope kernels on several): set and read for the current device
 namespace {
 constexpr int kMropeDevices = 64;
 std::atomic<const int32_t*> mrope_tab[kMropeDevices] = {};
@@ -133,11 +129,8 @@ int mrope_dev() {
     if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= kMropeDevices) d = 0;
     return d;
 }
-// --vision with --parallel: the per-slot tables of each device (slice 0 = the one mrope_table_set registered).  One
-// host thread launches the rope kernels (the request path and the batch windows take turns on the engine's main
-// loop), so a binding is never written from two threads at once; the atomics keep what a capture reads sequential.
 std::atomic<const int32_t*> mrope_slot_tab[kMropeDevices][strata::kernels::kMropeMaxSlots] = {};
-}  // namespace
+}
 void mrope_table_set(const int32_t* device_table) {
     const int d = mrope_dev();
     mrope_tab[d].store(device_table, std::memory_order_relaxed);
@@ -152,7 +145,7 @@ void mrope_slot_set_impl(int slice, const int32_t* device_table) {
 void mrope_slot_use_impl(int slice) {
     if (slice < 0 || slice >= strata::kernels::kMropeMaxSlots) return;
     const int32_t* p = mrope_slot_tab[mrope_dev()][slice].load(std::memory_order_relaxed);
-    if (p != nullptr) mrope_tab[mrope_dev()].store(p, std::memory_order_relaxed);   // never registered: keep the table
+    if (p != nullptr) mrope_tab[mrope_dev()].store(p, std::memory_order_relaxed);
 }
 bool mrope_slots_impl() {
     for (int s = 1; s < strata::kernels::kMropeMaxSlots; ++s)
@@ -164,7 +157,6 @@ void mrope_slot_use(int slice) { mrope_slot_use_impl(slice); }
 bool mrope_slots() { return mrope_slots_impl(); }
 void mrope_current_set(const int32_t* device_table) { mrope_tab[mrope_dev()].store(device_table, std::memory_order_relaxed); }
 namespace {
-// #280: the float64 angle table of each device, set at session init (before any graph is captured)
 struct RopeReg {
     RopeTab tab;
     RopeScaling scaling;
@@ -175,7 +167,6 @@ bool same_scaling(const RopeScaling& a, const RopeScaling& b) {
            a.orig_ctx == b.orig_ctx && a.ext_factor == b.ext_factor && a.attn_factor == b.attn_factor &&
            a.beta_fast == b.beta_fast && a.beta_slow == b.beta_slow;
 }
-// opt-in: STRATA_ROPE_TABLE=1 (the table's angles differ from the fast-math ones in the last bits, so outputs move)
 bool rope_table_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_ROPE_TABLE");
@@ -183,12 +174,11 @@ bool rope_table_enabled() {
     }();
     return on;
 }
-}  // namespace
+}
 void rope_table_set(const float* cos_tab, const float* sin_tab, int max_pos, const RopeScaling& scaling) {
     rope_tab[mrope_dev()] = RopeReg{RopeTab{cos_tab, sin_tab, max_pos}, scaling};
 }
 void rope_table_release(const float* cos_tab) {
-    // every device's entry that points at it (the caller may free it from another current device)
     for (RopeReg& r : rope_tab)
         if (cos_tab != nullptr && r.tab.cos == cos_tab) r = RopeReg{};
 }
@@ -204,7 +194,7 @@ bool native_norm_rope_usable(int head_dim, int n_rot) {
         const char* off = std::getenv("STRATA_NO_NORM_ROPE");
         if (off != nullptr && off[0] != '\0' && off[0] != '0') return false;
 #if defined(__HIPCC__)
-        const char* v = std::getenv("STRATA_NORM_ROPE");   // AMD: opt in until rope_parity check 6 passes there
+        const char* v = std::getenv("STRATA_NORM_ROPE");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
 #else
         return true;
@@ -228,9 +218,8 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
         overlaps(positions, size_t(rows) * sizeof(int), x, bytes)) {
         throw std::invalid_argument("native RoPE buffers partially overlap");
     }
-    // Match pinned host-side float powf before device fast powf/trigonometry.
     const float theta_scale = powf((float) scaling.freq_base, -2.0f / n_rot);
-    const RopeKernelArgs k = scaling.kernel_args(n_rot);   // none: the identity constants
+    const RopeKernelArgs k = scaling.kernel_args(n_rot);
     const RopeTab rt = rope_table_for(scaling);
     const unsigned threads = (x == out && n_rot == 64 && native_norm_rope_usable(head_dim, n_rot)) ? 32u : 128u;
     const dim3 grid(threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128), rows);

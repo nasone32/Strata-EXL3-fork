@@ -2,8 +2,6 @@
 #include <cstdio>
 
 int main() {
-    // Two layers: exclude a very hot primary resident, ignore below-two candidates,
-    // require the inclusive 1.5 boundary, pair within layers and rank globally.
     const float usage[] = {0, 10, 100, 1.99f, 9, 2,  .5f, 4, 8, 0, 2, 0};
     const int32_t primary[] = {-1,-1,0,-1,-1,-1, -1,-1,-1,-1,-1,-1};
     const int32_t peer[] = {0,1,-1,-1,-1,-1, 2,-1,-1,3,-1,-1};

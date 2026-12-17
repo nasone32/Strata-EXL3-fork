@@ -1,4 +1,3 @@
-// src/spec/draft_source.cpp - see include/strata/spec/draft_source.hpp.
 #include "strata/spec/draft_source.hpp"
 
 #include <vector>
@@ -33,4 +32,4 @@ int propose_from_sources(DraftSource& own, const int32_t* tail, int n_tail, int 
     return best;
 }
 
-}  // namespace strata::spec
+}

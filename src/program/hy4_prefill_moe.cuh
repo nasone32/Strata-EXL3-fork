@@ -1,5 +1,3 @@
-// src/program/hy4_prefill_moe.cuh - Batched WMMA K3 mul1 MoE (stg_slots = 9, K = 32 paired MMA,
-// Band-8 + Native, Hy4 clamped SwiGLU) + multi-group RDNA3 K3 fdot2 (1..15 rows) + Peer/Main combine.
 #pragma once
 
 #include "hy4_prefill_dense.cuh"
@@ -8,10 +6,10 @@
 
 namespace strata::hy4p::detail {
 
-constexpr int kMoeTiles = F / 16;   // 96 tiles along K and N (1536 / 16)
-constexpr int kK3Parts = 6;         // 6 partitions x 16 k-tiles (256 dims)
-constexpr int kWmmaBatchCap = 4096; // max routes in one expert_batch launch
-constexpr int kSmallRoutesCap = 1024; // max routes per rdna_k3_grouped sub-launch
+constexpr int kMoeTiles = F / 16;
+constexpr int kK3Parts = 6;
+constexpr int kWmmaBatchCap = 4096;
+constexpr int kSmallRoutesCap = 1024;
 
 struct PfMat {
     const uint16_t* trellis;
@@ -33,10 +31,6 @@ struct PfGroup {
 inline PfMat to_pf_mat(const hy4x::DeviceLinear& L) {
     return {L.trellis, L.suh, L.svh, L.ki, L.nj, L.words()};
 }
-
-// =====================================================================================================
-//  Router top-16 + normalized weights + fused xr -> xr16 conversion
-// =====================================================================================================
 
 __global__ void __launch_bounds__(256) pf_router_post_kernel(
         const float* __restrict__ logits, const float* __restrict__ bias, float route_scale,
@@ -102,10 +96,6 @@ __global__ void __launch_bounds__(256) pf_router_post_kernel(
     }
 }
 
-// =====================================================================================================
-//  Clamped SwiGLU helper (Hy4 routed expert activation)
-// =====================================================================================================
-
 __device__ __forceinline__ float pf_clamped_swiglu(float g, float u, float clamp) {
     if (!(clamp > 0.0f)) return (g / (1.0f + expf(-g))) * u;
     const float gv = fminf(clamp, g);
@@ -120,10 +110,6 @@ __global__ void pf_clamped_swiglu_f16_kernel(
     if (i >= total_elems) return;
     h_out[i] = f16b(pf_clamped_swiglu(dh2f(g[i]), dh2f(u[i]), clamp));
 }
-
-// =====================================================================================================
-//  Self-contained K3 mul1 WMMA MoE (stg_slots = 9, K = 32 paired MMA, Band-8 + Native)
-// =====================================================================================================
 
 __device__ __forceinline__ uint32_t pf_funnel(uint32_t lo, uint32_t hi, int shift) {
     return uint32_t(((uint64_t(hi) << 32) | uint64_t(lo)) >> shift);
@@ -177,8 +163,6 @@ __device__ __forceinline__ void pf_decode_k3_mul1(const uint32_t* ptr, int offse
     f1.v[1] = pf_mul1_h2(w6 & 0xffffu, w7 & 0xffffu);
 }
 
-// Gather input rows, fold suh and 128-point Hadamard via warp shuffles, emit FP16.
-// Note: pass input_rows = nullptr for `down` (projection == 2) since wmma_h is already route-major!
 template <bool BATCHED>
 __global__ void pf_gather_h128_f16_kernel(
         const uint16_t* __restrict__ x, const int32_t* __restrict__ input_rows,
@@ -264,7 +248,7 @@ __global__ void __launch_bounds__(512) pf_routed_wmma_k3_kernel(
             __syncthreads();
 
             int k = 0;
-            for (; k + 1 < kct; k += 2) { // K = 32 paired MMA
+            for (; k + 1 < kct; k += 2) {
                 uint32_t d00[2] = {0, 0}, d01[2] = {0, 0}, d10[2] = {0, 0}, d11[2] = {0, 0};
                 if (active) {
 #pragma unroll
@@ -354,8 +338,6 @@ __global__ void pf_postscale_rows_f16_kernel(
     y[size_t(r) * n + idx] = f16b(b[t] * kUnit * dh2f(svh[idx]));
 }
 
-// Output-side Hadamard + down.svh, scattering either FP32 (Main GPU 0 -> parts_d) or
-// normalized FP16 + scale (Peer GPU 1 -> peer_rows16 + peer_scales).
 template <bool BATCHED, bool SCALED_F16>
 __global__ void __launch_bounds__(256) pf_postscale_rows_scatter_kernel(
         const float* __restrict__ z, const uint16_t* __restrict__ svh,
@@ -421,10 +403,6 @@ __global__ void __launch_bounds__(256) pf_postscale_rows_scatter_kernel(
     }
 }
 
-// =====================================================================================================
-//  Multi-group RDNA3 K3 mul1 fdot2 for 1..15 row tail groups (supports MAX_ROWS = 1, 2, 4, 8, 16)
-// =====================================================================================================
-
 __device__ __forceinline__ float pf_rdna_dot2(uint32_t a, uint32_t b, float c) {
 #if defined(__GFX11__)
     return __builtin_amdgcn_fdot2(__builtin_bit_cast(HalfPair, a), __builtin_bit_cast(HalfPair, b), c, false);
@@ -471,7 +449,7 @@ __global__ void __launch_bounds__(256) pf_rdna_k3_grouped_kernel(
     constexpr int last = Frac ? 11 : 9;
     constexpr int second = Frac ? 7 : 6;
     constexpr int third = Frac ? 4 : 3;
-    constexpr int kPartTiles = kMoeTiles / kK3Parts; // 16 k-tiles = 256 elements
+    constexpr int kPartTiles = kMoeTiles / kK3Parts;
     __shared__ uint32_t slices[MAX_ROWS][kPartTiles * 8];
     __shared__ float sh_scale[MAX_ROWS];
 
@@ -793,10 +771,6 @@ inline void launch_pf_rdna_k3_grouped(
     else by_rows(std::false_type{}, std::false_type{});
 }
 
-// =====================================================================================================
-//  Peer weighted fold + Main GPU 0 deterministic rank-ordered combine
-// =====================================================================================================
-
 __device__ __forceinline__ uint16_t pf_f32_to_bf16_bits(float x) {
     uint32_t u = __builtin_bit_cast(uint32_t, x);
     if ((u & 0x7FFFFFFFu) <= 0x7F800000u)
@@ -808,9 +782,6 @@ __device__ __forceinline__ float pf_bf16_bits_to_f32(uint16_t b) {
     return __builtin_bit_cast(float, uint32_t(b) << 16);
 }
 
-// 4-CU zero-PCIe clock-warmth pulse (~10 ms pure on-card MALL/VRAM dependent walk, 0 host/PCIe reads!)
-// launched on `peer_warm_st` right after `peer_done_ev` so Peer GPU's remaining idle gap before next
-// layer's MoE is < 8 ms (below AMD SMU's ~14 ms mclk/sclk downclock threshold) without touching PCIe!
 __global__ void __launch_bounds__(256) pf_peer_clock_pulse_kernel(
         const uint4* __restrict__ buf, size_t mask,
         uint32_t* __restrict__ sink, int outer_iters) {
@@ -869,17 +840,16 @@ __global__ void pf_combine_prefill_kernel(
     y16_out[size_t(t) * ld_y16 + j] = f16b(s);
 }
 
-// Scratch pointers for running a list of homogeneous K3 mul1 MoE groups on either Main or Peer.
 struct MoePassScratch {
-    uint16_t* wmma_x = nullptr;  // [kWmmaBatchCap, F]
-    float* group_y = nullptr;    // [kWmmaBatchCap, F] (aliased with rdna z [2 * kSmallRoutesCap * 6 * F])
-    uint16_t* wmma_g = nullptr;  // [kWmmaBatchCap, F]
-    uint16_t* wmma_u = nullptr;  // [kWmmaBatchCap, F]
-    uint16_t* wmma_h = nullptr;  // [kWmmaBatchCap, F]
-    float* z_small = nullptr;    // [2 * kSmallRoutesCap * kK3Parts * F]
-    float* z_down = nullptr;     // [kSmallRoutesCap * kK3Parts * F]
-    uint32_t* mid_pairs = nullptr; // [kSmallRoutesCap * (F / 2)]
-    float* mid_scale = nullptr;  // [kSmallRoutesCap]
+    uint16_t* wmma_x = nullptr;
+    float* group_y = nullptr;
+    uint16_t* wmma_g = nullptr;
+    uint16_t* wmma_u = nullptr;
+    uint16_t* wmma_h = nullptr;
+    float* z_small = nullptr;
+    float* z_down = nullptr;
+    uint32_t* mid_pairs = nullptr;
+    float* mid_scale = nullptr;
 };
 
 template <bool SCALED_F16>
@@ -942,8 +912,7 @@ inline void launch_wmma_moe_batch(
     const int64_t hidden = int64_t(total_rows) * F;
     pf_clamped_swiglu_f16_kernel<<<unsigned((hidden + 255) / 256), 256, 0, st>>>(
         sc.wmma_g, sc.wmma_u, sc.wmma_h, clamp, hidden);
-    // CRITICAL: wmma_h is route-major -> pass input_rows = nullptr on down!
     run_proj(2, sc.wmma_h, nullptr, nullptr);
 }
 
-} // namespace strata::hy4p::detail
+}

@@ -36,11 +36,6 @@ namespace {
 std::atomic<bool> enabled{false};
 __dpct_inline__ float warp_sum(float value) {
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
     for (int mask = 16; mask; mask >>= 1) value +=
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
@@ -49,11 +44,6 @@ __dpct_inline__ float warp_sum(float value) {
 }
 __dpct_inline__ float warp_max(float value) {
 #pragma unroll
-    /*
-    DPCT1108: '__shfl_xor_sync' was migrated with the experimental feature
-    masked sub_group function which may not be supported by all compilers or
-    runtimes. You may need to adjust the code.
-    */
     for (int mask = 16; mask; mask >>= 1) value = sycl::fmax(
         value,
         dpct::experimental::permute_sub_group_by_xor(
@@ -61,18 +51,10 @@ __dpct_inline__ float warp_max(float value) {
             value, mask));
     return value;
 }
-/*
-DPCT1110: The total declared local variable size in device function route
-exceeds 128 bytes and may cause high register pressure. Consult with your
-hardware vendor to find the total register size available and adjust the code,
-or use smaller sub-group size to avoid high register pressure.
-*/
-template <int NE>   // SYCL port: 512 (canonical) or 256 (the Coder) experts, 32 lanes x NE/32 values
+template <int NE>
 __dpct_inline__ void route(const float *__restrict__ logits,
                            int32_t *__restrict__ ids,
                            float *__restrict__ weights) {
-    // Preserve the pinned 32x8 block geometry; only row zero is active here.
-    // blockIdx.x = the token (a multi-token launch; 0 for the single one)
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     logits += (size_t)item_ct1.get_group(2) * NE;
         ids += (size_t)item_ct1.get_group(2) * 10;
@@ -82,8 +64,6 @@ __dpct_inline__ void route(const float *__restrict__ logits,
     float values[NE / 32];
 #pragma unroll
     for (int i = 0; i < NE / 32; ++i) values[i] = logits[lane + i * 32];
-    // Only subgroup row zero reaches this point (the other rows returned above): a work-group barrier here is
-    // divergent and hangs on Alchemist (A770); the subgroup barrier is the one the surviving row can meet.
     sycl::group_barrier(item_ct1.get_sub_group());
     float maximum = -INFINITY;
 #pragma unroll
@@ -111,19 +91,9 @@ __dpct_inline__ void route(const float *__restrict__ logits,
         }
 #pragma unroll
         for (int mask = 16; mask; mask >>= 1) {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             const float other = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 best, mask);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             const int other_id = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 expert, mask);
@@ -132,8 +102,6 @@ __dpct_inline__ void route(const float *__restrict__ logits,
         if ((expert & 31) == lane) {
             values[expert / 32] = -INFINITY;
             ids[rank] = expert;
-            // Deliberately accumulate by WINNING EXPERT lane, not output rank.
-            // Multiple selected experts in one lane add in selection order.
             selected_sum += best;
         }
         if (rank == lane) selected = best;
@@ -142,12 +110,6 @@ __dpct_inline__ void route(const float *__restrict__ logits,
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < 10) weights[lane] = selected * inverse_selected_sum;
 }
-/*
-DPCT1110: The total declared local variable size in device function
-route_multi exceeds 128 bytes and may cause high register pressure. Consult with
-your hardware vendor to find the total register size available and adjust the
-code, or use smaller sub-group size to avoid high register pressure.
-*/
 __dpct_inline__ void route_multi(const float *__restrict__ logits,
                                  int32_t *__restrict__ ids,
                                  float *__restrict__ weights, int n_tok) {
@@ -187,19 +149,9 @@ __dpct_inline__ void route_multi(const float *__restrict__ logits,
         }
 #pragma unroll
         for (int mask = 16; mask; mask >>= 1) {
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             const float other = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 best, mask);
-            /*
-            DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-            feature masked sub_group function which may not be supported by all
-            compilers or runtimes. You may need to adjust the code.
-            */
             const int other_id = dpct::experimental::permute_sub_group_by_xor(
                 0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
                 expert, mask);
@@ -245,24 +197,7 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
                         route<512>(logits, ids, weights);
                     });
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const auto error = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (error !=
         0) throw std::runtime_error(dpct::get_error_string_dummy(error));
 }
@@ -270,31 +205,11 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
-    // SYCL port: one block per token running the single-token route<512> (the same kernel as the 256-expert multi
-    // launch below).  Upstream's one-warp-per-token route_multi gives the same bits (native_multi_parity checks
-    // that) but hung an Arc A750 (Alchemist) on its first launch.
     ((sycl::queue *)(strata::q_of(stream)))
         ->parallel_for<dpct_kernel_name<class route_512_multi>>(
             sycl::nd_range<3>(sycl::range(1, 1, (unsigned) n_tok) * sycl::range(1, 8, 32), sycl::range(1, 8, 32)),
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] { route<512>(logits, ids, weights); });
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const auto error = 0;
-    /*
-    DPCT1009: SYCL reports errors using exceptions and does not use error
-    codes. Please replace the "get_error_string_dummy(...)" with a real
-    error-handling function.
-    */
-    /*
-    DPCT1001: The statement could not be removed.
-    */
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (error !=
         0) throw std::runtime_error(dpct::get_error_string_dummy(error));
 }

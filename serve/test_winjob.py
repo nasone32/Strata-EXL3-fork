@@ -13,7 +13,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-# stands in for the server: contains a child that starts a grandchild, prints both pids, then waits to be killed
 PARENT = f"""
 import subprocess, sys, time
 sys.path.insert(0, {str(ROOT)!r})
@@ -35,7 +34,6 @@ def running(pid: int) -> bool:
 @unittest.skipUnless(os.name == "nt", "job objects are Windows-only")
 class TestWinJob(unittest.TestCase):
     def test_children_end_with_a_killed_server(self):
-        # a venv's python.exe is a launcher that runs the real interpreter as its child: kill() must reach the latter
         python = getattr(sys, "_base_executable", None) or sys.executable
         parent = subprocess.Popen([python, "-c", PARENT], stdout=subprocess.PIPE, text=True)
         child = grandchild = None
@@ -44,7 +42,7 @@ class TestWinJob(unittest.TestCase):
             child, grandchild = int(child), int(grandchild)
             self.assertEqual(ok, "True")
             self.assertTrue(running(child) and running(grandchild))
-            parent.kill()                       # TerminateProcess: no atexit, no finally - like closing the window
+            parent.kill()
             parent.wait(10)
             deadline = time.monotonic() + 10
             while (running(child) or running(grandchild)) and time.monotonic() < deadline:
@@ -54,7 +52,7 @@ class TestWinJob(unittest.TestCase):
         finally:
             if parent.poll() is None:
                 parent.kill()
-            for pid in (child, grandchild):              # on a failure, don't leave them sleeping
+            for pid in (child, grandchild):
                 if pid and running(pid):
                     subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True)
 
@@ -70,8 +68,6 @@ if __name__ == "__main__":
 @unittest.skipUnless(os.name == "nt", "power throttling is a Windows setting")
 class TestNoThrottle(unittest.TestCase):
     def test_a_contained_child_is_opted_out_of_power_throttling(self):
-        # #691: contain() also sets ProcessPowerThrottling (EcoQoS off), so a minimized server window does not move the
-        # engine to the E-cores
         from serve import winjob
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:

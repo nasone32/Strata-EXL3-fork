@@ -17,10 +17,10 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from serve import mcp_fake_server as fake  # noqa: E402
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.mcp import McpCancelled, McpHub, hub_from_config  # noqa: E402
-from serve.server import ByteTokenizer, MockEngine, Service, serve  # noqa: E402
+from serve import mcp_fake_server as fake
+from serve.frontend import ChatTemplate
+from serve.mcp import McpCancelled, McpHub, hub_from_config
+from serve.server import ByteTokenizer, MockEngine, Service, serve
 
 ROOT = Path(__file__).resolve().parents[1]
 FAKE = str(ROOT / "serve" / "mcp_fake_server.py")
@@ -52,7 +52,6 @@ class ScriptedEngine(MockEngine):
         return bytes(t for t in self.prompts[i] if t < 256).decode("utf-8", "replace")
 
 
-# ------------------------------------------------------------------------------------------------ the client
 class Client(unittest.TestCase):
     """The stdio client against the fake server: start, pagination, calls, errors, crashes, timeouts, the cap."""
 
@@ -78,8 +77,8 @@ class Client(unittest.TestCase):
         self.assertEqual(s.info["name"], "fake")
         self.assertEqual(s.info["protocol"], "2025-06-18")
         want = [t["name"] for t in fake.TOOLS]
-        self.assertEqual([t["name"] for t in s.tools], want)         # 3 pages of 2
-        self.assertEqual([t["name"] for t in self.hub.servers["paged"].tools], want)   # 2 pages of 4
+        self.assertEqual([t["name"] for t in s.tools], want)
+        self.assertEqual([t["name"] for t in self.hub.servers["paged"].tools], want)
 
     def test_namespaced_openai_tools(self):
         tools = self.hub.openai_tools()
@@ -109,12 +108,11 @@ class Client(unittest.TestCase):
 
     def test_errors_become_text(self):
         self.hub.routes()
-        r = self.hub.call("fake__fail", {})                         # the tool's own error (isError)
+        r = self.hub.call("fake__fail", {})
         self.assertFalse(r["ok"])
         self.assertEqual(r["text"], "error: it failed on purpose")
-        r = self.hub.call("nobody__nothing", {})                    # not a tool at all
+        r = self.hub.call("nobody__nothing", {})
         self.assertTrue(r["text"].startswith("error: there is no tool"))
-        # a JSON-RPC error from the server
         s = self.hub.servers["fake"]
         with self.assertRaises(Exception) as ctx:
             s.call("no-such-tool", {}, 5)
@@ -149,7 +147,7 @@ class Client(unittest.TestCase):
             self.assertIn("the server stopped", r["text"])
             self.assertIn("dying on purpose", r["text"])
             self.assertEqual(hub.servers["solo"].status, "stopped")
-            self.assertIn("solo__echo", hub.routes())                # its tools stay: the next call restarts it
+            self.assertIn("solo__echo", hub.routes())
             self.assertEqual(hub.call("solo__echo", {"text": "back"})["text"], "back")
             self.assertEqual(hub.servers["solo"].status, "ready")
         finally:
@@ -165,7 +163,7 @@ class Client(unittest.TestCase):
         self.assertLess(time.monotonic() - t0, 1.0)
         time.sleep(0.3)
         seen = [json.loads(line) for line in Path(self.log.name).read_text().splitlines()]
-        self.assertTrue(any("cancelled" in e for e in seen), seen)   # notifications/cancelled reached the server
+        self.assertTrue(any("cancelled" in e for e in seen), seen)
 
 
 class HttpClient(unittest.TestCase):
@@ -187,10 +185,10 @@ class HttpClient(unittest.TestCase):
     def test_list_and_call(self):
         s = self.hub.servers["web"]
         self.assertEqual(s.status, "ready", s.error)
-        self.assertEqual(len(s.tools), len(fake.TOOLS))             # pages, with the session id on each request
+        self.assertEqual(len(s.tools), len(fake.TOOLS))
         self.assertEqual(s.transport.session, "s-1")
         self.hub.routes()
-        self.assertEqual(self.hub.call("web__echo", {"text": "over http"})["text"], "over http")   # event stream
+        self.assertEqual(self.hub.call("web__echo", {"text": "over http"})["text"], "over http")
         self.assertEqual(self.hub.call("web__fail", {})["text"], "error: it failed on purpose")
 
     def test_timeout_and_unreachable(self):
@@ -211,7 +209,7 @@ class Config(unittest.TestCase):
                                    "mcpServers": {"c": stdio(), "off": {"command": "x", "disabled": True}},
                                    "mcp": {"timeout_s": 5, "max_result_chars": 100, "max_rounds": 3}}, path)
             self.assertEqual(sorted(hub.servers), ["a", "b", "c"])
-            self.assertEqual(hub.servers["a"].cfg["command"], sys.executable)   # the file wins a name clash
+            self.assertEqual(hub.servers["a"].cfg["command"], sys.executable)
             self.assertEqual(hub.servers["b"].kind, "http")
             self.assertEqual((hub.settings["timeout_s"], hub.settings["max_result_chars"], hub.settings["max_rounds"]),
                              (5.0, 100, 3))
@@ -229,7 +227,6 @@ class Config(unittest.TestCase):
             hub_from_config({}, os.path.join(tempfile.gettempdir(), "strata-no-such-mcp.json"))
 
 
-# ------------------------------------------------------------------------------------------------ the tool loop
 class ToolLoop(unittest.TestCase):
     """The web app's chat (`"strata_mcp": true`): the model calls an MCP tool, the server runs it and the model
     answers with its result; plain API requests never see the MCP tools."""
@@ -288,12 +285,12 @@ class ToolLoop(unittest.TestCase):
         self.assertEqual(len({m["id"] for m in mcp}), 1)
         content = "".join((c["choices"][0]["delta"].get("content") or "") for c in cs)
         self.assertEqual(content, "Let me check.The tool said hello.")
-        self.assertFalse([c for c in cs if c["choices"][0]["delta"].get("tool_calls")])   # nothing for the client to run
+        self.assertFalse([c for c in cs if c["choices"][0]["delta"].get("tool_calls")])
         self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "stop")
         self.assertEqual(len(self.engine.prompts), 2)
         first, second = self.engine.prompt_text(0), self.engine.prompt_text(1)
-        self.assertIn('"name": "fake__echo"', first)                 # the MCP tools are in the prompt
-        self.assertNotIn("broken__", first)                          # the server that failed is left out
+        self.assertIn('"name": "fake__echo"', first)
+        self.assertNotIn("broken__", first)
         self.assertIn("<function=fake__echo>\n<parameter=text>\nhello from the tool\n</parameter>", second)
         self.assertIn("<tool_response>\nhello from the tool\n</tool_response>", second)
         self.assertEqual(cs[-1]["usage"]["prompt_tokens"], len(self.engine.prompts[1]))
@@ -306,9 +303,9 @@ class ToolLoop(unittest.TestCase):
         self.assertEqual(code, 200, text)
         cs = self.chunks(text)
         mcp = [c["strata_mcp"] for c in cs if "strata_mcp" in c]
-        self.assertEqual([m["event"] for m in mcp], ["start"])        # the web app shows it as "Not run" at the end
+        self.assertEqual([m["event"] for m in mcp], ["start"])
         self.assertEqual(len(self.engine.prompts), 1)
-        self.assertNotIn('"call"', Path(self.log.name).read_text())    # nothing ran
+        self.assertNotIn('"call"', Path(self.log.name).read_text())
         self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "stop")
 
     def test_non_stream(self):
@@ -326,10 +323,10 @@ class ToolLoop(unittest.TestCase):
         self.assertNotIn("fake__echo", self.engine.prompt_text(0))
         cs = self.chunks(text)
         self.assertFalse([c for c in cs if "strata_mcp" in c])
-        self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "tool_calls")   # returned to the client as always
+        self.assertEqual(cs[-1]["choices"][0]["finish_reason"], "tool_calls")
         self.assertEqual(len(self.engine.prompts), 1)
-        self.assertNotIn('"call"', Path(self.log.name).read_text())    # nothing ran
-        for req in ({"strata_mcp": "yes"}, {"strata_mcp": 1}):         # only a real true opts in
+        self.assertNotIn('"call"', Path(self.log.name).read_text())
+        for req in ({"strata_mcp": "yes"}, {"strata_mcp": 1}):
             self.post(req)
             self.assertNotIn("fake__echo", self.engine.prompt_text(-1))
 
@@ -362,10 +359,10 @@ class ToolLoop(unittest.TestCase):
         self.assertNotIn("y" * 501, second)
 
     def test_max_rounds(self):
-        self.start(call_script("fake__echo", text="again"))          # the model never stops calling
+        self.start(call_script("fake__echo", text="again"))
         code, text = self.post({"strata_mcp": True})
         mcp = [c["strata_mcp"] for c in self.chunks(text) if "strata_mcp" in c]
-        self.assertEqual(len(self.engine.prompts), 3)                # 2 rounds of tools, then the limit
+        self.assertEqual(len(self.engine.prompts), 3)
         self.assertEqual(sum(m["event"] == "call" for m in mcp), 2)
         self.assertIn({"event": "limit", "max_rounds": 2}, mcp)
         self.assertTrue(mcp[-1].get("skipped"))
@@ -381,21 +378,21 @@ class ToolLoop(unittest.TestCase):
         for raw in r:
             if b'"event": "call"' in raw:
                 break
-        r.close()                                                    # the web app's Stop aborts the fetch
+        r.close()
         t0 = time.monotonic()
         while time.monotonic() - t0 < 6 and "cancelled" not in Path(self.log.name).read_text():
             time.sleep(0.1)
         self.assertIn("cancelled", Path(self.log.name).read_text())
         self.assertLess(time.monotonic() - t0, 6)
         time.sleep(0.5)
-        self.assertEqual(len(self.engine.prompts), 1)                # no second round
+        self.assertEqual(len(self.engine.prompts), 1)
         self.assertFalse(self.svc.status["busy"])
 
     def test_only_from_the_app_s_own_page(self):
         self.start("</think>\n\nhi")
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(
             {"model": "m", "messages": [{"role": "user", "content": "x"}], "strata_mcp": True}).encode(),
-            headers={"Content-Type": "text/plain"})                  # a cross-site "simple" request
+            headers={"Content-Type": "text/plain"})
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req, timeout=10)
         self.assertEqual(ctx.exception.code, 415)

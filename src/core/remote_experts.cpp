@@ -18,8 +18,6 @@ constexpr int64_t H = strata::kernels::cpu::H;
 constexpr int64_t FF = strata::kernels::cpu::FF;
 constexpr int64_t CAP = strata::kernels::cpu::MAXT * 10;
 
-// Small enough to copy as one pinned buffer per layer. The kernels read the
-// individual arrays through pointers into the same device allocation.
 struct RemoteMeta {
     unsigned long long ptr[CAP];
     int32_t start[CAP + 1];
@@ -61,7 +59,7 @@ bool check(cudaError_t result, const char* what, std::string& err, int device) {
     err = "CUDA" + std::to_string(device) + " experts: " + what + ": " + cudaGetErrorString(result);
     return false;
 }
-} // namespace
+}
 
 RemoteExperts::~RemoteExperts() { close(); }
 
@@ -72,15 +70,11 @@ bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
         err = "CUDA" + std::to_string(device) + " experts: CUDA device is not visible";
         return false;
     }
-    // The layer waits for this GPU on the CPU pool's critical path: spin instead of sleeping, whose wake-up
-    // costs more than a small expert batch takes (measured: ~0.3 ms per round trip on Windows).  Only possible
-    // before the device's context exists, so first thing; STRATA_REMOTE_SPIN=0 keeps the driver's default.
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     const char* spin = std::getenv("STRATA_REMOTE_SPIN");
     if (!(spin && spin[0] == '0')) cudaInitDevice(device, cudaDeviceScheduleSpin | cudaDeviceMapHost, 0);
     cudaGetLastError();
 #endif
-    // HIP has no cudaInitDevice equivalent; retain its default scheduling policy.
     DeviceScope scope(device);
     if (!scope.ok) { err = scope.error(device); return false; }
     size_t free_bytes = 0, total_bytes = 0;
@@ -167,7 +161,6 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         sizes.reserve(selected.size());
         for (const auto& pair : selected) sizes.push_back((int64_t) lay.blob_bytes(pair.first));
     }
-    // Leave room for the CUDA context, staging and later driver allocations, especially under WDDM.
     if (needed + (512ull << 20) > free_bytes) {
         err = "CUDA" + std::to_string(device) + " experts: slots leave less than 512 MiB free; reduce --expert-cache-device" + std::to_string(device);
         close(); return false;
@@ -212,8 +205,6 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
         close();
         return false;
     }
-    // Zero-copy: the helper reads its input from, and writes its compact rows into, the pinned host buffers
-    // directly - two copies fewer per layer, each of which is a PCIe round trip.  STRATA_REMOTE_ZEROCOPY=0 copies.
     const char* zc = std::getenv("STRATA_REMOTE_ZEROCOPY");
     zero_copy_ = !(zc && zc[0] == '0') &&
                  cudaHostGetDevicePointer((void**) &z_x_, h_x_, 0) == cudaSuccess &&
@@ -247,7 +238,6 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
 bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int64_t n_tok,
                           int64_t k, const int32_t* kind, const int32_t* primary_res,
                           std::string& err) {
-    // cumulative host time in here (staging and launches), reported per request by the driver
     struct Timer { double& acc; std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
         ~Timer() { acc += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(); } } timer{ms_begin_};
     const int64_t n = n_tok * k;
@@ -282,16 +272,12 @@ bool RemoteExperts::begin(int64_t layer, const float* x, const int32_t* ids, int
     for (size_t g = 0; g < group_id_.size(); ++g) {
         start_.push_back((int32_t) dst_.size());
         for (int64_t i = 0; i < n; ++i) if (group_of_[(size_t) i] == (int32_t) g) {
-            // The grouped kernels read the activation from `tok`, so their
-            // output row can instead be packed densely for the USB4 return.
             original_row_.push_back((int32_t) i);
             dst_.push_back((int32_t) dst_.size());
             tok_.push_back((int32_t) (i / k));
         }
     }
     start_.push_back((int32_t) dst_.size());
-    // Private pinned buffers survive until this GPU has consumed them. The CPU
-    // pool can write other output rows without a cross-device race.
     std::memcpy(h_x_, x, (size_t) n_tok * H * sizeof(float));
     auto* meta = (RemoteMeta*) h_meta_;
     std::memcpy(meta->ptr, ptr_.data(), ptr_.size() * sizeof(ptr_[0]));
@@ -362,9 +348,6 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
         const size_t bytes = (size_t) lay.blob_bytes(layers[i]);
         if (!check(cudaMemcpyAsync(dst[i], cache_.device_slot(slot), bytes, cudaMemcpyDeviceToHost, read_stream_),
                    "cache read", err, device_)) {
-            // Nothing may still be writing a caller's buffer when this returns.  If the drain succeeds, the
-            // hits queued before the failure are complete and the caller may keep them; if it does not,
-            // forget every hit and let the caller refill all of them from its fallback.
             if (cudaStreamSynchronize(read_stream_) != cudaSuccess) std::fill(hit, hit + n, 0);
             return false;
         }
@@ -372,7 +355,7 @@ bool RemoteExperts::copy_cached_blobs(const int32_t* layers, const int32_t* expe
         queued = true;
     }
     if (queued && !check(cudaStreamSynchronize(read_stream_), "cache read wait", err, device_)) {
-        std::fill(hit, hit + n, 0);   // a failed wait means no copied buffer may be trusted
+        std::fill(hit, hit + n, 0);
         return false;
     }
     return true;
@@ -416,8 +399,6 @@ bool RemotePrefillSource::copy_blobs(const int32_t* layers, const int32_t* exper
         for (size_t k = 0; k < helpers_.size(); ++k)
             if (helpers_[k]->holds(layers[i], experts[i])) { which[i] = (int) k; break; }
     }
-    // One stream batch per helper, so several hits pay one wait; the misses go to the file source in one
-    // call, which keeps its own batched-read merging for them.
     uint64_t blobs = 0, bytes = 0;
     const auto& lay = strata::kernels::cpu::expert_layout();
     for (size_t k = 0; k < helpers_.size(); ++k) {
@@ -453,4 +434,4 @@ void RemotePrefillSource::warn(const std::string& err) {
     std::fprintf(stderr, "prefill: a helper cache read failed (%s); the file source fills that blob instead\n",
                  err.c_str());
 }
-} // namespace strata::core
+}

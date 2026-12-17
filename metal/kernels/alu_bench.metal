@@ -1,5 +1,3 @@
-// metal/kernels/alu_bench.metal - instruction-rate probes (alu_bench.cpp): each thread runs ITER iterations of 8
-// independent chains of one operation; the result is written so nothing is eliminated.
 #define ITER 1024
 
 kernel void a_fma32(device float* out [[buffer(0)]], constant float& k [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
@@ -21,7 +19,6 @@ kernel void a_fma16(device float* out [[buffer(0)]], constant float& kf [[buffer
     out[gid] = float(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7);
 }
 
-// float accumulator, half operands (does the conversion come free?)
 kernel void a_fmamix(device float* out [[buffer(0)]], constant float& kf [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
     half h0 = half(gid & 7), h1 = h0 + half(1);
     float a0 = gid, a1 = 1, a2 = 2, a3 = 3, a4 = 4, a5 = 5, a6 = 6, a7 = 7;
@@ -51,7 +48,6 @@ kernel void a_shift(device float* out [[buffer(0)]], constant uint& k [[buffer(1
     out[gid] = float(a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7);
 }
 
-// int -> float conversion + fma
 kernel void a_cvt(device float* out [[buffer(0)]], constant uint& k [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
     uint u = gid;
     float a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
@@ -63,7 +59,6 @@ kernel void a_cvt(device float* out [[buffer(0)]], constant uint& k [[buffer(1)]
     out[gid] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
 }
 
-// threadgroup memory loads: random-ish 8-byte reads from a 4 KB table
 kernel void a_tgload(device float* out [[buffer(0)]], constant uint& k [[buffer(1)]], uint gid [[thread_position_in_grid]],
                      ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup uint2 tab[512];
@@ -78,7 +73,6 @@ kernel void a_tgload(device float* out [[buffer(0)]], constant uint& k [[buffer(
     out[gid] = float(s0.x + s1.x + s2.x + s3.x + s0.y + s1.y + s2.y + s3.y);
 }
 
-// select (sign application)
 kernel void a_sel(device float* out [[buffer(0)]], constant uint& k [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
     uint u = gid;
     float a0 = 1, a1 = 2, a2 = 3, a3 = 4, a4 = 5, a5 = 6, a6 = 7, a7 = 8;
@@ -90,7 +84,6 @@ kernel void a_sel(device float* out [[buffer(0)]], constant uint& k [[buffer(1)]
     out[gid] = a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7;
 }
 
-// dot-shaped: acc_i += q_i * x_i with loop-carried accumulators only (q, x vary slowly)
 kernel void a_dot32(device float* out [[buffer(0)]], constant float& k [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
     float q[8], x[8], a[8];
     for (int j = 0; j < 8; ++j) { q[j] = float(gid + j); x[j] = k * j; a[j] = 0; }
@@ -135,7 +128,6 @@ kernel void a_fma32x16(device float* out [[buffer(0)]], constant float& k [[buff
     out[gid] = s;
 }
 
-// 8-byte gathers from a 4 KB table in device memory (L1-resident) and in the constant address space
 kernel void a_devload(device float* out [[buffer(0)]], constant uint& k [[buffer(1)]], device const uint2* tab [[buffer(2)]],
                       uint gid [[thread_position_in_grid]]) {
     uint u = gid * 2654435761u;
@@ -156,7 +148,6 @@ kernel void a_cstload(device float* out [[buffer(0)]], constant uint& k [[buffer
     }
     out[gid] = float(s0.x + s1.x + s2.x + s3.x + s0.y + s1.y + s2.y + s3.y);
 }
-// 4-byte gathers from a 1 KB threadgroup table (IQ3_XXS's grid)
 kernel void a_tgload4(device float* out [[buffer(0)]], constant uint& k [[buffer(1)]], uint gid [[thread_position_in_grid]],
                       ushort tid [[thread_index_in_threadgroup]]) {
     threadgroup uint tab[256];
@@ -170,7 +161,6 @@ kernel void a_tgload4(device float* out [[buffer(0)]], constant uint& k [[buffer
     }
     out[gid] = float(s0 + s1 + s2 + s3);
 }
-// popcount parity (computed ksigns)
 kernel void a_popc(device float* out [[buffer(0)]], constant uint& k [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
     uint u = gid, s0 = 0, s1 = 0, s2 = 0, s3 = 0;
     for (int i = 0; i < ITER; ++i) {

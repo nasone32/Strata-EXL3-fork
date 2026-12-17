@@ -1,25 +1,3 @@
-// src/kernels/cpu/nvfp4_avx512_parity.cpp - the AVX-512 and AVX2 NVFP4 rows against ggml-cpu's own dot product.
-//
-//     nvfp4_avx512_parity [pack/experts.bin]
-//
-// Parity: every row x every token of the multi-token kernel against ggml_vec_dot_nvfp4_q8_0 on the same Q8_0
-// activation. Both sum each 16-value sub-block exactly in integers; only the float additions are ordered differently,
-// so the check is a relative tolerance, not equality. Random blocks cover every code and a wide scale range; a real
-// expert (layer 0, expert 0 of a pack's experts.bin) covers the checkpoint's own distribution.
-// Also the down rows (n 640) and gate/up through silu with the blob tail's scales, 1..9 tokens (past one slice).
-// The AVX2 rows follow ggml's AVX2 path step for step, so for them every row must also be bit-equal (ggml-cpu built
-// with AVX2: STRATA_PORTABLE, or a native build). Each kernel is checked when this CPU runs it.
-// Speed: gate+up rows of one expert for 1..8 tokens, each way, as the CPU pool runs them.
-//
-//     nvfp4_avx512_parity --bw THREADS TOKENS [ggml|avx2]
-//     nvfp4_avx512_parity --expert pack/experts.bin [layer expert]
-//
-// --expert: one whole expert as decode runs it (Q8_0 input, gate/up + silu, Q8_0 of the hidden, down) against a
-// double-precision reference with the checkpoint's global scales, with s_down folded into up (the hidden becomes
-// ~1e-5 and its Q8_0 scale an FP16 subnormal) and with s_down applied to the output instead.
-//
-// DRAM rate: THREADS threads each run whole experts (gate/up through silu, then down) out of 4.2 GB of blobs -
-// 40x the L3 - for TOKENS tokens; GB/s of weights read. STRATA_NVFP4_PREFETCH sets the kernel's prefetch distance.
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 #include "strata/kernels/cpu/nvfp4_avx512.hpp"
@@ -44,13 +22,13 @@ struct Kern {
     const char* name;
     void (*gu)(const uint8_t*, size_t, size_t, int, const void* const*, int, float* const*, int, int, float, float);
     void (*rows)(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int, float);
-    bool exact;   // bit-equal to ggml's AVX2 dot
+    bool exact;
 };
 const Kern k512{"avx512", strata::kernels::cpu::nvfp4_512_gu_rows, strata::kernels::cpu::nvfp4_512_rows, false};
 const Kern k256{"avx2", strata::kernels::cpu::nvfp4_256_gu_rows, strata::kernels::cpu::nvfp4_256_rows, true};
 
-constexpr int N = 2560, ROWS = 1280, BLK = 36;   // an expert's gate+up: 1280 rows of 2560 values
-constexpr int FF = 640;                          // its down: 2560 rows of 640
+constexpr int N = 2560, ROWS = 1280, BLK = 36;
+constexpr int FF = 640;
 constexpr size_t ROW_BYTES = (size_t) N / 64 * BLK, D_ROW = (size_t) FF / 64 * BLK;
 constexpr size_t BLOB = (size_t) ROWS * ROW_BYTES + (size_t) N * D_ROW + 16;
 
@@ -66,7 +44,7 @@ struct Acts {
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> x(n);
         for (int t = 0; t < nt; ++t) {
-            for (float& v : x) v = nd(rng) * (t + 1);                 // several magnitudes
+            for (float& v : x) v = nd(rng) * (t + 1);
             q[t].resize(ggml_row_size(GGML_TYPE_Q8_0, n));
             ta->from_float(x.data(), q[t].data(), n);
             p[t] = q[t].data();
@@ -96,17 +74,15 @@ int report(const std::vector<std::vector<float>>& mine, const std::vector<std::v
     return bad;
 }
 
-// a kernel that claims bit equality fails on any differing row
 int verdict(const Kern& k, const char* what, double worst, int rows, int nt, int bad, int differ) {
     std::printf("%-7s %-36s worst |mine - ggml| / max|ggml| = %.2e over %d rows x 1..%d tokens, %d beyond 1e-5, "
                 "%d not bit-equal\n", k.name, what, worst, rows, nt, bad, differ);
     return bad + (k.exact ? differ : 0);
 }
 
-// plain rows: `rows` rows of `n` values, `row_bytes` apart
 int check_rows(const Kern& k, const uint8_t* w, int n, size_t row_bytes, int rows, const char* what,
                std::mt19937& rng) {
-    constexpr int NT = 9;                                              // past one slice: 9 = 5 + 4
+    constexpr int NT = 9;
     Acts a(n, NT, rng);
     std::vector<std::vector<float>> mine(NT, std::vector<float>(rows)), ref(NT, std::vector<float>(rows));
     std::vector<float*> op(NT);
@@ -122,7 +98,6 @@ int check_rows(const Kern& k, const uint8_t* w, int n, size_t row_bytes, int row
     return verdict(k, what, worst, rows, NT, bad, differ);
 }
 
-// gate/up with the blob tail's scales: silu(s_gate g) * (s_up u), as native_gu_rows' ggml path computes it
 int check_gu(const Kern& k, const uint8_t* blob, std::mt19937& rng) {
     constexpr int NT = 9, F = ROWS / 2;
     float tail[4];
@@ -201,7 +176,7 @@ int bandwidth(int threads, int nt, bool use_ggml, const Kern& k) {
                 const size_t n8 = blobs.size() / 8, a = n8 * t / 16, b = n8 * (t + 1) / 16;
                 for (size_t i = a; i < b; ++i) {
                     x ^= x << 13; x ^= x >> 7; x ^= x << 17;
-                    uint64_t v = x & 0x3F3F3F3F3F3F3F3Full;       // scale bytes stay finite; codes are any nibble
+                    uint64_t v = x & 0x3F3F3F3F3F3F3F3Full;
                     std::memcpy(blobs.data() + 8 * i, &v, 8);
                 }
             });
@@ -289,7 +264,7 @@ int expert_e2e(const char* path, int layer, int e) {
         std::vector<float> ff(F), out(N);
         float* fp[1] = {ff.data()};
         float* op[1] = {out.data()};
-        for (int mode = 0; mode < 2; ++mode) {             // 0: s_down folded into up; 1: s_down on the output
+        for (int mode = 0; mode < 2; ++mode) {
             const Kern& k = strata::kernels::cpu::cpu_avx512_ok() ? k512 : k256;
             k.gu(b.data(), ROW_BYTES, up_off, N, ap, 1, fp, 0, F, sg, mode == 0 ? s_up * s_down : s_up);
             if (mode == 0) for (float v : ff) hmax_fold = std::fmax(hmax_fold, std::fabs(v));
@@ -312,7 +287,7 @@ int expert_e2e(const char* path, int layer, int e) {
     return 0;
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     ggml_cpu_init();
@@ -328,7 +303,6 @@ int main(int argc, char** argv) {
     if (has256) ks.push_back(&k256);
     std::mt19937 rng(20260929);
     std::vector<uint8_t> w(BLOB);
-    // random blocks: every code, scales 0x20..0x5f (sign bit clear, never 0x7F), as ModelOpt writes them
     std::uniform_int_distribution<int> byte(0, 255), sc(0x20, 0x5f);
     for (size_t b = 0; b + BLK <= BLOB - 16; b += BLK) {
         for (int s = 0; s < 4; ++s) w[b + s] = (uint8_t) sc(rng);
@@ -339,7 +313,7 @@ int main(int argc, char** argv) {
         bad += check_rows(*k, w.data(), N, ROW_BYTES, ROWS, "random blocks, n 2560", rng);
         bad += check_rows(*k, w.data(), FF, D_ROW, N, "random blocks, n 640", rng);
     }
-    if (argc >= 2) {                                                   // layer 0, expert 0 of the pack
+    if (argc >= 2) {
         std::ifstream f(argv[1], std::ios::binary);
         if (!f.read((char*) w.data(), (std::streamsize) w.size())) {
             std::fprintf(stderr, "cannot read %zu bytes of %s\n", w.size(), argv[1]);

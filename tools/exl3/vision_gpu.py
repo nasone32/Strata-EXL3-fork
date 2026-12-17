@@ -11,15 +11,15 @@ GEMM.  Without the compiled kernels the pure-PyTorch path below gives the same r
 """
 from __future__ import annotations
 
-try:                                                   # imported as a package (tools on sys.path) ...
+try:
     from .codebook import codebook_lut
     from .reconstruct import HAD_BLOCK, had128, tile_perm_inv
-except ImportError:                                    # ... or as a script from inside tools/exl3
+except ImportError:
     import os
     import sys
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from exl3.codebook import codebook_lut                            # noqa: E402
-    from exl3.reconstruct import HAD_BLOCK, had128, tile_perm_inv    # noqa: E402
+    from exl3.codebook import codebook_lut
+    from exl3.reconstruct import HAD_BLOCK, had128, tile_perm_inv
 
 import os
 
@@ -27,10 +27,10 @@ import numpy as np
 import torch
 
 TILE = 16
-VALUES = 256                                           # weights per tile
-DEFAULT_COLUMNS = 4608                                 # decoded output columns per strip (one per layer)
-FALLBACK_COLUMNS = 512                                 # the same for the PyTorch path, whose strips are costlier
-SCRATCH_ELEMENTS = 4608 * 2304                         # the HIP scratch holds at most this many fp16 (20.3 MiB)
+VALUES = 256
+DEFAULT_COLUMNS = 4608
+FALLBACK_COLUMNS = 512
+SCRATCH_ELEMENTS = 4608 * 2304
 
 
 def _round_up(n: int, m: int) -> int:
@@ -47,21 +47,21 @@ class PackedVisionOps:
         at 1,024, 1,174 MiB at 2,048)."""
         self.device = torch.device(device)
         self._had = torch.from_numpy(had128()).to(self.device)
-        self._order = {}                               # strip tile columns -> (1, 16, cols, 16) gather order
-        self._luts = {}                                # codebook id -> fp16 LUT
-        self._windows = {}                             # (bits, frac) -> (word, shift, mask) int32 metadata
-        self._scratch = None                           # reused fp16 W_hat scratch (in, strip columns)
-        self._acts, self._acts_key = None, None        # reused transformed input (rows, stored_in) and its key
-        self._stream = None                            # HIP stream handle, see set_stream
+        self._order = {}
+        self._luts = {}
+        self._windows = {}
+        self._scratch = None
+        self._acts, self._acts_key = None, None
+        self._stream = None
         self._hip = None
         if self.device.type == "cuda" and os.environ.get("STRATA_VISION_HIP", "1") != "0":
             try:
                 from .vision_hip import load
-            except ImportError:                        # run as a script from inside tools/exl3
-                from vision_hip import load            # noqa: E402
+            except ImportError:
+                from vision_hip import load
             try:
                 self._hip = load(torch.cuda.get_device_properties(self.device).gcnArchName, str(self.device))
-            except Exception:                          # noqa: BLE001 - any setup problem: use PyTorch
+            except Exception:
                 self._hip = None
         if columns is None:
             columns = DEFAULT_COLUMNS if self._hip is not None else FALLBACK_COLUMNS
@@ -82,7 +82,6 @@ class PackedVisionOps:
         if meta is None:
             v = np.arange(VALUES, dtype=np.int64)
             m = v % 16
-            # exl3.cpp window_end: at a half-integer rate odd positions in each group of 16 take one extra bit
             end = ((v + 1) * bits if not frac else
                    (v // 16) * (16 * bits + 8) + bits * (m + 1) + (m + 1) // 2) + VALUES * bits + 128 * frac
             words = (16 * bits + 8 * frac) // 2
@@ -99,14 +98,12 @@ class PackedVisionOps:
         i0, i1, left, right, low_mask = self._window_meta(bits, frac)
         tiles = trellis[:, first // TILE:(first + count) // TILE, :]
         pairs = tiles.view(torch.int32)
-        # Mask sign extension; split the high word's 32-bit shift into 31 + 1 when right is zero.
         low = (pairs.index_select(-1, i1) >> right) & low_mask
         high = (pairs.index_select(-1, i0) << left) << 1
         windows = (low | high) & 0xFFFF
-        values = lut[windows]                          # (in/16, count/16, 256) fp16, stored tile order
+        values = lut[windows]
         del windows, low, high, pairs
         rows, cols = values.shape[0], values.shape[1]
-        # one gather straight into row-major W_hat, (rows, 16, cols, 16): out[ti, r, tj, c] = tc[perm_inv[r*16+c]]
         wide = values.unsqueeze(1).expand(rows, TILE, cols, VALUES)
         order = self._tile_order(cols).expand(rows, TILE, cols, TILE)
         return torch.gather(wide, 3, order).view(rows * TILE, cols * TILE)
@@ -156,13 +153,11 @@ class PackedVisionOps:
     def _bits(self, trellis):
         """(bits, frac) of a trellis: its tail is 16*bits + 8*frac int16 words (frac: the half of 1.5..3.5 bpw)."""
         words = trellis.shape[2]
-        k2, rem = divmod(words * 16, 128)              # half-bit units
+        k2, rem = divmod(words * 16, 128)
         bits, frac = k2 // 2, k2 % 2
         if bits < 1 or rem or words % 2 or (frac and not 1 <= bits <= 3):
             raise ValueError("bad trellis tail dim %d (not 256*K/16, K = 1..8 or 1.5..3.5)" % words)
         return bits, frac
-
-    # ---- pure PyTorch: a 64K fp16 LUT per codebook, strips of `columns` output columns.
 
     def _linear_torch(self, x, trellis, suh, svh, codebook, out_features, bias, bits, frac, dtype, shape, rows,
                       inputs):
@@ -170,18 +165,16 @@ class PackedVisionOps:
         lut = self._lut(codebook)
         had = self._had
 
-        # activations: scale by suh, zero-pad to whole Hadamard blocks, transform
         pad_in = _round_up(stored_in, HAD_BLOCK) - stored_in
         act = x.new_zeros((rows, stored_in + pad_in), dtype=torch.float32)
         act[:, :inputs] = x.float() * suh[:inputs].float()
         act = (act.reshape(rows, -1, HAD_BLOCK) @ had).reshape(rows, -1)[:, :stored_in].to(dtype)
 
-        # strips of output columns: decode, multiply, transform back, scale by svh, add bias, store in x.dtype
         out = torch.empty((rows, out_features), dtype=dtype, device=self.device)
         for first in range(0, out_features, self.columns):
             count = min(self.columns, trellis.shape[1] * TILE - first)
             what = self._strip(trellis, lut, first, count, bits, frac).to(dtype)
-            strip = (act @ what).float()              # fp16 GEMM output, widened, as the encoder always ran it
+            strip = (act @ what).float()
             last = min(first + count, out_features)
             part = self._had_cols(strip, had)[:, :last - first] * svh[first:last].float()
             if bias is not None:
@@ -198,9 +191,6 @@ class PackedVisionOps:
         if padded != count:
             strip = torch.nn.functional.pad(strip, (0, padded - count))
         return strip.reshape(rows, -1, HAD_BLOCK).matmul(had).reshape(rows, padded)
-
-    # ---- HIP path (vision_hip.hip): one kernel launch per input transform, per strip decode and per output
-    # transform, with the same arithmetic in the same precision (fp32 Hadamard, fp16 GEMM inputs).
 
     def _hip_usable(self, x, trellis, suh, svh, bias) -> bool:
         """The kernels read fp16 scales and bias, a contiguous trellis and an input on their own device."""
@@ -249,7 +239,6 @@ class PackedVisionOps:
         bias_ptr = 0 if bias is None else bias.data_ptr()
         first = 0
         while first < out_features:
-            # up to `columns` per strip, and never more than the scratch allows
             count = min(self.columns, stored_out - first,
                         SCRATCH_ELEMENTS // stored_in // HAD_BLOCK * HAD_BLOCK)
             act, what = self._buffers(rows, stored_in, count, x.dtype)
@@ -258,7 +247,6 @@ class PackedVisionOps:
                    count // TILE, words // 2, bits, frac, codebook)
             if f32:
                 what = what.float()
-            # as the PyTorch path: a GEMM in x.dtype (fp16 with fp16 in), widened for the transform
             strip = torch.matmul(act, what)
             launch(hip.had_out, stream, strip.data_ptr(), svh_ptr, bias_ptr, out_ptr, count, first, out_features,
                    count, rows, f32i)

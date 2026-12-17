@@ -1,9 +1,3 @@
-// src/program/hy4_gpu.hip - the kernels of the GPU-resident Hy4 Flash forward (hy4_gpu.hpp).
-//
-// Everything here runs on one HIP device.  RDNA3 (gfx1100) is what the kernels are written for and
-// measured on; the AMDGCN intrinsics sit in __device__ helpers guarded by __GFX11__ inside those
-// helpers only, so a device pass for another target compiles them as scalar code and the host pass
-// never sees the guard.
 #include "hy4_gpu.hpp"
 #include "hy4_kv_q8.cuh"
 
@@ -55,11 +49,11 @@ using hy4::Window;
 
 constexpr int MaxT = MaxTokens;
 constexpr int kMaxSplits = 8;
-constexpr int kMaxTilesPerPart = 32;     // a partition is at most 512 input values: 8 KiB LDS at 8 rows, 16 raw VGPRs
-constexpr int kRouterRing = 8;           // pinned slots for the router's downloads
+constexpr int kMaxTilesPerPart = 32;
+constexpr int kRouterRing = 8;
 constexpr int kEventRing = 8;
-constexpr int kScoresCap = 262144;       // indexer groups scored at once: positions up to 1,048,576 (1M)
-constexpr int kDenseWidth = 13824;       // layer 0's MLP
+constexpr int kScoresCap = 262144;
+constexpr int kDenseWidth = 13824;
 constexpr int kSparseLayers = 12;
 constexpr float kUnit = 0.08838834764831845f;
 constexpr float kMul1Inv = 0.00676727294921875f;
@@ -73,9 +67,6 @@ struct Dev {
     explicit Dev(int d) { check(hipSetDevice(d), "select device"); }
 };
 
-// =====================================================================================================
-//  device helpers
-// =====================================================================================================
 using Half2 = _Float16 __attribute__((ext_vector_type(2)));
 
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
@@ -84,15 +75,12 @@ __device__ __forceinline__ uint16_t f16b(float f) { return __half_as_ushort(__fl
 __device__ __forceinline__ uint32_t pack2(float lo, float hi) {
     return uint32_t(f16b(lo)) | (uint32_t(f16b(hi)) << 16);
 }
-// The low 16 bits of src times 0x83DCD12D mod 2^32 (exl3.cu's rdna_hash16_lo): two full-rate ops.
 __device__ __forceinline__ uint32_t hash16(uint32_t src) {
     uint32_t r = 0, p = 0;
     asm("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(r) : "v"(src), "s"(0x83DC0000u));
     asm("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(p) : "v"(src), "s"(0xD12Du), "v"(r));
     return p;
 }
-// Two hashed windows -> the fp16 pair [0x6400 + bytes(h_second) | 0x6400 + bytes(h_first)]: the raw
-// codebook values 1024 + byte sum, which v_dot2_f32_f16 accumulates (hy4_exl3_hip.hip's path).
 __device__ __forceinline__ uint32_t mul1_pair(uint32_t first, uint32_t second) {
 #if defined(__GFX11__)
     const uint32_t s = __builtin_amdgcn_sad_u8(first, 0u, 0x64006400u);
@@ -109,7 +97,6 @@ __device__ __forceinline__ float dot2(uint32_t a, uint32_t b, float c) {
     return (c + h2f(uint16_t(a)) * h2f(uint16_t(b))) + h2f(uint16_t(a >> 16)) * h2f(uint16_t(b >> 16));
 #endif
 }
-// ((hi << 32) | lo) >> s, the low 32 bits: one v_alignbit_b32.
 __device__ __forceinline__ uint32_t funnel(uint32_t hi, uint32_t lo, uint32_t s) {
 #if defined(__GFX11__)
     return __builtin_amdgcn_alignbit(hi, lo, s);
@@ -122,8 +109,6 @@ __device__ __forceinline__ void sched_barrier() {
     __builtin_amdgcn_sched_barrier(0);
 #endif
 }
-// Four signed byte products summed: on gfx11 the v_dot4_i32_iu8 form with both operands signed
-// (rdna_bytesum's instruction), strata_hip.h's plain sdot4 on gfx10.
 __device__ __forceinline__ int sdot4(uint32_t a, uint32_t b) {
 #if defined(__GFX11__) && __has_builtin(__builtin_amdgcn_sudot4)
     return __builtin_amdgcn_sudot4(true, a, true, b, 0, false);
@@ -140,7 +125,7 @@ __device__ __forceinline__ int sdot4(uint32_t a, uint32_t b) {
 }
 __device__ __forceinline__ float fast_exp(float x) {
 #if defined(__GFX11__)
-    return __builtin_amdgcn_exp2f(1.4426950408889634f * x);   // v_exp_f32, as __expf
+    return __builtin_amdgcn_exp2f(1.4426950408889634f * x);
 #else
     return expf(x);
 #endif
@@ -173,8 +158,6 @@ __device__ __forceinline__ float warp_max(float v) {
     v = fmaxf(v, warp_xor_f32<16>(v));
     return v;
 }
-// Sum `N` per-thread values over the 256 threads of a block; every thread gets every total.
-// `red` is 8 x N floats of shared memory, reusable after the trailing barrier.
 template <int N>
 __device__ __forceinline__ void block_sum(float (&v)[N], float* red) {
 #pragma unroll
@@ -194,7 +177,6 @@ __device__ __forceinline__ void block_sum(float (&v)[N], float* red) {
     __syncthreads();
 }
 __device__ __forceinline__ float sigmoid(float x) { return 1.f / (1.f + expf(-x)); }
-// A Q8_0 code: x rounded half away from zero, as hy4.cpp's quantizer rounds.
 __device__ __forceinline__ int8_t q8_code(float v) {
     const float a = fabsf(v);
     const int mag = __float2int_rz(a);
@@ -202,24 +184,6 @@ __device__ __forceinline__ int8_t q8_code(float v) {
     return int8_t(signbit(v) ? -code : code);
 }
 
-// =====================================================================================================
-//  dense trellis products: RDNA3 fdot2, K3 and K5, 1..8 rows (the Stage 1 expert kernel's arithmetic)
-// =====================================================================================================
-// A 16x16 tile holds 256 weights at stored positions T; the weight of input row r and output column
-// c sits at T = 32*(c&7) + 4*(c>>3) + 8*q + j with q = (r>>1)&3, j = (r&1) + 2*(r>>3) (build_perm
-// of the CPU reference), so for a lane L the eight positions 8L..8L+7 are two runs of four
-// consecutive windows: run 0 (bits [K(8L+1)-16, +3K+16)) holds output column c = L>>2 at the rows
-// {2g, 2g+1, 2g+8, 2g+9} (g = L&3), run 1 the same rows of column c+8.  A run's four 16-bit windows
-// span 3K+16 bits, at most 31 for K <= 5: one v_alignbit_b32 funnel of two tile words, window j=0
-// at the top shift.  A wave owns one output tile: its 32 lanes cover the 16 columns x the 4 row
-// pairs, and a quad shuffle (delta 1, 2) sums the four pairs of a column pair.
-//
-// The activation slice is this partition's K range, Hadamard-transformed (PRE: the 128-point
-// butterfly in registers, steps below 32 as lane shuffles, the rest within a lane's four values),
-// normalized to [-32, 32] fp16 by the slice's amax and packed as half2 pairs in LDS; v_dot2_f32_f16
-// accumulates the raw codebook pair (1024 + byte sum) and the epilogue applies the mul1 scale/bias
-// once per partial product.  The partitioning depends on the shape alone, so a row is the same
-// bits whatever the token count of the call is.
 template <int KB, int MAX_ROWS, bool PRE, bool Frac = false>
 __global__ __launch_bounds__(256) void dense_gemv_kernel(const float* __restrict__ xa, int xa_stride, Lin a,
                                                          const float* __restrict__ xb, int xb_stride, Lin b,
@@ -253,8 +217,8 @@ __global__ __launch_bounds__(256) void dense_gemv_kernel(const float* __restrict
                     v *= h2f(suh[pos]);
 #pragma unroll
                     for (int s = 1; s < 32; s <<= 1) {
-                        const float d = __shfl_xor(v, s, 32);   // the partner at lane ^ s, same slot
-                        v = (lane & s) ? d - v : v + d;         // the low lane sums, the high one takes low - high
+                        const float d = __shfl_xor(v, s, 32);
+                        v = (lane & s) ? d - v : v + d;
                     }
                 }
                 raw[rd][i] = v;
@@ -289,9 +253,8 @@ __global__ __launch_bounds__(256) void dense_gemv_kernel(const float* __restrict
             if (rd >= rounds) break;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float v = raw[rd][i] * inv, nx = __shfl_down(v, 1, 32);   // the odd lane's slot i is position + 1
+                const float v = raw[rd][i] * inv, nx = __shfl_down(v, 1, 32);
                 if ((lane & 1) == 0) {
-                    // this lane's slot i is position rd*128 + lane + 32*i: the pair's index is half of it
                     slices[r][rd * 64 + (lane >> 1) + 16 * i] = pack2(v, nx);
                     xsum += h2f(f16b(v)) + h2f(f16b(nx));
                 }
@@ -305,7 +268,6 @@ __global__ __launch_bounds__(256) void dense_gemv_kernel(const float* __restrict
     const int wave = tid >> 5, nt = int(blockIdx.x) * 8 + wave;
     const bool active = nt < L.nj;
     const uint32_t* tr = reinterpret_cast<const uint32_t*>(L.trellis);
-    // Run geometry in the tile's ring: window 8L starts at K(8L+1)-16, window 8L+4 four windows on.
     const int bf0 = KB * (8 * lane + 1) + int(Frac) * 4 * lane - 16 + kWords * 32;
     const int bf1 = bf0 + 4 * KB + 2 * int(Frac);
     const int w0a = (bf0 >> 5) % kWords, w0b = ((bf0 + shift3 + 15) >> 5) % kWords;
@@ -369,9 +331,6 @@ __global__ __launch_bounds__(256) void dense_gemv_kernel(const float* __restrict
     }
 }
 
-// The partial products of the K partitions, summed in order, through the output Hadamard and svh.
-// Note: every stored tile participates in its 128-point output Hadamard block before L.out slices the tail
-// (kv_a stores 640 outputs across five H128 blocks and keeps the first 576).
 __global__ void dense_postscale_kernel(const float* __restrict__ za, const float* __restrict__ zb, Lin a, Lin b,
                                        float* __restrict__ ya, int ya_stride, float* __restrict__ yb, int yb_stride) {
     __shared__ float bf[128];
@@ -390,15 +349,13 @@ __global__ void dense_postscale_kernel(const float* __restrict__ za, const float
     for (int step = 1; step < 128; step <<= 1) {
         const float d = bf[t ^ step];
         __syncthreads();
-        v = (t & step) ? d - v : v + d;              // the low element sums, the high one takes low - high
+        v = (t & step) ? d - v : v + d;
         bf[t] = v;
         __syncthreads();
     }
     if (idx < L.out) y[size_t(row) * ys + idx] = v * kUnit * h2f(L.svh[idx]);
 }
 
-// xh[row][idx] = H128(x[row][idx] * suh[idx]) / sqrt(128): the input transform on its own, for a
-// linear whose 944-block grid would redo a slice's butterfly a thousand times over.
 __global__ void had_in_kernel(const float* __restrict__ x, int x_stride, const uint16_t* __restrict__ suh,
                               float* __restrict__ xh, int k) {
     __shared__ float b[128];
@@ -409,14 +366,13 @@ __global__ void had_in_kernel(const float* __restrict__ x, int x_stride, const u
     for (int step = 1; step < 128; step <<= 1) {
         const float d = b[t ^ step];
         __syncthreads();
-        v = (t & step) ? d - v : v + d;              // the low element sums, the high one takes low - high
+        v = (t & step) ? d - v : v + d;
         b[t] = v;
         __syncthreads();
     }
     xh[size_t(row) * k + idx] = v * kUnit;
 }
 
-// Fused h_corr = a + b (and optional writeout to h_out) + H128((a + b) * suh) / sqrt(128) for DFly2's head call.
 __global__ void add_had_in_kernel(const float* __restrict__ a, const float* __restrict__ b_add,
                                   const uint16_t* __restrict__ suh, float* __restrict__ xh,
                                   float* __restrict__ h_out) {
@@ -437,12 +393,6 @@ __global__ void add_had_in_kernel(const float* __restrict__ a, const float* __re
     xh[idx] = v * kUnit;
 }
 
-// =====================================================================================================
-//  FP16 / BF16 row-major products (the routers, the indexer's key and head projections)
-// =====================================================================================================
-// y[t][r] = scale * sum_c w[r][c] x[t][c]: 4 waves (128 threads, 4 rows) per block so 512-row routers
-// launch 128 blocks across all 96 CUs, staging 1024-float chunks of x in LDS once for all warps while
-// preserving the exact c0 = lane*8 + 256*step accumulation order.
 template <bool BF16, int MAX_ROWS>
 __global__ void __launch_bounds__(128) f16_gemv_kernel(const uint16_t* __restrict__ w, int rows, int cols,
                                                        const float* __restrict__ x, int x_stride, float scale,
@@ -494,10 +444,6 @@ struct DoorbellCtrl {
 
 constexpr uint32_t kHy4P2pProbeMaxSpins = 400000u;
 
-// A word the other GPU writes while this kernel runs: a plain load from a `const __restrict__`
-// pointer at a wave-uniform address can compile as a scalar load (s_load_b32), and a system-scope
-// acquire on gfx11 invalidates vector caches rather than the scalar cache. A relaxed system-scope
-// atomic load always compiles as a vector load.
 __device__ __forceinline__ uint32_t hy4_p2p_load32_rlx(const uint32_t* p) {
     return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
@@ -616,9 +562,6 @@ __global__ __launch_bounds__(32) void moe_signal_done_kernel(
     }
 }
 
-// The router's verdict on one token row: wave 0 computes p = sigmoid(logit), rank = p + bias, top-16
-// with ties to lower expert, normalized weights, while waves 1..7 export latent row xr directly to
-// mapped host ring memory and/or GPU 1 VRAM over BAR1; thread 0 then signals peer_xr_seq and seq_out.
 __global__ void __launch_bounds__(256) router_post_kernel(
         const float* __restrict__ logits, const float* __restrict__ bias, float route_scale,
         int32_t* __restrict__ ids, float* __restrict__ w,
@@ -628,7 +571,7 @@ __global__ void __launch_bounds__(256) router_post_kernel(
     const int tid = int(threadIdx.x);
     const size_t row = size_t(blockIdx.x);
     if (xr_src && xr_peer && tid >= 32) {
-        const int wtid = tid - 32; // 224 contiguous threads (waves 1..7) while wave 0 computes top-16
+        const int wtid = tid - 32;
         const auto* src4 = reinterpret_cast<const uint4*>(xr_src + row * F);
         auto* peer4 = reinterpret_cast<uint4*>(xr_peer + row * F);
         for (int j = wtid; j < F / 4; j += 224) peer4[j] = src4[j];
@@ -693,7 +636,7 @@ __global__ void __launch_bounds__(256) router_post_kernel(
         }
     }
     if (!seq_out && !peer_xr_seq) return;
-    if (peer_xr_seq) __threadfence_system(); // every writer must flush before publishing
+    if (peer_xr_seq) __threadfence_system();
     __syncthreads();
     if (tid == 0) {
         __threadfence_system();
@@ -716,9 +659,6 @@ __global__ void __launch_bounds__(256) router_post_kernel(
     }
 }
 
-// Single-launch fused Router GEMV + Top-16 + xr export (opt-in STRATA_ROUTER_FUSED=1):
-// Eliminates the dispatch gap and global rt_logits round-trip between f16(L.router) and
-// router_post_kernel on all 47 Hy4 MoE layers (256 threads x 2 experts = exact E = 512).
 __global__ void __launch_bounds__(256) router_gemv_post_fused_kernel(
         const uint16_t* __restrict__ router_f16, const float* __restrict__ cur_x,
         const float* __restrict__ bias, float route_scale,
@@ -733,7 +673,6 @@ __global__ void __launch_bounds__(256) router_gemv_post_fused_kernel(
     const float* xrow = cur_x + row * H;
     for (int i = tid; i < H; i += 256) sh_x[i] = xrow[i];
     __syncthreads();
-    // Each thread computes 2 router logits (e0 = tid, e1 = tid + 256) via vectorized 4-half loads.
     #pragma unroll
     for (int pass = 0; pass < 2; ++pass) {
         const int e = tid + pass * 256;
@@ -836,13 +775,6 @@ __global__ void __launch_bounds__(256) router_gemv_post_fused_kernel(
     }
 }
 
-// =====================================================================================================
-//  planar Q8_0 products: kv_b's two halves and the Engram projections, v_dot4 (sdot4)
-// =====================================================================================================
-// y[t, g, r] = sum_c W[g][r][c] x[t, g, c], with the epilogues fused: GATE multiplies sigmoid(gate)
-// and BIAS adds bias[r].  A block stages the (t, g) activation as Q8_0 once (a warp a 32-block:
-// the fp16 scale amax/127, codes rounded half away from zero), then its eight waves take the
-// matrix rows eight apart: a lane two sdot4 of eight codes, each 32-block weighted by its two scales.
 template <int COLS, bool GATE, bool BIAS>
 __global__ void __launch_bounds__(256) q8_gemv_kernel(const uint8_t* __restrict__ w, int groups, int rows,
                                                            const float* __restrict__ x, int x_group_stride,
@@ -854,7 +786,7 @@ __global__ void __launch_bounds__(256) q8_gemv_kernel(const uint8_t* __restrict_
     __shared__ int8_t xc[COLS];
     __shared__ float xs[NB];
     const int tid = int(threadIdx.x), lane = tid & 31, wave = tid >> 5;
-    const int tg = int(blockIdx.y);                      // t * groups + g
+    const int tg = int(blockIdx.y);
     const int t = tg / groups, g = tg % groups;
     (void)T;
     const float* xr = x + size_t(tg) * x_group_stride;
@@ -891,10 +823,6 @@ __global__ void __launch_bounds__(256) q8_gemv_kernel(const uint8_t* __restrict_
     }
 }
 
-// =====================================================================================================
-//  the KV row: kv_a's RMSNorm on the first 512, RoPE on the 64 tail, the fp16 cache row; and the
-//  RoPE of every head's query tail.  `rope` is this layer's theta: per row 32 (cos, sin) pairs.
-// =====================================================================================================
 template<bool Q8 = false>
 __global__ void kv_norm_rope_kernel(float* __restrict__ kv, const float* __restrict__ kv_n, float eps,
                                     const float* __restrict__ rope, uint16_t* __restrict__ swa,
@@ -903,7 +831,7 @@ __global__ void kv_norm_rope_kernel(float* __restrict__ kv, const float* __restr
     __shared__ float red[8];
     float* row = kv + size_t(blockIdx.x) * 640;
     const int i0 = int(threadIdx.x), i1 = i0 + 256;
-    const int p = pos + int(blockIdx.x);               // this row's position
+    const int p = pos + int(blockIdx.x);
     const float* cs = rope + size_t(blockIdx.x) * (R * 2);
     float ss = fmaf(row[i0], row[i0], row[i1] * row[i1]);
     ss = warp_sum(ss);
@@ -935,13 +863,6 @@ __global__ void kv_norm_rope_kernel(float* __restrict__ kv, const float* __restr
     }
 }
 
-// =====================================================================================================
-//  the sparse indexer's per-token step, the window's rows in order
-// =====================================================================================================
-// ik_n = norm(ik); slot p % 16 of the partial-group ring takes iv * ik_n and ig * ik_n; the row
-// that completes a group of 4 pools the ring's four value slots (softmax over ig + iape), norms
-// the pooled row and rotates its tail at the group's base.  One block: token t+1 reads what
-// token t wrote.  The ring of 16 holds every live slot of an 8-row window: nothing is rolled back.
 __global__ void indexer_post_kernel(const float* __restrict__ ik_raw, const float* __restrict__ ikn, float eps,
                                     const float* __restrict__ iv, const float* __restrict__ ig,
                                     const float* __restrict__ iape, const float* __restrict__ ipn,
@@ -1010,10 +931,6 @@ __device__ __forceinline__ uint32_t score_key(float s) {
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
-// Beyond the indexer's window (pos / Group > max_groups): score every complete group
-// sum_h relu(pooled[i] . q_h) w_h, keep the max_groups best by score with ties to the lower group,
-// in index order, and append the partial group: hy4.cpp's select_tokens.  A block a row: the
-// scores, a 4-pass radix select of the threshold, two ordered compactions, the expansion.
 __global__ void __launch_bounds__(1024) sparse_select_kernel(float* __restrict__ q_idx,
                                                                   const float* __restrict__ w_idx,
                                                                   const float* __restrict__ rope,
@@ -1027,7 +944,7 @@ __global__ void __launch_bounds__(1024) sparse_select_kernel(float* __restrict__
     __shared__ int flag[1024];
     __shared__ int selg[1024];
     const int tid = int(threadIdx.x), row = int(blockIdx.x), p = pos0 + row;
-    const int g = p >> 2;                       // complete groups
+    const int g = p >> 2;
     int32_t* sel_row = selected + size_t(row) * kMaxSelected;
     if (g <= max_groups) {
         for (int i = tid; i <= p; i += 1024)
@@ -1072,7 +989,7 @@ __global__ void __launch_bounds__(1024) sparse_select_kernel(float* __restrict__
         __syncthreads();
         for (int i = tid; i < g; i += 1024) {
             const uint32_t k = score_key(sc[i]);
-            const uint32_t above = shift == 24 ? 0u : k >> (shift + 8);   // the bytes already fixed
+            const uint32_t above = shift == 24 ? 0u : k >> (shift + 8);
             if (above == prefix) atomicAdd(&hist[(k >> shift) & 255u], 1);
         }
         __syncthreads();
@@ -1121,7 +1038,6 @@ __global__ void __launch_bounds__(1024) sparse_select_kernel(float* __restrict__
             __syncthreads();
         }
     }
-    // the selected groups ascending by index (the ties came last): a bitonic sort of 1024
     for (int i = max_groups + tid; i < 1024; i += 1024) selg[i] = INT_MAX;
     __syncthreads();
     for (int size = 2; size <= 1024; size <<= 1)
@@ -1145,13 +1061,6 @@ __global__ void __launch_bounds__(1024) sparse_select_kernel(float* __restrict__
     if (tid == 0) n_sel[row] = total;
 }
 
-// =====================================================================================================
-//  MLA attention: split-K flash decoding over the fp16 KV rows, the sink in the merge
-// =====================================================================================================
-// score(k) = (k[0..512) . q_nope + k[512..576) . q_rope) / 16, an online softmax over the split's
-// keys (eight waves, a key eight apart each, one 32-lane sum a key), the value part of each key
-// accumulated in fp32.  The block's eight partials merge in LDS; the merge kernel folds the splits
-// in order with the head's sink: out = sum_k a_k v_k / (exp(sink - m) + sum_k a_k).
 __global__ void pack_kv_test_rows(const float* src, uint16_t* dst) {
     kv8::store(dst + size_t(blockIdx.x) * kv8::Words, src + size_t(blockIdx.x) * (Kr + R), int(threadIdx.x));
 }
@@ -1174,7 +1083,6 @@ __global__ void __launch_bounds__(256) attn_partial_kernel(const float* __restri
     const int k0 = s * per, k1 = min(k0 + per, n_keys);
     float* out = ws + ((size_t(row) * heads + h) * max_splits + s) * (Kr + 2);
     if (s >= splits || k0 >= k1) {
-        // nothing in this split for this row: a neutral partial, so the merge reads a clean slot
         if (tid < Kr / 2) reinterpret_cast<uint2*>(out)[tid] = make_uint2(0u, 0u);
         if (tid == 0) {
             out[Kr] = -INFINITY;
@@ -1198,7 +1106,7 @@ __global__ void __launch_bounds__(256) attn_partial_kernel(const float* __restri
         for (int j = 0; j < 8; ++j) qn[j] = pack2(arow[16 * lane + 2 * j], arow[16 * lane + 2 * j + 1]);
     }
     const uint32_t qr = pack2(qrow[2 * lane], qrow[2 * lane + 1]);
-    const int first = pos0 + row - n_keys + 1;    // the position of key 0
+    const int first = pos0 + row - n_keys + 1;
     int slot = 0;
     if constexpr (SWA) slot = (first + k0 + wave) % kSwaRing;
     float m = -INFINITY, l = 0.f, acc[16];
@@ -1227,7 +1135,6 @@ __global__ void __launch_bounds__(256) attn_partial_kernel(const float* __restri
 #if (defined(__GFX11__) && __has_builtin(__builtin_amdgcn_sudot4)) || __has_builtin(__builtin_amdgcn_sdot4)
                 dot += sdot4(qn[j], kv[j]);
 #else
-                // The scalar sdot4 fallback used by the projection kernels expects offset-binary codes.
 #pragma unroll
                 for (int b = 0; b < 32; b += 8)
                     dot += int(int8_t(qn[j] >> b)) * int(int8_t(kv[j] >> b));
@@ -1323,10 +1230,6 @@ __global__ void __launch_bounds__(256) attn_merge_kernel(const float* __restrict
     }
 }
 
-// =====================================================================================================
-//  norms, hyper-connections, the Engram gate, the SwiGLU, the expert combine
-// =====================================================================================================
-// Replicate each token's embedding across the HC=4 hyper-connection residual streams at step start.
 __global__ void embed_init_kernel(const Input* __restrict__ in, float* __restrict__ x) {
     const int j = int(blockIdx.x) * 256 + int(threadIdx.x), row = int(blockIdx.y);
     if (j >= H) return;
@@ -1336,9 +1239,6 @@ __global__ void embed_init_kernel(const Input* __restrict__ in, float* __restric
     for (int k = 0; k < HC; ++k) xt[size_t(k) * H + j] = v;
 }
 
-// v[k] = fn[k] . x over the 4 streams (12288), d = inv_rms(x), pre[k] = sigmoid(v[k] d scale0 +
-// base[k]) + hc_eps (post likewise from v[4+k], when HAS_POST is true), cur = sum_k pre[k] x[k] normed by `an`.
-// HeadIn's mix_fn holds only HC=4 rows, so HAS_POST=false must never read rows 4..7.
 template <bool HAS_POST>
 __global__ void __launch_bounds__(256) ihc_reduce_norm_kernel(const float* __restrict__ x,
                                                                    const float* __restrict__ fn,
@@ -1393,7 +1293,6 @@ __global__ void __launch_bounds__(256) ihc_reduce_norm_kernel(const float* __res
     for (int i = 0; i < 12; ++i) out[tid + 256 * i] = craw[i] * d2 * an[tid + 256 * i];
 }
 
-// In place: x *= inv_rms(x) * w (a Qr-long row).
 __global__ void norm_kernel(float* __restrict__ x, const float* __restrict__ w, int n, float eps) {
     __shared__ float red[8];
     const int tid = int(threadIdx.x);
@@ -1410,7 +1309,6 @@ __global__ void norm_kernel(float* __restrict__ x, const float* __restrict__ w, 
     for (int i = 0; i < 4; ++i) row[tid + 256 * i] = vals[i] * d * w[tid + 256 * i];
 }
 
-// an = norm(att, an_post); x[k] += post[k] * an
 __global__ void __launch_bounds__(256) norm_ihc_add_kernel(float* __restrict__ att,
                                                                 const float* __restrict__ an_post, float eps,
                                                                 float* __restrict__ x, const float* __restrict__ post) {
@@ -1436,7 +1334,6 @@ __global__ void __launch_bounds__(256) norm_ihc_add_kernel(float* __restrict__ a
     }
 }
 
-// yn = norm(y [+ sh], fn_post); x[k] += post[k] * yn
 __global__ void __launch_bounds__(256) post_ffn_kernel(const float* __restrict__ y, const float* __restrict__ sh,
                                                              const float* __restrict__ fn_post, float eps,
                                                              float* __restrict__ x, const float* __restrict__ post) {
@@ -1465,9 +1362,6 @@ __global__ void __launch_bounds__(256) post_ffn_kernel(const float* __restrict__
     }
 }
 
-// The Engram residual of one row (hy4.cpp's engram(), the tail): value = norm(kv[4], epg); for
-// each stream k, score = (key_k . stream_k . eg[k]) * inv_rms(key_k) * inv_rms(stream_k) / sqrt(H),
-// gate = sigmoid(copysign(sqrt(max(1e-6, |score|)), score)), stream_k += value * (gate + ehs[k]).
 __global__ void __launch_bounds__(256) engram_gate_add_kernel(const float* __restrict__ kv,
                                                                    const float* __restrict__ epg,
                                                                    const float* __restrict__ eg,
@@ -1509,7 +1403,6 @@ __global__ void __launch_bounds__(256) engram_gate_add_kernel(const float* __res
     }
 }
 
-// a = g * sigmoid(g) * u, the unclamped SwiGLU (the shared expert's and the dense MLP's)
 __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ a,
                               int n) {
     const int j = int(blockIdx.x) * 256 + int(threadIdx.x), row = int(blockIdx.y);
@@ -1518,7 +1411,6 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
     a[size_t(row) * n + j] = gv * sigmoid(gv) * u[size_t(row) * n + j];
 }
 
-// y[t] = sum_i w[t][i] parts[t*Top + i], the router weights in rank order
 __global__ void combine_kernel(const float* __restrict__ parts, const float* __restrict__ w, float* __restrict__ y) {
     const int j = int(blockIdx.x) * 256 + int(threadIdx.x), row = int(blockIdx.y);
     if (j >= F) return;
@@ -1527,15 +1419,12 @@ __global__ void combine_kernel(const float* __restrict__ parts, const float* __r
     y[size_t(row) * F + j] = s;
 }
 
-// parts[slots[r]] = rows[r]: the peer's and the CPU tier's rows into the combine's buffer
 __global__ void scatter_kernel(const float* __restrict__ rows, const int32_t* __restrict__ slots,
                                float* __restrict__ parts) {
     const int j = int(blockIdx.x) * 256 + int(threadIdx.x), r = int(blockIdx.y);
     if (j < F) parts[size_t(slots[r]) * F + j] = rows[size_t(r) * F + j];
 }
 
-// Unpacks scaled FP16 rows from GPU 0 coherent VRAM directly into `parts` at full GDDR6 bandwidth
-// after a single-wave `moe_wait_kernel` has confirmed Peer's BAR1 packet landed.
 __global__ __launch_bounds__(256) void p2p_unpack_scatter_kernel(
         const uint8_t* __restrict__ pkt, float* __restrict__ parts) {
     const int tid = int(threadIdx.x);
@@ -1566,7 +1455,6 @@ __global__ __launch_bounds__(256) void p2p_unpack_scatter_kernel(
     }
 }
 
-// The greedy pick of one logits row (the first maximum), and whether every value is finite.
 __global__ void __launch_bounds__(1024) argmax_kernel(const float* __restrict__ logits, int n,
                                                            int32_t* __restrict__ out, uint8_t* __restrict__ finite) {
     __shared__ float sb[32];
@@ -1618,22 +1506,19 @@ __global__ void __launch_bounds__(1024) argmax_kernel(const float* __restrict__ 
     }
 }
 
-// =====================================================================================================
-//  GPU-resident DFly2 drafter kernels (cross+causal MLA over target sparse KV + causal block KV)
-// =====================================================================================================
 constexpr int kDflyLayers = 5;
 constexpr int kDflyHeads = 32;
 constexpr int kDflyFfn = 9216;
 constexpr double kDflyTheta = 1e7;
 
 struct DflyRoundIn {
-    float rope[MaxT][2][R / 2][2];   // matches Input::rope stride (R*2 per row) for kv_norm_rope_kernel
-    int plan[MaxT][4];               // [n_keys, per, splits, gather]
+    float rope[MaxT][2][R / 2][2];
+    int plan[MaxT][4];
     int n_hist = 0;
     int anchor_token = 0;
     int mask_token = 0;
-    float anchor_embed[H];           // used only when tok_bf16_dev == nullptr
-    float mask_embed[H];             // used only when tok_bf16_dev == nullptr
+    float anchor_embed[H];
+    float mask_embed[H];
 };
 
 __global__ __launch_bounds__(256) void dfly_slot0_prep_kernel(
@@ -1689,7 +1574,6 @@ __global__ void dfly_fuse_slot0_kernel(float* __restrict__ dfly_a, const float* 
     if (j < H) dfly_a[j] += mtp_gate[j] * fused[j];
 }
 
-// Phase A of DFly2 layer: S1 = A + B (raw sum kept for residual), XN = rmsnorm(S1, input_ln).
 __global__ __launch_bounds__(256) void dfly_pre_attn_norm_kernel(
         const float* __restrict__ dfly_a, const float* __restrict__ dfly_b,
         float* __restrict__ dfly_s1, float* __restrict__ dfly_xn,
@@ -1715,8 +1599,6 @@ __global__ __launch_bounds__(256) void dfly_pre_attn_norm_kernel(
     }
 }
 
-// Cross+Causal MLA partial attention: keys [0 .. n_hist-1] come from target sparse_kv[target_il]
-// (at tsel[i] when gather != 0, else i), and keys [n_hist .. n_hist + row] come from dkv[0 .. row].
 __global__ __launch_bounds__(256) void dfly_attn_partial_kernel(
         const float* __restrict__ q, int q_stride,
         const float* __restrict__ qa, int qa_stride,
@@ -1803,8 +1685,6 @@ __global__ __launch_bounds__(256) void dfly_attn_partial_kernel(
     }
 }
 
-// Phase C of DFly2 layer: O = rmsnorm(o_raw, post_proj_norm); B = S1 + O (RAW S1, NEVER XN!);
-// mlp_in = rmsnorm(B, post_ln).
 __global__ __launch_bounds__(256) void dfly_post_attn_kernel(
         const float* __restrict__ o_raw, const float* __restrict__ post_proj_norm,
         const float* __restrict__ dfly_s1, float* __restrict__ dfly_b,
@@ -1826,7 +1706,6 @@ __global__ __launch_bounds__(256) void dfly_post_attn_kernel(
     float b[12], ssb = 0.f;
     for (int i = 0; i < 12; ++i) {
         const int j = tid + 256 * i;
-        // CRITICAL DFly2 residual rule: raw pre-norm sum S1 + normed O
         const float vb = dfly_s1[off + j] + o[i] * d_o * post_proj_norm[j];
         b[i] = vb;
         dfly_b[off + j] = vb;
@@ -1865,8 +1744,6 @@ __global__ __launch_bounds__(256) void dfly_final_norm_kernel(
     }
 }
 
-// Builds S_hc = [rmsnorm(H_out[step + 1], hc_hidden_norm) | rmsnorm(embed(prev_id), hc_embed_norm)]
-// directly on GPU (reading prev_id from prev_ptr in VRAM and BF16 embedding from mapped host memory).
 __global__ __launch_bounds__(256) void dfly_hc_prep_kernel(
         const float* __restrict__ h_row, const uint16_t* __restrict__ tok_bf16_dev,
         const int32_t* __restrict__ prev_ptr, int anchor_token, const float* __restrict__ fallback_embed,
@@ -1901,7 +1778,6 @@ __global__ __launch_bounds__(256) void dfly_hc_prep_kernel(
     }
 }
 
-// The attention plan of a row: at least 128 blocks over the heads, at most 256 keys a split.
 void attention_plan(int n_keys, int min_splits, int& splits, int& per) {
     int s = std::clamp(n_keys / 128, min_splits, kMaxSplits);
     s = std::max(s, 1);
@@ -1941,18 +1817,13 @@ void dispatch_dense(const Lin& L, const float* x, int xs, float* z, int rows, hi
         throw std::runtime_error("Hy4 GPU: dense trellis needs K3, K3.5, or K5");
 }
 
-} // namespace
+}
 
-// =====================================================================================================
-//  Engine
-// =====================================================================================================
 struct Engine::Impl {
     Params P;
     int dev = 0;
     bool mapped_router = true;
 #if defined(_WIN32)
-    // The mapped-doorbell wait stalled the first real Hy4 prompt on Windows HIP.
-    // Keep the host-synchronized path by default; HY4_DOORBELL=1 is an explicit test override.
     bool doorbell_enabled = false;
 #else
     bool doorbell_enabled = true;
@@ -1968,11 +1839,10 @@ struct Engine::Impl {
     std::vector<int> moe_layer_ids;
     HeadIn head;
     int nlayers = 0;
-    std::vector<void*> blocks;             // uploaded weights
-    size_t allocated = 0;                  // bytes of those
-    size_t record = 0;                     // an expert record's bytes (0: no scratch)
+    std::vector<void*> blocks;
+    size_t allocated = 0;
+    size_t record = 0;
     RecordLayout rec{};
-    // ---- device scratch: one arena, plus the blocks that grow ----
     uint8_t* arena = nullptr;
     size_t arena_bytes = 0;
     size_t z_floats_cap = 0, z_sh_floats_cap = 0;
@@ -1986,14 +1856,13 @@ struct Engine::Impl {
     uint8_t *finite_d, *scratch_d = nullptr;
     uint16_t* swa = nullptr;
     int swa_layers = 0;
-    uint16_t* sparse = nullptr;            // [12][cap][576], grown as the context grows
+    uint16_t* sparse = nullptr;
     size_t sparse_cap = 0;
     Input* in_d = nullptr;
-    // ---- pinned host ----
     Input* in_h = nullptr;
     DoorbellCtrl *ctrl_h = nullptr, *ctrl_dev = nullptr;
-    uint8_t *ring_h = nullptr, *ring_dev = nullptr;         // NL slots: ids [MaxT][Top], xr [MaxT][F]
-    uint8_t *ext_ring_h = nullptr, *ext_ring_dev = nullptr; // NL slots: ext_rows [MaxT*Top][F], ext_slots [MaxT*Top]
+    uint8_t *ring_h = nullptr, *ring_dev = nullptr;
+    uint8_t *ext_ring_h = nullptr, *ext_ring_dev = nullptr;
     float *hidden_h = nullptr, *logits_h = nullptr, *parts_h = nullptr;
     int *argmax_h = nullptr, *nsel_h = nullptr;
     int32_t* sel_h = nullptr;
@@ -2007,7 +1876,6 @@ struct Engine::Impl {
     size_t ring_slot_bytes = 0, ext_slot_bytes = 0;
     uint32_t router_cursor = 0, ext_cursor = 0;
 
-    // ---- Mapped-doorbell MoE worker & PCIe P2P ----
     static constexpr size_t kP2pPktBytes =
         MaxT * Top * (sizeof(float) + sizeof(int32_t)) + size_t(MaxT * Top) * F * sizeof(uint16_t);
     std::thread moe_worker;
@@ -2026,13 +1894,12 @@ struct Engine::Impl {
     bool p2p_enabled = false;
     int p2p_peer_dev = -1;
     const uint32_t* p2p_peer_abort_d = nullptr;
-    uint8_t* p2p_pkt_d = nullptr;          // [NL][kP2pPktBytes] on GPU 0
-    float* p2p_peer_xr_d = nullptr;        // [NL][MaxT * F] on GPU 1
-    uint32_t* p2p_peer_xr_seq_d = nullptr; // [NL] uncached on GPU 1
+    uint8_t* p2p_pkt_d = nullptr;
+    float* p2p_peer_xr_d = nullptr;
+    uint32_t* p2p_peer_xr_seq_d = nullptr;
     std::array<int, NL> p2p_layer_count{};
     void run_moe_worker();
 
-    // ---- GPU-resident DFly2 drafter ----
     bool dfly_ready = false;
     DflyIn dfly{};
     uint8_t* dfly_weight_block = nullptr;
@@ -2041,15 +1908,15 @@ struct Engine::Impl {
     size_t dfly_state_bytes = 0;
     float *dfly_a = nullptr, *dfly_b = nullptr, *dfly_s1 = nullptr, *dfly_xn = nullptr, *dfly_cat = nullptr;
     float *committed_hidden_d = nullptr, *dfly_h0_d = nullptr;
-    uint16_t* dfly_dkv = nullptr;          // [MaxT][kv_words]
-    kv8::Row* qa8 = nullptr;               // [MaxT][64], only with quantized KV
-    int32_t* committed_sel_d = nullptr;    // [kDflyLayers][kMaxSelected]
-    int32_t* dfly_drafts_d = nullptr;      // [MaxT]
+    uint16_t* dfly_dkv = nullptr;
+    kv8::Row* qa8 = nullptr;
+    int32_t* committed_sel_d = nullptr;
+    int32_t* dfly_drafts_d = nullptr;
     DflyRoundIn* dfly_in_d = nullptr;
     DflyRoundIn* dfly_in_h = nullptr;
     int committed_source_pos = -1;
-    void* tok_reg_base = nullptr;          // non-null when embed_bf16_host was hipHostRegister'd
-    uint8_t* tok_pinned_h = nullptr;       // non-null when fallback hipHostMalloc'd
+    void* tok_reg_base = nullptr;
+    uint8_t* tok_pinned_h = nullptr;
     const uint16_t* tok_bf16_dev = nullptr;
     const char* embed_mode = "none";
     void (*embed_fallback_fn)(void* ctx, int64_t token, float* out) = nullptr;
@@ -2102,7 +1969,6 @@ struct Engine::Impl {
             z, nullptr, L, L, y, ys, nullptr, 0);
         check(hipGetLastError(), "launch the dense postscale");
     }
-    // The input is already transformed (had_in_kernel): the vocabulary head.
     void launch_dense_pre(const Lin& L, const float* xh_in, int xs, float* y, int ys, int rows, hipStream_t st,
                           float* z) {
         hy4g::dispatch_dense<false>(L, xh_in, xs, z, rows, st);
@@ -2110,8 +1976,6 @@ struct Engine::Impl {
             z, nullptr, L, L, y, ys, nullptr, 0);
         check(hipGetLastError(), "launch the dense postscale");
     }
-    // Two linears sharing the same input, bitrate and K partitioning (gate|up or q_a|kv_a):
-    // one launch for the products, one for the postscale.
     void launch_dense_pair(const Lin& A, const Lin& B, const float* x, int xs, float* za, float* zb, float* ya, int ysa,
                            float* yb, int ysb, int rows, hipStream_t st) {
         if (A.bits != B.bits || A.frac != B.frac || A.ki != B.ki || A.parts != B.parts || A.tiles_per_part != B.tiles_per_part)
@@ -2284,17 +2148,14 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
     hipStream_t st = main;
     const int heads = L.heads, hv = heads * V, hq = heads * (NoR + R), hk = heads * Kr;
     const float* rope = &in->rope[0][L.sliding ? 1 : 0][0][0];
-    // --- Engram: the pre-gathered lookups through the projections, the gated residual onto the streams
     if (L.engram >= 0) {
         q8<F, false, true>(L.ekv, 1, &in->engram[L.engram][0][0], F, nullptr, 0, L.ekvb, ekv_out, (HC + 1) * H, n, st);
         engram_gate_add_kernel<<<unsigned(n), 256, 0, st>>>(ekv_out, L.epg, L.eg, L.ehs, in->active[L.engram], x);
         check(hipGetLastError(), "launch the Engram gate");
     }
-    // --- attention input: the hyper-connection mix and its norm
     ihc_reduce_norm_kernel<true><<<unsigned(n), 256, 0, st>>>(x, L.attn_fn, L.attn_base, L.attn_scale, P.eps, P.hc_eps,
                                                               P.hc_mag, L.an, cur, post);
     check(hipGetLastError(), "launch the attention mix");
-    // the output gate on the side stream, while q_a|kv_a, q_b, k_b and attention run on main
     const uint32_t e = attn_cursor++ % kEventRing;
     check(hipEventRecord(attn_ev[e], st), "record the attention norm");
     check(hipStreamWaitEvent(sh, attn_ev[e], 0), "order the output gate");
@@ -2311,7 +2172,6 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
     norm_kernel<<<unsigned(n), 256, 0, st>>>(qr, L.q_n, Qr, P.eps);
     check(hipGetLastError(), "launch the query norm");
     launch_dense(L.q_b, qr, Qr, q, hq, n, st, z);
-    // --- the KV row and the queries' RoPE
     if (P.kv_q8)
         kv_norm_rope_kernel<true><<<unsigned(n), 256, 0, st>>>(kv, L.kv_n, P.eps, rope, swa, sparse, int(sparse_cap),
                                                              L.swa_index, L.sparse_index, pos0, q, heads, hq);
@@ -2319,9 +2179,7 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
         kv_norm_rope_kernel<><<<unsigned(n), 256, 0, st>>>(kv, L.kv_n, P.eps, rope, swa, sparse, int(sparse_cap),
                                                          L.swa_index, L.sparse_index, pos0, q, heads, hq);
     check(hipGetLastError(), "launch the KV row");
-    // --- k_b: the keys' unrotated projection, straight from the query rows at head stride
     q8<NoR, false, false>(L.k_b, heads, q, NoR + R, nullptr, 0, nullptr, qa, Kr, n, st);
-    // --- the sparse indexer
     if (!L.sliding) {
         float* vg = index_vg + size_t(L.sparse_index) * 16 * 2 * I;
         float* pl = pooled + size_t(L.sparse_index) * (sparse_cap / Group) * I;
@@ -2340,7 +2198,6 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
             check(hipGetLastError(), "launch the sparse selection");
         }
     }
-    // --- attention, the output gate applied in v_b's epilogue, o_proj, the residual
     const int* plan = L.sliding ? &in->swa_plan[0][0] : &in->sp_plan[0][0];
     const int* plan_h = L.sliding ? &in_h->swa_plan[0][0] : &in_h->sp_plan[0][0];
     int max_s = 0;
@@ -2376,14 +2233,12 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
     launch_dense(L.out, v, hv, att, H, n, st, z);
     norm_ihc_add_kernel<<<unsigned(n), 256, 0, st>>>(att, L.an_post, P.eps, x, post);
     check(hipGetLastError(), "launch the attention add");
-    // --- FFN input
     ihc_reduce_norm_kernel<true><<<unsigned(n), 256, 0, st>>>(x, L.ffn_fn, L.ffn_base, L.ffn_scale, P.eps, P.hc_eps,
                                                               P.hc_mag, L.fn, cur, post_ffn);
     check(hipGetLastError(), "launch the FFN mix");
     const uint32_t f = ffn_cursor++ % kEventRing;
     check(hipEventRecord(ffn_ev[f], st), "record the FFN norm");
     if (L.moe) {
-        // the shared expert on the side stream, over the whole MoE pipeline
         check(hipStreamWaitEvent(sh, ffn_ev[f], 0), "order the shared expert");
         launch_dense_pair(L.dense_gate, L.dense_up, cur, H, z_sh, z_sh + size_t(L.dense_gate.parts) * F * MaxT, a_sh, F,
                           b_sh, F, n, sh);
@@ -2391,7 +2246,6 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
         check(hipGetLastError(), "launch the shared SwiGLU");
         launch_dense(L.dense_down, a_sh, F, sh_out, H, n, sh, z_sh);
         check(hipEventRecord(sh_ev[f], sh), "record the shared expert");
-        // the latent rows and the router's verdict, then the host's placement
         launch_dense(L.latent_down, cur, H, xr, F, n, st, z);
         static const bool router_fused = [] {
             const char* e = std::getenv("STRATA_ROUTER_FUSED");
@@ -2456,7 +2310,7 @@ void Engine::Impl::layer(int il, int n, int pos0, const MoEHost& moe, uint32_t d
             const auto tw1 = std::chrono::steady_clock::now();
             prof.router_wait_ms += std::chrono::duration<double, std::milli>(tw1 - tw0).count();
             if (moe.dispatch) moe.dispatch(moe.ctx, il, n, ids_h, xr_h);
-            check(hipSetDevice(dev), "select the device");   // the hook may have switched (the peer)
+            check(hipSetDevice(dev), "select the device");
             const uint32_t es = ext_cursor++ % NL;
             uint8_t* eslot_h = ext_ring_h + es * ext_slot_bytes;
             uint8_t* eslot_d = ext_ring_dev + es * ext_slot_bytes;
@@ -2555,9 +2409,6 @@ void Engine::Impl::run_head(const Request& req) {
     }
 }
 
-// ------------------------------------------------------------------------------------------------------
-//  Engine: the public face
-// ------------------------------------------------------------------------------------------------------
 void quantize_q8_row(const float* src, int cols, uint8_t* codes, uint16_t* scales) {
     int8_t* q = reinterpret_cast<int8_t*>(codes);
     for (int b = 0; b < cols / 32; ++b) {
@@ -2577,9 +2428,9 @@ size_t Engine::q8_bytes(int rows, int cols) { return size_t(rows) * cols + size_
 
 void Engine::plan_linear(Lin& lin) {
     const int grid_x = (lin.nj + 7) / 8;
-    const int occ = std::max(1, (192 + grid_x - 1) / grid_x);     // about 192 blocks a launch
+    const int occ = std::max(1, (192 + grid_x - 1) / grid_x);
     const int wanted = std::max((lin.ki + 63) / 64, occ);
-    const int per = std::min(kMaxTilesPerPart, (((lin.ki + wanted - 1) / wanted) + 7) / 8 * 8);   // whole H128 blocks
+    const int per = std::min(kMaxTilesPerPart, (((lin.ki + wanted - 1) / wanted) + 7) / 8 * 8);
     lin.tiles_per_part = per;
     lin.parts = (lin.ki + per - 1) / per;
 }
@@ -2628,8 +2479,6 @@ void Engine::set_layers(const std::vector<LayerIn>& layers, const HeadIn& head) 
     d.head = head;
     d.nlayers = int(layers.size());
     if (d.nlayers < 1 || d.nlayers > NL) throw std::runtime_error("Hy4 GPU: the layer count is out of range");
-    // What the partial-product scratch must hold: every linear's partitions x rows, doubled where
-    // gate|up share a launch (the side stream's scratch is the output gate's and the shared expert's).
     size_t z_floats = 0, z_sh_floats = 0;
     auto take = [&](Lin& L) {
         if (!L.trellis) return;
@@ -2657,8 +2506,7 @@ void Engine::set_layers(const std::vector<LayerIn>& layers, const HeadIn& head) 
     d.z_floats_cap = z_floats;
     d.z_sh_floats_cap = z_sh_floats;
     if (!d.head.lm_head.trellis) throw std::runtime_error("Hy4 GPU: the vocabulary head was not uploaded");
-    // The arena, every fixed buffer of the forward in one block: sized in a first pass, placed in a second.
-    const size_t xh_floats = H;                    // the head's input transform
+    const size_t xh_floats = H;
     for (int pass = 0; pass < 2; ++pass) {
         size_t offset = 0;
         auto place = [&](void*& field, size_t bytes) {
@@ -2723,7 +2571,6 @@ void Engine::set_layers(const std::vector<LayerIn>& layers, const HeadIn& head) 
         }
     }
     check(hipMemset(d.db_blk_cnt_d, 0, NL * sizeof(uint32_t)), "zero doorbell block counters");
-    // the KV blocks
     d.swa_layers = 0;
     for (const LayerIn& L : d.layers)
         if (L.sliding) d.swa_layers = std::max(d.swa_layers, L.swa_index + 1);
@@ -2733,7 +2580,6 @@ void Engine::set_layers(const std::vector<LayerIn>& layers, const HeadIn& head) 
     check(hipMalloc(&d.swa, size_t(d.swa_layers) * kSwaRing * words * sizeof(uint16_t)), "allocate the sliding KV rings");
     check(hipMalloc(&d.sparse, kSparseLayers * d.sparse_cap * words * sizeof(uint16_t)), "allocate the sparse KV block");
     check(hipMalloc(&d.pooled, kSparseLayers * (d.sparse_cap / Group) * I * sizeof(float)), "allocate the indexer's pool");
-    // pinned host
     check(hipHostMalloc(reinterpret_cast<void**>(&d.in_h), sizeof(Input), hipHostMallocPortable), "allocate the pinned input");
     std::memset(d.in_h, 0, sizeof(Input));
     {
@@ -2989,11 +2835,10 @@ bool Engine::enable_peer_p2p(int peer_device, size_t peer_reserve_bytes, bool fo
         return false;
     }
 
-    // ---- Automatic startup BAR1 RTT & sentinel integrity probe vs blocking host bounce ----
     hipStream_t peer_probe_st = nullptr;
     uint8_t* h_probe = nullptr;
-    constexpr size_t kActBytes = 4 * F * sizeof(float);       // 24 KiB (4-token latent activation)
-    constexpr size_t kRetBytes = 24 * F * sizeof(uint16_t);   // 72 KiB (24 peer route FP16 rows)
+    constexpr size_t kActBytes = 4 * F * sizeof(float);
+    constexpr size_t kRetBytes = 24 * F * sizeof(uint16_t);
     constexpr int kActVec4 = int(kActBytes / sizeof(uint4));
     constexpr int kRetVec4 = int(kRetBytes / sizeof(uint4));
 
@@ -3449,7 +3294,6 @@ void Engine::set_dfly(const DflyIn& dfly_in, const uint8_t* embed_bf16_host, siz
           "allocate DFly2 pinned round input");
     std::memset(d.dfly_in_h, 0, sizeof(DflyRoundIn));
 
-    // Map token embeddings for zero-VRAM GPU gather (0 host syncs across the entire draft round).
     d.tok_bf16_dev = nullptr;
     d.embed_mode = "host-fallback";
     if (embed_bf16_host && embed_bytes == size_t(Vocab) * H * sizeof(uint16_t)) {
@@ -3583,7 +3427,6 @@ void Engine::propose_dfly(int anchor_token, int pos0, int width, int64_t* out_dr
     check(hipMemcpyAsync(d.dfly_in_d, d.dfly_in_h, upload_in_bytes, hipMemcpyHostToDevice, st),
           "upload DFly2 round input");
 
-    // Slot 0 fusion + mask slots
     dfly_slot0_prep_kernel<<<unsigned(width), 256, 0, st>>>(
         d.dfly_in_d, d.tok_bf16_dev, d.committed_hidden_d, d.dfly.enorm, d.dfly.hnorm, d.dfly.eps,
         d.dfly_a, d.dfly_b, d.dfly_cat);
@@ -3592,7 +3435,6 @@ void Engine::propose_dfly(int anchor_token, int pos0, int width, int64_t* out_dr
     dfly_fuse_slot0_kernel<<<unsigned(H / 256), 256, 0, st>>>(d.dfly_a, d.att, d.dfly.mtp_gate);
     check(hipGetLastError(), "launch DFly2 slot0 fuse");
 
-    // 5 gated-MLA + dense-MLP layers
     constexpr int hq = kDflyHeads * (NoR + R);
     constexpr int hk = kDflyHeads * Kr;
     constexpr int hv = kDflyHeads * V;
@@ -3669,11 +3511,9 @@ void Engine::propose_dfly(int anchor_token, int pos0, int width, int64_t* out_dr
         d.launch_dense(L.mlp_down, d.a0, kDflyFfn, d.dfly_a, H, width, st, d.z);
     }
 
-    // Final norm across the block
     dfly_final_norm_kernel<<<unsigned(width), 256, 0, st>>>(d.dfly_a, d.dfly_b, d.dfly.final_norm, d.dfly.eps);
     check(hipGetLastError(), "launch DFly2 final norm");
 
-    // Left-to-right greedy walk with hidden_correction and Target's lm_head (zero host syncs when mapped)
     for (int step = 0; step < width - 1; ++step) {
         if (!d.tok_bf16_dev && step > 0) {
             int32_t prev = 0;
@@ -3728,9 +3568,6 @@ void Engine::propose_dfly(int anchor_token, int pos0, int width, int64_t* out_dr
     if (debug_step0_hidden) std::memcpy(debug_step0_hidden, d.hidden_h, H * sizeof(float));
 }
 
-// =====================================================================================================
-//  --self-test-hip
-// =====================================================================================================
 bool self_test(int device) {
     try {
         Dev guard(device);
@@ -3780,7 +3617,6 @@ bool self_test(int device) {
             return std::sqrt(err / std::max(nrm, 1e-300));
         };
 
-        // ---- dense fdot2: K5, K3 and K3.5 against the scalar CPU decode ----
         double worst_dense = 0;
         for (const int twice_rate : {10, 6, 7}) {
             const int bits = twice_rate / 2, frac = twice_rate % 2;
@@ -3822,7 +3658,6 @@ bool self_test(int device) {
                 if (tokens == 8 && std::memcmp(y.data(), first.data(), size_t(out) * sizeof(float)) != 0)
                     throw std::runtime_error("self-test: a dense row depends on the token count of its call");
             }
-            // the pre-transformed path (the vocabulary head's) against the same reference
             float* xh_d = static_cast<float*>(alloc(sizeof(float) * k));
             had_in_kernel<<<dim3(unsigned(k / 128), 1), 128, 0, st>>>(x_d, k, L.suh, xh_d, k);
             dispatch_dense<false>(L, xh_d, k, zb, 1, st);
@@ -3838,7 +3673,6 @@ bool self_test(int device) {
             worst_dense = std::max(worst_dense, worst);
         }
 
-        // ---- the planar Q8_0 sdot4 kernel against a scalar reference (the gate and bias epilogues too) ----
         double worst_q8 = 0;
         auto q8_case = [&](int rows, int cols, bool gate, bool bias, const char* name) {
             const int nb = cols / 32, T = 3;
@@ -3871,7 +3705,7 @@ bool self_test(int device) {
                     float acc = 0.f;
                     for (int b = 0; b < nb; ++b) {
                         const uint16_t ws = *reinterpret_cast<const uint16_t*>(planar.data() + size_t(rows) * cols + (size_t(r) * nb + b) * 2);
-                        int dot = 0;                                  // the kernel's: two scales x the int8 dot of the block
+                        int dot = 0;
                         for (int j = 0; j < 32; ++j)
                             dot += int(codes[size_t(r) * cols + size_t(b) * 32 + j]) * int(xc[size_t(b) * 32 + j]);
                         acc = std::fma(kernels::f32_from_f16(ws) * kernels::f32_from_f16(xs[b]), float(dot), acc);
@@ -3907,7 +3741,6 @@ bool self_test(int device) {
         q8_case(48, 512, true, false, "v_b");
         q8_case(96, 1536, false, true, "ekv");
 
-        // ---- the MLA attention against a scalar online softmax with the sink ----
         double worst_attn = 0;
         auto attn_case = [&](bool swa, const char* name) {
             const int heads = 4, nk = swa ? 512 : 300, pos = swa ? 1000 : nk - 1;
@@ -3991,7 +3824,6 @@ bool self_test(int device) {
         attn_case(false, "(direct rows)");
         attn_case(true, "(the sliding ring)");
 
-        // ---- the sparse top-k selection against hy4.cpp's rule, with plenty of exact ties ----
         {
             const int g = 1500, maxg = 511, pos = g * Group + 2;
             std::vector<float> pooled(size_t(g) * I), qi(size_t(IH) * I), wi(size_t(IH), 0.f);
@@ -4025,7 +3857,7 @@ bool self_test(int device) {
             float* qi_d = static_cast<float*>(upload(qi.data(), qi.size() * 4));
             const float* pooled_d = static_cast<const float*>(upload(pooled.data(), pooled.size() * 4));
             const float* wi_d = static_cast<const float*>(upload(wi.data(), wi.size() * 4));
-            std::vector<float> rope(size_t(R), 0.f);   // no rotation: every pair's cos 1, sin 0
+            std::vector<float> rope(size_t(R), 0.f);
             for (int j = 0; j < R / 2; ++j) rope[size_t(2 * j)] = 1.f;
             const float* rope_d = static_cast<const float*>(upload(rope.data(), rope.size() * 4));
             float* scores_d = static_cast<float*>(alloc(sizeof(float) * kScoresCap));
@@ -4045,7 +3877,6 @@ bool self_test(int device) {
             if (!same) throw std::runtime_error("self-test: the sparse selection differs from the reference rule");
         }
 
-        // ---- DFly2 cross+causal MLA attention + raw-residual skip (S1 = A + B, B = S1 + norm(O)) ----
         {
             const int heads = 4, n_hist = 260, width = 4;
             std::vector<float> q(size_t(width) * heads * (NoR + R)), qa(size_t(width) * heads * Kr), sinks(size_t(heads), 0.f);
@@ -4126,4 +3957,4 @@ bool self_test(int device) {
     }
 }
 
-} // namespace strata::hy4g
+}

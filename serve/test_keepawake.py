@@ -39,19 +39,19 @@ class KeepAwakeTests(unittest.TestCase):
     def test_held_while_busy_and_released_when_idle(self):
         rec = Recorder()
         ka = KeepAwake(rec)
-        self.assertEqual(rec.calls, [])                       # nothing until a request
+        self.assertEqual(rec.calls, [])
         ka.acquire()
-        ka.acquire()                                          # two requests: still one hold
+        ka.acquire()
         self.assertTrue(wait_for(lambda: rec.calls == [ON]))
         ka.release()
         time.sleep(0.1)
-        self.assertEqual(rec.calls, [ON])                     # one still running
+        self.assertEqual(rec.calls, [ON])
         ka.release()
         self.assertTrue(wait_for(lambda: rec.calls == [ON, ES_CONTINUOUS]))
         ka.close()
         self.assertEqual(rec.calls[-1], ES_CONTINUOUS)
-        self.assertEqual(len(rec.threads), 1)                 # set and cleared by the same thread
-        self.assertFalse(ON & 0x2)                            # never ES_DISPLAY_REQUIRED
+        self.assertEqual(len(rec.threads), 1)
+        self.assertFalse(ON & 0x2)
 
     def test_exit_clears_a_held_state(self):
         rec = Recorder()
@@ -88,7 +88,7 @@ class KeepAwakeTests(unittest.TestCase):
         gen = svc.run(tok.encode("hi"), False, None, 8, {}, threading.Event())
         next(gen)
         self.assertTrue(wait_for(lambda: rec.calls[-1] == ON))
-        gen.close()                                           # the client left
+        gen.close()
         self.assertTrue(wait_for(lambda: rec.calls[-1] == ES_CONTINUOUS))
         ka.close()
 

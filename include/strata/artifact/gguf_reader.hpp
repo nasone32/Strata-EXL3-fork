@@ -1,24 +1,4 @@
-// include/strata/artifact/gguf_reader.hpp - generated from src/artifact/gguf_reader.cpp by
-// scripts/split_artifact.py.  Header-only on purpose: the reader is one translation unit's worth of
-// code with no state to hide, and a header-only split cannot introduce a duplicate-symbol or
-// missing-declaration bug in code that is already validated.
 #pragma once
-// src/artifact/gguf_reader.cpp - P1.S2: GGUF v3 reader, mmap, no ggml dependency.
-//
-// The C++ counterpart of tools/gguf_reader.py, which has been the reference since P0.S6 (written
-// because gguf-py cannot represent type 42 / Q2_0). Per P1.S2 it must:
-//   * mmap the file and parse header, metadata KV (ALL value types incl. arrays), tensor directory
-//   * be multi-shard aware (split.* keys)
-//   * carry an architecture guard: general.architecture == "qwen4exp" and the compiled-in constants
-//     must match, refusing with a precise error otherwise
-//   * have no ggml dependency
-//
-// This file is the reader plus a `--check` mode that validates it the way the Python one is
-// validated: parse the tiny model AND both real shards, and report counts that other harnesses have
-// already established independently (1,223 / 1 tensors; 202 Q2_0 in shard 1). Agreement with those
-// numbers is the test.
-//
-// Build: scripts/build_artifact.bat        Run: gguf_reader.exe <file.gguf> [--check]
 
 #include <cmath>
 #include <cstdint>
@@ -40,7 +20,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
-#define NOMINMAX   // windows.h's min/max macros would break std::min/std::max in every file that includes this one
+#define NOMINMAX
 #endif
 #include <windows.h>
 #else
@@ -52,7 +32,6 @@
 
 namespace strata {
 
-// ---- ggml type ids we care about. 42 = Q2_0, the PrismML ternary 2-bit encoding this engine targets.
 inline const char* ggml_type_name(uint32_t t) {
     switch (t) {
     case 0:
@@ -120,8 +99,6 @@ inline const char* ggml_type_name(uint32_t t) {
     }
 }
 
-// Block geometry: (elements per block, bytes per block). Q2_0 is 64/18 - proven from this artifact's
-// own offset brackets in P0.S6 and recorded in docs/q2_0-contract.md.
 inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
     switch (t) {
     case 0:
@@ -193,11 +170,11 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 32;
         bytes = 18;
         return true;
-    case 21:   // IQ3_S
+    case 21:
         elems = 256;
         bytes = 110;
         return true;
-    case 22:   // IQ2_S
+    case 22:
         elems = 256;
         bytes = 82;
         return true;
@@ -205,19 +182,19 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
         elems = 256;
         bytes = 136;
         return true;
-    case 29:   // IQ1_M
+    case 29:
         elems = 256;
         bytes = 56;
         return true;
-    case 24:   // I8: raw bytes (the FP8 PLE table of tools/ple_fp8_pack.py)
+    case 24:
         elems = 1;
         bytes = 1;
         return true;
-    case 40:   // NVFP4: 64 values = 4 UE4M3 sub-block scales + 32 bytes of E2M1 codes
+    case 40:
         elems = 64;
         bytes = 36;
         return true;
-    case 39:   // MXFP4: one E8M0 scale + 16 bytes of 4-bit values (Qwen3.6's MXFP4_MOE experts)
+    case 39:
         elems = 32;
         bytes = 17;
         return true;
@@ -232,7 +209,7 @@ inline bool block_geometry(uint32_t t, int& elems, int& bytes) {
 
 struct TensorInfo {
     std::string name;
-    std::vector<uint64_t> shape; // GGUF order: dim 0 varies fastest
+    std::vector<uint64_t> shape;
     uint32_t type = 0;
     uint64_t offset = 0;
     uint64_t elements() const {
@@ -243,8 +220,6 @@ struct TensorInfo {
     const char* type_name() const { return ggml_type_name(type); }
 };
 
-// A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or
-// corrupt file produces a precise error rather than a segfault.
 class Cursor {
 public:
     Cursor(const uint8_t* base, size_t size) : base_(base), size_(size) {}
@@ -277,10 +252,10 @@ enum class MetaType : uint32_t { U8 = 0, I8, U16, I16, U32, I32, F32, BOOL, STRI
 
 struct MetaValue {
     MetaType type = MetaType::U32;
-    uint64_t u = 0;                // integer payloads
-    double f = 0;                  // float payloads
-    std::string s;                 // string payloads
-    MetaType elem = MetaType::U32; // arrays
+    uint64_t u = 0;
+    double f = 0;
+    std::string s;
+    MetaType elem = MetaType::U32;
     uint64_t count = 0;
     std::vector<MetaValue> items;
     bool is_num() const { return type != MetaType::STRING && type != MetaType::ARRAY; }
@@ -351,8 +326,6 @@ inline MetaValue read_value(Cursor& c, MetaType t, int depth = 0, bool full_arra
 
 class GgufFile {
 public:
-    // Large metadata arrays are sampled unless the caller explicitly needs
-    // their contents (for example, a token map indexed by token ID).
     explicit GgufFile(const std::string& path, const std::set<std::string>& full_arrays = {}) : path_(path) {
         try { open(full_arrays); }
         catch (...) { close(); throw; }
@@ -449,8 +422,6 @@ private:
             meta_.emplace(std::move(key), std::move(value));
         }
         tensors_.reserve((size_t)n_tensors);
-        // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
-        // duplicate would silently win by position.  Refuse the file at open instead, naming both.
         std::set<std::string> names;
         for (uint64_t i = 0; i < n_tensors; ++i) {
             TensorInfo t;
@@ -471,10 +442,6 @@ private:
         alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
         if (data_start_ > size_) {
-            // A file with tensors needs its data section.  One without (a split model's metadata-only first
-            // shard) may end at its header, before the aligned start - unsloth's UD-Q5_K_XL shard 1 ends 6 bytes
-            // short, and llama.cpp's gguf-py reads it.  Nothing is read there; the clamp keeps
-            // `file_size() - data_start()` (the payload checks downstream) at 0 instead of wrapping.
             if (n_tensors != 0) throw std::runtime_error("GGUF: data section starts past EOF");
             data_start_ = size_;
         }
@@ -494,8 +461,6 @@ private:
     std::map<std::string, MetaValue> meta_;
 };
 
-// Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
-// blocks, or the count overflows.
 inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     int be = 0, bb = 0;
     if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
@@ -509,17 +474,6 @@ inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
     return blocks * (uint64_t) bb;
 }
 
-// The shards of one model (strata::gguf_split_paths), opened together; tensors are looked up across all of them.
-// From eddoursul/Strata 8029fa9, with the split-key validation of #255 (gopinath87607) made a property of the
-// model rather than of one loader: a split GGUF carries the model's metadata (general.architecture and the
-// qwen4exp keys) in its FIRST shard only, and the later shards just declare split.count / split.no /
-// split.tensors.count.  Unsloth's UD-Q4_K_XL is the extreme case: shard 1 holds the metadata and no tensor at
-// all, and output.weight, token_embd.weight and the PLE table live in shard 2.  So the architecture is checked
-// on `meta()` and a tensor is read from the shard that holds it.
-//
-// Refused at construction: a later shard whose split keys disagree with shard 1's (another model's shard, or a
-// shard renamed into the family), a split model whose tensor directories do not add up to split.tensors.count,
-// and a tensor name present in two shards (GGUF has no index to say which one is meant).
 class GgufModel {
 public:
     explicit GgufModel(const std::vector<std::string>& paths, const std::set<std::string>& full_arrays = {}) {
@@ -536,23 +490,19 @@ public:
                                              shards_[i]->path() + ")");
             }
     }
-    /// Opens every shard of the model that `any_shard` belongs to (throws when one is missing).
     static GgufModel open(const std::string& any_shard, const std::set<std::string>& full_arrays = {}) {
         return GgufModel(gguf_split_paths(any_shard), full_arrays);
     }
 
     size_t size() const { return shards_.size(); }
     const GgufFile& shard(size_t i) const { return *shards_[i]; }
-    /// The metadata shard: general.architecture and the model's keys.
     const GgufFile& meta() const { return *shards_[0]; }
-    /// The tensor named `name` (its shard index in `*shard`), or nullptr.
     const TensorInfo* find(const std::string& name, size_t* shard = nullptr) const {
         const auto it = index_.find(name);
         if (it == index_.end()) return nullptr;
         if (shard) *shard = it->second.first;
         return it->second.second;
     }
-    /// Whether `t` (a tensor of shard `s`) has a known byte count that lies inside its file.
     bool in_bounds(const TensorInfo& t, size_t s) const {
         const GgufFile& g = *shards_[s];
         const uint64_t bytes = tensor_payload_bytes(t);
@@ -595,14 +545,11 @@ private:
     std::map<std::string, std::pair<size_t, const TensorInfo*>> index_;
 };
 
-/// The family of the model whose metadata shard is `g` (Unknown when it has no or another architecture).
 inline ModelFamily model_family(const GgufFile& g) {
     const MetaValue* arch = g.get("general.architecture");
     return arch ? model_family_from_arch(arch->s) : ModelFamily::Unknown;
 }
 
-/// Qwen3.6-35B-A3B's guard: every key the geometry is read from must be present (core::geometry_from_gguf),
-/// and the few that the layer pattern depends on must have the values the model has.
 inline std::string check_architecture_qwen35moe(const GgufFile& g) {
     static const char* const keys[] = {
         "qwen35moe.block_count", "qwen35moe.embedding_length", "qwen35moe.attention.head_count",
@@ -625,16 +572,6 @@ inline std::string check_architecture_qwen35moe(const GgufFile& g) {
     return {};
 }
 
-// ---- the model's geometry from its metadata, and the architecture guard (P1.S2).  The engine runs ONE
-// architecture, qwen4exp.  Its dimensions are read from the file (llama.cpp's key names under the arch prefix)
-// and then checked against the shape the kernels are compiled for (core/geometry.hpp), so a file of another
-// shape is refused with the key that differs rather than silently mis-run.
-
-/// Fills `g` from the metadata shard `f`.  Returns "" or the first problem.  Another architecture is refused by
-/// name first: its keys carry another prefix, and "missing qwen4exp.block_count" would hide what is wrong.  The six
-/// keys every qwen4exp file has carried since the first guard are required; any other key the file does not carry
-/// keeps the compiled value.  The keys that describe one thing twice (the interval and `compress_ratios`, the key
-/// and value head widths, the routed and shared expert widths) must agree.
 inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     g = core::kCompiledGeometry;
     const MetaValue* arch = f.get("general.architecture");
@@ -642,7 +579,6 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this engine requires 'qwen4exp'";
     const std::string p = "qwen4exp.";
     std::string err;
-    // an integer key into `out`: present and positive, or absent and not `required`
     auto read_int = [&](const char* key, int64_t& out, bool required) {
         const MetaValue* v = f.get(p + key);
         if (!v) {
@@ -713,7 +649,6 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     if (g.n_head % g.n_head_kv != 0)
         return p + "attention.head_count = " + std::to_string(g.n_head) + " is not a multiple of head_count_kv = " +
                std::to_string(g.n_head_kv);
-    // GDN's value heads are as wide as its key heads (the state is square)
     if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads)
         return p + "ssm.inner_size = " + std::to_string(g.ssm_value_dim) + ", but ssm.state_size x ssm.time_step_rank = " +
                std::to_string(g.ssm_state_size * g.ssm_v_heads) + ": the GDN kernels take square heads";
@@ -724,8 +659,6 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     if (g.n_rot > g.head_dim || g.n_rot > g.idx_key_dim || g.n_rot % 2)
         return p + "rope.dimension_count = " + std::to_string(g.n_rot) + " is not an even slice of the head widths";
 
-    // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
-    // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
         if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
             return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
@@ -745,9 +678,6 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     return {};
 }
 
-/// Returns "" when the compiled kernels can run `g`, else the first metadata key whose value they are not
-/// compiled for.  Only the expert count and the experts per token are free (the router and the expert paths
-/// take them at run time); the vocabulary is free because the head and the embedding take their tensors' shapes.
 inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     const core::ModelGeometry& c = core::kCompiledGeometry;
     struct Pin {
@@ -779,7 +709,6 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
         if (g.*pin.field != c.*pin.field)
             return std::string("qwen4exp.") + pin.key + " = " + std::to_string(g.*pin.field) +
                    ", the kernels are compiled for " + std::to_string(c.*pin.field);
-    // one constant in the norm kernels; the files carry it as an f32, so compare at f32 precision
     if (std::abs(g.rms_eps - c.rms_eps) > 1e-6 * c.rms_eps) {
         char buf[160];
         std::snprintf(buf, sizeof buf, "qwen4exp.attention.layer_norm_rms_epsilon = %g, the kernels are compiled for %g",
@@ -789,26 +718,21 @@ inline std::string geometry_unsupported(const core::ModelGeometry& g) {
     return {};
 }
 
-/// The architecture guard: "" when the engine can read the model whose metadata shard is `f`.  Qwen3.8-Flash-Next
-/// (qwen4exp) is read and checked against the shape the kernels are compiled for; Qwen3.6-35B-A3B (qwen35moe) must
-/// carry every key its geometry is read from (core::geometry_from_gguf).
 inline std::string check_architecture(const GgufFile& f) {
     const MetaValue* arch = f.get("general.architecture");
     if (!arch) return "missing general.architecture";
     const ModelFamily family = model_family_from_arch(arch->s);
     if (family == ModelFamily::Qwen35Moe) return check_architecture_qwen35moe(f);
-    core::ModelGeometry g;   // anything else is refused by name by read_geometry
+    core::ModelGeometry g;
     std::string err = read_geometry(f, g);
     if (err.empty()) err = geometry_unsupported(g);
     return err;
 }
 
-/// The engine's guard: `check_architecture`, then a family this engine has a path for.  A recognised family
-/// it does not run yet (Qwen3.6 on SYCL) is refused with a message that says so.
 inline std::string check_engine_architecture(const GgufFile& g) {
     std::string err = check_architecture(g);
     if (!err.empty()) return err;
     return model_family_not_supported(model_family(g));
 }
 
-} // namespace strata
+}

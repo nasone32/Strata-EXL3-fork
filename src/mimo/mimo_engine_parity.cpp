@@ -1,20 +1,3 @@
-// src/mimo/mimo_engine_parity.cpp - THE pre-weights gate for the MiMo v2 engine (src/mimo/mimo_engine.cu):
-// a full end-to-end forward on a SYNTHETIC mini-MiMo, GPU vs an independent CPU reference written from
-// notes/MIMO-V2-PORT.md.  The fixture is mimo_pack_test's machinery (same file conventions, same K=2.5
-// experts, same mini geometry) with small suh/svh scales so the random trellis keeps the activations finite;
-// the fixture's host tensors ARE the reference's weights (reconstructed through the CPU codec like the pack
-// does on the GPU side).
-//
-// The mini model exercises, in one greedy run: layer 0 DENSE SwiGLU + full attention (kv 4, theta 1e7),
-// layer 1 MoE + SLIDING-WINDOW attention with a sink (kv 8, theta 1e4, window 8, GQA 1) and the K=2.5
-// expert stream path, a 12-token prompt in chunks of 8 (a ragged second chunk with history), and decode
-// steps past the window edge (positions 12..17 see the window clamp).  The reference mirrors every F16
-// carry the engine makes (the normed activation, q/k/v into the caches, the attention output into o_proj,
-// silu(g)*u into the down projection) and computes in double; the gates are:
-//   * the ARGMAX SEQUENCE matches exactly on all 6 steps (the mandate), and
-//   * each step's logits agree within a relative L2 of 2e-2, with the reference's top-2 margin reported
-//     (the argmax gate is only meaningful when the margin beats the tolerance).
-// GPU-gated: exits 77 (skip) with no device, the convention of the other mimo GPU tests.
 #include "strata/artifact/exl3_model.hpp"
 #include "strata/artifact/mimo_pack.hpp"
 #include "strata/core/expert_frequency.hpp"
@@ -53,7 +36,6 @@ static int failures = 0;
         }                                                                                        \
     } while (0)
 
-// ---- the fixture (mimo_pack_test.cpp's writer; suh/svh scaled down so random trellis words stay finite)
 namespace {
 
 struct ScopedEnv {
@@ -89,11 +71,7 @@ public:
         t.bytes.resize(v.size() * 2);
         std::memcpy(t.bytes.data(), v.data(), t.bytes.size());
     }
-    /// one EXL3 linear: trellis [ki, nj, 8*K2] with random words, SMALL F16 scales (the engine-parity
-    /// fixture runs a full forward, so the weights must keep the activations in F16 range).
-    double wscale = 0.22;   // suh/svh range [wscale/2, wscale]: big enough that a layer moves the
-                            // residual (healthy argmax margins), small enough that random trellis words
-                            // keep every F16 carry finite
+    double wscale = 0.22;
     void exl3(const std::string& base, int ki, int nj, int k2) {
         const int words = 8 * k2;
         std::vector<uint16_t> tr((size_t)ki * nj * words);
@@ -175,7 +153,7 @@ std::string mini_config() {
 void build_dflash_fixture(const std::filesystem::path& dir) {
     Fixture f(dir);
     f.wscale = .04;
-    f.exl3("fc", 16, 8, 8); // concat two target taps [128] -> hidden 128
+    f.exl3("fc", 16, 8, 8);
     for (const auto* name : {"hidden_norm.weight", "norm.weight", "layers.0.input_layernorm.weight",
                               "layers.0.post_attention_layernorm.weight", "layers.0.self_attn.q_norm.weight",
                               "layers.0.self_attn.k_norm.weight"})
@@ -199,24 +177,22 @@ void build_dflash_fixture(const std::filesystem::path& dir) {
         "attention_value_scale":0.612,"attention_sink_bias":true}})";
 }
 
-/// The mini checkpoint: layer 0 dense/full-attention, layer 1 MoE/SWA with 4 K=2.5 experts, 1 MTP head
-/// (present in the dir, unused by the engine - the pack must stage it all the same).
 Fixture build_fixture(const std::filesystem::path& dir, double wscale) {
     Fixture fx(dir);
     fx.wscale = wscale;
     const int E = 128, QK = 256, KV0 = 4 * 32, KV1 = 8 * 32, VD = 8 * 32;
     {
         std::vector<uint16_t> emb((size_t)256 * E);
-        for (auto& e : emb) e = (uint16_t)(0x3f80 ^ (fx.rnd() & 0xff));   // BF16 payload in [1, 2)
+        for (auto& e : emb) e = (uint16_t)(0x3f80 ^ (fx.rnd() & 0xff));
         fx.bytes16("model.embed_tokens.weight", "BF16", {256, E}, emb);
-        fx.exl3("lm_head", E / 16, 256 / 16, 8);                           // K = 4
+        fx.exl3("lm_head", E / 16, 256 / 16, 8);
         std::vector<float> norm(E);
         for (auto& n : norm) n = 0.9f + (fx.rnd() % 100) / 1000.0f;
         fx.f32("model.norm.weight", {E}, norm);
     }
     {
         const std::string p = "model.layers.0.";
-        fx.exl3(p + "self_attn.q_proj", E / 16, QK / 16, 5);              // K = 2.5
+        fx.exl3(p + "self_attn.q_proj", E / 16, QK / 16, 5);
         fx.exl3(p + "self_attn.k_proj", E / 16, KV0 / 16, 5);
         fx.exl3(p + "self_attn.v_proj", E / 16, KV0 / 16, 5);
         fx.exl3(p + "self_attn.o_proj", VD / 16, E / 16, 5);
@@ -251,9 +227,9 @@ Fixture build_fixture(const std::filesystem::path& dir, double wscale) {
         fx.f32(p + "mlp.gate.e_score_correction_bias", {4}, bias);
         for (int e = 0; e < 4; ++e)
             for (const char* proj : {"gate", "up", "down"})
-                fx.exl3(strata::mimo_expert_tensor(1, e, proj), E / 16, 128 / 16, 5);   // K = 2.5
+                fx.exl3(strata::mimo_expert_tensor(1, e, proj), E / 16, 128 / 16, 5);
     }
-    {   // the MTP head: validated and staged by the pack, not run by the engine in this build
+    {
         const std::string p = "model.mtp.layers.0.";
         fx.exl3(p + "eh_proj", (2 * E) / 16, E / 16, 8);
         fx.exl3(p + "self_attn.q_proj", E / 16, QK / 16, 5);
@@ -278,22 +254,20 @@ Fixture build_fixture(const std::filesystem::path& dir, double wscale) {
     return fx;
 }
 
-// ---- the CPU reference: everything in double, the engine's F16 carries mirrored exactly
 struct Ref {
     const Fixture& fx;
     int E, QK, KV0, KV1, VD, vocab, n_q, hd, n_rot, win, n_expert, k;
     double eps, theta_full, theta_swa, value_scale_unused, sm_scale;
-    std::vector<uint16_t> embed;                       // F16 [vocab, E]
-    std::vector<uint16_t> lm;                          // F16 [vocab, E] reconstructed
+    std::vector<uint16_t> embed;
+    std::vector<uint16_t> lm;
     struct Layer {
-        std::vector<uint16_t> q, k, v, o;              // F16 [out, E] reconstructed (o folded)
-        std::vector<uint16_t> gate, up, down;          // dense FFN (layer 0)
-        std::vector<uint16_t> router;                  // F16 [n_expert, E]
+        std::vector<uint16_t> q, k, v, o;
+        std::vector<uint16_t> gate, up, down;
+        std::vector<uint16_t> router;
         std::vector<float> bias, norm_attn, norm_mlp, sink;
     };
     std::vector<Layer> layers;
     std::vector<float> norm_final;
-    // the KV caches (F16, exactly what the engine writes)
     std::vector<std::vector<uint16_t>> kc, vc;
 
     Ref(const Fixture& f, int64_t capacity)
@@ -304,15 +278,11 @@ struct Ref {
             const Tensor& tr = fx.tensors.at(base + ".trellis");
             const int ki = (int)tr.shape[0], nj = (int)tr.shape[1], k2 = (int)tr.shape[2] / 8;
             const int bits = k2 / 2, frac = k2 % 2;
-            // the codebook the MODEL parses from the .mul1 marker (marker 1 selects Mul1, enum 2) - NOT
-            // the raw marker byte
             const Exl3Codebook cb = fx.tensors.at(base + ".mul1").bytes[0] != 0 ? Exl3Codebook::Mul1
                                                                                 : Exl3Codebook::Mcg;
             std::vector<uint16_t> w((size_t)ki * 16 * nj * 16);
             k::cpu::exl3_reconstruct_weight(fx.u16(base + ".trellis"), ki, nj, bits, cb,
                                                   fx.u16(base + ".suh"), fx.u16(base + ".svh"), w.data(), frac);
-            // exl3_reconstruct_weight emits [in x out]; transpose to the [out x in] the engine's
-            // Gemm consumes (the pack does the same at staging)
             std::vector<uint16_t> t((size_t)ki * 16 * nj * 16);
             const int64_t rows = (int64_t)ki * 16, cols = (int64_t)nj * 16;
             for (int64_t i = 0; i < rows; ++i)
@@ -322,7 +292,7 @@ struct Ref {
             return t;
         };
         embed.resize((size_t)vocab * E);
-        {   // the checkpoint's BF16 embedding, converted to F16 exactly as the pack does at load
+        {
             const uint16_t* bf = fx.u16("model.embed_tokens.weight");
             for (size_t i = 0; i < embed.size(); ++i) {
                 uint32_t bits = (uint32_t)bf[i] << 16;
@@ -342,11 +312,11 @@ struct Ref {
             L.q = recon(p + "self_attn.q_proj", 1.0);
             L.k = recon(p + "self_attn.k_proj", 1.0);
             L.v = recon(p + "self_attn.v_proj", 1.0);
-            L.o = recon(p + "self_attn.o_proj", 1.0);   // NO fold: the checkpoint's trellis is pre-folded
+            L.o = recon(p + "self_attn.o_proj", 1.0);
             L.norm_attn.assign(fx.f32p(p + "input_layernorm.weight"), fx.f32p(p + "input_layernorm.weight") + E);
             L.norm_mlp.assign(fx.f32p(p + "post_attention_layernorm.weight"),
                               fx.f32p(p + "post_attention_layernorm.weight") + E);
-            const int kw = (l == 0 ? 4 : 8) * hd;   // one cache row's width (the KV head count x head_dim)
+            const int kw = (l == 0 ? 4 : 8) * hd;
             kc[(size_t)l].assign((size_t)capacity * kw, 0);
             vc[(size_t)l].assign((size_t)capacity * kw, 0);
             if (l == 0) {
@@ -359,13 +329,11 @@ struct Ref {
                               fx.f32p(p + "mlp.gate.e_score_correction_bias") + n_expert);
                 const uint16_t* s = fx.u16(p + "self_attn.attention_sink_bias");
                 L.sink.resize(n_q);
-                for (int h = 0; h < n_q; ++h) L.sink[(size_t)h] = k::f32_from_f16(s[(size_t)h]);   // F16 -> F32, as the pack
+                for (int h = 0; h < n_q; ++h) L.sink[(size_t)h] = k::f32_from_f16(s[(size_t)h]);
             }
         }
     }
 
-    /// y[o] = sum_i f32(W[o][i]) * f32(x16[i]) - W F16 row-major [out, in], accumulation in double.
-    /// (recon() below hands out [out x in], the transposed form exl3_reconstruct_weight emits.)
     static std::vector<double> gemm(const std::vector<uint16_t>& W, const uint16_t* x16, int64_t out, int64_t in) {
         std::vector<double> y((size_t)out, 0.0);
         for (int64_t o = 0; o < out; ++o) {
@@ -378,7 +346,6 @@ struct Ref {
     }
     static uint16_t to_h(double v) { return k::f16_from_f32((float)v); }
 
-    /// rmsnorm to F16 (the engine's carry): h16 = f16(x * rsqrt(mean(x^2) + eps) * w).
     std::vector<uint16_t> rms16(const std::vector<double>& x, const float* w) {
         double s = 0;
         for (double v : x) s += v * v;
@@ -388,7 +355,6 @@ struct Ref {
         return h;
     }
 
-    /// The engine's in-place rope on an F16 row: fp64 angle, fp32 rotation, F16 store.
     void rope(uint16_t* row, int64_t pos, double theta) const {
         const int half = n_rot / 2;
         for (int i = 0; i < half; ++i) {
@@ -402,7 +368,6 @@ struct Ref {
         }
     }
 
-    /// One window of T tokens at [pos0, pos0+T): mutates x ([T][E], F32 in), returns the LAST row's logits.
     std::vector<double> forward(const std::vector<int32_t>& toks, int T, int64_t pos0,
                                 std::vector<double>& x_last_out) {
         std::vector<double> x((size_t)T * E);
@@ -412,8 +377,8 @@ struct Ref {
         for (int l = 0; l < 2; ++l) {
             const Layer& L = layers[(size_t)l];
             const bool full = (l == 0);
-            const int kvh_n = full ? 4 : 8;          // the KV HEAD count (KV0/KV1 are projection widths)
-            const int kw = kvh_n * hd;               // one cache row's width in F16 lanes
+            const int kvh_n = full ? 4 : 8;
+            const int kw = kvh_n * hd;
             const int g = n_q / kvh_n;
             const double theta = full ? theta_full : theta_swa;
             std::vector<uint16_t> h((size_t)T * E);
@@ -425,7 +390,6 @@ struct Ref {
                     std::copy(n.begin(), n.end(), h.begin() + (size_t)t * E);
                 }
             }
-            // q/k/v (F16 carries), rope, the caches
             std::vector<uint16_t> q16((size_t)T * QK);
             for (int t = 0; t < T; ++t) {
                 const std::vector<double> q = gemm(L.q, &h[(size_t)t * E], QK, E);
@@ -435,11 +399,10 @@ struct Ref {
                 uint16_t* krow = &kc[(size_t)l][(size_t)(pos0 + t) * kw];
                 uint16_t* vrow = &vc[(size_t)l][(size_t)(pos0 + t) * kw];
                 for (int i = 0; i < kw; ++i) krow[i] = to_h(kk[(size_t)i]);
-                for (int i = 0; i < kw; ++i) vrow[i] = to_h(vv[(size_t)i]);   // mini V is symmetric
+                for (int i = 0; i < kw; ++i) vrow[i] = to_h(vv[(size_t)i]);
                 rope(&q16[(size_t)t * QK], pos0 + t, theta);
                 rope(krow, pos0 + t, theta);
             }
-            // attention (per row, per q head) - the decode/prefill mask, the sink RAW in the denominator
             std::vector<uint16_t> a16((size_t)T * VD);
             for (int t = 0; t < T; ++t) {
                 const int64_t p = pos0 + t;
@@ -477,12 +440,10 @@ struct Ref {
                     }
                 }
             }
-            // o_proj + residual
             for (int t = 0; t < T; ++t) {
                 const std::vector<double> o = gemm(L.o, &a16[(size_t)t * VD], E, VD);
                 for (int i = 0; i < E; ++i) x[(size_t)t * E + i] += o[(size_t)i];
             }
-            // the FFN half
             std::vector<uint16_t> h2((size_t)T * E);
             {
                 std::vector<double> row(E);
@@ -492,7 +453,7 @@ struct Ref {
                     std::copy(n.begin(), n.end(), h2.begin() + (size_t)t * E);
                 }
             }
-            if (full) {   // dense SwiGLU
+            if (full) {
                 for (int t = 0; t < T; ++t) {
                     const std::vector<double> g_ = gemm(L.gate, &h2[(size_t)t * E], 128, E);
                     const std::vector<double> u_ = gemm(L.up, &h2[(size_t)t * E], 128, E);
@@ -502,7 +463,7 @@ struct Ref {
                     const std::vector<double> d_ = gemm(L.down, hb.data(), E, 128);
                     for (int i = 0; i < E; ++i) x[(size_t)t * E + i] += d_[(size_t)i];
                 }
-            } else {   // MoE: sigmoid + noaux_tc top-2, unbiased renormalised combine
+            } else {
                 for (int t = 0; t < T; ++t) {
                     std::vector<double> s((size_t)n_expert);
                     for (int e = 0; e < n_expert; ++e) {
@@ -545,7 +506,6 @@ struct Ref {
                 }
             }
         }
-        // final norm + lm_head on the LAST row
         std::vector<double> last(x.end() - E, x.end());
         const std::vector<uint16_t> hf = rms16(last, norm_final.data());
         x_last_out = last;
@@ -553,7 +513,7 @@ struct Ref {
     }
 
     static constexpr int kMaxK = 8;
-    std::vector<uint16_t> expert_cache[4][3];   // [expert][gate/up/down] reconstructed once
+    std::vector<uint16_t> expert_cache[4][3];
 
     std::vector<uint16_t> recon_expert(int e, const char* proj) {
         static const char* names[3] = {"gate", "up", "down"};
@@ -567,7 +527,7 @@ struct Ref {
             std::vector<uint16_t> w((size_t)ki * 16 * nj * 16);
             k::cpu::exl3_reconstruct_weight(fx.u16(base + ".trellis"), ki, nj, k2 / 2, cb,
                                                   fx.u16(base + ".suh"), fx.u16(base + ".svh"), w.data(), k2 % 2);
-            std::vector<uint16_t> t((size_t)ki * 16 * nj * 16);   // [in x out] -> [out x in]
+            std::vector<uint16_t> t((size_t)ki * 16 * nj * 16);
             const int64_t rows = (int64_t)ki * 16, cols = (int64_t)nj * 16;
             for (int64_t i = 0; i < rows; ++i)
                 for (int64_t j = 0; j < cols; ++j) t[(size_t)j * rows + i] = w[(size_t)i * cols + j];
@@ -577,10 +537,8 @@ struct Ref {
     }
 };
 
-}  // namespace
+}
 
-/// `argv[1]` (optional): write the fixture there and exit, WITHOUT running - the CLI and serve smoke
-/// tests (and bring-up day) get a valid mini-MiMo dir this way.
 int main(int argc, char** argv) {
     {
         strata::core::ExpertFrequency f;
@@ -589,7 +547,6 @@ int main(int argc, char** argv) {
         const int32_t next[] = {1,2};
         f.observe(next, 2, 2, .5f);
         CHECK(f.count[0] == 1.5f && f.count[1] == 1.5f && f.count[2] == 1.f);
-        // A phase change eventually retires the old hot expert.
         for (int i = 0; i < 20; ++i) f.observe(next, 2, 2, .5f);
         CHECK(f.count[0] < .01f && f.count[2] > 1.f);
     }
@@ -610,13 +567,10 @@ int main(int argc, char** argv) {
     std::filesystem::remove_all(root);
     fs::create_directories(root);
     const fs::path dir = root / "model";
-    const double wscale = 0.22;   // tuned: layer contributions O(1), every F16 carry finite
+    const double wscale = 0.22;
     const Fixture fx = build_fixture(dir, wscale);
     const int64_t ctx = 64, chunk = 8;
 
-    // The async decode API must preserve admission/eviction and original route destinations.
-    // Compare with the independent host-IO indexed service through cold, mixed, hot, and
-    // eviction cases; the caller explicitly orders readback after the enqueued device result.
     if (const char* p = std::getenv("STRATA_EXL3_PRIMARY_PACK_PLAN"); !p || p[0] != '0') {
         cudaStream_t st = nullptr;
         float *dx = nullptr, *dy = nullptr;
@@ -656,12 +610,9 @@ int main(int argc, char** argv) {
                 const uint8_t* hits = nullptr;
                 candidate.decode_handoff(1, dx, dids, 2, dy, st, published, activation, hits);
                 CHECK(published[0] == ids[0] && published[1] == ids[1]);
-                // Process misses individually while the snapshot hits may still be running.
-                // Two slots force admission to protect every in-flight hit, not just LRU order.
                 for (int r = 0; r < 2; ++r) if (!hits[r]) {
                     CHECK(std::memcmp(activation, input.data(), input.size() * sizeof(float)) == 0);
                     CHECK(candidate.run_decode_device(1, dx, ids + r, 1, dy + r * 128, st));
-                    // Separate service calls require an explicit lifetime boundary.
                     CHECK(cudaStreamSynchronize(st) == cudaSuccess);
                 }
                 candidate.verify_graph_end_host(1);
@@ -702,8 +653,6 @@ int main(int argc, char** argv) {
                         candidate.abort_decode_handoff();
                     }
                 });
-                // A pageable readback can lock the producer stream while it waits. The worker
-                // must poll its OWN stream or it deadlocks before observing the doorbell.
                 CHECK(cudaMemcpyAsync(actual.data(), dy, actual.size() * sizeof(float), cudaMemcpyDeviceToHost, st) == cudaSuccess);
                 CHECK(cudaStreamSynchronize(st) == cudaSuccess);
                 worker.join();
@@ -711,7 +660,6 @@ int main(int argc, char** argv) {
                 CHECK(std::memcmp(actual.data(), expected.data(), actual.size() * sizeof(float)) == 0);
                 CHECK(candidate.bytes() == reserved);
             }
-            // All-hit progress must work with NO worker completion publication at all.
             candidate.refresh_verify_graph(st);
             const int32_t resident[2] = {1,3};
             CHECK(cudaMemcpyAsync(dids, resident, sizeof(resident), cudaMemcpyHostToDevice, st) == cudaSuccess);
@@ -723,7 +671,6 @@ int main(int argc, char** argv) {
             candidate.collect_decode_handoff(1, ring, service, published, activation, hits);
             CHECK(hits[0] && hits[1]);
             candidate.complete_decode_handoff(1, ring);
-            // Cancellation releases a queued GPU wait even when no miss result is published.
             candidate.refresh_verify_graph(st);
             const int32_t missing[2] = {0,2};
             CHECK(cudaMemcpyAsync(dids, missing, sizeof(missing), cudaMemcpyHostToDevice, st) == cudaSuccess);
@@ -739,8 +686,7 @@ int main(int argc, char** argv) {
         CHECK(cudaStreamDestroy(st) == cudaSuccess);
     }
 
-    {   // Reuse geometry really dispatches grouped SMALL_M before any T1 handoff.
-        // A pre-enabled window must match the old stream both before and after lazy T1.
+    {
         ScopedEnv small("STRATA_EXL3_SMALL_M", "1");
         cudaStream_t stream = nullptr;
         CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess);
@@ -749,11 +695,11 @@ int main(int argc, char** argv) {
             k::Exl3ExpertStream oracle(dir.string(), 128, 2, 4, stream, 0, 0, 1, 2, 8, "model.layers.");
             candidate.enable_decode_handoff(2, 8);
             std::vector<float> input(4 * 128), actual(8 * 128), expected(8 * 128);
-            const int32_t ids[] = {0,1,2,3,0,1,2,3}; // four whole groups, each width two
+            const int32_t ids[] = {0,1,2,3,0,1,2,3};
             for (int phase = 0; phase < 2; ++phase) {
                 if (phase) {
                     CHECK(cudaStreamSynchronize(stream) == cudaSuccess);
-                    oracle.enable_decode_handoff(2); // old first-T1 initialization
+                    oracle.enable_decode_handoff(2);
                     candidate.prepare_decode_handoff_t1();
                 }
                 long long before[2] = {}, after[2] = {};
@@ -778,8 +724,7 @@ int main(int argc, char** argv) {
         CHECK(cudaStreamDestroy(stream) == cudaSuccess);
     }
 
-    {   // Multirow A1a transport: exact old-worker oracle, distinct token inputs, repeated
-        // frames and width changes. Fault after collect must release the producer wait.
+    {
         cudaStream_t producer = nullptr, service = nullptr;
         float *dx = nullptr, *dy = nullptr, *dw = nullptr, *host_out = nullptr;
         int32_t* di = nullptr;
@@ -839,7 +784,7 @@ int main(int argc, char** argv) {
             const float* activation = nullptr;
             const uint8_t* hits = nullptr;
             candidate.collect_decode_handoff(1, ring, service, published, activation, hits);
-            candidate.abort_decode_handoff(); // injected worker failure/cancel, no completion
+            candidate.abort_decode_handoff();
             CHECK(cudaStreamSynchronize(producer) == cudaSuccess);
             std::puts("PASS: mapped T2/3/4/8 actual activations/ids/weights, empty hits, byte-exact host oracle, reuse and abort");
         }
@@ -849,15 +794,7 @@ int main(int argc, char** argv) {
         CHECK(cudaStreamDestroy(producer) == cudaSuccess && cudaStreamDestroy(service) == cudaSuccess);
     }
 
-    {   // Multirow WINDOW GPU HITS (set_window_graph_hits + refresh(st, T)): the producer
-        // computes RESIDENT rows inline from the refresh's descriptor tables; the worker
-        // serves only misses under the record's pinned-hit contract (host_active drops the
-        // hit groups from run_multi, begin_host observed/ticked them exactly once). Gate:
-        // byte-exact against an independent host oracle across cold, mixed-with-duplicates,
-        // all-hit, width-changing and churned windows, plus the refresh's per-width
-        // eligibility fallback (active < T*k publishes NO hits - the original all-miss
-        // window byte for byte). Poison in the staging slab proves the worker never
-        // clobbers a producer-computed row.
+    {
         cudaStream_t producer = nullptr, service = nullptr;
         float *dx = nullptr, *dy = nullptr, *dw = nullptr, *host_out = nullptr;
         int32_t* di = nullptr;
@@ -872,8 +809,6 @@ int main(int argc, char** argv) {
         int32_t ids[16];
         for (int i = 0; i < 8 * 128; ++i) input[i] = .03f * std::sin(i * .17f);
         for (int i = 0; i < 16; ++i) weights[i] = .1f * (i + 1);
-        // (slots, label): 16 covers every width's tables (T8*k = 16); 4 covers only T2
-        // (4 >= 2*2) and falls back for T4/T8; 2 covers none (2 < 2*2).
         for (auto slots_case : {std::pair<int, const char*>{16, "full"}, {4, "mixed"}, {2, "none"}}) {
             const int slots = slots_case.first;
             k::Exl3ExpertStream candidate(dir.string(), 128, 2, slots, producer, 0, 0, 1, 2, 8, "model.layers.");
@@ -883,17 +818,15 @@ int main(int argc, char** argv) {
             uint32_t ring = 0;
             int windows_with_hits = 0, all_hit_windows = 0, fallback_windows = 0,
                 zero_resident_windows = 0, window_hit_routes = 0;
-            // steps: 0/1/2 cold and widening (misses admit), then mixed duplicates, then
-            // repeats of the warm set (all-hit), then churn back to cold experts.
             const int steps_t[10] = {2, 4, 8, 3, 2, 8, 4, 2, 3, 8};
             const int steps_mode[10] = {0, 0, 0, 1, 1, 2, 2, 1, 0, 2};
             for (int step = 0; step < 10; ++step) {
                 const int t = steps_t[step], mode = steps_mode[step];
                 const size_t bytes = (size_t) t * 2 * 128 * 4;
                 for (int r = 0; r < t * 2; ++r)
-                    ids[r] = mode == 0 ? (r % 2 ? 2 : 3)      // the initially cold pair
-                          : mode == 1 ? (r + step) % 4        // mixed, heavy duplicates
-                                      : r % 4;               // the warm set (repeat hits)
+                    ids[r] = mode == 0 ? (r % 2 ? 2 : 3)
+                          : mode == 1 ? (r + step) % 4
+                                      : r % 4;
                 CHECK(oracle.run_multi(1, input.data(), ids, t, 2, expected.data(), producer));
                 CHECK(cudaMemcpyAsync(dx, input.data(), t * 128 * 4, cudaMemcpyHostToDevice, producer) == cudaSuccess);
                 CHECK(cudaMemcpyAsync(di, ids, t * 2 * 4, cudaMemcpyHostToDevice, producer) == cudaSuccess);
@@ -921,9 +854,6 @@ int main(int argc, char** argv) {
                                                          &tokens, &published_weights);
                         if (tokens != t || std::memcmp(published, ids, t * 2 * 4))
                             throw std::runtime_error("window-hit publication mismatch");
-                        // The gather mirrors x/ids/weights ONLY when the window has misses
-                        // (an all-hit window owes no host service) - compare the mirrors
-                        // exactly when the engine would consume them.
                         int hit_routes = 0;
                         for (int r = 0; r < t * 2; ++r) hit_routes += hits[r] != 0;
                         if (hit_routes < t * 2 &&
@@ -933,17 +863,12 @@ int main(int argc, char** argv) {
                         window_hit_routes = hit_routes;
                         if (declared < t && hit_routes != 0)
                             throw std::runtime_error("window below the declared width published hits");
-                        // The engine's serve policy, mirrored: the host bracket is open only
-                        // for MIXED windows (hits pinned while misses are admitted); a
-                        // zero-hit window keeps the original planner, an all-hit window
-                        // needs no service at all. Only miss rows are staged - a hit row
-                        // written here would clobber the producer's inline result.
                         if (hit_routes < t * 2) {
                             if (hit_routes > 0 && !candidate.verify_graph_host_active())
                                 throw std::runtime_error("mixed window left no host bracket");
                             if (hit_routes == 0 && candidate.verify_graph_host_active())
                                 throw std::runtime_error("zero-hit window opened a host bracket");
-                            std::fill_n(host_out, (size_t) t * 2 * 128, -888.f);   // poison the staging slab
+                            std::fill_n(host_out, (size_t) t * 2 * 128, -888.f);
                             if (!candidate.run_multi(1, activation, published, tokens, 2, host_out, service))
                                 throw std::runtime_error("window-hit miss service refused");
                             for (int r = 0; r < t * 2; ++r)
@@ -954,7 +879,7 @@ int main(int argc, char** argv) {
                         } else {
                             if (candidate.verify_graph_host_active())
                                 throw std::runtime_error("all-hit window kept a host bracket");
-                            candidate.complete_decode_handoff(1, ring);   // host publication only
+                            candidate.complete_decode_handoff(1, ring);
                         }
                     } catch (...) {
                         failure = std::current_exception();
@@ -982,27 +907,13 @@ int main(int argc, char** argv) {
             if (slots == 2 && (fallback_windows + zero_resident_windows != 10 || windows_with_hits != 0))
                 throw std::runtime_error("2-slot case expected every window to fall back");
             if (slots == 16) {
-                // ---- refresh API validation (the common Exl3ExpertStream surface): the
-                // window-token argument is range-checked BEFORE any tokens*k gate, so the
-                // product can never overflow and no negative/oversized value can silently
-                // arm or clear tables. The default 0 stays legal (T1-only contract).
                 bool threw = false;
                 try { candidate.refresh_verify_graph(producer, -1); } catch (const std::exception&) { threw = true; }
                 CHECK(threw);
                 threw = false;
                 try { candidate.refresh_verify_graph(producer, 9); } catch (const std::exception&) { threw = true; }
                 CHECK(threw);
-                candidate.refresh_verify_graph(producer, 0);   // default contract, still legal
-                // ---- controlled ABORT with ACTIVE hits, then cleanup and reuse, on a
-                // DEDICATED stream: one warm expert (hits) + one never-admitted expert
-                // (misses) open the host bracket, the worker aborts WITHOUT serving or
-                // completing - the failfast releases the producer's wait, the owner-side
-                // recovery closes the bracket, and the next window on the SAME stream is
-                // byte-exact (a stale host_active dropping its groups would leave rows
-                // unwritten). Also the refresh window_tokens API validation (the common
-                // Exl3ExpertStream surface): range-checked BEFORE any tokens*k gate, so
-                // the product can never overflow and no illegal value silently arms or
-                // clears tables; the default 0 stays legal (T1-only contract).
+                candidate.refresh_verify_graph(producer, 0);
                 {
                     k::Exl3ExpertStream acand(dir.string(), 128, 2, 16, producer, 0, 0, 1, 2, 8, "model.layers.");
                     k::Exl3ExpertStream aoracle(dir.string(), 128, 2, 16, producer, 0, 0, 1, 2, 8, "model.layers.");
@@ -1014,13 +925,13 @@ int main(int argc, char** argv) {
                     threw = false;
                     try { acand.refresh_verify_graph(producer, 9); } catch (const std::exception&) { threw = true; }
                     CHECK(threw);
-                    acand.refresh_verify_graph(producer, 0);   // the default contract stays legal
-                    {   // warm exactly expert 0 (expert 2 stays cold for the mixed window)
+                    acand.refresh_verify_graph(producer, 0);
+                    {
                         const int32_t warm[1] = {0};
                         CHECK(acand.run_multi(1, input.data(), warm, 1, 1, host_out, producer));
                     }
                     const int t = 4;
-                    for (int r = 0; r < t * 2; ++r) ids[r] = r % 2 ? 2 : 0;   // 0 = hit, 2 = cold miss
+                    for (int r = 0; r < t * 2; ++r) ids[r] = r % 2 ? 2 : 0;
                     CHECK(aoracle.run_multi(1, input.data(), ids, t, 2, expected.data(), producer));
                     CHECK(cudaMemcpyAsync(dx, input.data(), t * 128 * 4, cudaMemcpyHostToDevice, producer) == cudaSuccess);
                     CHECK(cudaMemcpyAsync(di, ids, t * 2 * 4, cudaMemcpyHostToDevice, producer) == cudaSuccess);
@@ -1048,24 +959,18 @@ int main(int argc, char** argv) {
                                 throw std::runtime_error("abort window is not mixed");
                             if (!acand.verify_graph_host_active())
                                 throw std::runtime_error("mixed window opened no host bracket to abort");
-                            // Abort MID-SERVICE: the bracket is open, nothing served, no
-                            // completion - exactly the state a worker fault leaves behind.
                             acand.abort_decode_handoff();
-                            acand.recover_host_service();   // owner thread, after unwind
+                            acand.recover_host_service();
                             if (acand.verify_graph_host_active())
                                 throw std::runtime_error("recovery left the bracket open");
                         } catch (...) { abort_failure = std::current_exception(); }
                     });
-                    CHECK(cudaStreamSynchronize(producer) == cudaSuccess);   // failfast released it
+                    CHECK(cudaStreamSynchronize(producer) == cudaSuccess);
                     aborting_worker.join();
                     CHECK(!abort_failure);
-                    // Reuse on the SAME stream: expert 2 is still cold (the aborted frame
-                    // served nothing), so this window is mixed again and every group must
-                    // compute - a stale record's hit flags dropping groups here would
-                    // leave rows unwritten and fail the compare.
                     CHECK(aoracle.run_multi(1, input.data(), ids, t, 2, expected.data(), producer));
                     CHECK(cudaStreamSynchronize(producer) == cudaSuccess);
-                    acand.refresh_verify_graph(producer, t);   // drained seam: clears the sticky abort
+                    acand.refresh_verify_graph(producer, t);
                     acand.enqueue_decode_handoff(1, dx, di, 2, dy, ++aring, producer, t, dw);
                     std::exception_ptr reuse_failure;
                     std::thread reuse_worker([&] {
@@ -1152,7 +1057,7 @@ int main(int argc, char** argv) {
         owned[7] = 1;
         k::Exl3ExpertStream primary(dir.string(), 128, 2, 1, nullptr, 0, 0, 1, 2, 8, "model.layers.");
         primary.set_owned_elsewhere(owned.data(), 2, 4);
-        {   // Actual mapped publication + worker-side multirow peer/complement transport.
+        {
             cudaStream_t producer = nullptr, service = nullptr;
             float *dx = nullptr, *dy = nullptr, *dw = nullptr, *host_rows = nullptr;
             int32_t* di = nullptr;
@@ -1213,17 +1118,12 @@ int main(int argc, char** argv) {
                     CHECK(!mapped.holds(1, 3));
                 }
                 std::puts("PASS: two-GPU mapped T2/3/4/8 peer + primary complement, all rows byte-exact, no peer admission");
-                // WINDOW GPU HITS beside the peer: expert 3 is peer-owned (never admitted,
-                // never in the refresh tables), so its routes stay misses the peer serves,
-                // while the primary-resident experts ride the producer's inline hits. The
-                // worker stages ONLY non-hit rows (complement + peer); the refresh gate
-                // drops widths above the active slots back to the all-miss transport.
                 {
                     k::Exl3ExpertStream mapped(dir.string(), 128, 2, 4, producer, 0, 0, 1, 2, 8, "model.layers.");
                     mapped.set_owned_elsewhere(owned.data(), 2, 4);
                     mapped.enable_decode_handoff(2, 8);
                     mapped.set_window_graph_hits(true);
-                    {   // warm the three primary experts once so every eligible window hits
+                    {
                         const int32_t warm[] = {0, 1, 2};
                         CHECK(mapped.run_multi(1, input.data(), warm, 3, 1, host_rows, producer));
                     }
@@ -1271,7 +1171,7 @@ int main(int argc, char** argv) {
                                 if ((!remote || peer.launch(1, activation, routes, tokens, 2, kinds, why)) &&
                                     mapped.run_multi_complement(1, activation, routes, tokens, 2, host_rows, service, mask) &&
                                     (!remote || peer.finish(host_rows, why))) {
-                                    for (int r = 0; r < tokens * 2; ++r)   // stage NON-HIT rows only
+                                    for (int r = 0; r < tokens * 2; ++r)
                                         if (!hits[r] && cudaMemcpyAsync(dy + (size_t) r * 128, host_rows + (size_t) r * 128,
                                                                         128 * 4, cudaMemcpyHostToDevice, service) != cudaSuccess)
                                             throw std::runtime_error("peer window-hit row upload");
@@ -1294,8 +1194,6 @@ int main(int argc, char** argv) {
                 const uint8_t* hits = nullptr;
                 mapped.collect_decode_handoff(1, ring, service, routes, activation, hits);
                 const int32_t remote_kind[] = {2, 2, 2, 2};
-                // Shape refusal occurs before any pointer traversal/enqueue. Model the
-                // worker's fail-fast catch: abort, rather than waiting for missing results.
                 CHECK(!peer.launch(1, activation, routes, 9, 2, remote_kind, error));
                 mapped.abort_decode_handoff();
                 CHECK(cudaStreamSynchronize(producer) == cudaSuccess);
@@ -1312,11 +1210,9 @@ int main(int argc, char** argv) {
         k::Exl3PeerAdapt adapt(peer, primary, dir.string(), 2, 4, owned, opt);
         const int32_t incoming[4] = {2,2,2,2};
         adapt.observe(1, incoming, 4);
-        CHECK(adapt.before_window(error)); // first observation window
-        CHECK(adapt.before_window(error)); // select and submit a MiMo-prefix replacement
-        {   // exclusive residency while the refill is IN FLIGHT: the pending incoming expert
-            // (owned=0, reserved via the pending table) must compute on the primary scratch
-            // and never be admitted - the gap between submit and publication stays disjoint
+        CHECK(adapt.before_window(error));
+        CHECK(adapt.before_window(error));
+        {
             const int32_t pending = 2;
             std::vector<float> xp(128, .02f), yp(128);
             CHECK(primary.run_multi(1, xp.data(), &pending, 1, 1, yp.data(), nullptr));
@@ -1337,19 +1233,9 @@ int main(int argc, char** argv) {
         const double rel = std::sqrt(diff / std::max(norm, 1e-30));
         std::printf("peer replacement relative error %.6g\n", rel);
         CHECK(rel < .005);
-        // Byte identity, not just a norm: the peer tier's indexed rows (whichever kernel arm
-        // STRATA_EXL3_PEER_FUNNEL / RDNA_NATIVE select) must match the independent cache-less
-        // oracle stream bit-for-bit on this K2.5 expert - the ownership audit's rule that a
-        // kernel-arm switch is proven equal by the oracle, never assumed.
         CHECK(std::memcmp(actual.data(), expected.data(), 128 * sizeof(float)) == 0);
         std::puts("PASS: MiMo-prefix peer replacement, external observation, disjoint publication and FFN output");
 
-        // The freeze experiment's contract at unit level (2026-11-01): freeze() lands any
-        // in-flight refill, then before_window becomes a no-op on PLACEMENT - no planning,
-        // no submit, no decay - while poll/observe keep running. Usage hot enough to plan
-        // another replacement must not move anything, and compute on the frozen placement
-        // must stay byte-identical to the independent oracle (freeze changes only the
-        // FUTURE placement policy, never the math).
         CHECK(!adapt.frozen());
         CHECK(adapt.freeze(error));
         CHECK(adapt.frozen());
@@ -1363,19 +1249,10 @@ int main(int argc, char** argv) {
         CHECK(peer.launch(1, x.data(), incoming, 1, 1, &kind, error));
         CHECK(peer.finish(again.data(), error));
         CHECK(std::memcmp(again.data(), expected.data(), 128 * sizeof(float)) == 0);
-        CHECK(adapt.freeze(error));   // idempotent
+        CHECK(adapt.freeze(error));
         std::puts("PASS: peer adapt freeze quiesces placement - no planning, residency and FFN bytes unchanged");
-        // NOTE (2026-11-03): a follow-up block here exercised the DFlash verify-window peer launch
-        // through the opt-in STRATA_EXL3_PEER_MULTIROW_FRAC grouped arm - dispatched, byte-identical
-        // to indexed and to this oracle on the fixture.  The end-to-end evidence was mixed (no
-        // reliable win; stream divergence), the admission was removed and then RESTORED the same
-        // day at the user's request as a launcher trial - this engine-level block stays retired;
-        // the dispatch contract is covered by exl3_peer_test's dual-arm battery and the grouped
-        // frac kernel's byte identity by exl3_moe_multi_parity's fused mixed-frac battery.
-        // Evidence: notes/MIMO-PEER-FRAC-GROUPED-2026-11-03.md.
     }
 
-    // the GPU run: the same library core the CLI drives (config + pack + KV + forward + greedy)
     std::vector<int32_t> prompt;
     {
         uint32_t s = 4242;
@@ -1395,7 +1272,6 @@ int main(int argc, char** argv) {
     }
     CHECK(got.size() == (size_t)n_gen);
 
-    // the reference: the same steps (the whole prompt, then one token at a time)
     Ref ref(fx, ctx);
     double min_margin = 1e300, max_rel = 0;
     int argmax_bad = 0;
@@ -1457,11 +1333,6 @@ int main(int argc, char** argv) {
         else unsetenv("STRATA_MIMO_WINDOW_HANDOFF");
         std::puts("PASS: teacher-forced all-row logits byte-exact vs old window worker across T1/2/3/4/8 and wraps");
     }
-    // the window router split arm (STRATA_MIMO_WINDOW_ROUTER_SPLIT): the SAME teacher-forced
-    // windows through the real engine, only the router kernels of the T2..8 all-rows forwards
-    // swapped for the batched split pair.  Byte-exact logits is the gate; EXPECT=used makes
-    // the arm non-vacuous (the split counters must prove actual window routes ran), and the
-    // widths keep a T1 decode (the decode split arm) and prefill-shaped rows in the mix.
     {
         ScopedEnv small("STRATA_EXL3_SMALL_M", "1"), verify("STRATA_MIMO_VERIFY_HOST", "1");
         ScopedEnv device("STRATA_MIMO_DECODE_DEVICE", "1"), handoff("STRATA_MIMO_DECODE_HANDOFF", "1");
@@ -1479,9 +1350,6 @@ int main(int argc, char** argv) {
         std::puts("PASS: teacher-forced all-row logits byte-exact, window router split off vs on "
                   "(T1/2/3/4/8, split engaged)");
     }
-    // Preflight refusals, both flags: an invalid combination must fail FAST with a clear
-    // error naming the missing prerequisite - never a silent never-engaging arm (the same
-    // class as the LOAD_MTP refusal test below).
     {
         ScopedEnv small("STRATA_EXL3_SMALL_M", "1"), verify("STRATA_MIMO_VERIFY_HOST", "1");
         ScopedEnv device("STRATA_MIMO_DECODE_DEVICE", "1"), handoff("STRATA_MIMO_DECODE_HANDOFF", "1");
@@ -1503,12 +1371,6 @@ int main(int argc, char** argv) {
         std::puts("PASS: window device misses / peer device results refuse invalid combos "
                   "with clear preflight errors");
     }
-    // ---- STRATA_MIMO_WINDOW_DEVICE_MISSES (audit R4, default off): the verify-window
-    // service's device-input/device-output arm. EVERY window service call rides it - the
-    // host arm used to serve through run_multi (there the plan drops are provable no-ops,
-    // so the arithmetic is identical). Byte-exact teacher-forced logits is the authority
-    // in every arm; EXPECT=used makes each non-vacuous. The widths keep T1 rows (the T1
-    // decode arm, untouched by the flag), wraps and repeated widths (frame reuse).
     {
         const auto all_finite = [](const std::vector<float>& v) {
             for (float x : v) if (!std::isfinite(x)) return false;
@@ -1518,9 +1380,6 @@ int main(int argc, char** argv) {
         ScopedEnv device("STRATA_MIMO_DECODE_DEVICE", "1"), handoff("STRATA_MIMO_DECODE_HANDOFF", "1");
         ScopedEnv wh("STRATA_MIMO_WINDOW_HANDOFF", "1");
         const std::vector<int> widths = {8, 2, 3, 4, 8, 1, 2, 8, 4, 3, 8};
-        // (a) all-miss windows (zero cache) beside a live CPU overlay: every window has a
-        //     CPU job (the planner's cold groups) AND device-served miss rows. off vs
-        //     explicit "0" vs "1" must be byte-identical.
         std::vector<float> base, off0, on1;
         {
             ScopedEnv tier("STRATA_EXL3_CPU_TIER", "1"), wcpu("STRATA_MIMO_WINDOW_CPU", "1"),
@@ -1540,12 +1399,6 @@ int main(int argc, char** argv) {
                 if (rc != 0) std::fprintf(stderr, "window-device-misses on1 rc=%d err='%s'\n", rc, err.c_str());
                 CHECK(rc == 0);
             }
-            // (a2) MAX_GROUPS=0: the explicit no-op overlay - no CPU job, no peer -> the
-            //      PLAIN windows the host arm used to serve through run_multi. The device
-            //      arm serves those too now (the audit-fix completion of point 3), so this
-            //      arm PROVES engagement on exactly the shape that used to be inert:
-            //      EXPECT=used must hold with the flag on, the logits must stay
-            //      byte-exact, and no irrelevant CPU work may appear.
             std::vector<float> nocpu_base, nocpu_on;
             {
                 ScopedEnv mg("STRATA_MIMO_WINDOW_CPU_MAX_GROUPS", "0"),
@@ -1560,24 +1413,20 @@ int main(int argc, char** argv) {
                 }
             }
             CHECK(nocpu_base.size() == nocpu_on.size() && !nocpu_base.empty());
-            if (nocpu_base.size() == nocpu_on.size() && !nocpu_base.empty())   // guard before memcmp
+            if (nocpu_base.size() == nocpu_on.size() && !nocpu_base.empty())
                 CHECK(std::memcmp(nocpu_base.data(), nocpu_on.data(),
                                   nocpu_base.size() * sizeof(float)) == 0);
             std::puts("PASS: window device misses byte-exact and ENGAGED with zero CPU jobs "
                       "(the plain window now rides the device arm; no irrelevant CPU work)");
         }
         CHECK(base.size() == off0.size() && base.size() == on1.size() && !base.empty());
-        if (base.size() == off0.size() && !base.empty())   // guard: CHECK must not reach memcmp on a wrong size
+        if (base.size() == off0.size() && !base.empty())
             CHECK(std::memcmp(base.data(), off0.data(), base.size() * sizeof(float)) == 0);
         if (base.size() == on1.size() && !base.empty())
             CHECK(std::memcmp(base.data(), on1.data(), base.size() * sizeof(float)) == 0);
         CHECK(all_finite(on1));
         std::puts("PASS: window device misses logits byte-exact off/'0'/'1' (all-miss windows "
                   "beside live CPU jobs, device arm engaged)");
-        // (b) combined arms, bisected: hits alone, pending alone, then the full combo with
-        //     the CPU overlay. 4 slots arm the T=2 hit tables while the first windows stay
-        //     cold enough for CPU jobs and device-served misses in the same run (pending
-        //     experts stay on the GPU scratch path).
         const char* combo_envs[][2] = {
             {"STRATA_MIMO_WINDOW_GPU_HITS", "1"},
             {"STRATA_MIMO_TEST_PENDING_INCOMING", "half"},
@@ -1588,9 +1437,6 @@ int main(int argc, char** argv) {
                       threads("STRATA_MIMO_CPU_WORKERS", "8"), cache0("STRATA_EXL3_CPU_CACHE_MIB", "0"),
                       slots("STRATA_MIMO_TEST_EXPERT_SLOTS", "4"),
                       a(combo_envs[variant][0], combo_envs[variant][1]);
-            // variant 2 repeats variant 0 with the pending arm beside it: the third run is
-            // a REPEAT of the flag-off baseline, separating the arm's effect from any
-            // run-to-run nondeterminism of the combined configuration itself.
             ScopedEnv pending2(variant == 2 ? "STRATA_MIMO_TEST_PENDING_INCOMING" : "_unused_",
                                variant == 2 ? "half" : "0");
             ScopedEnv wstats("STRATA_MIMO_WINDOW_CPU_STATS", "1"),
@@ -1622,13 +1468,10 @@ int main(int argc, char** argv) {
                                      "(row %zu), base=%g on=%g\n", variant, count, combo_base.size(),
                              first, first / 256, (double) combo_base[first], (double) combo_on[first]);
             }
-            if (combo_base.size() == combo_on.size() && !combo_base.empty())   // guard before memcmp
+            if (combo_base.size() == combo_on.size() && !combo_base.empty())
                 CHECK(std::memcmp(combo_base.data(), combo_on.data(),
                                   combo_base.size() * sizeof(float)) == 0);
             if (variant == 2) {
-                // The determinism control: a THIRD flag-off run must reproduce the first
-                // bit for bit - otherwise the combined configuration itself is not
-                // run-to-run stable and the off/on comparison cannot attribute anything.
                 std::vector<float> repeat;
                 CHECK(strata::mimo::run_verify_logits(dir.string().c_str(), widths, repeat, err) == 0);
                 CHECK(combo_base.size() == repeat.size());
@@ -1645,9 +1488,6 @@ int main(int argc, char** argv) {
             std::printf("PASS: window device misses byte-exact combined with %s\n", name);
         }
     }
-    // ---- STRATA_MIMO_PEER_DEVICE_RESULTS (audit R3, default off): the handoff worker's
-    // peer rows through the shared mapped F16 frame. Needs a second visible device (the
-    // fixture's deterministic peer tier); skips like exl3_peer_test otherwise.
     {
         int ndev = 0;
         if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
@@ -1658,11 +1498,6 @@ int main(int argc, char** argv) {
             ScopedEnv device("STRATA_MIMO_DECODE_DEVICE", "1"), handoff("STRATA_MIMO_DECODE_HANDOFF", "1");
             ScopedEnv wh("STRATA_MIMO_WINDOW_HANDOFF", "1"), peer("STRATA_MIMO_TEST_PEER_DEVICE", "1"),
                       reserve("STRATA_MIMO_PEER_RESERVE_MIB", "1024");
-            // (c) an after-publish GPU fault with the device-miss arm active must abort the
-            //     frame (not hang) and a FRESH engine on the same fixture serves windows
-            //     again (stream/context reuse after the abort path). Runs FIRST in this
-            //     section: an engine immediately following a peer-fixture engine is a
-            //     separate variable (context reuse), kept out of the fault assertion.
             {
                 ScopedEnv nopeer("STRATA_MIMO_TEST_PEER_DEVICE", "0"),
                           nop("STRATA_MIMO_PEER_DEVICE_RESULTS", "0");
@@ -1681,20 +1516,14 @@ int main(int argc, char** argv) {
                 std::puts("PASS: after-publish fault aborts cleanly with the device complement "
                           "armed; a fresh engine reuses the streams");
             }
-            // (c2) THE R3-SPECIFIC abort arms: faults with an ACTUAL peer device frame at
-            //     increasing exposure (STRATA_MIMO_TEST_PEER_FRAME_FAULT). (c) above
-            //     deliberately runs without a peer and cannot cover any of these. Each
-            //     arm must fail loudly (never hang), unwind through the worker's
-            //     abort+release path, destruct without a stuck service stream, and a
-            //     FRESH engine on the same fixture must serve full windows again.
             {
                 struct FaultArm {
                     const char* value;
                 };
                 const FaultArm arms[] = {
-                    {"1"},           // frame in flight, no copy enqueued yet
-                    {"after-copy"},  // QUEUED wait kernel through the unwind
-                    {"desync"},      // never-landing ready + queued wait: teardown hangs without release
+                    {"1"},
+                    {"after-copy"},
+                    {"desync"},
                 };
                 for (const auto& fa : arms) {
                     ScopedEnv on2("STRATA_MIMO_PEER_DEVICE_RESULTS", "1"),
@@ -1706,7 +1535,7 @@ int main(int argc, char** argv) {
                         strata::mimo::run_verify_logits(dir.string().c_str(), {4}, unused, err, true);
                     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                     CHECK(failed != 0 && err.find("test peer frame fault") != std::string::npos);
-                    CHECK(wall < 240.0);   // finite by construction, not by luck
+                    CHECK(wall < 240.0);
                     ScopedEnv nofault2("STRATA_MIMO_TEST_PEER_FRAME_FAULT", "");
                     std::vector<float> fresh2;
                     CHECK(strata::mimo::run_verify_logits(dir.string().c_str(), {2, 4}, fresh2, err, true) == 0);
@@ -1719,10 +1548,6 @@ int main(int argc, char** argv) {
                                     : "frame in flight / queued wait kernel");
                 }
             }
-            // (a) the empty ranked list hands the fixture's whole MoE layer to the peer:
-            //     every window/decode row rides the frame. T1 calibration rides the worker's
-            //     decode arm; the widths ride the window arm - both collect through the
-            //     frame with the flag on.
             std::vector<float> base, off0, on1;
             {
                 ScopedEnv expect("STRATA_MIMO_TEST_PEER_DEVICE_RESULTS_EXPECT", "used");
@@ -1732,9 +1557,6 @@ int main(int argc, char** argv) {
                     CHECK(strata::mimo::run_verify_logits(dir.string().c_str(), widths, off0, err, true) == 0);
                 }
                 {
-                    // The flag's OWN explicit "1" scope (the prior revision omitted this and
-                    // silently re-ran the unset arm - a vacuous test; the last-arg `true` is
-                    // the T1 calibration knob, never the arm).
                     ScopedEnv o("STRATA_MIMO_PEER_DEVICE_RESULTS", "1");
                     const int rc = strata::mimo::run_verify_logits(dir.string().c_str(), widths, on1, err, true);
                     if (rc != 0) std::fprintf(stderr, "peer-device-results on1 rc=%d err='%s'\n", rc, err.c_str());
@@ -1742,21 +1564,13 @@ int main(int argc, char** argv) {
                 }
             }
             CHECK(base.size() == off0.size() && base.size() == on1.size() && !base.empty());
-            if (base.size() == off0.size() && !base.empty())   // guard: CHECK must not reach memcmp on a wrong size
+            if (base.size() == off0.size() && !base.empty())
                 CHECK(std::memcmp(base.data(), off0.data(), base.size() * sizeof(float)) == 0);
             if (base.size() == on1.size() && !base.empty())
                 CHECK(std::memcmp(base.data(), on1.data(), base.size() * sizeof(float)) == 0);
             for (float v : on1) CHECK(std::isfinite(v));
             std::puts("PASS: peer device results logits byte-exact off/'0'/'1' (all-peer fixture "
                       "tier; T1 decode + T2..8 windows collected through the frame)");
-            // (a2) R3 on, R4 ON TOO, all-peer fixture: every window's rows come back through
-            //      the frame while the device complement's row set is EMPTY (every route
-            //      peer-owned -> skip-service gate; run_multi_complement_device would drop
-            //      all groups). This proves the two flags coexist on the full ALL-PEER
-            //      composition - R3 engaged (EXPECT=used on the frames), the device arm's
-            //      skip gate correct (a nonzero wdm EXPECT would be WRONG here: no window
-            //      carries a GPU row; that engagement is proven in the R4 section and the
-            //      split (b) below) - byte-exact against the same baseline.
             {
                 ScopedEnv p2("STRATA_MIMO_PEER_DEVICE_RESULTS", "1"),
                           m2("STRATA_MIMO_WINDOW_DEVICE_MISSES", "1"),
@@ -1774,17 +1588,6 @@ int main(int argc, char** argv) {
                           "ALL-PEER fixture (frames engaged; the device arm's empty row set "
                           "correctly skips service)");
             }
-            // (a3) R3 on ALONE on the split fixture (R4 off): mixed windows AND zero-peer
-            //      windows in one run - EXPECT=mixed requires both the frame's engagement
-            //      and window publications that carried no peer row (the no-remote path).
-            //      CORRECTED (2026-11-12 round 3): the prior revision declared ONE
-            //      p3="1" scope around BOTH runs - mixed_base was also computed with the
-            //      flag ON, so the comparison was on-vs-on (vacuous). The baseline now
-            //      runs with the flag explicitly "0" in its OWN scope, the candidate with
-            //      "1" in a distinct scope, and EXPECT=mixed applies to the CANDIDATE
-            //      only. Sizes are guarded BEFORE any memcmp (CHECK does not early-exit;
-            //      a wrong size must fail cleanly, never read out of bounds) and both
-            //      outputs are swept for finiteness.
             {
                 ScopedEnv slots2("STRATA_MIMO_TEST_EXPERT_SLOTS", "2"),
                           split2("STRATA_MIMO_TEST_PEER_SPLIT", "1");
@@ -1817,16 +1620,6 @@ int main(int argc, char** argv) {
                           "zero-peer windows with the flag ON vs an explicitly-off baseline; "
                           "R4 off)");
             }
-            // (b) the split fixture (SLOTS=2 + the ranked hand-off) gives the primary two
-            //     experts and the peer two: peer rows through the frame AND device-served
-            //     misses in the SAME windows - both flags engaged at once (the refresh's
-            //     active >= T*k gate keeps hits disarmed at 2 slots, so every primary row
-            //     is a complement miss the device arm must scatter). A peer + live-CPU-
-            //     overlay combination is NOT reachable in this fixture: the primary's
-            //     warm-fill and the peer's walk together own all four experts, so the CPU
-            //     planner's cold-group set is empty - that trio needs the real model's
-            //     256 experts; the CPU-overlay-combined case is covered peerless in the
-            //     window-device-misses section above.
             {
                 ScopedEnv slots("STRATA_MIMO_TEST_EXPERT_SLOTS", "2"),
                           split("STRATA_MIMO_TEST_PEER_SPLIT", "1"),
@@ -1899,10 +1692,6 @@ int main(int argc, char** argv) {
         if (speculative != sequential) std::fprintf(stderr, "DFlash %d proposals mismatch: %s\n", proposals, err.c_str());
         CHECK(speculative == sequential);
     }
-    // The adaptive verification window (opt-in STRATA_MIMO_DFLASH_AWINDOW=1): window width varies
-    // per round (EMA q + explore rounds at the max) and the drafter always runs its full block, so
-    // this exercises mixed widths, full-block drafts and short verify windows in ONE stream - the
-    // greedy output must still equal the sequential run token for token.
     {
         const char* prior = std::getenv("STRATA_MIMO_DFLASH_AWINDOW");
         std::string saved = prior ? prior : "";
@@ -1917,8 +1706,6 @@ int main(int argc, char** argv) {
         if (prior) setenv("STRATA_MIMO_DFLASH_AWINDOW", saved.c_str(), 1);
         else unsetenv("STRATA_MIMO_DFLASH_AWINDOW");
     }
-    // A zero target head also makes every draft proposal zero: exercise full acceptance,
-    // all-window commit, short final block and repeated target/drafter ring wraps.
     Fixture constant = fx;
     constant.dir = root / "constant";
     auto& scale = constant.tensors.at("lm_head.svh").bytes;

@@ -58,8 +58,6 @@ __global__ void weighted_rms_norm(const float* __restrict__ input,
         partial += value * value;
     }
 
-    // Pinned block_reduce<SUM,BlockSize>: every warp repeats the final XOR
-    // reduction. There is no warp-0-only broadcast or downward-shuffle tree.
     __shared__ float sums[32];
     partial = norm_warp_sum(partial);
     const int lane = tid % 32;
@@ -81,7 +79,7 @@ void check_pointer(const void* p) {
         throw std::invalid_argument("native GR RMSNorm requires non-null four-byte aligned pointers");
 }
 
-} // namespace
+}
 
 void native_gr_rms_norm_weighted(const float* input, const float* gamma, float* output,
                                  int n_cols, int n_rows, float epsilon, void* stream) {
@@ -106,4 +104,4 @@ void native_gr_rms_norm_weighted_multi(const float* input, const float* gamma, f
         throw std::runtime_error(std::string("native GR RMSNorm launch: ") + cudaGetErrorString(error));
 }
 
-} // namespace strata::kernels
+}

@@ -1,29 +1,3 @@
-// src/kernels/rope_parity.cpp - P2.S2's parity test for NEOX partial RoPE.
-//
-// TWO CHECKS, deliberately separated so each can be tight:
-//
-//   1. THE TABLE against the float64 reference - `theta ** (-2i/n_rot)`, `pos * inv`, `cos`/`sin`, all in
-//      double exactly as `ref/qsa.py::rope_freqs` does.  Compared as float32 after the cast, so a mismatch
-//      here is a real arithmetic difference and not a formatting one.
-//   2. THE ROTATION against a host rotation written from `ref/qsa.py::rope_neox`, using the SAME table the
-//      kernel is given.  Both sides then perform identical float32 operations, so this is BIT-EXACT - and a
-//      bit-exact rotation plus a table that matches the reference means the composition matches too.
-//
-// A single end-to-end comparison would have had to carry one loose tolerance for both, and the interesting
-// failure - the NEOX pairing being wrong - is a PERMUTATION that a loose tolerance over all 256 dims would
-// happily accept.
-//
-// Check 4 extends the same discipline to the SCALED tables (rope scaling: none/linear/YaRN).  The rotation
-// kernel cannot see scaling - it lives in the table contents - so each variant's TABLE is held to a float64
-// transcription of ggml's `rope_yarn` spec (the ramp helper is shared, the `rope_neox_pair` convention), and
-// the two properties a tolerance could never fake get their own structural checks: at position 0 every pair's
-// angle is 0, so YaRN's mscale stands naked in cos_tab[0], and at a far position the first pair must match
-// EXTRAPOLATION while the last matches INTERPOLATION.  An observability assertion closes it: if the scaled
-// and unscaled tables were indistinguishable, every green number above would be vacuous.
-//
-// Check 5 holds the TWO PATHS together: the table path's float64 host trig and the native path's float32
-// fast-math device trig must answer to the same `RopeScaling`, yarn and none alike, so one cache never
-// mixes two rotations.
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -47,7 +21,7 @@ void check(cudaError_t e, const char* what) {
     }
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     bool selftest = false;
@@ -56,15 +30,14 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: rope_parity [--selftest]\n"); return 2; }
     }
 
-    const int n_rot = 64;          // the artifact's rope.dimension_count
-    const double theta = 1.0e7;    // rope.freq_base
+    const int n_rot = 64;
+    const double theta = 1.0e7;
     const int head_dim = 256;
-    const int rows = 24 * 8;       // 24 heads over 8 positions, so several positions exercise the table
+    const int rows = 24 * 8;
     const int max_pos = 32;
     const int half = n_rot / 2;
     int bad = 0;
 
-    // ---- 1. the table against the float64 reference
     std::vector<float> hcos((size_t) max_pos * half), hsin((size_t) max_pos * half);
     strata::kernels::build_rope_table(n_rot, theta, max_pos, hcos.data(), hsin.data());
     long long table_bad = 0;
@@ -84,7 +57,6 @@ int main(int argc, char** argv) {
                 table_bad ? "*** WRONG ***" : "bit-exact", table_bad, max_pos * half * 2, table_worst);
     bad += (int) table_bad;
 
-    // ---- 2. the rotation, against the same spec in float32 with the SAME table
     std::mt19937 rng(11);
     std::normal_distribution<float> gauss(0.0f, 1.0f);
     std::vector<float> x((size_t) rows * head_dim);
@@ -96,7 +68,7 @@ int main(int argc, char** argv) {
     for (int r = 0; r < rows; ++r) {
         const float* xr = &x[(size_t) r * head_dim];
         float* orow = &ref[(size_t) r * head_dim];
-        for (int d = 0; d < head_dim; ++d) orow[d] = xr[d];          // the tail passes through
+        for (int d = 0; d < head_dim; ++d) orow[d] = xr[d];
         for (int i = 0; i < half; ++i) {
             const float c = hcos[(size_t) pos[(size_t) r] * half + i];
             const float s = hsin[(size_t) pos[(size_t) r] * half + i];
@@ -121,19 +93,9 @@ int main(int argc, char** argv) {
     std::vector<float> got(ref.size());
     check(cudaMemcpy(got.data(), d_out, got.size() * sizeof(float), cudaMemcpyDeviceToHost), "back");
 
-    // A RELATIVE TOLERANCE, NOT BIT EQUALITY.  *c - b*s is one of the expressions the compiler is free to
-    // contract into an FMA, and the host and device compilers choose differently - so a handful of values
-    // differ in the last bit.  Round 167 established this the hard way: a bit-equality expectation that a
-    // kernel cannot meet is a test that reports a correct kernel as broken.  The residual is reported, and if
-    // it were structural (a wrong pairing, a wrong table entry) it would be O(1), not O(1 ULP).
     long long rot_bad = 0;
     double worst = 0.0;
     long long first_bad = -1;
-    // The denominator is the ROW'S INPUT MAGNITUDE, not the element's own value.  *c - b*s cancels, so an
-    // element whose result is near zero reports a large relative error for a 1-ULP absolute one - which is the
-    // same metric mistake round 169 found on Q4_K's dot products, where the fix was to measure against
-    // sum|term| instead of the result.  Here the natural scale of the computation is the largest input in the
-    // row, because every output element is a combination of two inputs with |cos|,|sin| <= 1.
     std::vector<double> row_scale((size_t) rows, 0.0);
     for (int r = 0; r < rows; ++r) {
         double m = 0;
@@ -151,22 +113,16 @@ int main(int argc, char** argv) {
     if (first_bad >= 0) std::printf("    first over-tolerance at element %lld\n", first_bad);
     bad += (int) rot_bad;
 
-    // ---- 3. THE PAIRING, asserted structurally rather than as a tolerance.  NEOX pairs (i, i+half); the
-    // adjacent-pair convention would pair (2i, 2i+1).  Feed an input that is 1 at dim 0 and 0 elsewhere, and
-    // check WHICH dims move: under NEOX only dims 0 and half may change, under the adjacent convention only
-    // dims 0 and 1 may.  A tolerance over all 256 dims cannot tell the two apart.
     {
         std::vector<float> e((size_t) head_dim, 0.0f);
         e[0] = 1.0f;
         std::vector<float> o((size_t) head_dim, 0.0f);
         check(cudaMemcpy(d_x, e.data(), e.size() * sizeof(float), cudaMemcpyHostToDevice), "copy e");
-        // position 7, NOT position 0: at pos 0 sin is exactly 0, so dim half legitimately does not move and
-        // the check would report the correct kernel as wrong.  The first version made exactly that mistake.
         int p7 = 7;
         check(cudaMemcpy(d_pos, &p7, sizeof(int), cudaMemcpyHostToDevice), "copy p7");
         strata::kernels::rope_neox_apply(d_x, d_out, 1, head_dim, n_rot, d_cos, d_sin, d_pos, nullptr);
         check(cudaMemcpy(o.data(), d_out, o.size() * sizeof(float), cudaMemcpyDeviceToHost), "back e");
-        int moved[4] = {0, 0, 0, 0};       // dims 0, 1, half, half+1
+        int moved[4] = {0, 0, 0, 0};
         const float* chk[4] = {&e[0], &e[1], &e[half], &e[half + 1]};
         (void) chk;
         moved[0] = (o[0] != 0.0f || o[half] != 0.0f) ? 1 : 0;
@@ -178,11 +134,7 @@ int main(int argc, char** argv) {
         if (!(neox_moved && !adjacent_moved)) ++bad;
     }
 
-    // ---- 4. THE SCALED TABLES (rope_scaling.hpp).  Scaling lives in the table contents, so each variant is
-    // a table check: a float64 transcription of the ggml spec, bit-exact after the float32 cast, plus the
-    // structural and observability checks the tolerances cannot cover.
     {
-        // 4a. type None IS the five-argument builder above - bit for bit.
         std::vector<float> nc((size_t) max_pos * half), ns((size_t) max_pos * half);
         strata::kernels::RopeScaling none;
         none.freq_base = theta;
@@ -193,8 +145,6 @@ int main(int argc, char** argv) {
         std::printf("  scaled table, None vs unscaled builder  %s\n", none_bad ? "*** WRONG ***" : "bit-identical");
         bad += (int) none_bad;
 
-        // 4b. LINEAR, factor 4: `ang = p * inv / 4` in float64.  The factor is a power of two on purpose -
-        // dividing by it is exact, so no multiplication-order rounding can sneak between spec and builder.
         strata::kernels::RopeScaling lin;
         lin.type = strata::kernels::RopeScalingType::Linear;
         lin.freq_base = theta;
@@ -215,8 +165,6 @@ int main(int argc, char** argv) {
                     lin_bad ? "*** WRONG ***" : "bit-exact", lin_bad, max_pos * half * 2);
         bad += (int) lin_bad;
 
-        // 4c. THE INTERPOLATION CLAIM ITSELF: linear(4) at position p is `none` at p/4 - the same table row,
-        // bit for bit, at every position divisible by the factor.
         std::vector<float> wc((size_t) 4 * max_pos * half), ws((size_t) 4 * max_pos * half);
         strata::kernels::build_rope_table(n_rot, lin, 4 * max_pos, wc.data(), ws.data());
         long long equiv_bad = 0;
@@ -230,10 +178,6 @@ int main(int argc, char** argv) {
                     equiv_bad ? "*** WRONG ***" : "bit-identical", equiv_bad, max_pos);
         bad += (int) equiv_bad;
 
-        // 4d. YARN vs a float64 transcription of ggml's rope_yarn (factor 4, the default correction knobs).
-        // The ramp helper is shared with the builder (the rope_neox_pair convention: one definition, not two
-        // transcriptions of it); the interpolation mix and the mscale formula are written here from the ggml
-        // source lines, which is the spec being tested.
         strata::kernels::RopeScaling yarn;
         yarn.type = strata::kernels::RopeScalingType::YaRN;
         yarn.freq_base = theta;
@@ -241,8 +185,8 @@ int main(int argc, char** argv) {
         yarn.ext_factor = 1.0;
         std::vector<float> yc((size_t) max_pos * half), ys((size_t) max_pos * half);
         strata::kernels::build_rope_table(n_rot, yarn, max_pos, yc.data(), ys.data());
-        const double fs = yarn.freq_scale();          // 0.25
-        const double ms = yarn.mscale();              // attn_factor * (1 + 0.1*ln(4))
+        const double fs = yarn.freq_scale();
+        const double ms = yarn.mscale();
         double cd[2];
         yarn.corr_dims(n_rot, cd);
         long long yarn_bad = 0;
@@ -263,19 +207,11 @@ int main(int argc, char** argv) {
                     yarn_bad ? "*** WRONG ***" : "bit-exact", yarn_bad, max_pos * half * 2);
         bad += (int) yarn_bad;
 
-        // 4e. THE STRUCTURE a tolerance cannot fake.  At position 0 every pair's angle is 0, so YaRN's whole
-        // magnitude correction stands naked: cos_tab[0] == mscale.  At the far end of the table the first
-        // pair (the highest trained frequency) must match EXTRAPOLATION and the last INTERPOLATION.  The two
-        // halves need different observables: at the first pair cos separates the hypotheses outright, but at
-        // the last they differ by ~4 microradians here, invisible to cos near 1 - sin sees it, because near
-        // zero sin IS the angle.  That asymmetry is the YaRN design: interpolation happens where angles are
-        // small.  Both hypotheses go through the same mix formula the builder uses, so the bit comparison is
-        // spec against spec, not shortcut against implementation.
         {
             const float msv = (float) ms;
             const bool zero_ok = std::memcmp(&msv, &yc[0], 4) == 0 && ys[0] == 0.0f;
             const int far = max_pos - 1;
-            const double inv_f = 1.0;   // pair 0: theta ** 0
+            const double inv_f = 1.0;
             const double extrap_f = (double) far * inv_f, interp_f = fs * extrap_f;
             const double inv_l = std::pow(theta, -2.0 * (double) (half - 1) / (double) n_rot);
             const double extrap_l = (double) far * inv_l, interp_l = fs * extrap_l;
@@ -296,8 +232,6 @@ int main(int argc, char** argv) {
             if (!(zero_ok && first_extrapolates && last_interpolates && distinguishable)) ++bad;
         }
 
-        // 4f. THE OBSERVABILITY assertion: the fixtures must SEE scaling.  If the builder ignored its config,
-        // linear(2) would equal `none` everywhere and 4b-4e would be green on a broken builder.
         {
             strata::kernels::RopeScaling lin2;
             lin2.type = strata::kernels::RopeScalingType::Linear;
@@ -305,16 +239,14 @@ int main(int argc, char** argv) {
             lin2.factor = 2.0;
             std::vector<float> l2c((size_t) 101 * half), l2s((size_t) 101 * half);
             strata::kernels::build_rope_table(n_rot, lin2, 101, l2c.data(), l2s.data());
-            const float c_none = (float) std::cos(100.0);      // pair 0, position 100, unscaled: ang = 100
-            const float c_lin = l2c[(size_t) 100 * half];      // pair 0, position 100, linear(2): ang = 50
+            const float c_none = (float) std::cos(100.0);
+            const float c_lin = l2c[(size_t) 100 * half];
             const bool sees = std::fabs((double) c_none - (double) c_lin) > 1e-3;
             std::printf("  observability: none vs linear(2) at position 100   %s (|%.4f - %.4f|)\n",
                         sees ? "visible" : "*** VACUUM ***", (double) c_none, (double) c_lin);
             if (!sees) ++bad;
         }
 
-        // 4g. THE ROTATION under a scaled table.  The kernel is table-agnostic and must not know or care:
-        // the host reference is the same rope_neox_pair walk as check 2, over the YaRN table.
         std::vector<float> ref2(x.size());
         for (int r = 0; r < rows; ++r) {
             const float* xr = &x[(size_t) r * head_dim];
@@ -345,13 +277,6 @@ int main(int argc, char** argv) {
         bad += (int) rot2_bad;
     }
 
-    // ---- 5. THE TWO PATHS MUST AGREE.  The table path (the default) computes cos/sin on the host in float64;
-    // the native path (`--native-rope`) computes the same angles on device in float32 under `--use_fast_math`.
-    // They answer to ONE config - `RopeScaling` - and a disagreement between them would put differently-rotated
-    // K into the cache depending on which path ran.  The tolerance is NOT the 1e-6 of checks 2/4g: the device
-    // side takes fast-math trig at angles up to ~2048 rad, where the fp32 range reduction alone is worth ~1e-4,
-    // so the bar is the row-magnitude-relative 3e-3 and the test keeps the positions where that holds.  (The
-    // engine's default is the table path precisely because float64 host trig has no such floor.)
     {
         const int npos = 2048;
         strata::kernels::RopeScaling yarn;
@@ -362,7 +287,7 @@ int main(int argc, char** argv) {
         strata::kernels::build_rope_table(n_rot, yarn, npos, sc.data(), ss.data());
         std::mt19937 rng2(23);
         std::normal_distribution<float> gauss2(0.0f, 1.0f);
-        const int nrows = 24 * 16;             // 16 positions spread over the table's range
+        const int nrows = 24 * 16;
         std::vector<float> x2((size_t) nrows * head_dim);
         for (auto& v : x2) v = gauss2(rng2);
         std::vector<int> pos2((size_t) nrows);
@@ -380,7 +305,6 @@ int main(int argc, char** argv) {
         check(cudaMemcpy(d_c2, sc.data(), sc.size() * sizeof(float), cudaMemcpyHostToDevice), "copy c2");
         check(cudaMemcpy(d_s2, ss.data(), ss.size() * sizeof(float), cudaMemcpyHostToDevice), "copy s2");
         check(cudaMemcpy(d_p2, pos2.data(), pos2.size() * sizeof(int), cudaMemcpyHostToDevice), "copy p2");
-        // The native path demands an explicit stream - a null one is refused by validation, not defaulted.
         cudaStream_t cs5 = nullptr;
         check(cudaStreamCreate(&cs5), "stream5");
         strata::kernels::rope_neox_apply(d_x2, d_t2, nrows, head_dim, n_rot, d_c2, d_s2, d_p2, nullptr);
@@ -406,9 +330,7 @@ int main(int argc, char** argv) {
                     agree_bad ? "*** WRONG ***" : "agrees", agree_bad, nrows * head_dim, worst);
         bad += (int) agree_bad;
 
-        // and the None config: the native path against the UNSCALED table - the identity this feature must
-        // not disturb.
-        strata::kernels::RopeScaling none5;               // all defaults: type None, freq_scale 1, mscale 1
+        strata::kernels::RopeScaling none5;
         strata::kernels::native_rope_apply(d_x2, d_n2, nrows, head_dim, n_rot, none5, d_p2, cs5);
         check(cudaStreamSynchronize(cs5), "sync5b");
         check(cudaMemcpy(got_n.data(), d_n2, got_n.size() * sizeof(float), cudaMemcpyDeviceToHost), "back n2b");
@@ -435,12 +357,6 @@ int main(int argc, char** argv) {
                     none_bad5 ? "*** WRONG ***" : "agrees", none_bad5, nrows * head_dim, worst5);
         bad += (int) none_bad5;
 
-        // ---- 6. FUSED RMSNorm + RoPE (`native_qsa_rms_norm_rope`) MUST BE BIT-IDENTICAL to
-        // `native_qsa_rms_norm_weighted` followed by `native_rope_apply` for both contiguous
-        // (`in_stride == head_dim`) and strided Q/gate split (`in_stride == 2 * head_dim`) inputs,
-        // across supported head_dims (128, 256) and both unscaled and YaRN scaling.
-        // The kernel is off by default on the HIP build until this check passes there (native_norm_rope_usable): the
-        // check then reports SKIPPED, and STRATA_NORM_ROPE=1 runs it (gfx1151, Aurora, 0.1.40: it does not pass).
         const bool run6 = strata::kernels::native_norm_rope_usable(256, 64);
         if (!run6)
             std::printf("  native_qsa_rms_norm_rope                   SKIPPED (the fused kernel is not enabled on this build)\n");
@@ -468,7 +384,6 @@ int main(int argc, char** argv) {
 
             long long fbad = 0;
             for (const auto& sc6 : {none5, yarn}) {
-                // (a) strided Q/gate split (in_stride = 2 * hd6) vs cudaMemcpy2DAsync + norm + rope
                 check(cudaMemcpy2DAsync(d_ref6, (size_t) hd6 * sizeof(float), d_xs6, (size_t) 2 * hd6 * sizeof(float),
                                         (size_t) hd6 * sizeof(float), (size_t) rows6, cudaMemcpyDeviceToDevice, cs5),
                       "split6");
@@ -485,7 +400,6 @@ int main(int argc, char** argv) {
                     if (std::memcmp(&href[i], &hfus[i], 4) != 0) ++fbad;
                 }
 
-                // (b) contiguous in-place (in_stride = hd6, output == input)
                 check(cudaMemcpy2DAsync(d_ref6, (size_t) hd6 * sizeof(float), d_xs6, (size_t) 2 * hd6 * sizeof(float),
                                         (size_t) hd6 * sizeof(float), (size_t) rows6, cudaMemcpyDeviceToDevice, cs5),
                       "contig6_ref");

@@ -1,23 +1,7 @@
-// metal/include/strata/gpu/runtime.hpp - the device runtime of the Metal build (MAC-PLAN Phase 1, compat design).
-//
-// The shared host files keep calling the CUDA runtime names; on Metal those names come from
-// metal/include/metal_compat/cuda_runtime.h (first on the include path, as include/strata/hip_compat is on HIP), which
-// forwards every one to the functions declared here.  metal/src/gpu/runtime.cpp implements them on metal-cpp:
-//   - a device pointer is the MTLBuffer's gpuAddress (the host never dereferences it; kernels take it from their
-//     argument struct); host_alloc returns contents() and host_device_pointer maps it to its gpuAddress; every buffer is
-//     in one residency set;
-//   - a Stream is a command queue + the open command buffer / compute encoder + a shared-event timeline; an Event is a
-//     (shared event, value) pair;
-//   - begin_capture / end_capture / graph_launch record the stream's dispatches and re-encode them per launch (the CUDA
-//     graph rule "per-step values live in device buffers, not in arguments" holds here too);
-//   - caps().unified_memory is true and host_view(device_pointer) is the CPU address of a device allocation.
-// The CUDA and HIP builds never include this directory.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
-
-// The signatures and the meaning of each call are those of the CUDA runtime call of the same purpose.
 
 namespace strata::gpu {
 
@@ -27,13 +11,13 @@ struct StreamImpl;
 struct EventImpl;
 struct GraphImpl;
 struct GraphExecImpl;
-using Stream = StreamImpl*;   // nullptr = the default (legacy) stream, as on CUDA
+using Stream = StreamImpl*;
 using Event = EventImpl*;
 using Graph = GraphImpl*;
 using GraphExec = GraphExecImpl*;
 enum CopyKind : int { kHostToHost = 0, kHostToDevice = 1, kDeviceToHost = 2, kDeviceToDevice = 3, kCopyDefault = 4 };
 using HostFn = void (*)(void*);
-struct DeviceProp {   // the fields the host code reads
+struct DeviceProp {
     char name[256] = {};
     char gcnArchName[256] = {};
     int major = 0, minor = 0, warpSize = 32, multiProcessorCount = 0;
@@ -123,4 +107,4 @@ Error graph_upload(GraphExec x, Stream s);
 Error graph_destroy(Graph g);
 Error graph_exec_destroy(GraphExec x);
 
-}  // namespace strata::gpu
+}

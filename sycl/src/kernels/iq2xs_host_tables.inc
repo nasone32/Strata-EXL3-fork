@@ -1,5 +1,3 @@
-// iq2xs_host_tables.inc - IQ2_XS's grid and sign tables as plain host arrays (from ggml-common.h, MIT), for the
-// CPU decode in iq_multi_parity (the SYCL ggml-common.h holds them as device globals only)
 static const uint64_t host_iq2xs_grid[512] = {0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x080808080819192b,
     0x0808080808192b19, 0x08080808082b0808, 0x08080808082b082b, 0x08080808082b1919,

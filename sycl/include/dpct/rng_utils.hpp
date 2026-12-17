@@ -37,19 +37,12 @@ enum class random_engine_type {
   sobol,
   mcg59
 };
-} // namespace dpct::rng
+}
 
 #include "detail/rng_utils_detail.hpp"
 
 namespace dpct::rng {
 namespace device {
-/// The random number generator on device.
-/// \tparam engine_t The device random number generator engine. It can only be
-/// oneapi::mkl::rng::device::mrg32k3a<1> or
-/// oneapi::mkl::rng::device::mrg32k3a<4> or
-/// oneapi::mkl::rng::device::philox4x32x10<1> or
-/// oneapi::mkl::rng::device::philox4x32x10<4> or "
-/// oneapi::mkl::rng::device::mcg59<1>.
 template <typename engine_t> class rng_generator {
   static_assert(
       std::disjunction_v<
@@ -80,13 +73,7 @@ template <typename engine_t> class rng_generator {
   engine_t _engine;
 
 public:
-  /// Default constructor of rng_generator
   rng_generator() { _engine = engine_t(default_seed); }
-  /// Constructor of rng_generator if engine type is not mcg59
-  /// \param [in] seed The seed to initialize the engine state.
-  /// \param [in] num_to_skip Set the number of elements need to be skipped.
-  /// The number is calculated as: num_to_skip[0] + num_to_skip[1] * 2^64 +
-  /// num_to_skip[2] * 2^128 + ... + num_to_skip[n-1] * 2^(64*(n-1))
   template <typename T = engine_t,
             typename std::enable_if<!std::is_same_v<
                 T, oneapi::mkl::rng::device::mcg59<1>>>::type * = nullptr>
@@ -94,9 +81,6 @@ public:
                 std::initializer_list<std::uint64_t> num_to_skip) {
     _engine = engine_t(seed, num_to_skip);
   }
-  /// Constructor of rng_generator if engine type is mcg59
-  /// \param [in] seed The seed to initialize the engine state.
-  /// \param [in] num_to_skip Set the number of elements need to be skipped.
   template <typename T = engine_t,
             typename std::enable_if<std::is_same_v<
                 T, oneapi::mkl::rng::device::mcg59<1>>>::type * = nullptr>
@@ -104,22 +88,6 @@ public:
     _engine = engine_t(seed, num_to_skip);
   }
 
-  /// Generate random number(s) obeys distribution \tparam distr_t.
-  /// \tparam T The distribution of the random number. It can only be
-  /// oneapi::mkl::rng::device::bits<std::uint32_t>,
-  /// oneapi::mkl::rng::device::uniform_bits<std::uint32_t>,
-  /// oneapi::mkl::rng::device::gaussian<float>,
-  /// oneapi::mkl::rng::device::gaussian<double>,
-  /// oneapi::mkl::rng::device::lognormal<float>,
-  /// oneapi::mkl::rng::device::lognormal<double>,
-  /// oneapi::mkl::rng::device::poisson<std::uint32_t>,
-  /// oneapi::mkl::rng::device::uniform<float> or
-  /// oneapi::mkl::rng::device::uniform<double>
-  /// \tparam vec_size The length of the return vector. It can only be 1, 2
-  /// or 4.
-  /// \param distr_params The parameter(s) for lognormal or poisson
-  /// distribution.
-  /// \return The vector of the random number(s).
   template <typename distr_t, int vec_size, class... distr_params_t>
   auto generate(distr_params_t... distr_params) {
     static_assert(vec_size == 1 || vec_size == 2 || vec_size == 4,
@@ -187,8 +155,6 @@ public:
     }
   }
 
-  /// Get the random number generator engine.
-  /// \return The reference of the internal random number generator engine.
   engine_t &get_engine() { return _engine; }
 
 private:
@@ -230,15 +196,10 @@ private:
     }
   }
 };
-} // namespace device
+}
 
 typedef std::shared_ptr<host::detail::rng_generator_base> host_rng_ptr;
 
-/// Create a host random number generator.
-/// \tparam work_on_cpu Whether the work is offloaded to CPU.
-/// \param type The random engine type.
-/// \param q The queue where the generator should be executed.
-/// \return The pointer of random number generator.
 inline host_rng_ptr
 create_host_rng(const random_engine_type type,
                 sycl::queue &q = ::dpct::cs::get_default_queue()) {
@@ -267,10 +228,10 @@ create_host_rng(const random_engine_type type,
 #endif
   }
 }
-} // namespace dpct::rng
+}
 
 template <class engine_t>
 struct sycl::is_device_copyable<dpct::rng::device::rng_generator<engine_t>>
     : std::true_type {};
 
-#endif // __DPCT_RNG_UTILS_HPP__
+#endif

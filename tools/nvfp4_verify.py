@@ -26,8 +26,8 @@ from safetensors import safe_open
 LLAMA = pathlib.Path(__file__).resolve().parents[1] / "third_party" / "llama.cpp"
 sys.path.insert(0, str(LLAMA / "gguf-py"))
 sys.path.insert(0, str(LLAMA))
-from gguf import GGMLQuantizationType as Q, quants  # noqa: E402
-from conversion.base import ModelBase  # noqa: E402
+from gguf import GGMLQuantizationType as Q, quants
+from conversion.base import ModelBase
 
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0])
 
@@ -37,7 +37,7 @@ def modelopt_dequant(weight: torch.Tensor, scale: torch.Tensor, scale2: torch.Te
     rows = weight.shape[0]
     lo = (weight & 0x0F).long()
     hi = (weight >> 4).long()
-    nib = torch.stack([lo, hi], dim=-1).reshape(rows, -1)          # element 2j low, 2j+1 high
+    nib = torch.stack([lo, hi], dim=-1).reshape(rows, -1)
     vals = E2M1[nib]
     s = scale.float().repeat_interleave(16, dim=1)
     return (vals * s * scale2.float()).numpy().astype(np.float32)
@@ -56,7 +56,7 @@ def check_scales(model: pathlib.Path) -> int:
             for name in names:
                 t = f.get_tensor(name)
                 if t.dtype != torch.float8_e4m3fn or t.ndim != 2:
-                    continue                                          # FP8 per-channel scales are not NVFP4
+                    continue
                 b = t.view(torch.uint8)
                 sign = int((b & 0x80).count_nonzero())
                 nan = int(((b & 0x7F) == 0x7F).sum())
@@ -91,9 +91,6 @@ def check_experts(model: pathlib.Path, n: int) -> int:
         raw, shape = ModelBase._nvfp4_pack(w, s)
         got = quants.dequantize(np.ascontiguousarray(raw), Q.NVFP4).reshape(shape).astype(np.float32)
         got = (torch.from_numpy(got) * s2.float()).numpy()
-        # E2M1 code 8 is -0.0; ggml's kvalues_fp4 stores both zeros as integer 0, so the repacked weights give
-        # +0.0 where ModelOpt gives -0.0. That is the same value in every sum (x + -0 == x), so normalise zeros
-        # (adding +0.0 turns -0.0 into +0.0) and keep the comparison bitwise for everything else.
         neg_zero = int(np.count_nonzero((ref == 0) & np.signbit(ref)))
         same = np.array_equal((ref + np.float32(0)).view(np.uint32), (got + np.float32(0)).view(np.uint32))
         diff = float(np.abs(ref - got).max())

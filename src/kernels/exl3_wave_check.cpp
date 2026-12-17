@@ -1,31 +1,3 @@
-// src/kernels/exl3_wave_check.cpp - the real expert-stream prefill path (run_device) under
-// STRATA_EXL3_WAVESYNC=1 and STRATA_EXL3_PIPE=1 against the default per-tile barrier, on a
-// synthetic model directory - plus the STREAM LOAN battery: STRATA_EXL3_PREFILL_BORROW's arena
-// lends its tail ranks (lend_tail), the borrower overwrites them (0x5A read back as ownership
-// evidence, then 0xFF - an fp16 NaN pattern), runs continue on the active prefix and restore_tail()
-// refills, everything against an original-backing oracle running the same calls (cold/partial/full
-// cache at lend, saved-tail experts re-admitted into the prefix during the loan, eviction inside
-// the loan, growth/idempotent/shrink/out-of-bounds requests, the maximal one-active-rank loan,
-// run/run_multi/run_device all inside loans, a second full turn, cache 0 and the original backing
-// reporting no loan, and a nonzero owned layer range with a different K/FFN geometry).
-//
-// All arms run the same kernels in the same order; only stream-barrier granularity, route-table
-// upload batching and staging/compute scheduling differ, so the outputs must be BYTE-identical.
-// The fixture carries 80 experts with DISTINCT weights and scales per (expert, projection), so a
-// slot/expert mixup or a staging overwrite before the slot's last reader (the pipeline's
-// slot-reuse ordering) cannot hide behind identical weights.  Shape coverage: several waves with
-// slot eviction (16 experts through a 4-slot cache), group counts >= 16 (the reconstruct+BLAS and
-// WMMA arms), counts < 16 (the indexed GEMV arm), one group split across successive tiles (5000
-// routes over the 4096-route tile bound), a larger group queued after a smaller one inside one
-// wave, a partial final wave (10 groups over a 4-slot cache: waves 4+4+2), scratch mode (cache 0)
-// with two concurrent waves whose second one reuses the scratch slots of the first (80 groups
-// through the 64-slot scratch wave size), warm second calls, and a prefill -> single-token run() ->
-// decode-window phase sequence.  The STRATA_EXL3_WMMA and STRATA_EXL3_PIPE flags are set
-// explicitly per arm so an inherited environment cannot silently change one, and both kernel
-// regimes (reconstruct fallback and the gfx11 matrix-core arm where available) are compared.
-// Exits 77 when no CUDA device is present (ctest skip); every other failure fails.
-//
-// Usage: exl3_wave_check <model_dir>   (fixture written by tools/test_exl3_loader.py)
 #include "strata/kernels/exl3_experts.hpp"
 #include "strata/kernels/exl3_arena_layout.hpp"
 
@@ -65,7 +37,7 @@ bool run_ids(strata::kernels::Exl3ExpertStream& stream, int tokens, int k, const
     }
     if (cudaMalloc(&d_out, out.size() * 4) != cudaSuccess) {
         std::fprintf(stderr, "cudaMalloc(d_out) failed: %s\n", cudaGetErrorString(cudaGetLastError()));
-        (void) cudaFree(d_x);   // do not leak the first allocation on the partial failure
+        (void) cudaFree(d_x);
         return false;
     }
     bool ok = cudaMemcpy(d_x, x.data(), (size_t) tokens * kEmb * 4, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -89,7 +61,6 @@ bool run_shape(strata::kernels::Exl3ExpertStream& stream, int tokens, int k, int
     return run_ids(stream, tokens, k, ids, x, out);
 }
 
-// The decode side of the phase seam: host x/ids/out through run_multi (the verifier windows' path).
 bool run_window(strata::kernels::Exl3ExpertStream& stream, int tokens, int k, int seed,
                 const std::vector<float>& x, std::vector<float>& out) {
     out.assign((size_t) tokens * k * kEmb, -1.0f);
@@ -100,8 +71,6 @@ bool run_window(strata::kernels::Exl3ExpertStream& stream, int tokens, int k, in
     return stream.run_multi(0, x.data(), ids.data(), tokens, k, out.data(), nullptr);
 }
 
-// The single-token decode path with k=2 distinct experts (k <= the smallest active prefix the
-// battery lends, so it exercises the cache arm; compare with compare_rel - atomic accumulation).
 bool run_pair(strata::kernels::Exl3ExpertStream& stream, int seed, const std::vector<float>& x,
               std::vector<float>& out) {
     constexpr int k = 2;
@@ -111,7 +80,6 @@ bool run_pair(strata::kernels::Exl3ExpertStream& stream, int seed, const std::ve
     return stream.run(0, x.data(), ids.data(), k, out.data(), nullptr);
 }
 
-// The single-token decode path (run): k distinct experts per token, host in/out.
 bool run_single(strata::kernels::Exl3ExpertStream& stream, int seed, const std::vector<float>& x,
                 std::vector<float>& out) {
     constexpr int k = 4;
@@ -121,14 +89,6 @@ bool run_single(strata::kernels::Exl3ExpertStream& stream, int seed, const std::
     return stream.run(0, x.data(), ids.data(), k, out.data(), nullptr);
 }
 
-// run() goes through the no-input_rows GEMV, whose K partitions accumulate with atomics: two runs
-// of the SAME call differ in the last ULPs (elements near zero see large RELATIVE wobble, so the
-// comparison is normalized by the output's scale, not per element).  A slot/expert mixup changes
-// whole rows (distinct weights), orders of magnitude above the tolerance.
-// STRATA_EXL3_WAVE_CHECK_HASH=1: a running FNV-1a over every output the checker compares, in
-// comparison order.  Two PROCESSES (e.g. STRATA_EXL3_NO_PREAD unset vs present - that flag is a
-// once-per-process static) must print the same SEQUENCEHASH when every output is byte-identical.
-// The compare_rel path folds only lengths (its tolerance is not byte-identity by design).
 uint64_t g_seq_hash = 1469598103934665603ull;
 void hash_fold(const void* data, size_t bytes) {
     const uint8_t* p = (const uint8_t*) data;
@@ -160,12 +120,10 @@ bool compare_rel(const std::vector<float>& a, const std::vector<float>& b, doubl
     }
     std::printf("%s: max |diff| %.3e at %zu, scale %.3e, norm %.3e (tol %.1e) PASS\n",
                 what, worst, at, scale, norm, tol);
-    hash_fold_len(a.size());   // lengths only: this path is tolerance-based by design
+    hash_fold_len(a.size());
     return true;
 }
 
-// Byte-identity plus sanity: finite values and a non-degenerate spread, so a slot/expert mixup in
-// the fixture cannot hide behind identical or infinite outputs.
 bool compare(const std::vector<float>& a, const std::vector<float>& b, const char* what) {
     if (a.size() != b.size() || a.empty()) {
         std::printf("%s: size mismatch (%zu vs %zu) FAIL\n", what, a.size(), b.size());
@@ -183,7 +141,7 @@ bool compare(const std::vector<float>& a, const std::vector<float>& b, const cha
             if (reinterpret_cast<const uint32_t*>(a.data())[i] != first) ++distinct;
         if (distinct < 1) { std::printf("%s: degenerate constant output FAIL\n", what); return false; }
         std::printf("%s: byte-identical over %zu floats, non-constant PASS\n", what, a.size());
-        hash_fold(a.data(), a.size() * sizeof(float));   // read-arm equivalence evidence
+        hash_fold(a.data(), a.size() * sizeof(float));
         return true;
     }
     size_t differ = 0, first = 0;
@@ -196,7 +154,6 @@ bool compare(const std::vector<float>& a, const std::vector<float>& b, const cha
     return false;
 }
 
-// The shapes' outputs for one arm, on the 4-slot cache stream and on a scratch (cache 0) stream.
 struct ArmOut {
     std::vector<float> a, b, c, d, g, warm_a;
     std::vector<float> h, i, warm_h;
@@ -210,48 +167,22 @@ bool run_arm(const std::string& dir, ArmOut& o, const std::vector<float>& x, con
     bool ok = true;
     {
         strata::kernels::Exl3ExpertStream s(dir, kEmb, 1, kSlots, nullptr, ram_bytes);
-        ok = ok && run_shape(s, 96, 8, 0, 16, x, o.a);          // >=16 rows/group, 4 waves with eviction
-        ok = ok && run_shape(s, 24, 4, 1, 16, x, o.b);          // <16 rows/group, the indexed GEMV arm
-        ok = ok && run_ids(s, 5000, 1, ids_c, x_c, o.c);        // one group over two tiles (> 4096)
-        ok = ok && run_ids(s, 616, 1, ids_d, x_d, o.d);         // 16-row group then 600-row group, one wave
-        ok = ok && run_ids(s, 200, 1, ids_g, x_d, o.g);         // 10 groups x 20 rows, waves 4+4+2 (partial)
-        ok = ok && run_shape(s, 96, 8, 0, 16, x, o.warm_a);     // warm cache, repeated call
+        ok = ok && run_shape(s, 96, 8, 0, 16, x, o.a);
+        ok = ok && run_shape(s, 24, 4, 1, 16, x, o.b);
+        ok = ok && run_ids(s, 5000, 1, ids_c, x_c, o.c);
+        ok = ok && run_ids(s, 616, 1, ids_d, x_d, o.d);
+        ok = ok && run_ids(s, 200, 1, ids_g, x_d, o.g);
+        ok = ok && run_shape(s, 96, 8, 0, 16, x, o.warm_a);
     }
     {
-        strata::kernels::Exl3ExpertStream s(dir, kEmb, 1, 0, nullptr, ram_bytes);   // scratch: every use re-uploads
-        ok = ok && run_ids(s, 320, 4, ids_h, x_h, o.h);         // 80 groups x 16 rows: waves 64+16, the
-                                                                // second wave's scratch slots 0..15 are
-                                                                // reused while the first wave's readers
-                                                                // may still be queued (slot-reuse order)
-        ok = ok && run_ids(s, 80, 2, ids_i, x, o.i);            // the same reuse on the indexed path
-        ok = ok && run_ids(s, 320, 4, ids_h, x_h, o.warm_h);    // warm repeat
+        strata::kernels::Exl3ExpertStream s(dir, kEmb, 1, 0, nullptr, ram_bytes);
+        ok = ok && run_ids(s, 320, 4, ids_h, x_h, o.h);
+        ok = ok && run_ids(s, 80, 2, ids_i, x, o.i);
+        ok = ok && run_ids(s, 320, 4, ids_h, x_h, o.warm_h);
     }
     return ok;
 }
 
-// ================================ the stream loan battery ================================
-//
-// The prefill loan primitives against an original-backing oracle: the arena stream lends tail
-// ranks, the borrowed range is OVERWRITTEN the way the prompt path would (a recognizable byte
-// first, read back so the borrower provably owns the exact addresses, then 0xFF - an fp16 NaN
-// pattern - so any read of a lent or unrestored slot surfaces as a non-finite output), runs
-// continue on the active prefix, and restore_tail() refills.  The oracle stream
-// (STRATA_EXL3_PREFILL_BORROW=0) runs the SAME calls in the same order; outputs must match
-// because residency never changes the math.  Phases:
-//   - cold cache lend (empty saved tail, but an ACTIVE loan), run()/restore;
-//   - full-cache lend with a NON-duplicate refill (no run during the loan: every saved record is
-//     re-read from the model; the next call must hit those slots' fresh bytes, not the 0xFF);
-//   - a run_multi window DURING a loan (admissions and evictions inside the prefix; restore sees a
-//     mix of duplicates re-admitted into the prefix and surviving records);
-//   - the critical duplicate case: a loan whose saved experts ALL get re-admitted while lent
-//     (restore must keep the hot prefix copy and never publish the poisoned tail bytes);
-//   - growth (the address moves DOWN by rank_bytes, a superset range), idempotent repeat, shrink
-//     and out-of-bounds rejections that change nothing (epoch/active/outputs);
-//   - the maximal loan (one active rank): run_device on one-slot waves and run() with k above the
-//     active prefix falling back to scratch;
-//   - a second full lend/run/restore turn, then the no-loan arms: original backing and cache 0
-//     report no loan, reject lend/restore, and still run;
-//   - a nonzero owned layer range with a different K/FFN geometry (its own smaller arena).
 bool poison_range(void* address, size_t bytes, int byte, const char* what) {
     if (cudaMemset(address, byte, bytes) != cudaSuccess) {
         std::printf("loan %s: cudaMemset(%d) failed: %s\n", what, byte, cudaGetErrorString(cudaGetLastError()));
@@ -274,31 +205,23 @@ bool poison_range(void* address, size_t bytes, int byte, const char* what) {
     return true;
 }
 
-// The loan battery's own oracle outputs (the S1..S9 sequence both arms run) and loan-arm outputs.
-// The battery's call recorder: the loan arm runs first and records every (layer, ids, kind) call
-// it makes - including calls whose ids were captured from the loan seams (saved/restored experts) -
-// then the original-backing oracle replays the same list and every output is compared.  Outputs
-// are residency-independent, so a replay on a stream that never lends is a valid oracle.
 struct LoanCall {
     int layer = 0;
     int tokens = 0, k = 0;
-    bool single = false;              // run() (single-token decode) rather than run_device
-    std::vector<int32_t> ids;         // run_device/run_multi ids, or run()'s k ids when single
+    bool single = false;
+    std::vector<int32_t> ids;
     std::vector<float> out;
     const char* what = "";
 };
 
-// ids covering exactly `who` (rows cycle the set): every group the call forms is one of `who`, so
-// right after a restore it reads exactly the published slots and admits nothing else.
 std::vector<int32_t> ids_only(const std::vector<int>& who, int tokens, int k) {
     std::vector<int32_t> ids;
-    if (who.empty()) return ids;              // callers assert non-empty; never divide by zero
+    if (who.empty()) return ids;
     ids.resize((size_t) tokens * k);
     for (size_t i = 0; i < ids.size(); ++i) ids[i] = (int32_t) who[i % who.size()];
     return ids;
 }
 
-// Span-16 churn ids (the fixture's distinct-expert space), same shape as run_shape's seeds.
 std::vector<int32_t> churn_ids(int seed, int tokens, int k) {
     std::vector<int32_t> ids((size_t) tokens * k);
     for (int t = 0; t < tokens; ++t)
@@ -310,7 +233,7 @@ std::vector<int32_t> churn_ids(int seed, int tokens, int k) {
 struct LoanBattery {
     strata::kernels::Exl3ExpertStream& s;
     const std::vector<float>& x;
-    std::vector<LoanCall>& calls;   // the battery records into the caller's list
+    std::vector<LoanCall>& calls;
     bool ok = true;
 
     void expect(bool got, const char* what) {
@@ -340,7 +263,6 @@ struct LoanBattery {
     }
 };
 
-// Replay a recorded list on a fresh stream (kind per call), returning the outputs.
 bool loan_replay(const std::string& dir, const std::vector<float>& x, int n_layers, int slots,
                  const std::vector<LoanCall>& calls, std::vector<std::vector<float>>& outs) {
     strata::kernels::Exl3ExpertStream s(dir, kEmb, n_layers, slots, nullptr);
@@ -362,7 +284,6 @@ bool loan_replay(const std::string& dir, const std::vector<float>& x, int n_laye
     return true;
 }
 
-// The single-layer battery (see the file header).  `tag` names the arm in every assertion line.
 bool loan_battery(const std::string& dir, const char* pipe, const char* batch, const char* wmma,
                   const std::vector<float>& x) {
     using strata::kernels::Exl3ExpertStream;
@@ -388,7 +309,7 @@ bool loan_battery(const std::string& dir, const char* pipe, const char* batch, c
             b.expect(s.lend_tail(bad).address == nullptr, "rejected lend changes nothing");
         b.expect(!s.restore_tail() && s.loan_epoch() == 0 && s.loan_active_ranks() == kSlots &&
                  s.loan_dense_invariant(), "restore without a loan is rejected");
-        {   // cold lend: nothing resident, the saved tail is empty - still an active loan
+        {
             const Loan l = s.lend_tail(2);
             std::vector<int> saved;
             s.loan_debug_saved(0, saved);
@@ -404,7 +325,7 @@ bool loan_battery(const std::string& dir, const char* pipe, const char* batch, c
                      s.loan_active_ranks() == kSlots && (s.loan_debug_restored(0, restored), restored.empty()) &&
                      s.loan_dense_invariant(), "cold loan restored (empty saved tail)");
         }
-        {   // partially filled prefix (2 of 4 slots occupied), tail empty
+        {
             const Loan l = s.lend_tail(2);
             std::vector<int> saved;
             s.loan_debug_saved(0, saved);
@@ -415,10 +336,8 @@ bool loan_battery(const std::string& dir, const char* pipe, const char* batch, c
             b.expect(s.restore_tail() && s.loan_epoch() == ++epoch && s.loan_dense_invariant(),
                      "partial-prefix loan restored");
         }
-        b.device(0, churn_ids(0, 96, 8), 96, 8, "churn: fill the cache");   // filled == 4 now
-        {   // the PURE REFILL: no run during the loan, so every saved record is a survivor.
-            // restore must re-read them from the model into the tail, and the next call hits those
-            // slots' fresh bytes BEFORE anything else can evict or repair them.
+        b.device(0, churn_ids(0, 96, 8), 96, 8, "churn: fill the cache");
+        {
             const Loan l = s.lend_tail(2);
             std::vector<int> saved;
             s.loan_debug_saved(0, saved);
@@ -432,8 +351,7 @@ bool loan_battery(const std::string& dir, const char* pipe, const char* batch, c
                      "pure refill restored exactly the saved ids, within the tail bound");
             b.device(0, ids_only(restored, 96, 4), 96, 4, "hit-only read of every restored expert");
         }
-        {   // a run_multi window inside a loan: admissions and evictions in the prefix, restore sees
-            // a mix of re-admitted duplicates and survivors
+        {
             const Loan l = s.lend_tail(2);
             std::vector<int> saved;
             s.loan_debug_saved(0, saved);
@@ -459,10 +377,7 @@ bool loan_battery(const std::string& dir, const char* pipe, const char* batch, c
                 b.device(0, ids_only(restored, 96, 4), 96, 4, "hit-only read of the window's restored experts");
         }
         b.device(0, churn_ids(0, 96, 8), 96, 8, "churn: refill the cache for the duplicate case");
-        {   // the ALL-DUPLICATES case, explicit: route exactly the saved ids during the loan so
-            // every one of them is resident in the prefix at restore; restore must publish NONE of
-            // the poisoned tail bytes, and the immediate hit-only read of the same ids (all prefix
-            // hits, zero admissions) proves it.
+        {
             const Loan l = s.lend_tail(2);
             std::vector<int> saved;
             s.loan_debug_saved(0, saved);
@@ -477,9 +392,7 @@ bool loan_battery(const std::string& dir, const char* pipe, const char* batch, c
                      "all-duplicates restore placed nothing in the tail");
             b.device(0, ids_only(saved, 96, 4), 96, 4, "hit-only read of the retained prefix copies");
         }
-        {   // growth: churn during the loan, then lend MORE while it is open (the extra rank held a
-            // prefix expert - possibly one already saved: restore must place it once), the maximal
-            // one-active-rank loan, and run()'s scratch fallback above the prefix.
+        {
             const Loan two = s.lend_tail(2);
             std::vector<int> saved2;
             s.loan_debug_saved(0, saved2);
@@ -500,7 +413,7 @@ bool loan_battery(const std::string& dir, const char* pipe, const char* batch, c
             b.expect(s.lend_tail(2).address == nullptr && s.lend_tail(kSlots).address == nullptr,
                      "shrink and out-of-bounds growth rejected mid-loan");
             b.ok = b.ok && poison_range(three.address, three.bytes, 0xFF, "NaN poison (grown range)");
-            b.single(9, "run() scratch fallback above the active prefix");   // k=2 > active=1
+            b.single(9, "run() scratch fallback above the active prefix");
             std::vector<int> restored;
             b.expect(s.restore_tail() && s.loan_epoch() == ++epoch, "growth-phase restore");
             s.loan_debug_restored(0, restored);
@@ -510,7 +423,7 @@ bool loan_battery(const std::string& dir, const char* pipe, const char* batch, c
                 b.device(0, ids_only(restored, 96, 4), 96, 4, "hit-only read of the growth-phase survivors");
         }
         b.device(0, churn_ids(0, 96, 8), 96, 8, "warm churn after all restores");
-        {   // a second full turn: lend, churn during the loan, restore, hit-only read, then churn
+        {
             const Loan l = s.lend_tail(2);
             std::vector<int> saved;
             s.loan_debug_saved(0, saved);
@@ -529,7 +442,7 @@ bool loan_battery(const std::string& dir, const char* pipe, const char* batch, c
         b.expect(s.loan_dense_invariant() && !s.loan_active(), "battery ends invariant-clean");
         if (!b.ok) return false;
     }
-    {   // the oracle: original backing, no loan, replaying the recorded list
+    {
         set_env("STRATA_EXL3_PREFILL_BORROW", "0");
         if (!loan_replay(dir, x, 1, kSlots, calls, oracle_out) || oracle_out.size() != calls.size()) {
             std::printf("%s, oracle replay failed\n", tag.c_str());
@@ -544,24 +457,18 @@ bool loan_battery(const std::string& dir, const char* pipe, const char* batch, c
         }
         if (!ok) return false;
     }
-    {   // cache 0 under the borrow flag: no loan at all, and the runs are untouched
+    {
         set_env("STRATA_EXL3_PREFILL_BORROW", "1");
         Exl3ExpertStream s(dir, kEmb, 1, 0, nullptr);
         std::vector<float> y;
         ok = ok && !s.loan_available() && s.loan_rank_bytes() == 0 && s.loan_max_ranks() == 0 &&
                s.lend_tail(1).address == nullptr && !s.restore_tail() && s.loan_epoch() == 0;
-        ok = ok && run_ids(s, 96, 8, calls[1].ids, x, y, 0);   // call [1]: the fill churn, same shape
+        ok = ok && run_ids(s, 96, 8, calls[1].ids, x, y, 0);
         ok = ok && compare(oracle_out[1], y, (tag + ", cache 0 unchanged run").c_str());
     }
     return ok;
 }
 
-// Repeated growth with re-admission cycles on a SIX-slot cache (two growth steps), with an
-// old-saved expert deliberately kept OUT of the final prefix: the union of one loan's saved
-// records is bounded by the lent ranks (records come from the disjoint rank increments of its
-// lends), so valid growths must never overflow the tail - the restore succeeds - and the
-// old-saved expert absent at the final prefix must come back as a placed survivor, read
-// hit-only before anything else can churn it.
 bool loan_repeated_growth(const std::string& dir, const std::vector<float>& x) {
     using strata::kernels::Exl3ExpertStream;
     using Loan = Exl3ExpertStream::Loan;
@@ -589,7 +496,7 @@ bool loan_repeated_growth(const std::string& dir, const std::vector<float>& x) {
         b.expect(two.address != nullptr && s1.size() == 2 && two.epoch == ++epoch && s.loan_dense_invariant(),
                  "initial lend saves exactly the two tail experts");
         b.ok = b.ok && poison_range(two.address, two.bytes, 0xFF, "NaN poison (repeated growth, 2 ranks)");
-        const int keep = s1[0], drop = s1[1];   // keep is re-admitted during the loan; drop never again
+        const int keep = s1[0], drop = s1[1];
         int other = 0;
         while (other == keep || other == drop) ++other;
         b.device(0, ids_only({keep, other}, 96, 4), 96, 4, "readmit one saved expert during the loan");
@@ -633,21 +540,6 @@ bool loan_repeated_growth(const std::string& dir, const std::vector<float>& x) {
     return ok;
 }
 
-// ================================ the host-IO overlap battery ================================
-//
-// STRATA_EXL3_OVERLAP's split of a host-IO wave into a hit pass and a miss pass against the
-// original single-pass order, on identically-constructed streams (overlap off = the oracle)
-// running the SAME call sequence - residency and routing are deterministic, so every output must
-// be BYTE-identical (only scheduling differs).  Phases on the 4-slot cache: an all-miss window
-// (the original order, a counted fallback), its all-hit repeat (fallback again), a mixed window
-// (the split), duplicate expert ids within one token, tokens 1/2/4/8 (the verifier window
-// shapes), a 512-route window over all 80 experts (20 waves, eviction pressure, and a larger
-// workspace than any earlier call - cross-call growth under the split), then a cache-0 stream
-// (no cache: the original path), a nonzero owned layer range with the fixture's other K/FFN
-// geometry, and the loan interplay: fill, lend_tail, a mixed window INSIDE the loan (the active
-// prefix shrinks to two slots), restore_tail, then a window reading the restored slots.  The
-// split/fallback counters (overlap_debug) prove the split actually ran on the mixed phases and
-// the oracle never counted one - no silent fallback.
 bool overlap_battery(const std::string& dir, const char* pipe, const char* batch, const char* wmma,
                      const std::vector<float>& x) {
     using strata::kernels::Exl3ExpertStream;
@@ -681,11 +573,6 @@ bool overlap_battery(const std::string& dir, const char* pipe, const char* batch
                 out[arm][phase].assign((size_t) tokens * k * kEmb, -1.0f);
                 return s.run_multi(0, x.data(), ids.data(), tokens, k, out[arm][phase].data(), nullptr);
             };
-            // exactly four distinct experts: the first call misses all four (fallback), the repeat
-            // hits all four (fallback again).  The third window routes three of the four residents
-            // PLUS two cold experts: with the cache's 4-group waves, wave 0 then holds three hits
-            // and one miss in the SAME wave - the split the battery exists to check (a wave of only
-            // residents or only misses keeps the original order by design).
             ok = ok && win(ids_span(4, 4, 0, 4), 4, 4, kAllMiss);
             ok = ok && win(ids_span(4, 4, 0, 4), 4, 4, kAllHit);
             {
@@ -693,7 +580,7 @@ bool overlap_battery(const std::string& dir, const char* pipe, const char* batch
                 ok = ok && win(mixed, 4, 4, kMixed);
             }
             s.overlap_debug(&splits_after_mixed[arm], &fallbacks_after_mixed[arm]);
-            {   // one token, the same expert twice per pair: duplicate ids inside one token
+            {
                 const std::vector<int32_t> dup = {3, 3, 7, 7, 3, 7, 11, 11};
                 ok = ok && win(dup, 1, 8, kDupIds);
             }
@@ -705,33 +592,33 @@ bool overlap_battery(const std::string& dir, const char* pipe, const char* batch
             s.overlap_debug(&splits_all[arm], &fallbacks_all[arm]);
         }
         {
-            Exl3ExpertStream s0(dir, kEmb, 1, 0, nullptr);   // cache 0: every use re-stages
+            Exl3ExpertStream s0(dir, kEmb, 1, 0, nullptr);
             out[arm][kCache0].assign((size_t) 8 * 8 * kEmb, -1.0f);
             const std::vector<int32_t> ids = ids_span(8, 8, 13, 16);
             ok = ok && s0.run_multi(0, x.data(), ids.data(), 8, 8, out[arm][kCache0].data(), nullptr);
         }
         {
-            Exl3ExpertStream s1(dir, kEmb, 2, kSlots, nullptr, 0, (size_t) 512 << 20, 1, 2);  // layers [1,2)
+            Exl3ExpertStream s1(dir, kEmb, 2, kSlots, nullptr, 0, (size_t) 512 << 20, 1, 2);
             out[arm][kLayer1].assign((size_t) 8 * 8 * kEmb, -1.0f);
             const std::vector<int32_t> ids = ids_span(8, 8, 15, 16);
             ok = ok && s1.run_multi(1, x.data(), ids.data(), 8, 8, out[arm][kLayer1].data(), nullptr);
         }
         {
-            set_env("STRATA_EXL3_PREFILL_BORROW", "1");   // the loan interplay on the arena backing
+            set_env("STRATA_EXL3_PREFILL_BORROW", "1");
             Exl3ExpertStream s(dir, kEmb, 1, kSlots, nullptr);
-            {   // fill all four slots, then lend two: the routable prefix shrinks to two slots
+            {
                 const std::vector<int32_t> fill = ids_span(4, 4, 0, 4);
                 std::vector<float> ignored;
                 ignored.assign((size_t) 4 * 4 * kEmb, -1.0f);
                 ok = ok && s.run_multi(0, x.data(), fill.data(), 4, 4, ignored.data(), nullptr);
                 const auto loan = s.lend_tail(2);
                 lend_ok[arm] = loan.address != nullptr && s.loan_active() && s.loan_active_ranks() == 2;
-                const std::vector<int32_t> ids = ids_span(8, 8, 21, 16);   // mixed window inside the loan
+                const std::vector<int32_t> ids = ids_span(8, 8, 21, 16);
                 out[arm][kLoanIn].assign((size_t) 8 * 8 * kEmb, -1.0f);
                 ok = ok && s.run_multi(0, x.data(), ids.data(), 8, 8, out[arm][kLoanIn].data(), nullptr);
                 ok = ok && s.loan_dense_invariant();
                 restore_ok[arm] = s.restore_tail() && !s.loan_active() && s.loan_dense_invariant();
-                const std::vector<int32_t> warm = ids_span(4, 4, 23, 16);  // reads restored + resident slots
+                const std::vector<int32_t> warm = ids_span(4, 4, 23, 16);
                 out[arm][kLoanWarm].assign((size_t) 4 * 4 * kEmb, -1.0f);
                 ok = ok && s.run_multi(0, x.data(), warm.data(), 4, 4, out[arm][kLoanWarm].data(), nullptr);
             }
@@ -741,8 +628,6 @@ bool overlap_battery(const std::string& dir, const char* pipe, const char* batch
     set_env("STRATA_EXL3_OVERLAP", "0");
     for (int p = 0; p < kPhases; ++p)
         ok = compare(out[0][p], out[1][p], (tag + ", " + phase_name[p]).c_str()) && ok;
-    // split evidence: the arm split the mixed phases and never silently fell back; the oracle
-    // (env off) counted nothing at all
     const bool counts = splits_after_mixed[1] >= 1 && fallbacks_after_mixed[1] >= 2 &&
                         splits_after_mixed[0] == 0 && fallbacks_after_mixed[0] == 0 &&
                         splits_all[1] > splits_after_mixed[1] && lend_ok[0] && lend_ok[1] &&
@@ -755,13 +640,6 @@ bool overlap_battery(const std::string& dir, const char* pipe, const char* batch
     return ok;
 }
 
-// The multilayer battery: BOTH fixture layers owned (K4 2560->640 and K3 ->128 geometries), each
-// with its own full 4-slot cache.  A lend takes the tail of EVERY layer at once; restore places
-// each layer's survivors into THAT layer's tail (per-layer slot spaces), so this is the regression
-// for cross-layer placement and bounds.  Full-cache lend, poison, churn on both layers during the
-// loan, growth to the maximal loan, restore with per-layer saved/restored bounds, an invariant
-// check after every step, hit-only reads per layer immediately after restore, and a second turn -
-// all capture-replayed against an original-backing oracle.
 bool loan_multilayer(const std::string& dir, const std::vector<float>& x) {
     using strata::kernels::Exl3ExpertStream;
     using Loan = Exl3ExpertStream::Loan;
@@ -852,7 +730,7 @@ bool loan_multilayer(const std::string& dir, const std::vector<float>& x) {
     }
     return ok;
 }
-}  // namespace
+}
 
 int main(int argc, char** argv) {
     if (argc != 2) { std::fprintf(stderr, "usage: %s <model_dir>\n", argv[0]); return 2; }
@@ -892,7 +770,7 @@ int main(int argc, char** argv) {
             set_env("STRATA_EXL3_PREFILL_BORROW", "0");
             ArmOut def, wav, pip, pipw, ram, bat, bat_serial, arena;
             {
-                set_env("STRATA_EXL3_WAVESYNC", "0");   // explicit: an inherited env must not pick the arm
+                set_env("STRATA_EXL3_WAVESYNC", "0");
                 set_env("STRATA_EXL3_PIPE", "0");
                 ok = ok && run_arm(dir, def, x, x_c, x_d, x_h, ids_c, ids_d, ids_g, ids_h, ids_i);
             }
@@ -902,17 +780,15 @@ int main(int argc, char** argv) {
                 ok = ok && run_arm(dir, wav, x, x_c, x_d, x_h, ids_c, ids_d, ids_g, ids_h, ids_i);
             }
             {
-                set_env("STRATA_EXL3_WAVESYNC", "0");   // PIPE implies the wave batching on its own
+                set_env("STRATA_EXL3_WAVESYNC", "0");
                 set_env("STRATA_EXL3_PIPE", "1");
                 ok = ok && run_arm(dir, pip, x, x_c, x_d, x_h, ids_c, ids_d, ids_g, ids_h, ids_i);
             }
             {
                 set_env("STRATA_EXL3_WAVESYNC", "1");
-                set_env("STRATA_EXL3_PIPE", "1");       // both opt-ins together: identical to PIPE alone
+                set_env("STRATA_EXL3_PIPE", "1");
                 ok = ok && run_arm(dir, pipw, x, x_c, x_d, x_h, ids_c, ids_d, ids_g, ids_h, ids_i);
             }
-            // Eight RAM slots: partial RAM hits, cross-wave eviction, and warm source reuse.
-            // stage_parallel joins the workers before RAM pins reset; DMA only owns pinned buffers.
             ok = ok && run_arm(dir, ram, x, x_c, x_d, x_h, ids_c, ids_d, ids_g, ids_h, ids_i,
                                (size_t) 20 << 20);
             set_env("STRATA_EXL3_EXPERT_BATCH", "1");
@@ -950,7 +826,6 @@ int main(int argc, char** argv) {
             ok = ok && compare(pip.h, pip.warm_h, (tag + ", pipe arm scratch, cold vs warm").c_str());
             if (!ok) return 1;
         }
-        // Rank-major arithmetic and overflow checks need no device allocations.
         {
             using Layout = strata::kernels::Exl3ArenaLayout;
             std::vector<Layout::Planes> sizes(2);
@@ -988,7 +863,6 @@ int main(int argc, char** argv) {
             try { Layout bad(sizes, 4); } catch (const std::overflow_error&) { rejected = true; }
             ok = ok && rejected;
         }
-        // Two layers, differing K/hidden width, repeated eviction and a nonzero stage range.
         std::vector<float> mixed[2][3];
         std::vector<int32_t> mixed_ids(96 * 4);
         for (size_t i = 0; i < mixed_ids.size(); ++i) mixed_ids[i] = (int32_t) ((i * 7 + 3) % 16);
@@ -1028,45 +902,29 @@ int main(int argc, char** argv) {
         }
         set_env("STRATA_EXL3_PREFILL_BORROW", "0");
         set_env("STRATA_EXL3_EXPERT_BATCH", "0");
-        // The stream loan battery: the arena stream lends tail ranks, the borrower overwrites them
-        // (0x5A read back, then 0xFF - an fp16 NaN pattern that makes any read of a lent or
-        // unrestored byte non-finite), runs continue on the active prefix and restore_tail()
-        // refills.  The loan arm records every call - including calls whose ids were captured from
-        // the saved/restored seams - and an original-backing oracle replays the list.  Once with
-        // the PIPE+EXPERT_BATCH arm on and once with every opt-in off; then the two-layer battery
-        // (both fixture geometries owned, per-layer tails and bounds).
         ok = ok && loan_battery(dir, "1", "1", "1", x);
         ok = ok && loan_battery(dir, "0", "0", "0", x);
         ok = ok && loan_multilayer(dir, x);
         ok = ok && loan_repeated_growth(dir, x);
         if (!ok) return 1;
-        // The host-IO overlap battery: STRATA_EXL3_OVERLAP's hit/miss split vs the original order,
-        // once with PIPE+BATCH+WMMA on and once with every opt-in off (see its header comment).
         ok = ok && overlap_battery(dir, "1", "1", "1", x);
         ok = ok && overlap_battery(dir, "0", "0", "0", x);
         if (!ok) return 1;
-        // Phase-sequence leg (kept from the frozen-cache experiment): prefill through run_device,
-        // the single-token run() path, then decode windows through the host-IO run_multi path - the
-        // verifier windows' entry - across two turns.  Two identically-constructed streams (one with
-        // STRATA_EXL3_PIPE, one without) must produce byte-identical outputs at every step (cache
-        // fill, eviction and admission are deterministic): the pipeline changes only scheduling.
-        // Arms 4/5 add STRATA_EXL3_OVERLAP on top (default and PIPE): the overlap arm must also be
-        // byte-identical through the full prefill -> run() -> window -> prefill -> window sequence.
         std::vector<float> win_out[6][3], pre2_out[6], single_out[6];
         for (int arm = 0; arm < 6; ++arm) {
             set_env("STRATA_EXL3_WMMA", "1");
             set_env("STRATA_EXL3_WAVESYNC", "0");
             set_env("STRATA_EXL3_PIPE", arm == 1 || arm == 3 || arm == 5 ? "1" : "0");
-            set_env("STRATA_EXL3_PREFILL_BORROW", arm == 3 ? "1" : "0"); // arena vs PIPE arm
+            set_env("STRATA_EXL3_PREFILL_BORROW", arm == 3 ? "1" : "0");
             set_env("STRATA_EXL3_OVERLAP", arm >= 4 ? "1" : "0");
             strata::kernels::Exl3ExpertStream s(dir, kEmb, 1, kSlots, nullptr);
             std::vector<float> first;
-            ok = ok && run_shape(s, 96, 8, 0, 16, x, first);             // turn-1 prefill (fills/evicts)
-            ok = ok && run_single(s, 2, x, single_out[arm]);             // single-token run() after prefill
-            ok = ok && run_window(s, 24, 8, 1, x, win_out[arm][0]);      // decode window after prefill
-            ok = ok && run_window(s, 24, 8, 5, x, win_out[arm][1]);      // second window (admissions hit)
-            ok = ok && run_shape(s, 96, 8, 3, 16, x, pre2_out[arm]);     // turn-2 prefill
-            ok = ok && run_window(s, 24, 8, 7, x, win_out[arm][2]);      // window after the new prefill
+            ok = ok && run_shape(s, 96, 8, 0, 16, x, first);
+            ok = ok && run_single(s, 2, x, single_out[arm]);
+            ok = ok && run_window(s, 24, 8, 1, x, win_out[arm][0]);
+            ok = ok && run_window(s, 24, 8, 5, x, win_out[arm][1]);
+            ok = ok && run_shape(s, 96, 8, 3, 16, x, pre2_out[arm]);
+            ok = ok && run_window(s, 24, 8, 7, x, win_out[arm][2]);
         }
         set_env("STRATA_EXL3_OVERLAP", "0");
         if (!ok) return 1;

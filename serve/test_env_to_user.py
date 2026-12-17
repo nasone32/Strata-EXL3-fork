@@ -6,7 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import serve.frontend as fe  # noqa: E402
+import serve.frontend as fe
 
 SYS = ("You are opencode.\n"
        "Here is some useful information about the environment you are running in:\n"

@@ -53,17 +53,9 @@ def load_tokenizer(metadata):
     return tk
 
 
-# ggml token types, as the GGUF's tokenizer.ggml.token_type numbers them.
 NORMAL, CONTROL, USER_DEFINED, UNUSED = 1, 3, 4, 5
 
-# The third split as the hy4-flash-exl3 checkpoint's tokenizer.json spells it: the same class as
-# Hy4Split's with `\\` written before `\]`.  Its CR and LF are the characters themselves, where Hy4Split
-# and this string write the escapes; they are spelled as escapes before the comparison, and nothing else is.
 CHECKPOINT_SPLIT = r"""[!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"""
-# What tokenizer.json may declare for each of the three splits, compared as the exact string.  A class
-# written another way can mean another thing: `[぀-龥゠-ヿ一ゟ-]` has the members of `[一-龥぀-ゟ゠-ヿ]` and
-# matches a different set.  So nothing is reordered or normalized beyond the newlines, and a spelling
-# that is not listed here is refused.
 HY4_SPLITS = ((Hy4Split.patterns[0].pattern,), (Hy4Split.patterns[1].pattern,),
               (Hy4Split.patterns[2].pattern, CHECKPOINT_SPLIT))
 _CRLF = {"\r": "\\r", "\n": "\\n"}
@@ -123,7 +115,7 @@ def _eos_id(sources, pieces, named):
         for v in value if isinstance(value, list) else [value]:
             if isinstance(v, dict):
                 v = v.get("content")
-            if isinstance(v, str):                             # tokenizer_config.json names the token
+            if isinstance(v, str):
                 if v not in pieces:
                     raise ValueError(f"{name}'s eos_token {v!r} is not in tokenizer.json")
                 v = pieces[v]
@@ -197,7 +189,7 @@ def exl3_metadata(directory) -> dict:
     for a in added:
         tokens[a["id"]], types[a["id"]], named[a["id"]], pieces[a["content"]] = (
             a["content"], CONTROL if a.get("special") else USER_DEFINED, 1, a["id"])
-    for i in range(size):    # embedding rows the tokenizer does not name: never matched, never emitted
+    for i in range(size):
         if not named[i]:
             tokens[i] = "<|reserved_%d|>" % i
 

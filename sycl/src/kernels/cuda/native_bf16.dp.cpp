@@ -42,11 +42,6 @@ namespace {
 __dpct_inline__ float mmvf_warp_sum(float value) {
 #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1)
-        /*
-        DPCT1108: '__shfl_xor_sync' was migrated with the experimental
-        feature masked sub_group function which may not be supported by all
-        compilers or runtimes. You may need to adjust the code.
-        */
         value += dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(),
             value, offset);
@@ -71,26 +66,12 @@ __dpct_inline__ void bf16_f32_mmvf_kernel(const float *__restrict__ x,
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
         const uint32_t weight = weights2[pair];
         const sycl::float2 input = inputs2[pair];
-        // Match the two ordered multiply-adds in ggml_cuda_mad, not a pair sum followed by one add.
-        /*
-        DPCT1013: The rounding mode could not be specified and the
-        generated code may have different accuracy than the original code.
-        Verify the correctness. SYCL math built-in function rounding mode is
-        aligned with OpenCL C 1.2 standard.
-        */
         acc = sycl::fma(f32_from_bf16((uint16_t)weight), input.x(), acc);
-        /*
-        DPCT1013: The rounding mode could not be specified and the
-        generated code may have different accuracy than the original code.
-        Verify the correctness. SYCL math built-in function rounding mode is
-        aligned with OpenCL C 1.2 standard.
-        */
         acc =
             sycl::fma(f32_from_bf16((uint16_t)(weight >> 16)), input.y(), acc);
     }
     acc = mmvf_warp_sum(acc);
     if constexpr (BLOCK_SIZE > 32) {
-        // All lanes have the same reduced value; one store avoids a same-value shared-memory race.
         if ((t & 31) == 0) partials[t / 32] = acc;
         item_ct1.barrier(sycl::access::fence_space::local_space);
         if (t < 32) acc = mmvf_warp_sum(partials[t]);
@@ -98,9 +79,6 @@ __dpct_inline__ void bf16_f32_mmvf_kernel(const float *__restrict__ x,
     if (t == 0) y[item_ct1.get_group(2)] = acc;
 }
 
-// the same kernel for up to 8 activation rows - the weight row is read ONCE and every
-// token keeps its own accumulator with exactly the single-row kernel's order (pairs, two ordered FMAs, the same warp
-// and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
 template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
 __dpct_inline__ void bf16_f32_mmvf_multi_kernel(
     const float *__restrict__ x, int64_t ldx, const uint16_t *__restrict__ w,
@@ -121,39 +99,16 @@ __dpct_inline__ void bf16_f32_mmvf_multi_kernel(
 #pragma unroll
     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
-        /*
-        DPCT1098: The '*' expression is used instead of the __ldg call.
-        These two expressions do not provide the exact same functionality. Check
-        the generated code for potential precision and/or performance issues.
-        */
         const uint32_t weight = *(weights2 + pair);
         const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
 #pragma unroll
         for (int k = 0; k < NT; ++k) {
             if (EXACT_T || k < n_tok) {
-                /*
-                DPCT1098: The '*' expression is used instead of the __ldg
-                call. These two expressions do not provide the exact same
-                functionality. Check the generated code for potential precision
-                and/or performance issues.
-                */
                 const sycl::float2 input =
                     *(reinterpret_cast<const sycl::float2 *>(x +
                                                              (size_t)k * ldx) +
                       pair);
-                /*
-                DPCT1013: The rounding mode could not be specified and the
-                generated code may have different accuracy than the original
-                code. Verify the correctness. SYCL math built-in function
-                rounding mode is aligned with OpenCL C 1.2 standard.
-                */
                 acc[k] = sycl::fma(w0, input.x(), acc[k]);
-                /*
-                DPCT1013: The rounding mode could not be specified and the
-                generated code may have different accuracy than the original
-                code. Verify the correctness. SYCL math built-in function
-                rounding mode is aligned with OpenCL C 1.2 standard.
-                */
                 acc[k] = sycl::fma(w1, input.y(), acc[k]);
             }
         }
@@ -179,20 +134,7 @@ __dpct_inline__ void bf16_f32_mmvf_multi_kernel(
                 y[(size_t)k * ldy + item_ct1.get_group(2)] = acc[k];
 }
 
-// S25 (STRATA_MMVF_ROWS=1): RPB output rows per block. Each block read its row's weights once but all T activation
-// rows again (n_out blocks x T x n_in floats through L2 - the part that grew with T); here a block reads the
-// activations once for RPB rows. Per output, thread t still walks pairs t, t + BLOCK_SIZE, ... with the same two
-// ordered FMAs and the same warp and block reductions: bit-identical to bf16_f32_mmvf_multi_kernel.
-// S26 STRATA_LFUSE=1 (AUX): one more block computes row 0 of w_aux into y_aux[k * ldy_aux] - the same per-output
-// code, so each aux output is bitwise what its own bf16_f32_mmvf_multi_kernel launch gave (the shared expert's gate)
 template <int BLOCK_SIZE, int NT, int RPB, bool TS = false, bool AUX = false>
-/*
-DPCT1110: The total declared local variable size in device function
-bf16_f32_mmvf_rows_kernel exceeds 128 bytes and may cause high register
-pressure. Consult with your hardware vendor to find the total register size
-available and adjust the code, or use smaller sub-group size to avoid high
-register pressure.
-*/
 __dpct_inline__ void bf16_f32_mmvf_rows_kernel(
     const float *__restrict__ x, int64_t ldx, const uint16_t *__restrict__ w,
     float *__restrict__ y, int64_t ldy, int n_in, int n_out, int n_tok,
@@ -236,27 +178,13 @@ __dpct_inline__ void bf16_f32_mmvf_rows_kernel(
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
                 if (k < n_tok) {
-                    /*
-                    DPCT1013: The rounding mode could not be specified and
-                    the generated code may have different accuracy than the
-                    original code. Verify the correctness. SYCL math built-in
-                    function rounding mode is aligned with OpenCL C 1.2
-                    standard.
-                    */
                     acc[r][k] = sycl::fma(w0, in[k].x(), acc[r][k]);
-                    /*
-                    DPCT1013: The rounding mode could not be specified and
-                    the generated code may have different accuracy than the
-                    original code. Verify the correctness. SYCL math built-in
-                    function rounding mode is aligned with OpenCL C 1.2
-                    standard.
-                    */
                     acc[r][k] = sycl::fma(w1, in[k].y(), acc[r][k]);
                 }
             }
         }
     }
-    if constexpr (TS) {   // S26 STRATA_TSUM=1: the RPB x NT warp sums (both stages) as transposed butterflies, bitwise the same
+    if constexpr (TS) {
         constexpr int V = RPB * NT, P = s26ts::pow2_ceil(V);
         const int lane = t & 31, j = s26ts::tsum_token<P>(lane);
         const bool own = lane == s26ts::tsum_lane<P>(j) && j < V;
@@ -286,16 +214,6 @@ __dpct_inline__ void bf16_f32_mmvf_rows_kernel(
             for (int r = 0; r < RPB; ++r)
 #pragma unroll
                 for (int k = 0; k < NT; ++k) partials[r][k][t / 32] = acc[r][k];
-        /*
-        DPCT1064: Migrated __syncthreads call is used in a macro/template
-        definition and may not be valid for all macro/template uses. Adjust the
-        code.
-        */
-        /*
-        DPCT1065: Consider replacing sycl::nd_item::barrier() with
-        sycl::nd_item::barrier(sycl::access::fence_space::local_space) for
-        better performance if there is no access to global memory.
-        */
         item_ct1.barrier();
         if (t < 32)
 #pragma unroll
@@ -320,17 +238,7 @@ void launch_rows(const float *x, int64_t ldx, const uint16_t *w, float *y,
     constexpr int RPB = 4;
     const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
     static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
-    if (w_aux != nullptr) {   // S26 STRATA_LFUSE: + one aux row block
-/*
-DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-limit. To get the device limit, query info::device::max_work_group_size. Adjust
-the work-group size if needed.
-*/
-/*
-DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-limit. To get the device limit, query info::device::max_work_group_size. Adjust
-the work-group size if needed.
-*/
+    if (w_aux != nullptr) {
 #define S26_AUX(TSV)                                                           \
     if (n_tok <= 4) {                                                          \
         auto exp_props = sycl::ext::oneapi::experimental::properties{          \
@@ -404,19 +312,11 @@ the work-group size if needed.
         return;
     }
     if (ts) {
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         if (n_tok <= 4) {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            st->/*
-  DPCT1050: The template argument of the dpct_kernel_name could not be
-  deduced. You need to update this code.
-  */
+            st->
                 parallel_for<dpct_kernel_name<
                     class bf16_f32_mmvf_rows_kernel_ff3610,
                     dpct_kernel_scalar<B>, dpct_kernel_scalar<4>,
@@ -432,19 +332,11 @@ the work-group size if needed.
                                 x, ldx, w, y, ldy, n_in, n_out, n_tok);
                         });
         }
-        /*
-        DPCT1049: The work-group size passed to the SYCL kernel may exceed
-        the limit. To get the device limit, query
-        info::device::max_work_group_size. Adjust the work-group size if needed.
-        */
         else {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            st->/*
-  DPCT1050: The template argument of the dpct_kernel_name could not be
-  deduced. You need to update this code.
-  */
+            st->
                 parallel_for<dpct_kernel_name<
                     class bf16_f32_mmvf_rows_kernel_1b1bb5,
                     dpct_kernel_scalar<B>, dpct_kernel_scalar<8>,
@@ -462,19 +354,11 @@ the work-group size if needed.
         }
         return;
     }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     if (n_tok <= 4) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        st->/*
-  DPCT1050: The template argument of the dpct_kernel_name could not be
-  deduced. You need to update this code.
-  */
+        st->
             parallel_for<dpct_kernel_name<
                 class bf16_f32_mmvf_rows_kernel_7ff80d, dpct_kernel_scalar<B>,
                 dpct_kernel_scalar<4>, dpct_kernel_scalar<RPB>,
@@ -489,19 +373,11 @@ the work-group size if needed.
                             x, ldx, w, y, ldy, n_in, n_out, n_tok);
                     });
     }
-    /*
-    DPCT1049: The work-group size passed to the SYCL kernel may exceed the
-    limit. To get the device limit, query info::device::max_work_group_size.
-    Adjust the work-group size if needed.
-    */
     else {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        st->/*
-  DPCT1050: The template argument of the dpct_kernel_name could not be
-  deduced. You need to update this code.
-  */
+        st->
             parallel_for<dpct_kernel_name<
                 class bf16_f32_mmvf_rows_kernel_13db68, dpct_kernel_scalar<B>,
                 dpct_kernel_scalar<8>, dpct_kernel_scalar<RPB>,
@@ -531,13 +407,12 @@ int mmvf_block_size(int64_t n_in) {
     return best;
 }
 
-}  // namespace
+}
 
 bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
                                    int64_t n_in, int64_t n_out, int n_tok, const uint16_t* w_aux, float* y_aux,
                                    int64_t ldy_aux, void* stream) {
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
-    // exactly the conditions under which both calls would take the rows / multi kernels at the same block size
     if (!rows || n_out < 64 || n_tok < 2 || n_tok > 8 || n_in <= 0 || (n_in & 1) != 0 || (ldx & 1) != 0 || x == nullptr ||
         w == nullptr || y == nullptr || w_aux == nullptr || y_aux == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
@@ -553,25 +428,8 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
         default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st, w_aux, y_aux, ldy_aux); break;
     }
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const dpct::err0 result = 0;
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (result != 0)
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         throw std::runtime_error(
             std::string("bf16_gemv_fp32_mmvf_multi_aux launch: ") +
             dpct::get_error_string_dummy(result));
@@ -598,25 +456,8 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
             case 224: launch_rows<224>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
             default: launch_rows<256>(x, ldx, w, y, ldy, ni, no, n_tok, st); break;
         }
-        /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use
-        the error codes. The cudaGetLastError function call was replaced with 0.
-        You need to rewrite this code.
-        */
         const dpct::err0 result = 0;
-        /*
-        DPCT1000: Error handling if-stmt was detected but could not be
-        rewritten.
-        */
         if (result != 0)
-            /*
-            DPCT1009: SYCL reports errors using exceptions and does not use
-            error codes. Please replace the "get_error_string_dummy(...)" with a
-            real error-handling function.
-            */
-            /*
-            DPCT1001: The statement could not be removed.
-            */
             throw std::runtime_error(
                 std::string("bf16_gemv_fp32_mmvf_multi launch: ") +
                 dpct::get_error_string_dummy(result));
@@ -834,25 +675,8 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
         STRATA_MMVF_M(160); STRATA_MMVF_M(192); STRATA_MMVF_M(224); STRATA_MMVF_M(256);
     }
 #undef STRATA_MMVF_M
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const dpct::err0 result = 0;
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (result != 0)
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         throw std::runtime_error(
             std::string("bf16_gemv_fp32_mmvf_multi launch: ") +
             dpct::get_error_string_dummy(result));
@@ -904,35 +728,14 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         STRATA_MMVF_CASE(256);
     }
 #undef STRATA_MMVF_CASE
-    /*
-    DPCT1010: SYCL uses exceptions to report errors and does not use the
-    error codes. The cudaGetLastError function call was replaced with 0. You
-    need to rewrite this code.
-    */
     const dpct::err0 result = 0;
-    /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
-    */
     if (result != 0)
-        /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
-        */
-        /*
-        DPCT1001: The statement could not be removed.
-        */
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf launch: ") +
                                  dpct::get_error_string_dummy(result));
 }
 
-
-
 void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64_t n_in, int64_t n_out, int ncols,
                               void* stream) {
-    // columns contiguous: the existing multi-row kernel (weight read once, each output bitwise its one-row call),
-    // up to 8 rows per launch
     for (int c0 = 0; c0 < ncols; c0 += 8) {
         const int nc = ncols - c0 < 8 ? ncols - c0 : 8;
         if (nc == 1) bf16_gemv_fp32_mmvf(x + (size_t) c0 * n_in, w, y + (size_t) c0 * n_out, n_in, n_out, stream);
@@ -941,4 +744,4 @@ void bf16_gemv_fp32_mmvf_cols(const float* x, const uint16_t* w, float* y, int64
     }
 }
 
-}  // namespace strata::kernels
+}

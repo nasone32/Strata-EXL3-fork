@@ -1,4 +1,3 @@
-// src/core/device.cu - P2.S1: the CUDA side of the runtime core.
 #include "strata/core/device.hpp"
 
 #include <cuda_runtime.h>
@@ -16,9 +15,6 @@ void check(cudaError_t e, const char* what) {
     }
 }
 
-// A NaN pattern, not zero.  Zeros read from uninitialised memory are indistinguishable from real zeros in a
-// dequantized weight or a masked attention score, which is exactly the kind of wrong-but-plausible value the
-// Phase 1 harnesses kept catching.
 #if !defined(STRATA_GPU_METAL)
 __global__ void poison_kernel(float* p, uint64_t n_floats) {
     const uint64_t i = (uint64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -30,7 +26,6 @@ __global__ void poison_kernel(float* p, uint64_t n_floats) {
 #if !defined(STRATA_HIP_ARCHS)
 #error "STRATA_HIP_ARCHS (the compiled HIP architectures) is set by cmake/hip_backend.cmake"
 #endif
-// "gfx1201:sramecc-:xnack-" -> "gfx1201"
 std::string base_arch(const char* gcn_arch_name) {
     std::string arch(gcn_arch_name);
     const size_t colon = arch.find(':');
@@ -65,7 +60,7 @@ std::string arch_problem(const cudaDeviceProp& p, int ordinal) {
 }
 #endif
 
-}  // namespace
+}
 
 const char* compiled_gpu_archs() {
 #if defined(STRATA_USE_HIP)
@@ -77,7 +72,7 @@ const char* compiled_gpu_archs() {
 
 int device_count() {
     int count = 0;
-    if (cudaGetDeviceCount(&count) != cudaSuccess) {   // HIP without a usable device reports an error, not 0
+    if (cudaGetDeviceCount(&count) != cudaSuccess) {
         cudaGetLastError();
         return 0;
     }
@@ -103,22 +98,9 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
     return true;
 }
 
-}  // namespace strata::core
+}
 
 #if defined(STRATA_USE_HIP) && defined(_WIN32)
-// The free VRAM figure on Windows HIP (include/strata/hip_compat/cuda_runtime.h maps cudaMemGetInfo here).
-//
-// hipMemGetInfo (ROCclr's PAL backend, Device::globalFreeMemory) is the card's size minus this process's own
-// allocations: it asks Windows for this process's usage only, never for what the desktop and other programs hold.
-// So on a card that also drives the desktop the engine counted ~930 MiB that was not there, the expert cache filled
-// the card, and WDDM moved memory out to system RAM: decode at 30 tok/s instead of 41 (RX 6800, HIP SDK 7.2).
-// Windows itself gives each process a video memory budget (DXGI QueryVideoMemoryInfo) that does account for the
-// others.  Measured on that card: the budget sits 0.8 GiB below the card's size while this process is small and
-// 1.8 GiB below once it holds 11 GiB; allocations past it still succeed, and are what Windows moves out.  The
-// free figure here is hipMemGetInfo's lowered by what the budget withholds (the card's size minus the budget).
-// Subtracting from HIP's own figure, rather than taking the budget minus DXGI's usage, keeps memory the HIP runtime
-// has freed and holds in its cache counted as free, as hipMemGetInfo counts it.  dxgi.dll is loaded at run time, so
-// nothing new is linked; when it or the card's adapter cannot be found, hipMemGetInfo's figure stands.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -150,7 +132,7 @@ IDXGIAdapter3* budget_adapter(int device) {
     LUID luid{};
     std::memcpy(&luid, p.luid, sizeof luid);
     using CreateFactory = HRESULT(WINAPI*)(REFIID, void**);
-    static HMODULE dxgi = LoadLibraryW(L"dxgi.dll");   // kept for the process' lifetime, like the adapters
+    static HMODULE dxgi = LoadLibraryW(L"dxgi.dll");
     const auto create = dxgi ? (CreateFactory) (void*) GetProcAddress(dxgi, "CreateDXGIFactory1") : nullptr;
     IDXGIFactory4* factory = nullptr;
     if (create == nullptr || FAILED(create(__uuidof(IDXGIFactory4), (void**) &factory))) return nullptr;
@@ -160,13 +142,8 @@ IDXGIAdapter3* budget_adapter(int device) {
     adapters[device] = adapter;
     return adapter;
 }
-}  // namespace
+}
 
-// #873 / #654: on some Windows setups the first hipMemGetInfo of a process fails with hipErrorInvalidValue because the ROCm
-// runtime has not finished initialising against the Adrenalin WDDM driver, and the first kernel launch after that
-// crashes (0xC0000005 in amdhip64_7.dll).  A hipFree(0) before the first query initialises the context, and one
-// failed query gets one retry after 250 ms.  Both happen once per process, before the DXGI budget below; any other
-// error, and a failure of the retry, are returned as they are (a real failure is never retried).
 static hipError_t first_mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     static std::atomic<bool> warmed{false}, retried{false};
     if (!warmed.exchange(true)) (void) hipFree(nullptr);
@@ -199,7 +176,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     if (adapter == nullptr || FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)) ||
         local.Budget == 0 || local.Budget >= *total_bytes)
         return e;
-    const size_t withheld = *total_bytes - (size_t) local.Budget;   // the desktop's and other programs' share
+    const size_t withheld = *total_bytes - (size_t) local.Budget;
     static std::atomic<bool> said{false};
     if (!said.exchange(true)) {
         std::fprintf(stderr, "strata: Windows budgets %llu of this card's %llu MiB for this process; free VRAM is "
@@ -209,7 +186,7 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     *free_bytes = *free_bytes > withheld ? *free_bytes - withheld : 0;
     return e;
 }
-}  // namespace strata::hip_compat
+}
 #endif
 
 namespace strata::core {
@@ -235,9 +212,8 @@ std::string gpu_arch_problem(int ordinal) {
 
 std::string device_code_error() {
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
-    return "";   // gpu_arch_problem() checks the HIP architectures against STRATA_HIP_ARCHS, before this point
+    return "";
 #else
-    // every .cu of the engine is compiled for the same CMAKE_CUDA_ARCHITECTURES, so this kernel stands for all
     cudaFuncAttributes a{};
     const cudaError_t e = cudaFuncGetAttributes(&a, poison_kernel);
     if (e == cudaSuccess) return {};
@@ -280,15 +256,7 @@ DeviceInfo device_info(int ordinal) {
     check(cudaDriverGetVersion(&d.driver_version), "cudaDriverGetVersion");
     check(cudaRuntimeGetVersion(&d.runtime_version), "cudaRuntimeGetVersion");
 
-    // The engine supports compute capability 7.5 and newer (Turing: the QSA scorer's tf32 mma has a portable
-    // fp32-FMA fallback below sm_80, the tensor-core prompt kernels refuse and fall back).  Compiling for a
-    // supported arch is enforced by CMake; RUNNING on an older card is caught here, because a binary can be carried
-    // to a machine with an older card and would otherwise silently take whatever path the driver chose.  The HIP
-    // backend checks the card against the architectures the binary was compiled for (and wave32).
 #if defined(STRATA_HIP_GFX906)
-    // AMD gfx906 (the STRATA_HIP_GFX906 compat build, not STRATA_USE_HIP): the build targets one gfx arch
-    // (CMAKE_HIP_ARCHITECTURES, wave64); a card of another arch fails at the first kernel launch with
-    // hipErrorInvalidDeviceFunction.  gcnArchName says which it is.
     {
         std::string arch(p.gcnArchName);
         if (const size_t colon = arch.find(':'); colon != std::string::npos) arch.resize(colon);
@@ -299,8 +267,6 @@ DeviceInfo device_info(int ordinal) {
     d.arch = base_arch(p.gcnArchName);
     if (const std::string why = arch_problem(p, ordinal); !why.empty()) throw CudaError(why, -1);
 #else
-    // #236: the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON: Pascal sm_60, Volta sm_70) runs on the cards it
-    // was built for - refusing them below 7.5 there made the flag useless; the release engine keeps 7.5
 #if defined(STRATA_EXPERIMENTAL_SM60)
     constexpr int kMinCc = 60;
     const char* const kNeed = "6.0 or newer (this is the experimental Pascal / Volta build)";
@@ -321,10 +287,8 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
     : capacity_(bytes), ordinal_(ordinal), poison_(poison) {
     if (bytes == 0) throw CudaError("DeviceArena of 0 bytes", -1);
     check(cudaSetDevice(ordinal), "cudaSetDevice");
-    // One allocation for the whole region.  cudaMalloc of a large block is the thing that can fail late, so it
-    // happens once, here, before anything depends on it.
     check(cudaMalloc(&base_, (size_t) bytes), "cudaMalloc");
-#if defined(STRATA_GPU_METAL)   // unified memory: the CPU writes the pattern through the allocation's CPU view
+#if defined(STRATA_GPU_METAL)
     if (poison_) {
         uint32_t* h = (uint32_t*) strata::gpu::host_view(base_);
         for (uint64_t i = 0; i < bytes / sizeof(float); ++i) h[i] = 0x7fc00000u;
@@ -334,8 +298,6 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
         const int threads = 256;
         const uint64_t n = bytes / sizeof(float);
         const uint64_t blocks = (n + threads - 1) / threads;
-        // gridDim.x is 32-bit, so a large region needs a loop.  12 GB of floats is 3e9 elements = 1.2e7
-        // blocks, which fits, but the loop keeps it correct for any size rather than for today's sizes.
         const uint64_t max_blocks = 0x7FFFFFFFull;
         for (uint64_t b = 0; b < blocks; b += max_blocks) {
             const uint64_t chunk = (blocks - b < max_blocks) ? (blocks - b) : max_blocks;
@@ -348,7 +310,7 @@ DeviceArena::DeviceArena(uint64_t bytes, int ordinal, bool poison)
 }
 
 DeviceArena::~DeviceArena() {
-    if (base_) cudaFree(base_);          // best effort: a destructor must not throw
+    if (base_) cudaFree(base_);
 }
 
 void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
@@ -370,4 +332,4 @@ void* DeviceArena::alloc(uint64_t bytes, uint64_t align) {
     return (char*) base_ + start;
 }
 
-}  // namespace strata::core
+}

@@ -1,8 +1,3 @@
-// src/kernels/router_chain_bench.cpp - what the FFN-side router chain of one layer costs in a captured graph:
-// the router GEMV (bf16 [512][2560], T rows), the top-10, the doorbell publish; 48 layers' worth with distinct
-// weights (cold), as one graph, per-layer microseconds.  Bench only (no parity: the kernels are the engine's own).
-//
-//     build/router_chain_bench [T=2] [reps=20]
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_router.hpp"
@@ -67,7 +62,7 @@ int main(int argc, char** argv) {
     CK(cudaMemset(dz, 0, 16));
     cudaStream_t s;
     CK(cudaStreamCreate(&s));
-    {   // outputs of the router GEMV for several shapes and token counts as FNV hashes: compare across STRATA_MMVF_PF=0/1
+    {
         const int shapes[][2] = {{2560, 512}, {2560, 256}, {2560, 64}, {1280, 513}, {640, 100}, {4096, 50}, {2048, 7}, {256, 33}, {8192, 90}};
         for (const auto& sh : shapes) {
             const int ni = sh[0], no = sh[1];
@@ -103,7 +98,7 @@ int main(int argc, char** argv) {
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
-    {   // the BF16 GEMV by shape and token count, 48 distinct weight copies in one graph: us per call (STRATA_MMVF_PF=0 / 1 to compare)
+    {
         const int outs[] = {512, 256, 128, 64, 48, 8, 1};
         const int ins[] = {2560, 2560, 2560, 2560, 2560, 2560, 2560};
         for (int si = 0; si < 7; ++si) {
@@ -140,7 +135,6 @@ int main(int argc, char** argv) {
             for (int l = 0; l < L; ++l) cudaFree(dws[l]);
         }
     }
-    // mode bits: 1 mmvf, 2 route, 4 doorbell, 8 an empty kernel per layer (the node floor)
     const char* names[] = {"empty node", "mmvf", "route", "mmvf+route", "doorbell", "mmvf+doorbell", "route+doorbell", "mmvf+route+doorbell"};
     for (int mode = 0; mode < 8; ++mode) {
         cudaGraph_t g;

@@ -1,6 +1,3 @@
-// Focused parity for the opt-in native QSA append and native embedding gather
-// selectively ported from q8atnight/Strata PR #108
-// (acd487233c0bbe2217a6881c5bb43f8a283b0de5).
 #include <cuda_runtime.h>
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
@@ -26,7 +23,6 @@ constexpr int BLOCK = 4;
 constexpr int EMB = 2560;
 constexpr int IQ4_NL = 20;
 constexpr float EPS = 1e-6f;
-// the indexer's rope: plain (no scaling) over the base this test was written for
 const strata::kernels::RopeScaling ROPE = [] { strata::kernels::RopeScaling r; r.freq_base = 10000.0; return r; }();
 
 struct IndexState {
@@ -85,8 +81,6 @@ bool qsa_case(cudaStream_t stream, int64_t max_cells, int64_t pos0, int64_t T, s
     std::vector<int32_t> positions((size_t) (pos0 + T));
     for (size_t p = 0; p < positions.size(); ++p) positions[p] = (int32_t) p;
 
-    // The reference is the original per-cell sequence. The candidate uses the
-    // same per-cell prefix, then replaces only this chunk with the two-launch API.
     for (int64_t p = 0; p < pos0 + T; ++p) {
         CHECK(cudaMemcpyAsync(pos_d, positions.data() + p, sizeof(int32_t), cudaMemcpyHostToDevice, stream));
         strata::kernels::native_qsa_indexer_append(raw_d + p * IDX, pos_d, 0, gamma_d, EPS, sb,
@@ -180,7 +174,7 @@ bool qsa_chunks_case(cudaStream_t stream, std::mt19937& rng, int64_t max_cells,
 bool embed_case(cudaStream_t stream, int type, int64_t T) {
     constexpr int vocab = 19;
     const size_t row_bytes = strata::kernels::iq_row_bytes(type, EMB);
-    const size_t block_bytes = type == 20 ? 18 : 110;  // IQ4_NL or IQ3_S GGML block layout
+    const size_t block_bytes = type == 20 ? 18 : 110;
     const size_t table_bytes = (size_t) vocab * row_bytes;
     if (row_bytes == 0 || row_bytes % block_bytes != 0) {
         std::fprintf(stderr, "bad test embedding row size for type=%d\n", type);
@@ -190,7 +184,6 @@ bool embed_case(cudaStream_t stream, int type, int64_t T) {
     CHECK(cudaHostAlloc(&host_table, table_bytes, cudaHostAllocMapped | cudaHostAllocPortable));
     auto* table_bytes_u8 = (uint8_t*) host_table;
     std::memset(table_bytes_u8, 0, table_bytes);
-    // Both test formats begin with a finite fp16 scale; the remaining packed code bits are all legal values.
     for (size_t r = 0; r < (size_t) vocab; ++r) {
         for (size_t b = 0; b < row_bytes; b += block_bytes) {
             table_bytes_u8[r * row_bytes + b] = 0x00;
@@ -208,10 +201,10 @@ bool embed_case(cudaStream_t stream, int type, int64_t T) {
     for (int64_t t = 0; t < T; ++t) {
         if (t == 1 || t == 3) {
             image_rows[(size_t) t] = 1;
-            token_values[(size_t) t] = t == 1 ? -1 : vocab + 11;  // image placeholders must never be gathered
-            ids[(size_t) t] = 0;                                 // safe row, overwritten below
+            token_values[(size_t) t] = t == 1 ? -1 : vocab + 11;
+            ids[(size_t) t] = 0;
         } else {
-            token_values[(size_t) t] = (t % 3 == 0) ? 7 : (t % 5);  // includes duplicate text IDs
+            token_values[(size_t) t] = (t % 3 == 0) ? 7 : (t % 5);
             if (token_values[(size_t) t] < 0 || token_values[(size_t) t] >= vocab ||
                 token_values[(size_t) t] > INT32_MAX) {
                 std::fprintf(stderr, "test text token failed host-side validation\n");
@@ -266,7 +259,7 @@ bool embed_case(cudaStream_t stream, int type, int64_t T) {
     return same;
 }
 
-} // namespace
+}
 
 int main() {
     std::mt19937 rng(0x50524631u);
@@ -274,14 +267,11 @@ int main() {
     const cudaError_t create = cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking);
     if (create != cudaSuccess) { std::fprintf(stderr, "cudaStreamCreateWithFlags: %s\n", cudaGetErrorString(create)); return 2; }
     bool ok = true;
-    // Covers every slot residue, partial and multiple block chunks, and the fixed-capacity tail.
     const std::array<int64_t, 14> starts = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
     const std::array<int64_t, 5> lengths = {1, 2, 3, 7, 17};
-    // (the batched append's contract is p0 + n <= max_cells: the prompt path never appends past the cache)
     for (int64_t pos0 : starts) for (int64_t T : lengths)
         if (pos0 + T <= 13) ok = qsa_case(stream, 13, pos0, T, rng) && ok;
     ok = qsa_chunks_case(stream, rng, 33, 7, 17) && ok;
-    // Production-scale, non-block-aligned first chunk with a short continuation.
     ok = qsa_chunks_case(stream, rng, 8210, 8193, 17) && ok;
     for (int type : {20, 21}) for (int64_t T : {1, 2, 7, 17})
         ok = embed_case(stream, type, T) && ok;

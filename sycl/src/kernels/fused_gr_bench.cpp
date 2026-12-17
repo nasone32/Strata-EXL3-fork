@@ -1,7 +1,3 @@
-// src/kernels/fused_gr_bench.cpp - fused_gr_read_multi: the AMD fast kernels (STRATA_GR_FAST) against the old
-// ones, bit for bit on every output (lo, rs, inject, mixed, the in-place R), and each one's time.
-//
-//     build/fused_gr_bench [iters] [T min] [T max]
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -63,47 +59,11 @@ int main(int argc, char** argv) {
                                           dpct::get_in_order_queue());
     dwi = (uint16_t *)sycl::malloc_device(wi.size() * 2,
                                           dpct::get_in_order_queue());
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     dpct::get_in_order_queue().memcpy(dbo, bo.data(), bo.size() * 4).wait();
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     dpct::get_in_order_queue().memcpy(dinj, inj.data(), inj.size() * 4).wait();
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     dpct::get_in_order_queue().memcpy(dwn, wn.data(), wn.size() * 4).wait();
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     dpct::get_in_order_queue().memcpy(dwd, wd.data(), wd.size() * 2).wait();
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     dpct::get_in_order_queue().memcpy(dwu, wu.data(), wu.size() * 2).wait();
-    /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
-    synchronization behavior.
-    */
     dpct::get_in_order_queue().memcpy(dwi, wi.data(), wi.size() * 2).wait();
     dpct::queue_ptr s;
     s = dpct::get_current_device().create_queue(true);

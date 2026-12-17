@@ -19,8 +19,8 @@ class Request(unittest.TestCase):
         self.assertEqual(top_logprobs({"logprobs": True, "top_logprobs": 5}), 5)
         self.assertEqual(top_logprobs({"logprobs": True, "top_logprobs": 99}), 20)
         self.assertEqual(top_logprobs({"logprobs": True, "top_logprobs": -3}), 0)
-        self.assertEqual(top_logprobs({"logprobs": True, "top_logprobs": True}), 0)   # a bool is not a count
-        self.assertEqual(top_logprobs({"logprobs": 3}), 3)                            # legacy completions form
+        self.assertEqual(top_logprobs({"logprobs": True, "top_logprobs": True}), 0)
+        self.assertEqual(top_logprobs({"logprobs": 3}), 3)
         self.assertIsNone(top_logprobs({"logprobs": -1}))
 
     def test_engine_key(self):
@@ -75,7 +75,7 @@ class Reply(unittest.TestCase):
         req = {"logprobs": True, "top_logprobs": 2}
         out = openai_collect(openai_chunks(svc, req, [1], True, None, 8, None))
         lp = out["choices"][0]["logprobs"]
-        self.assertEqual("".join(e["token"] for e in lp["content"]), "OK")          # the stop token is not listed
+        self.assertEqual("".join(e["token"] for e in lp["content"]), "OK")
         self.assertEqual([e["token"] for e in lp["reasoning_content"]], ["h"])
         self.assertEqual(len(lp["content"][0]["top_logprobs"]), 2)
 
@@ -87,7 +87,6 @@ class Reply(unittest.TestCase):
         self.assertEqual([lp["content"][0]["token"] for t, lp in texts if t], ["O", "K"])
 
     def test_structured(self):
-        # response_format json_schema: the reply is buffered, validated and sent again as one chunk; its logprobs too
         svc = self.svc([("content", 123, "{"), ("content", 125, "}")])
         chunks = openai_chunks(svc, {"logprobs": True}, [1], False, None, 8, None)
         out = openai_collect(structured_chunks(chunks, SimpleNamespace(iter_errors=lambda value: iter(()))))

@@ -12,8 +12,8 @@ import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from gguf.quants import dequantize  # noqa: E402
-from gguf.constants import GGMLQuantizationType as Q  # noqa: E402
+from gguf.quants import dequantize
+from gguf.constants import GGMLQuantizationType as Q
 
 ROWS, COLS = 16, 2560
 d = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
@@ -23,7 +23,7 @@ for name in ("Q2_0", "Q4_0", "Q5_0", "Q8_0", "Q3_K", "Q4_K", "Q5_K", "Q6_K", "IQ
     raw = np.fromfile(d / f"{name}.bin", dtype=np.uint8)
     ref = np.fromfile(d / f"{name}.f32", dtype=np.float32).reshape(ROWS, COLS)
     if name == "Q2_0":
-        from gguf_writer import dequantize_q2_0  # noqa: E402
+        from gguf_writer import dequantize_q2_0
         got = np.asarray(dequantize_q2_0(raw.tobytes()), dtype=np.float32).reshape(ROWS, COLS)
     else:
         got = dequantize(raw.reshape(ROWS, -1), Q[name]).astype(np.float32).reshape(ROWS, COLS)

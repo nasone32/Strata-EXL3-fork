@@ -120,7 +120,6 @@ def main():
     if not args.run:
         print('Dry run: HTTP A/B/A, slot eviction, cancellation and recovery. No network traffic.')
         return
-    # Refuse accidental overwrites before generating traffic.
     with args.output.open('x', encoding='utf-8') as output:
         try:
             result = run(Client(args.url))

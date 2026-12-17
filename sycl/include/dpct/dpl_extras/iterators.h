@@ -17,20 +17,6 @@ namespace dpct {
 
 namespace internal {
 
-// Wrapper class returned from a dereferenced transform_iterator which was
-// created using
-//  make_transform_output_iterator(). Used to apply the supplied transform
-//  function when writing into an object of this class.
-//
-// Example:
-// int a[] = {0, 1, 2, 3, 4};
-// int* p = a;
-// auto f = [](auto v) {return v*v;};
-// auto tr_out = dpct::make_transform_output_iterator(p+1, f);
-// auto wrap = *tr_out;         // wrap is a transform_output_ref_wrapper
-// std::cout<<*(p+1)<<std::endl;  // '1'
-// wrap = 2;                    // apply function, store 2*2=4
-// std::cout<<*(p+1)<<std::endl;  // '4'
 template <typename T, typename _UnaryFunc> class transform_output_ref_wrapper {
 private:
   T __my_reference_;
@@ -42,8 +28,6 @@ public:
       : __my_reference_(std::forward<U>(__reference)),
         __my_unary_func_(__unary_func) {}
 
-  // When writing to an object of this type, apply the supplied unary function,
-  // then write to the wrapped reference
   template <typename UnaryInputType>
   transform_output_ref_wrapper &operator=(const UnaryInputType &e) {
     __my_reference_ = __my_unary_func_(e);
@@ -51,10 +35,6 @@ public:
   }
 };
 
-// Unary functor to create a transform_output_reference_wrapper when a
-// transform_iterator is dereferenced, so that a
-// the supplied unary function may be applied on write, resulting in a
-// transform_output_iterator
 template <typename _UnaryFunc> struct _Unary_Out {
   _Unary_Out(_UnaryFunc __f_) : __f(__f_) {}
   _UnaryFunc __f;
@@ -64,7 +44,7 @@ template <typename _UnaryFunc> struct _Unary_Out {
   }
 };
 
-} // end namespace internal
+}
 
 using std::advance;
 
@@ -82,8 +62,6 @@ public:
   typedef std::ptrdiff_t difference_type;
   typedef _Tp value_type;
   typedef _Tp *pointer;
-  // There is no storage behind the iterator, so we return a value instead of
-  // reference.
   typedef const _Tp reference;
   typedef const _Tp const_reference;
   typedef std::random_access_iterator_tag iterator_category;
@@ -92,14 +70,10 @@ public:
       : __my_value_(__init), __my_counter_(0) {}
 
 private:
-  // used to construct iterator instances with different counter values required
-  // by arithmetic operators
   constant_iterator(const _Tp &__value, const difference_type &__offset)
       : __my_value_(__value), __my_counter_(__offset) {}
 
 public:
-  // non-const variants of access operators are not provided so unintended
-  // writes are caught at compile time.
   const_reference operator*() const { return __my_value_; }
   const_reference operator[](difference_type) const { return __my_value_; }
 
@@ -167,8 +141,6 @@ constant_iterator<_Tp> make_constant_iterator(_Tp __value) {
   return constant_iterator<_Tp>(__value);
 }
 
-// key_value_pair class to represent a key and value, specifically a
-// dereferenced arg_index_input_iterator
 template <typename _KeyTp, typename _ValueTp> class key_value_pair {
 public:
   key_value_pair() = default;
@@ -204,17 +176,11 @@ template <class... Ts> struct __zip_iterator_impl<std::tuple<Ts...>> {
   using type = oneapi::dpl::zip_iterator<Ts...>;
 };
 
-} // end namespace detail
+}
 
-// dpct::zip_iterator can only accept std::tuple type as template argument for
-// compatibility purpose. Please use oneapi::dpl::zip_iterator if you want to
-// pass iterator's types directly.
 template <typename... Ts>
 using zip_iterator = typename detail::__zip_iterator_impl<Ts...>::type;
 
-// arg_index_input_iterator is an iterator over a input iterator, with a index.
-// When dereferenced, it returns a key_value_pair, which can be interrogated for
-// the index key or the value from the input iterator
 template <typename InputIteratorT, typename OffsetT = ptrdiff_t,
           typename OutputValueT =
               typename ::std::iterator_traits<InputIteratorT>::value_type>
@@ -231,7 +197,6 @@ class arg_index_input_iterator
 public:
   typedef OffsetT difference_type;
 
-  // signal to __get_sycl_range that this iterator is as a direct pass iterator
   using is_zip = ::std::true_type;
 
   arg_index_input_iterator(const arg_index_input_iterator_wrap &__arg_wrap)
@@ -308,8 +273,6 @@ public:
     return !(*this < __it);
   }
 
-  // returns an arg_index_input_iterator with the same iter position, but a
-  // count reset to 0
   arg_index_input_iterator create_normalized() {
     return arg_index_input_iterator(
         ::std::get<1>(arg_index_input_iterator_wrap::base().base()));
@@ -342,6 +305,6 @@ auto make_transform_output_iterator(_Iter __it, _UnaryFunc __unary_func) {
       __it, internal::_Unary_Out<_UnaryFunc>(__unary_func));
 }
 
-} // end namespace dpct
+}
 
 #endif

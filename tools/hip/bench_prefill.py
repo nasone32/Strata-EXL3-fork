@@ -40,7 +40,6 @@ def main():
         with urllib.request.urlopen(req, timeout=360) as response:
             data = json.load(response)
         elapsed = time.monotonic() - start
-        # The API response may arrive just before stderr's completion line is flushed.
         deadline = time.monotonic() + 2
         while True:
             with args.engine_log.open('rb') as log:

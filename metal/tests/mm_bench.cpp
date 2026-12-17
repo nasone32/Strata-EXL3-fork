@@ -1,6 +1,3 @@
-// metal/tests/mm_bench.cpp - matrix throughput (TFLOP/s) of MPP matmul2d and simdgroup_matrix, fp16/bf16/fp32
-// operands, fp32 results, on a square 4096^3 and on prompt-expert shapes; checks one product against the CPU.
-//   mm_bench
 #include "mtl_rt.h"
 #include "ref_quant.h"
 
@@ -15,7 +12,7 @@
 namespace {
 struct MmArgs { int M, N, K; };
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
-}  // namespace
+}
 
 int main() {
     mtl::Context cx;
@@ -24,7 +21,6 @@ int main() {
     const int MAX = 4096;
     mtl::Buffer A = cx.alloc((size_t)MAX * MAX * 4), B = cx.alloc((size_t)MAX * MAX * 4), C = cx.alloc((size_t)MAX * MAX * 4);
     ref::Rng r(1);
-    // fill as half and float views of the same random values (each kernel reads its own type)
     auto fill = [&](int elem) {
         for (size_t i = 0; i < (size_t)MAX * MAX; ++i) {
             const float v = r.sym();
@@ -59,12 +55,11 @@ int main() {
                                        {"many gu^T 12800 x 48 tok x 2560", 12800, 48, 2560},
                                        {"many gu 48 tok x 12800 x 2560", 48, 12800, 2560}};
     int filled = 0;
-    const char* only = std::getenv("MMB_ONLY");   // a substring of the kernel names to run
+    const char* only = std::getenv("MMB_ONLY");
     for (const K& k : ks) {
         if (only && k.name.find(only) == std::string::npos) continue;
         if (filled != k.elem) { fill(k.elem); filled = k.elem; }
         mtl::Pipeline p = cx.pipeline(lib, k.name);
-        // correctness on a small product (M = tm*2, N = tn*2, K = 256) against the CPU
         {
             const int M = k.tm * 2, N = k.tn * 2, KK = 256;
             MmArgs a{M, N, KK};

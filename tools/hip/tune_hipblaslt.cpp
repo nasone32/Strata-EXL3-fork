@@ -38,9 +38,6 @@ namespace {
 #define LT_CHECK(call) do { const hipblasStatus_t e = (call); if (e != HIPBLAS_STATUS_SUCCESS) { \
     std::fprintf(stderr, "hipBLASLt %s:%d: %s: status=%d\n", __FILE__, __LINE__, #call, (int)e); std::exit(2); } } while (0)
 
-// A grow-only device allocation.  One Buffer per role is reused by every shape of a run: hipMalloc/hipFree
-// cost tens of milliseconds each on ROCm, and allocating five per shape made a 200-shape run spend more time
-// in the allocator than in the GEMMs.
 struct Buffer {
     void *p = nullptr;
     size_t bytes = 0;
@@ -49,7 +46,6 @@ struct Buffer {
     ~Buffer() { if (p) (void)hipFree(p); }
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
-    // Grows to at least `b` bytes; a no-op when the buffer is already large enough.
     void ensure(size_t b) {
         if (b <= bytes) return;
         if (p) (void)hipFree(p);
@@ -80,9 +76,9 @@ struct Options {
     std::vector<int> tokens{4096, 8192};
     std::string shapes_file, tuning_out, merge;
     bool explicit_shapes = false;
-    int device = 0;      // --device N: hipSetDevice before anything touches the GPU
-    int reps = 3;        // --reps N
-    int warmups = 2;     // --warmups N
+    int device = 0;
+    int reps = 3;
+    int warmups = 2;
 };
 struct Err { double rel_l2, max_abs; bool finite; size_t padding_writes; };
 struct Best {
@@ -95,7 +91,7 @@ struct Best {
 };
 
 constexpr int MAX_ALGOS = 16;
-constexpr int MAX_REPS = 64;   // the fixed-size rep arrays; --reps is 1..MAX_REPS
+constexpr int MAX_REPS = 64;
 constexpr double REL_L2_TOL = 1e-4;
 constexpr double MAX_ABS_TOL = 1e-2;
 constexpr float PADDING_CANARY = 123456.25f;
@@ -141,7 +137,7 @@ struct Scratch {
     std::vector<uint16_t> htmp;
     std::vector<float> ref, checked_y;
     std::array<uint16_t, 4096> lut_f16{}, lut_bf16{};
-    int loaded_dtype = -1; // -1 none, 0 f16, 1 bf16
+    int loaded_dtype = -1;
     size_t loaded_na = 0, loaded_nb = 0;
     uint32_t rng_a = 0, rng_b = 0;
     int canary_bits = 0;
@@ -280,58 +276,51 @@ void add(Options &o, bool bf16, int t, int n, int k, int ldy) {
     if (ldy < n) { std::fprintf(stderr, "ldy must be >= N\n"); std::exit(2); }
     o.shapes.push_back({t,n,k,ldy,bf16});
 }
-// Model presets: every prefill GEMM shape (N, K, ldy) of a family, each at its token buckets T.  A row is
-// keyed by (dtype, N, K, ldy, T); dedup() drops duplicates after option parsing, so presets may overlap freely.
 struct NKL { int n, k, ldy; };
 void add_family(Options &o, bool bf16, const std::vector<int> &ts, const std::vector<NKL> &sh) {
     for (int t : ts) for (const auto &s : sh) add(o, bf16, t, s.n, s.k, s.ldy);
 }
-// The T buckets a prefill chunk lands in: the engine's prefill sizes (512 .. 16384) and, for the shapes a
-// SHORT follow-up turn hits (64-256 tokens: the prompt cache keeps the earlier chunks), tighter small buckets.
 const std::vector<int> kT_long{512, 2048, 4096, 8192, 16384};
 const std::vector<int> kT_short{64, 128};
 const std::vector<int> kT_dense{32, 128, 512, 2048, 4096, 8192, 16384};
 const std::vector<int> kT_experts{16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192};
 
-// Qwen4-35B-A3B (2048-dim; EXL3, GGUF and the MTP drafter's draft_kv): BF16 head.
 void preset_qwen4(Options &o) {
-    // Shapes a short follow-up turn reaches: the same rows at T=64 and T=128 as well.
     const std::vector<NKL> bf16_short{
-        {2048, 2048, 2048},   // PLE value
-        {512, 2048, 512},     // indexer q / kv
-        {256, 2048, 256},     // router
-        {128, 2048, 128},     // PLE key / indexer k
-        {32, 2048, 64},       // GDN ssm_alpha / ssm_beta (ldy = 64)
-        {1, 2048, 1},         // shared-expert scalar gate
+        {2048, 2048, 2048},
+        {512, 2048, 512},
+        {256, 2048, 256},
+        {128, 2048, 128},
+        {32, 2048, 64},
+        {1, 2048, 1},
     };
     const std::vector<NKL> bf16_long{
-        {2048, 2048, 2048}, {8192, 2048, 8192},   // BF16 qkv / q
+        {2048, 2048, 2048}, {8192, 2048, 8192},
         {512, 2048, 512}, {256, 2048, 256}, {128, 2048, 128}, {32, 2048, 64}, {1, 2048, 1},
-        {256, 8192, 256},    // HC down / MTP draft_kv
-        {8192, 256, 8192},   // HC up / MTP draft_kv
-        {4, 8192, 4},        // HC inject
+        {256, 8192, 256},
+        {8192, 256, 8192},
+        {4, 8192, 4},
     };
     add_family(o, true, kT_short, bf16_short);
     add_family(o, true, kT_long, bf16_long);
     const std::vector<NKL> f16_dense{
-        {8192, 2048, 8192},   // GDN qkv / QSA q
-        {4096, 2048, 4096},   // GDN gate
-        {2048, 4096, 2048},   // GDN / QSA out
-        {2048, 2048, 2048},   // MTP draft_kv fc_embd / fc_hidden
-        {512, 2048, 512},     // QSA k/v, MTP k/v, shared gate/up
+        {8192, 2048, 8192},
+        {4096, 2048, 4096},
+        {2048, 4096, 2048},
+        {2048, 2048, 2048},
+        {512, 2048, 512},
     };
     add_family(o, false, kT_dense, f16_dense);
     const std::vector<NKL> f16_experts{
-        {1024, 2048, 1024},   // routed gate+up
-        {2048, 512, 2048},    // shared down & routed down
+        {1024, 2048, 1024},
+        {2048, 512, 2048},
     };
     add_family(o, false, kT_experts, f16_experts);
 }
-// Qwen3.8-Flash-Next (2560-dim; EXL3, GGUF and MTP draft_kv).
 void preset_qwen38(Options &o) {
     const std::vector<NKL> bf16_small{
         {2560, 2560, 2560}, {512, 2560, 512}, {128, 2560, 128},
-        {48, 2560, 96},      // GDN ssm_alpha / ssm_beta (ldy = 96)
+        {48, 2560, 96},
         {1, 2560, 1},
     };
     add_family(o, true, kT_short, bf16_small);
@@ -342,18 +331,17 @@ void preset_qwen38(Options &o) {
     add_family(o, true, kT_long, bf16_big);
     const std::vector<NKL> f16_dense{
         {10240, 2560, 10240}, {12288, 2560, 12288}, {6144, 2560, 6144}, {2560, 6144, 2560},
-        {2560, 2560, 2560},   // MTP draft_kv
-        {512, 2560, 512},     // MTP k/v, shared gate/up
+        {2560, 2560, 2560},
+        {512, 2560, 512},
         {640, 2560, 640},
     };
     add_family(o, false, kT_dense, f16_dense);
     const std::vector<NKL> f16_experts{
-        {1280, 2560, 1280},   // routed gate+up
-        {2560, 640, 2560},    // shared down & routed down
+        {1280, 2560, 1280},
+        {2560, 640, 2560},
     };
     add_family(o, false, kT_experts, f16_experts);
 }
-// MiMo-V2.6-Flash (4096-dim): the F16 projections.
 void preset_mimo(Options &o) {
     const std::vector<NKL> f16{
         {12288, 4096, 12288}, {1536, 4096, 1536}, {1024, 4096, 1024}, {768, 4096, 768}, {512, 4096, 512},
@@ -361,7 +349,6 @@ void preset_mimo(Options &o) {
     };
     add_family(o, false, {32, 128, 512, 2048}, f16);
 }
-// --preset <name>: all | qwen (qwen4,qwen38) | qwen4 | qwen38 | mimo; repeatable, or comma-separated.
 void add_preset(Options &o, const std::string &names) {
     for (const auto &raw : csv(names)) {
         std::string name = raw;
@@ -375,7 +362,6 @@ void add_preset(Options &o, const std::string &names) {
         o.explicit_shapes = true;
     }
 }
-// Drops rows that repeat a (dtype, N, K, ldy, T) key, keeping the first occurrence's order.
 void dedup(std::vector<Shape> &shapes) {
     std::set<RowKey> seen;
     std::vector<Shape> out;
@@ -679,10 +665,10 @@ void tuning_file(const std::string &path,const std::string &merge_path,const std
         f<<dtype(k.bf16)<<" "<<k.n<<" "<<k.k<<" "<<k.ldy<<" "<<k.t<<" "<<kv.second<<"\n";
     }
 }
-} // namespace
+}
 
 int main(int argc,char **argv){
-    std::setvbuf(stdout,nullptr,_IONBF,0);   // unbuffered, as the rest of the tree's tools: this UCRT aborts on a null buffer with _IOLBF
+    std::setvbuf(stdout,nullptr,_IONBF,0);
     Options o=options(argc,argv);
     HIP_CHECK(hipSetDevice(o.device));
     hipblasHandle_t blas=nullptr;hipblasLtHandle_t lt=nullptr;

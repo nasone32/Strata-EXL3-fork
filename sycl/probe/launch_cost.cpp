@@ -1,6 +1,3 @@
-// launch_cost: host time per submission on an in-order queue (empty-ish kernel), with and without queue profiling, and with
-// an event per submission.  If the prompt path's ~6 submissions per expert cost this much each, the 25k experts of a 4K
-// prompt are launch-bound.
 #include <sycl/sycl.hpp>
 #include <chrono>
 #include <cstdio>

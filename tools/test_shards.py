@@ -19,8 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
-import setup as S  # noqa: E402
-import strata_pack  # noqa: E402
+import setup as S
+import strata_pack
 
 
 class Stop(Exception):
@@ -73,7 +73,6 @@ class ShardCheck(unittest.TestCase):
         self.assertIn("40 missing", msg)
 
     def test_single_tensor_shard_with_extra_bytes_is_refused(self):
-        # #657: the PLE table's shard is exactly as long as its one tensor; 612 extra bytes are a damaged file
         s = self.dir / "m-00002-of-00002.gguf"
         whole = write_gguf(s, names=("per_layer_token_embd.weight",))
         S.check_shards([s])
@@ -83,7 +82,6 @@ class ShardCheck(unittest.TestCase):
         msg = str(cm.exception)
         self.assertIn("m-00002-of-00002.gguf is longer than its tensor", msg)
         self.assertIn(f"{whole + 612:,} bytes, {whole:,} expected", msg)
-        # a shard with several tensors is not held to the rule
         t = self.dir / "m-00001-of-00002.gguf"
         write_gguf(t)
         t.write_bytes(t.read_bytes() + bytes(612))
@@ -129,8 +127,8 @@ class PackVerifyHash(unittest.TestCase):
         self.assertIn("built from " + "0" * 64, out)
 
     def test_no_hash_or_limit_skips(self):
-        self.assertEqual(self.run_verify({})[0], 0)                                  # setup builds --skip-hash
-        self.assertEqual(self.run_verify({"shard1_sha256": "0" * 64}, limit=1)[0], 0)  # --limit stays quick
+        self.assertEqual(self.run_verify({})[0], 0)
+        self.assertEqual(self.run_verify({"shard1_sha256": "0" * 64}, limit=1)[0], 0)
 
 
 class PackBuildOccupied(unittest.TestCase):
@@ -155,7 +153,7 @@ class PackBuildOccupied(unittest.TestCase):
         return rc, buf.getvalue()
 
     def test_occupied_dir_is_refused_naming_it(self):
-        for marker in ("manifest.json", "index.txt", "native_experts.txt"):   # strata_pack.PACK_MARKERS
+        for marker in ("manifest.json", "index.txt", "native_experts.txt"):
             with self.subTest(marker=marker):
                 out = self.dir / marker.replace(".", "-")
                 out.mkdir()
@@ -178,7 +176,6 @@ class PackBuildOccupied(unittest.TestCase):
             self.assertTrue(out.is_dir())
 
     def test_force_builds_into_an_occupied_dir(self):
-        # #634: setup rebuilds a pack that lost its index.txt or experts.bin with --force
         out = self.dir / "forced"
         out.mkdir()
         (out / "manifest.json").write_text("the pack that was there", encoding="utf-8")
@@ -187,9 +184,6 @@ class PackBuildOccupied(unittest.TestCase):
             strata_pack.build(self.dir / "m-00001-of-00002.gguf", out, None, True, True)
 
     def test_force_unmakes_the_old_pack_before_building(self):
-        # #634 follow-up: --force drops the old pack's markers before the build opens the GGUF, so a forced build
-        # that stops part-way is an unfinished build (made again next time), not the old index.txt and manifest.json
-        # over partly new experts; the data files are left to the build, which rewrites each one
         out = self.dir / "forced-markers"
         out.mkdir()
         for name in strata_pack.PACK_MARKERS:
@@ -202,7 +196,6 @@ class PackBuildOccupied(unittest.TestCase):
         self.assertEqual((out / "experts.bin").read_bytes(), b"its experts")
 
     def test_unfinished_build_is_rebuilt(self):
-        # experts.bin without manifest.json is a build that stopped before its last file: not a pack, rebuilt as before
         out = self.dir / "unfinished"
         out.mkdir()
         (out / "experts.bin").write_bytes(b"part")

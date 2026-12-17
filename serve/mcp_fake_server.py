@@ -87,7 +87,7 @@ def handle(msg: dict):
 
 
 def stdio():
-    for f in (sys.stdin, sys.stdout, sys.stderr):      # MCP's stdio is UTF-8, whatever the Windows code page is
+    for f in (sys.stdin, sys.stdout, sys.stderr):
         f.reconfigure(encoding="utf-8")
     out = threading.Lock()
 
@@ -102,7 +102,7 @@ def stdio():
         if not line.strip():
             continue
         msg = json.loads(line)
-        if msg.get("method") == "tools/call":           # calls on threads: a slow one must not block cancellation
+        if msg.get("method") == "tools/call":
             threading.Thread(target=answer, args=(msg,), daemon=True).start()
         else:
             answer(msg)

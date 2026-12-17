@@ -1,28 +1,3 @@
-// src/kernels/exl3_cpu_band8_check.cpp - canonical caller-packed band-8 trellis (B1 API).
-//
-// CPU-only, fully synthetic (no model files, no GPU).  Verifies the Exl3CpuTrellisLayout
-// registration path against the native-layout service with the PUBLIC API only:
-//   1. PARITY: native vs Band8, same inputs, bitwise, at a FIXED participant count
-//      (blocking vs blocking, run_rows_bg/join vs run_rows_bg/join), for the four verified
-//      rates (K2, K2.5, K3, K4) on the real model geometries (MiMo 4096/2048, Qwen 2560/640),
-//      including shuffled output row maps, repeated expert rows (2/3/4-row groups -> the
-//      5/6-phase path), scattered token indices with a non-unit x_stride, and the bg
-//      dispatch's actual participant count (stats().bg_workers).
-//   2. NO HIDDEN CONVERSIONS: the band-8 service holds repack fills/evictions/cache_bytes at
-//      0 (default cache ON - nothing repacked or copied), and stays bitwise correct with
-//      STRATA_EXL3_CPU_SWIZZLE=0 and STRATA_EXL3_CPU_CACHE_MIB=0 (those gate optional
-//      conversions of NATIVE bytes, not a declared physical layout).
-//   3. CALLER OWNERSHIP: overwriting the caller's packed bytes changes the output, restoring
-//      them restores it bitwise - the service reads the caller's buffer live, no snapshot.
-//   4. REGISTRATION REFUSALS, decided from metadata only (garbage non-null trellis pointers
-//      prove nothing is dereferenced): unknown enum value, mixed-projection expert, K8,
-//      unverified rates (K5, K3.5).  A native registration of the same garbage pointers is
-//      the negative control.
-//   5. --reject-isa (separate process, started with STRATA_EXL3_CPU_MAX_ISA=avx2): a valid
-//      band-8 registration on a CPU/tier without the AVX-512BW band kernels must throw.
-//
-// Build/run: see notes/results/2026-11-06-packed-cpu-partition/README.md (plain g++, no
-// CMake/GPU).
 #include "strata/kernels/cpu/exl3_moe.hpp"
 #include "kernels/cpu/exl3_moe_fixture.hpp"
 
@@ -73,7 +48,7 @@ uint16_t f32_to_f16_bits(float v)
 
 struct Projection
 {
-    std::vector<uint16_t> native, packed;   // same size, band-8 is a pure permutation
+    std::vector<uint16_t> native, packed;
     std::vector<uint16_t> suh, svh;
     int k, n, bits, hb;
     void make(int k_, int n_, int bits_, int hb_, std::mt19937& rng)
@@ -98,10 +73,9 @@ struct Projection
 struct Case
 {
     int H, I, bits, hb;
-    std::vector<Projection> g, u, d;   // 8 experts each
+    std::vector<Projection> g, u, d;
 };
 
-// One job description; run on both services, all four dispatch shapes compared
 struct Job
 {
     std::vector<int> ids, t, r;
@@ -116,8 +90,6 @@ bool run_job(Exl3CpuMoe& svc, int layer, const Job& j, const std::vector<float>&
     {
         svc.run_rows_bg(layer, x.data(), x_stride, j.ids.data(), j.t.data(), j.r.data(),
                         (int)j.ids.size(), out.data(), H);
-        // complete the job before anything else touches this service (one outstanding bg job
-        // per calling thread - the caller-owned protocol the engine follows too)
         svc.run_rows_join();
     }
     else
@@ -148,13 +120,11 @@ void parity_case(Case& c, const char* name, int threads)
 
     std::mt19937 rng(1234 + c.bits * 7 + c.hb * 3 + c.H);
     std::normal_distribution<float> dist(0.0f, 0.5f);
-    const int64_t stride = (int64_t)2 * c.H;   // token rows are scattered, stride > H
+    const int64_t stride = (int64_t)2 * c.H;
     const int tokens = 8;
     std::vector<float> x((size_t)tokens * stride + c.H);
     for (auto& v : x) v = dist(rng);
 
-    // decode: 1 expert; decode: 3 unique experts with a shuffled row map; verify mix with
-    // repeated expert rows 2/3/4 across varied token indices; worst case: one 4-row group
     std::vector<Job> jobs;
     jobs.push_back({ { 2 }, { 5 }, { 0 }, 8 });
     jobs.push_back({ { 1, 3, 5 }, { 5, 5, 5 }, { 2, 0, 1 }, 8 });
@@ -191,14 +161,12 @@ void parity_case(Case& c, const char* name, int threads)
                   band.stats().bg_workers, band.stats().threads);
     check(band.stats().bg_workers == threads - 1 && band.stats().threads == threads, what);
 
-    // no hidden conversion: cache ON (default set below) yet zero fills/evictions/bytes
     const auto bs = band.stats();
     std::snprintf(what, sizeof what, "%s: band-8 service holds fills=0 evictions=0 cache_bytes=0 (cache ON, native svc filled %lld)",
                   name, (long long)nat.stats().repack_fills);
     check(bs.repack_fills == 0 && bs.repack_evictions == 0 && bs.cache_bytes == 0 &&
           nat.stats().repack_fills > 0, what);
 
-    // caller ownership: the service reads the caller's packed bytes live
     {
         Job j = jobs[1];
         std::vector<float> before, during, after;
@@ -207,7 +175,7 @@ void parity_case(Case& c, const char* name, int threads)
         const std::vector<uint16_t> saved = p.packed;
         for (auto& v : p.packed) v = (uint16_t)(v ^ 0xa5a5u);
         run_job(band, 0, j, x, stride, c.H, false, during);
-        std::memcpy(p.packed.data(), saved.data(), saved.size() * 2);   // in place: no realloc, pointer stays live
+        std::memcpy(p.packed.data(), saved.data(), saved.size() * 2);
         run_job(band, 0, j, x, stride, c.H, false, after);
         check(std::memcmp(before.data(), during.data(), before.size() * sizeof(float)) != 0 &&
               std::memcmp(before.data(), after.data(), before.size() * sizeof(float)) == 0,
@@ -215,7 +183,6 @@ void parity_case(Case& c, const char* name, int threads)
     }
 }
 
-// Registration refusals on garbage (non-null, never dereferenced) pointers
 void rejection_checks(int isa)
 {
     const uint16_t* junk = reinterpret_cast<const uint16_t*>(0x1);
@@ -262,10 +229,6 @@ void rejection_checks(int isa)
     else
         check(true, "    (AVX-512BW tier present: ISA refusal covered by --reject-isa)");
 
-    // per-expert shape-chain safety: expert-0 dims define the layer; a DEEPER expert with a
-    // different shape would read out of bounds at job time (prepare uses layer-wide H/I), so
-    // registration must refuse it - from metadata only, before any pointer dereference.
-    // Base trio is 256->128 / 128->256 (H=256, I=128); expert 1 breaks it two ways.
     auto base_gud = [](Exl3CpuTrellisLayout layout)
     {
         return Trio{ Exl3CpuMatrix{ nullptr, nullptr, nullptr, 256, 128, 2, 0, layout },
@@ -281,7 +244,6 @@ void rejection_checks(int isa)
     for (Exl3CpuTrellisLayout layout : { Exl3CpuTrellisLayout::Native, Exl3CpuTrellisLayout::Band8 })
     {
         const char* tag = layout == Exl3CpuTrellisLayout::Band8 ? "band-8" : "native";
-        // (a) internally inconsistent trio at expert 1: gate 256x256 (valid matrix, wrong n)
         {
             auto [bg, bu, bd] = two_experts(Trio{ Exl3CpuMatrix{ junk, junk, junk, 256, 256, 2, 0, layout },
                                                   Exl3CpuMatrix{ junk, junk, junk, 256, 128, 2, 0, layout },
@@ -290,8 +252,6 @@ void rejection_checks(int isa)
             std::snprintf(what, sizeof what, "expert 1 inconsistent gate shape refused at registration (%s)", tag);
             must_throw(what, bg, bu, bd);
         }
-        // (b) SELF-CONSISTENT but different H/I at expert 1 (gate/up 384->128, down 128->384:
-        // every matrix individually valid and the trio chains - just not the layer's H/I)
         {
             auto [bg, bu, bd] = two_experts(Trio{ Exl3CpuMatrix{ junk, junk, junk, 384, 128, 2, 0, layout },
                                                   Exl3CpuMatrix{ junk, junk, junk, 384, 128, 2, 0, layout },
@@ -302,7 +262,6 @@ void rejection_checks(int isa)
         }
     }
 
-    // negative control: the SAME garbage pointers register fine as native (nothing was read)
     bool threw = false;
     try
     {
@@ -317,12 +276,10 @@ void rejection_checks(int isa)
     check(!threw, "    native registration of the same garbage pointers throws nothing (no pointer read)");
 }
 
-}  // namespace
+}
 
 int main(int argc, char** argv)
 {
-    // --reject-isa: run ONLY in a process started with STRATA_EXL3_CPU_MAX_ISA=avx2 (the ISA
-    // tier is chosen by a static initializer; no fork after threads)
     if (argc > 1 && std::strcmp(argv[1], "--reject-isa") == 0)
     {
         Exl3CpuMoe svc;
@@ -356,8 +313,6 @@ int main(int argc, char** argv)
         return failures == 0 ? 0 : 1;
     }
 
-    // Deterministic default policy for the battery: cache ON so a hidden conversion would be
-    // VISIBLE (fills/cache_bytes) and the native control actually exercises the legacy repack.
     setenv("STRATA_EXL3_CPU_CACHE_MIB", "16384", 1);
     setenv("STRATA_EXL3_CPU_SWIZZLE", "1", 1);
 
@@ -385,8 +340,6 @@ int main(int argc, char** argv)
         parity_case(c, s.name, 8);
     }
 
-    // flags-off canonical: SWIZZLE=0 / CACHE_MIB=0 must not reinterpret a declared Band8
-    // (services constructed AFTER the env change; the env is read once per service)
     setenv("STRATA_EXL3_CPU_SWIZZLE", "0", 1);
     setenv("STRATA_EXL3_CPU_CACHE_MIB", "0", 1);
     {
@@ -420,8 +373,6 @@ int main(int argc, char** argv)
         band.run_rows(0, x.data(), 2 * (int64_t)c.H, ids, t, r, 3, out.data(), c.H);
         bool finite = true;
         for (float v : out) finite = finite && std::isfinite(v);
-        // Correctness under flags-off is bitwise vs the same computation with flags-on.  The
-        // checksum pins it: register the same bytes on a flags-on service and compare.
         setenv("STRATA_EXL3_CPU_SWIZZLE", "1", 1);
         setenv("STRATA_EXL3_CPU_CACHE_MIB", "16384", 1);
         Exl3CpuMoe band_on; band_on.set_threads(8);
@@ -435,7 +386,6 @@ int main(int argc, char** argv)
     setenv("STRATA_EXL3_CPU_SWIZZLE", "1", 1);
     setenv("STRATA_EXL3_CPU_CACHE_MIB", "16384", 1);
 
-    // single-worker background join runs inline on the band-8 path (degenerate pool shape)
     {
         Case c; c.H = 2560; c.I = 640; c.bits = 4; c.hb = 0;
         std::mt19937 rng(99);

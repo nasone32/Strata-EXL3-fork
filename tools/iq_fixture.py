@@ -38,7 +38,7 @@ try:
     import gguf
     from gguf.quants import dequantize as gguf_dequantize
     from gguf_writer import dequantize_q2_0, quantize_q2_0
-except ImportError as e:  # a missing numpy or vendored gguf-py must be explicit, not a traceback
+except ImportError as e:
     sys.stderr.write(f"iq_fixture: missing dependency: {e}\n"
                      "numpy and the repository's vendored gguf-py (third_party/llama.cpp/gguf-py) are "
                      "required.  The vendored copy comes with setup's llama.cpp download (the pinned "
@@ -47,11 +47,7 @@ except ImportError as e:  # a missing numpy or vendored gguf-py must be explicit
     sys.exit(3)
 
 QT = gguf.GGMLQuantizationType
-# name -> (block values, block bytes, the fp16 scale offsets inside a block).  The layouts mirror
-# gguf-py's dequantize_blocks implementations: every one of these formats keeps its half-precision
-# scale(s) at fixed offsets (IQ*_X*: offset 0; Q3_K: after the 32-byte hmask, 64-byte qs and the
-# 12 scale bytes) - the rest of the block is indices and sub-scales, which are seeded random bytes.
-LAYOUT = {   # (block values, block bytes) == the vendored gguf-py's GGML_QUANT_SIZES == the kernels' sizes
+LAYOUT = {
     "IQ2_XXS": (256,  66),
     "IQ2_XS":  (256,  74),
     "IQ2_S":   (256,  82),
@@ -62,7 +58,7 @@ LAYOUT = {   # (block values, block bytes) == the vendored gguf-py's GGML_QUANT_
     "IQ4_XS":  (256, 136),
     "Q3_K":    (256, 110),
 }
-HALF_ONE = struct.pack("<e", 1.0)      # fp16 1.0 = 0x3c00: a tame, exactly-representable scale
+HALF_ONE = struct.pack("<e", 1.0)
 
 
 def repair_scales(name: str, raw: np.ndarray) -> None:
@@ -76,12 +72,11 @@ def repair_scales(name: str, raw: np.ndarray) -> None:
         raw[:, 108:110] = np.frombuffer(HALF_ONE, dtype=np.uint8)
         return
     if name == "IQ1_M":
-        raw[:, 48:56] &= np.uint8(0x0F)            # clear the four scale nibbles
+        raw[:, 48:56] &= np.uint8(0x0F)
         for byte, nib in ((49, 0x30), (51, 0xC0), (54, 0x00), (55, 0x00)):
             raw[:, byte] |= np.uint8(nib)
         return
     raw[:, 0:2] = np.frombuffer(HALF_ONE, dtype=np.uint8)
-# name -> (the KERNEL type id written into the .bin header, identical to the gguf-py enum id)
 KERNEL_IDS = {"IQ2_XXS": 16, "IQ2_XS": 17, "IQ2_S": 22, "IQ3_XXS": 18, "IQ3_S": 21,
               "IQ1_M": 29, "IQ4_NL": 20, "IQ4_XS": 23, "Q2_0": 42, "Q3_K": 11}
 
@@ -91,7 +86,7 @@ def build(name: str, rows: int, cols: int, seed: int):
     kernel_type = KERNEL_IDS[name]
     n = rows * cols
     rng = np.random.RandomState((seed, hash(name) & 0xFFFF) if False else (seed, KERNEL_IDS[name]))
-    if name == "Q2_0":                                 # the repository's own codec, gguf-py has no type 42
+    if name == "Q2_0":
         w = rng.standard_normal(n).astype(np.float32)
         raw = np.frombuffer(quantize_q2_0(w), dtype=np.uint8)
         ref = dequantize_q2_0(raw.tobytes()).astype(np.float32)
@@ -100,7 +95,7 @@ def build(name: str, rows: int, cols: int, seed: int):
         block_values, block_bytes = LAYOUT[name]
         blocks = n // block_values
         raw = rng.randint(0, 256, (blocks, block_bytes), dtype=np.uint8)
-        repair_scales(name, raw)                       # sane fp16 scales; indices stay seeded-random
+        repair_scales(name, raw)
         flat = raw.reshape(-1)
         ref = np.asarray(gguf_dequantize(flat, getattr(QT, name)), dtype=np.float32)
     if not np.isfinite(ref).all() or float(np.abs(ref).max()) > 1e4:

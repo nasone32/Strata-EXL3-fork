@@ -71,10 +71,8 @@ class Engine:
         toks = [int(x) for x in re.findall(r"^T (\d+)$", out, re.M)]
         done = next(l for l in out.splitlines() if l.startswith("DONE "))
         f = done.split()
-        # DONE <generated> <prompt_tokens> <ms> <ms> <stop> <accepted> <offered> <reused> <hits>
-        #     <look> <ram> <file> <fileMB> <read_n> <offload> [chain]
         assert len(f) >= 16, f"{tag}: short DONE line: {done!r}"
-        if self.evidence:   # keep the stdout evidence the assertions ran on (the log is stderr only)
+        if self.evidence:
             (self.evidence / f"{tag}.txt").write_text(
                 " ".join(str(t) for t in toks) + "\nDONE " + " ".join(f[1:]) + "\n")
         return toks, dict(generated=int(f[1]), prompt_tokens=int(f[2]),
@@ -98,8 +96,6 @@ def serve_args(a, drafter):
             "--serve", "--gpu", "0", "--no-pool", "--adapt-swaps", "0",
             "--spec", "4", "--prefill", "1024", "--max-context", "8192", "--prompt-cache", "6"]
     if drafter:
-        # the sentinel rides ONLY with --draft dflash2 (whose --mtp clearing is under test): a
-        # nonexistent directory that the engine must never open - it would fail the start loudly
         args += ["--draft", "dflash2", "--draft-model", a.drafter, "--mtp", SENTINEL_MTP]
     return args
 
@@ -125,22 +121,18 @@ def main():
         try:
             eng.until(r"^READY", 900, quiet=True)
             t1, d1 = eng.gen(24, prompt1, f"{label}-fresh")
-            suffix = tokens_for("code", a.tokenizer)  # placeholder, replaced below by the real turn
-            # the whole first conversation (prompt + every generated id) plus a real chat turn
+            suffix = tokens_for("code", a.tokenizer)
             turn = subprocess.run([sys.executable, str(HERE / "dflash2_smoke_tokens.py"), "prose",
                                    "--tokenizer", a.tokenizer],
                                   capture_output=True, text=True, check=True).stdout.strip()
             prompt2 = prompt1 + "," + ",".join(str(x) for x in t1) + "," + turn
             t2, d2 = eng.gen(16, prompt2, f"{label}-restored")
-            # an UNRELATED conversation in the SAME process: the ring must start over (the extended
-            # stale rule) - asserted through the engine's own cold marker on the dflash2 round
             other = tokens_for("prose", a.tokenizer)
             t3, d3 = eng.gen(8, ",".join(other), f"{label}-unrelated") if label == "dflash2" else (None, None)
             return t1, d1, t2, d2, t3, d3, len(turn.split(","))
         finally:
             eng.stop()
 
-    # the target-only reference, probed TWICE: identity claims need a reproducible reference
     r1, rd1, r2, rd2, _, _, turn_n = one_round("reference-1")
     print(f"[reference-1] fresh {len(r1)} tokens; restored {len(r2)} tokens")
     r1b, _, r2b, _, _, _, _ = one_round("reference-2")
@@ -152,7 +144,6 @@ def main():
     print(f"[dflash2] fresh {len(t1)} tokens; restored {len(t2)} tokens; unrelated {len(t3)} tokens")
 
     blocked = []
-    # structural: counts, read/reuse, drafting with partial rejection
     assert d1["generated"] == 24 and d1["prompt_tokens"] == len(code), f"fresh counts: {d1}"
     assert d1["reused"] == 0, f"the fresh request reused prompt tokens: {d1}"
     assert d1["read"] == len(code), f"the fresh request did not read the whole prompt: {d1}"
@@ -166,7 +157,6 @@ def main():
     assert t3 and d3["generated"] == 8, f"unrelated counts: {d3}"
     assert d3["offered"] > 0, f"the unrelated request drafted nothing (the cold ring is no excuse): {d3}"
 
-    # output correctness against the reference
     if reproducible:
         if t1 != r1 or t2 != r2:
             for name, got, want in (("fresh", t1, r1), ("restored", t2, r2)):
@@ -183,20 +173,16 @@ def main():
         print("[identity] INCONCLUSIVE: the target-only reference does not reproduce - recorded as a blocker")
         blocked.append("serve reference unstable")
 
-    # no MTP: the sentinel was never read (the engine would have failed to start) and the log says so
     log = (out / "serve-dflash2.log").read_text()
     assert "--mtp is ignored" in log, "the inherited --mtp was not reported ignored"
     assert "dflash2: bound to the target's embedding" in log, "the drafter did not bind"
     for marker in ("mtp.bind", "512 experts", "mtp: the"):
         assert marker not in log, f"an MTP load path ran anyway ({marker!r} in the log)"
     print("[no-mtp] the sentinel --mtp dir was never read; the log reports it ignored; the drafter bound")
-    # the extended cold rule: the unrelated request in a warm process must have started the ring over
-    # (exactly once: the fresh and restored requests continue their own lineage)
     cold_n = log.count("the ring starts over for this request")
     assert cold_n == 1, f"the unrelated request did not start the ring cold ({cold_n} marker(s) in the log)"
     print("[cold-ring] the unrelated conversation started the ring over (1 marker); the restored request kept its lineage")
 
-    # --batch-mtp beside --draft dflash2 must be refused
     env = dict(os.environ)
     if a.rocm_lib:
         env["LD_LIBRARY_PATH"] = a.rocm_lib + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")

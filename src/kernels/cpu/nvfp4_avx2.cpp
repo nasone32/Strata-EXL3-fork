@@ -1,12 +1,3 @@
-// src/kernels/cpu/nvfp4_avx2.cpp - see include/strata/kernels/cpu/nvfp4_avx2.hpp.
-//
-// Per 64-value block, once: its E2M1 values in element order as two 32-byte registers (ggml's reordering: sub-block
-// s keeps value j in the low nibble of qs[8 s + j] and value j + 8 in the high one), their magnitudes, and the four
-// sub-block scales. Per token, as ggml_vec_dot_nvfp4_q8_0's AVX2 path: vpsignb moves the sign onto the activation,
-// vpmaddubsw + vpmaddwd give 8 int32 lanes (four per 16-value sub-block), one FMA per 32 values applies
-// ue4m3(d[s]) * d_q8, and hsum_float_8's order sums the lanes.
-//
-// Needs AVX2, FMA and F16C - what cpu_avx2_ok() checks before anything here is called.
 #include "strata/kernels/cpu/nvfp4_avx2.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -22,16 +13,13 @@
 namespace strata::kernels::cpu {
 namespace {
 
-// A compile-time table, not a constructor: this file is compiled for a wide ISA, and a namespace-scope object with a
-// constructor runs at program start on EVERY CPU - the compiler vectorises the loop with AVX/FMA, and a CPU without them
-// (Westmere, Sandy Bridge, ...) died with an illegal instruction before main (#2324).  Powers of two: exact.
 constexpr float pow2i(int e) {
     float r = 1.0f;
     for (; e > 0; --e) r *= 2.0f;
     for (; e < 0; ++e) r *= 0.5f;
     return r;
 }
-struct Ue4m3Table {   // ggml_ue4m3_to_fp32 (ggml-impl.h): halved for the doubled kvalues_fp4, 0x7F read as 0
+struct Ue4m3Table {
     float v[256];
     constexpr Ue4m3Table() : v() {
         for (int x = 0; x < 256; ++x) {
@@ -44,8 +32,6 @@ struct Ue4m3Table {   // ggml_ue4m3_to_fp32 (ggml-impl.h): halved for the double
 };
 constexpr Ue4m3Table kUe4m3;
 
-// software prefetch distance in bytes (STRATA_NVFP4_PREFETCH, 0 = off), as the AVX-512 rows
-// (read on first use, behind the CPU check: a static initialiser here would run on every CPU, see above)
 inline int prefetch_distance() {
     static const int v = [] {
         const char* e = std::getenv("STRATA_NVFP4_PREFETCH");
@@ -56,7 +42,6 @@ inline int prefetch_distance() {
 
 inline float h2f(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h))); }
 
-// sub-blocks 2 h and 2 h + 1 (16 bytes of qs) as their 32 signed doubled E2M1 values, in element order
 inline __m256i values32(const uint8_t* qs, const __m128i kv) {
     const __m128i q = _mm_loadu_si128((const __m128i*) qs);
     const __m128i m4 = _mm_set1_epi8(0x0F);
@@ -65,7 +50,7 @@ inline __m256i values32(const uint8_t* qs, const __m128i kv) {
     return _mm256_set_m128i(_mm_unpackhi_epi64(lo, hi), _mm_unpacklo_epi64(lo, hi));
 }
 
-inline float hsum8(const __m256 x) {   // ggml's hsum_float_8
+inline float hsum8(const __m256 x) {
     __m128 res = _mm256_extractf128_ps(x, 1);
     res = _mm_add_ps(res, _mm256_castps256_ps128(x));
     res = _mm_add_ps(res, _mm_movehl_ps(res, res));
@@ -73,12 +58,10 @@ inline float hsum8(const __m256 x) {   // ggml's hsum_float_8
     return _mm_cvtss_f32(res);
 }
 
-constexpr int kMaxBlocks = 64;   // rows of up to 4096 values (n_embd 2560)
-// tokens per pass: the pool's MAXT, so a window is one pass. Spilled accumulators cost less than another pass over
-// the weights: one expert's gate+up, 8 tokens, 0.415 ms in passes of 4 + 4, 0.352 in one of 8 (5 6 7 alike)
+constexpr int kMaxBlocks = 64;
 constexpr int kMaxW = 8;
 
-struct Acts {   // per token and block, the two Q8_0 blocks' scales; built once per call, reused by every row
+struct Acts {
     int nt = 0, nb = 0;
     const block_q8_0* y[kMaxW] = {};
     float dy[kMaxW * kMaxBlocks * 2];
@@ -102,8 +85,6 @@ inline void row_dot(const uint8_t* row, const Acts& a, float* res) {
         if (prefetch_ahead > 0) _mm_prefetch((const char*) (x + ib) + prefetch_ahead, _MM_HINT_T0);
         const __m256i v01 = values32(x[ib].qs, kv), v23 = values32(x[ib].qs + 16, kv);
         const __m256i a01 = _mm256_sign_epi8(v01, v01), a23 = _mm256_sign_epi8(v23, v23);
-        // lanes 0-3 ue4m3(d[0]), 4-7 d[1] (and d[2], d[3]): times a broadcast d_q8, each lane is ggml's scalar
-        // ue4m3(d[s]) * d_q8, rounded the same
         const __m256 u01 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[1]]), _mm_set1_ps(kUe4m3.v[x[ib].d[0]]));
         const __m256 u23 = _mm256_set_m128(_mm_set1_ps(kUe4m3.v[x[ib].d[3]]), _mm_set1_ps(kUe4m3.v[x[ib].d[2]]));
         for (int t = 0; t < NT; ++t) {
@@ -129,7 +110,7 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, const Acts& a, f
     for (int r = r0; r < r1; ++r) {
         row_dot<NT>(blob + (size_t) r * gu_row, a, g);
         row_dot<NT>(blob + up_off + (size_t) r * gu_row, a, u);
-        for (int t = 0; t < NT; ++t) {   // native_gu_rows' ggml path, operation for operation
+        for (int t = 0; t < NT; ++t) {
             const float gs = g[t] * sg, us = u[t] * su;
             ff[t][r] = (gs / (1.f + std::exp(-gs))) * us;
         }
@@ -145,7 +126,6 @@ void dot_rows(const uint8_t* w, size_t row_bytes, const Acts& a, float* const* o
     }
 }
 
-// windows wider than kMaxW (not from the pool) run in balanced slices of at most kMaxW
 template <typename F>
 inline void slices(int nt, F&& run) {
     const int k = (nt + kMaxW - 1) / kMaxW;
@@ -156,7 +136,7 @@ inline void slices(int nt, F&& run) {
     }
 }
 
-}  // namespace
+}
 
 bool nvfp4_256_fits(int n) { return n % QK_NVFP4 == 0 && n / QK_NVFP4 <= kMaxBlocks; }
 
@@ -196,4 +176,4 @@ void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const
     });
 }
 
-}  // namespace strata::kernels::cpu
+}
