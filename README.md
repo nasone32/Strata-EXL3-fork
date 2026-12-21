@@ -4,9 +4,13 @@
 
 # Strata EXL3
 
-Run **Qwen4-35B-A3B EXL3**, **Qwen3.8-Flash-Next EXL3**, and **Tencent Hy4-Flash EXL3**
+Run **Qwen4-35B-A3B EXL3**, **Qwen3.8-Flash-Next EXL3**, **NemoChonk Nano 95B-A7B EXL3-INT8** and **Tencent Hy4-Flash EXL3**
 on a PC using one or two AMD graphics cards plus system RAM. Includes a browser chat UI
 and an OpenAI- and Anthropic-compatible HTTP API on port `8085`.
+
+**Running NemoChonk Nano 95B-A7B?** Read the [NemoChonk section](#nemochonk)
+before copying a Qwen command. It uses the same launcher and HIP build as
+Qwen3.8, with a different tokenizer, slot limit and set of supported flags.
 
 This is [nasone32's fork](https://github.com/nasone32/Strata-EXL3-fork) of
 [Strata](https://github.com/Niko1221/Strata), building on
@@ -34,6 +38,7 @@ or `config.json` files from different downloads.
 
 | Model / Drafter | Tested EXL3 Checkpoint | Notes |
 | --- | --- | --- |
+| **NemoChonk Nano 95B-A7B Preview** | [EXL3-INT8 3.25 bpw](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8/tree/3.25bpw) | [NemoChonk setup](#nemochonk) · bundled MTP and Tekken tokenizer · Linux wave32 HIP |
 | **Qwen4-35B-A3B** | [`ProCreations/Qwen4-35B-A3B-EXL3-3.05bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-3.05bpw) | `3.19 bpw` overall (~11.5 GiB routed experts + 15.7 GB 128-D PLE n-gram table); **includes bundled EXL3 MTP & tokenizer** (fits 100% of experts in 1× 24 GB VRAM!) |
 | **Qwen4-35B-A3B** | [`ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw) | `4.62 bpw` overall (~16.4 GiB routed experts + 15.7 GB 128-D PLE n-gram table); **includes bundled EXL3 MTP & tokenizer** |
 | **Qwen3.8-Flash-Next** | [EXL3 3.05 bpw (`3.05bpw_h5_ng5`)](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/3.05bpw_h5_ng5) | ~42.7 GiB routed experts + n-gram table |
@@ -86,7 +91,7 @@ cmake --build build-qwen4-exl3-hip --target strata -j4
 extracts the checkpoint's bundled `mtp.*` EXL3 tensors into `<model>/mtp-rt` with zero extra
 downloads needed.)*
 
-### 3. Build Qwen3.8-Flash-Next EXL3 (`build-hip-exl3/strata`)
+### 3. Build Qwen3.8-Flash-Next EXL3 or NemoChonk (`build-hip-exl3/strata`)
 
 ```sh
 cmake -S . -B build-hip-exl3 -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -555,6 +560,94 @@ expert trellises in RAM with **zero extra RAM overhead and zero disk files**:
   slots to GPU); the `3.56 bpw` checkpoint uses Native tile order for its half-rate K3.5 experts.
 
 ---
+
+## NemoChonk
+
+### Download the supported quant
+
+On Linux with AMD ROCm, follow **[Build Once](#build-once), steps 1 and 3**.
+**[Download NemoChonk Nano 95B-A7B Preview EXL3-INT8 3.25 bpw from kusuriya-labs](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8/tree/3.25bpw)**.
+This is the only supported quant. Check the model license, then save all
+six shards, the index, metadata, `tekken.json` and `SHA256SUMS` in one
+directory (about 40 GiB). MTP is bundled. From the repository root,
+set `MODEL` to your download directory and verify the files:
+
+```sh
+MODEL="$HOME/models/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8-3.25bpw"
+(cd "$MODEL" && sha256sum -c SHA256SUMS)
+```
+
+### Start on one or two GPUs
+
+Choose **one** launcher. Both use `--family mistral5`, one slot, 65536
+context, Q8 KV and bundled MTP. They set `--prefill 4096 --spec 2` based
+on the [RX 7900 XTX measurements](mistral_qwen_comparison/13_prefill_dma.md).
+The table below gives the generic `run-peer.sh --family mistral5` defaults.
+
+```sh
+LAUNCH=./examples/nemochonk-exl3-1gpu.sh
+# For a P2P-capable pair, use this instead:
+# LAUNCH=./examples/nemochonk-exl3-2gpu-peer.sh
+"$LAUNCH" --model-dir "$MODEL" --dry-run
+"$LAUNCH" --model-dir "$MODEL"
+```
+
+Open **http://127.0.0.1:8085** after startup. Check `curl http://127.0.0.1:8085/v1/models`
+from a second terminal. The examples reserve 640 MiB on headless GPU 0
+and 1700 MiB on display GPU 1. Pass `--reserve 1700` if GPU 0 drives
+the display. On one 24 GiB RX 7900 XTX the 4096 profile used a 22.11 GiB
+host arena; leave additional RAM for the server, KV and OS. On two
+GPUs, if peer access fails, switch to the one-GPU launcher.
+
+For the long-context profile, append `--max-context 500000 --kv-resident 131072`.
+Start with one slot and check available RAM before increasing `--parallel`.
+
+### Optional image input
+
+Use only the [ggml-org Q8_0 projector](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf)
+(about 1.8 GiB). The text weights stay EXL3-INT8. Skip this section for
+text-only serving. Stop the previous server before restarting with vision.
+
+```sh
+PROJ=mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+.venv/bin/python -m pip install -U huggingface_hub
+.venv/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF "$PROJ" --local-dir "$MODEL"
+LLAMA_DIR="$PWD/build-hip-exl3/_deps/strata_llamacpp-src"
+cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DLLAMA_DIR="$LLAMA_DIR" -DSTRATA_VISION_HIP=OFF
+cmake --build build-vision --target strata-vision -j4
+"$LAUNCH" --model-dir "$MODEL" --vision cpu --mmproj "$MODEL/$PROJ"
+```
+
+If you built with `-DSTRATA_GGML_DIR`, set `LLAMA_DIR` to that same
+llama.cpp checkout. CPU image encoding uses `strata-vision` without PyTorch.
+For GPU encoding and troubleshooting, see the [AMD setup guide](docs/AI_SETUP_EXL3_AMD.md#nemochonk).
+
+### Launcher options
+
+| Setting | NemoChonk launcher |
+| --- | --- |
+| Context and prefill | `--max-context 65536` (minimum 256). `--prefill 1..8192`; `auto` selects the family default **512**. For long prompts on one RX 7900 XTX, [try `--prefill 4096`](mistral_qwen_comparison/13_prefill_dma.md). |
+| KV and streaming | `--kv q8_0` (alias `q8`) by default; `--kv fp32` for full precision. Omit `--kv-resident` for automatic placement, use `0` to disable streaming, or `>=256` with Q8. |
+| Drafting | Bundled `--draft mtp --spec 4`; MTP depth capped at 3. Alternative: `--draft suffix`. `--spec 0` disables drafting; supported range `0..7`. |
+| Concurrent requests | `--parallel 1..4` (`--slots` and `--batch` are aliases). `--batch-mtp` requires MTP and 2–4 slots. Disk sessions require one slot. |
+| Prompt cache | `--prompt-cache 0..64` and `--prompt-cache-every 0..10000000` (defaults `12` and `4096`). |
+| Cold experts | `--cpu auto\|on\|off`. Default `auto` shares RAM misses between GPU and AVX-512BW or AVX2 on one GPU. For a fixed cap use `--cpu on --cpu-threads 14 --cpu-experts 2`. See [placement and results](mistral_qwen_comparison/12_nemochonk_arena_cpu.md). |
+| Images | `--vision yes` uses CPU. Select `gpu` or `peer` explicitly for GPU encoding. Use `--mmproj FILE` and `--vision-exe PATH` for `strata-vision`. |
+| Sampling | `--temperature 1 --top-p 1 --top-k 0 --min-p 0.005`. Zero disables top-k. |
+| Reasoning | `--reasoning-effort none\|low\|high\|max` (checkpoint default or `high`); `--reasoning-preserve on\|off` defaults to `on`. |
+
+Omit Qwen's `--resident`, `--expert-cache`, `--experts`, repacking,
+PLE, QSA, control-vector and external drafter options. For two GPUs use
+`--peer-device 1` instead of `--layer-split`, `--peer-slots` or `--peer-prefill-pipe`.
+Expert parallelism is selected automatically on a compatible `gfx1100`
+pair and requires a working peer link. `--peer-p2p auto` checks
+both directions; `on` still requires verified transfers.
+
+Explicit flags override legacy `STRATA_M5_KV_Q8` and `STRATA_M5_MTP` settings.
+With neither flags nor environment overrides, the **direct binary** retains
+`--max-context 16384 --kv fp32 --draft suffix` and reserves `640/1700` MiB.
+See [native options and measurements](docs/MISTRAL5_HIP.md).
 
 ## MiMo-V2.6-Flash-MOPD (Experimental)
 

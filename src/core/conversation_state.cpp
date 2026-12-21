@@ -133,6 +133,7 @@ bool conversation_session_sizes(const ModelGeometry& g, const SessionState& ss, 
     if (ss.gdn_alloc < 0 || ss.gdn_alloc > n_gdn || ss.qsa_ord0 < 0 || ss.qsa_alloc < 0 ||
         ss.qsa_ord0 > n_qsa || ss.qsa_alloc > n_qsa - ss.qsa_ord0)
         return fail(error, "invalid session layer carve");
+
     z.gdn = n_gdn > 0 ? z.gdn / (size_t) n_gdn * (size_t) ss.gdn_alloc : 0;
     return true;
 }
@@ -152,6 +153,7 @@ bool conversation_checkpoint_validate(const ConversationCheckpoint& c, const Ses
 #if defined(STRATA_GPU_METAL)
 }
 namespace strata::metal_engine {
+
 bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, std::string& error);
 bool window_checkpoint_restore(const strata::core::ConversationCheckpoint& c, std::string& error);
 }
@@ -209,6 +211,35 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
     return sync(error);
+}
+
+bool conversation_running_state_copy_direct(const SessionState& src, SessionState& dst,
+                                            const ModelGeometry& g, size_t tokens, std::string& error) {
+#if defined(STRATA_GPU_METAL)
+    (void) src; (void) dst; (void) g; (void) tokens;
+    error = "direct running-state copy unsupported on Metal";
+    return false;
+#endif
+    ConversationStateSizes zs, zd;
+    if (!checkpoint_targets(src, g, tokens, zs, error) ||
+        !checkpoint_targets(dst, g, tokens, zd, error)) return false;
+    if (zs.gdn != zd.gdn || zs.ple != zd.ple || zs.tail != zd.tail ||
+        zs.dead != zd.dead || zs.block_pos != zd.block_pos ||
+        owned_qsa(src) != owned_qsa(dst)) {
+        return fail(error, "incompatible running-state targets for direct copy");
+    }
+    if (!copy(dst.gdn_state, src.gdn_state, zs.gdn, error)) return false;
+    if (src.ple_hist && dst.ple_hist && !copy(dst.ple_hist, src.ple_hist, zs.ple, error)) return false;
+    for (size_t j = 0; j < owned_qsa(src); ++j) {
+        const auto& s_st = owned(src, j);
+        const auto& d_st = owned(dst, j);
+        if (!copy(d_st.idx_tail, s_st.idx_tail, zs.tail, error) ||
+            !copy(d_st.idx_dead, s_st.idx_dead, zs.dead, error) ||
+            !copy(d_st.idx_block_pos, s_st.idx_block_pos, zs.block_pos, error)) return false;
+    }
+    dst.ple_prev[0] = src.ple_prev[0];
+    dst.ple_prev[1] = src.ple_prev[1];
+    return true;
 }
 
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,
@@ -269,6 +300,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 ConversationKvReuse reuse, size_t* reused_bytes) {
     size_t estimate = 0;
     if (!conversation_snapshot_capture_bytes(reuse, view, ss, g, draft, estimate, error) || !sync(error)) return false;
+
     SavedConversation captured;
     captured.geometry = geometry_key(g);
     captured.layer_lo = ss.layer_lo; captured.layer_hi = ss.layer_hi;
@@ -283,6 +315,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
     for (size_t j = 0; j < layers; ++j)
         if (!conversation_kv_save(captured.kv[j], owned(ss, j), g, upto, true, error,
                                   unchanged, reused_bytes)) return false;
+
     if (draft && !conversation_kv_save(captured.kv.back(), *draft, g, upto, false, error,
                                        std::max<int64_t>(0, unchanged - 1), reused_bytes)) return false;
     image = std::move(captured);
@@ -346,6 +379,7 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
     if (!image.live.stage_parts.empty())
         return fail(error, "a running checkpoint's stage parts belong in the stage images, not in live.stage_parts");
     if (image.geometry != geometry_key(g)) return fail(error, "incompatible runtime geometry");
+
     if (image.layer_lo != ss.layer_lo || image.layer_hi != ss.layer_hi)
         return fail(error, "snapshot from another session layer range");
     const ConversationView view{image.live.ids, image.live.imgs, image.checkpoints, image.cvec};
@@ -387,6 +421,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 }
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& ss, const ModelGeometry& g,
                                     const QsaState& draft, std::string& error) {
+
     if (!image.stage_images.empty()) return fail(error, "a layer split's image restored as a single session");
     return conversation_snapshot_validate(image, ss, g, &draft, error);
 }

@@ -40,6 +40,7 @@ __global__ void peer_output_copy_kernel(const Exl3PeerOutputRecord* frame,const 
     const int source=frame->rank[i/embd];
     if(source>=0) parts[i]=__half2float(__ushort_as_half(rows[(long)source*embd+i%embd]));
 }
+
 __global__ void peer_output_wait_scatter_kernel(const Exl3PeerOutputRecord* frame, const uint16_t* rows,
                                               float* parts, int embd, const uint32_t* skip, uint32_t ring) {
     if (skip && *(const volatile uint32_t*)skip == ring) return;
@@ -132,6 +133,7 @@ __device__ __forceinline__ uint32_t p2p_load32_acq(const uint32_t* p) {
     return v;
 #endif
 }
+
 __device__ __forceinline__ uint32_t p2p_load32_rlx(const uint32_t* p) {
 #if defined(__HIP_PLATFORM_AMD__)
     return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
@@ -567,6 +569,7 @@ __global__ void widen_kernel(const uint16_t* __restrict__ s, float* __restrict__
 
 __global__ void had_rows_kernel(float* __restrict__ w, int k, int n) {
     (void)k;
+
     int rb = blockIdx.y, c = blockIdx.x;
     float b[HAD];
     for (int i = 0; i < HAD; ++i) b[i] = w[(long)(rb * HAD + i) * n + c];
@@ -658,6 +661,7 @@ void exl3_reconstruct_weight(const uint16_t* trellis, int ki, int nj, int bits, 
 }
 
 namespace {
+
 bool band8_matrix_valid(const Exl3Mat& m) {
     return m.layout == Exl3TrellisLayout::Band8 &&
         m.trellis && m.suh && m.svh && ((uintptr_t) m.trellis % 4 == 0) &&
@@ -666,11 +670,13 @@ bool band8_matrix_valid(const Exl3Mat& m) {
         (((m.bits >= 2 && m.bits <= 4) && (m.frac == 0 || m.frac == 1)) ||
          (m.bits == 5 && m.frac == 0));
 }
+
 template <typename F>
 void band8_dispatch(bool band8, F&& body) {
     if (band8) body(std::true_type{});
     else body(std::false_type{});
 }
+
 Exl3TrellisLayout checked_uniform_layout(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat* down,
                                          int count, const char* what) {
     const Exl3TrellisLayout layout = gate[0].layout;
@@ -796,8 +802,10 @@ void gemv_launch(const uint16_t* x, const uint16_t* suh, const uint16_t* svh, co
                  const int* d_pinv, cudaStream_t st, int frac = 0) {
     int k = ki * 16, n = nj * 16, words = 16 * bits + 8 * frac;
     prescale_had_kernel<<<k / HAD, HAD, 0, st>>>(x, suh, d_xh);
+
     int gy = 1;
     while (gy < 16 && ((nj + GEMV_T - 1) / GEMV_T) * gy < 256 && ki >= (gy + 1) * 16) ++gy;
+
     static const int gy_env = [] {
         const char* e = std::getenv("STRATA_EXL3_GEMV_GY");
         const int v = e != nullptr ? std::atoi(e) : 0;
@@ -812,6 +820,7 @@ void gemv_launch(const uint16_t* x, const uint16_t* suh, const uint16_t* svh, co
 }
 
 namespace {
+
 struct GemvWs { float* xh = nullptr; float* z = nullptr; int* pinv = nullptr; uint16_t* x16 = nullptr; uint16_t* y16 = nullptr;
                 int cxh = 0, cz = 0, cx16 = 0, cy16 = 0; };
 GemvWs g_ws;
@@ -876,6 +885,7 @@ __global__ void prescale_batched_kernel(const uint16_t* __restrict__ x, long x_s
     __shared__ float b[HAD];
     int e = blockIdx.y, t = threadIdx.x, idx = blockIdx.x * HAD + t;
     if constexpr (Masked) { if (mats[e].trellis == nullptr) return; }
+
     if (zero != nullptr) {
         const long stride = (long) gridDim.x * gridDim.y * HAD;
         for (long i = (long) (blockIdx.y * gridDim.x + blockIdx.x) * HAD + t; i < nz; i += stride) zero[i] = 0.0f;
@@ -889,6 +899,7 @@ __global__ void prescale_batched_kernel(const uint16_t* __restrict__ x, long x_s
     }
     const float v = b[t] * 0.08838834764831845f;
     xh[(long)e * k + idx] = v;
+
     if (xh16 != nullptr) xh16[(long)e * k + idx] = __half_as_ushort(__float2half_rn(v));
 }
 
@@ -908,6 +919,7 @@ __global__ void __launch_bounds__(256, 6) gemv_batched_kernel(const float* __res
     int tt[16];
     #pragma unroll
     for (int r = 0; r < 16; ++r) tt[r] = pinv[r * 16 + c];
+
     const int nw = (16 * bits + 8 * frac) / 2;
     int wo[16];
     #pragma unroll
@@ -925,6 +937,7 @@ __global__ void __launch_bounds__(256, 6) gemv_batched_kernel(const float* __res
         #pragma unroll
         for (int t = 0; t < T; ++t) {
             int j = blockIdx.x + t * gridDim.x;
+
             if constexpr (Band8)
                 twp[t] = (j < nj) ? (const uint32_t*) (trellis + (((size_t) (j / 8) * ki + i) * 8 + j % 8) * words) : nullptr;
             else
@@ -997,6 +1010,7 @@ __global__ void silu_batched_kernel(const uint16_t* __restrict__ g, const uint16
 namespace {
 
 __device__ __forceinline__ uint32_t rdna_hash16_lo(uint32_t src) {
+
     uint32_t r, p;
     asm ("v_pk_mul_lo_u16 %0, %1, %2 op_sel_hi:[0,1]" : "=v"(r) : "v"(src), "s"(0x83DC0000u));
     asm ("v_mad_u32_u16 %0, %1, %2, %3" : "=v"(p) : "v"(src), "s"(0xD12Du), "v"(r));
@@ -1004,6 +1018,7 @@ __device__ __forceinline__ uint32_t rdna_hash16_lo(uint32_t src) {
 }
 
 __device__ __forceinline__ uint32_t rdna_funnel(uint32_t lo, uint32_t hi, uint32_t shift) {
+
     return __funnelshift_r(lo, hi, shift);
 }
 
@@ -1094,6 +1109,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
         const uint16_t* xu = x_silu_mul + row * x_stride;
         const uint16_t* suh = mats[e].suh;
         const int half = threadIdx.x >> 7, t = threadIdx.x & (HAD - 1);
+
         part_k0 = (ki * (blockIdx.y * 16)) / ns;
         part_k1 = (ki * (blockIdx.y * 16 + 16)) / ns;
         const int hb0 = (part_k0 * 16) / HAD, hb1 = ((part_k1 * 16 - 1) / HAD) + 1;
@@ -1104,6 +1120,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
             if (live) {
                 const int idx = hb * HAD + t;
                 if constexpr (FusedSilu) {
+
                     const float gv = dh2f(xe[idx]);
                     const float s = gv / (1.0f + expf(-gv));
                     const uint16_t h = __half_as_ushort(__float2half_rn(s * dh2f(xu[idx])));
@@ -1128,6 +1145,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
         __syncthreads();
         xhe = slice - part_k0 * 16;
     }
+
     const int t0_run = 32 * (c & 7) + 4 * (c >> 3);
     RdnaRun run[4][2];
     const bool wide = bits > 5;
@@ -1148,6 +1166,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
             run[q][1] = rdna_span(nw, B0 + 2 * bits, B0 + 3 * bits);
         }
     }
+
     int tt[16], wo[16];
     if (cb != 2) {
         #pragma unroll
@@ -1188,6 +1207,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
             }
         }
     } else if (RDNA == 1) {
+
         for (int i = k0; i < k1; ++i) {
             const uint32_t* twp[T];
             #pragma unroll
@@ -1207,6 +1227,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
                     if (!wide)
                         f[t][q] = rdna_funnel(twp[t][run[q][0].whi], twp[t][run[q][0].wlo], run[q][0].sh);
                     else {
+
                         f[t][q] = rdna_funnel(twp[t][run[q][0].whi], twp[t][run[q][0].wlo], run[q][0].sh);
                     }
                 }
@@ -1236,6 +1257,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
             }
         }
     } else {
+
         for (int i = k0; i < k1; ++i) {
             const uint32_t* twp[T];
             #pragma unroll
@@ -1269,6 +1291,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
                             w89 = rdna_mul1_pair(rdna_hash16_lo(f >> rdna_run_shift(p0, 2, bits, frac)),
                                                  rdna_hash16_lo(f >> rdna_run_shift(p0, 3, bits, frac)));
                         } else {
+
                         w01 = rdna_mul1_pair(rdna_hash16_lo(f >> (3 * bits)), rdna_hash16_lo(f >> (2 * bits)));
                         w89 = rdna_mul1_pair(rdna_hash16_lo(f >> bits), rdna_hash16_lo(f));
                         }
@@ -1302,6 +1325,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
         }
     }
     if constexpr (FusedOut) {
+
         __syncthreads();
         __threadfence();
         __shared__ int arrival;
@@ -1312,6 +1336,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
         if (arrival != target - 1) return;
         __threadfence();
         if (threadIdx.x == 0) counters[e * (nj / 8) + (blockIdx.x >> 1)] = 0;
+
         __shared__ float b2[HAD];
         const int idx = (blockIdx.x >> 1) * HAD + threadIdx.x;
         const int n = nj * 16, parts = (int) gridDim.y;
@@ -1335,7 +1360,7 @@ __global__ void __launch_bounds__(256, 4) gemv_batched_rdna_kernel(const float* 
     }
 }
 
-__global__ void dense_had_in_kernel(const float* __restrict__ x, long x_stride, const uint16_t* __restrict__ suh,
+__device__ __forceinline__ void dense_had_in_tile(const float* __restrict__ x, long x_stride, const uint16_t* __restrict__ suh,
                                     float* __restrict__ xh, int k) {
     __shared__ float b[HAD];
     const int t = threadIdx.x, idx = blockIdx.x * HAD + t, row = blockIdx.y;
@@ -1348,17 +1373,24 @@ __global__ void dense_had_in_kernel(const float* __restrict__ x, long x_stride, 
     xh[(long) row * k + idx] = b[t] * 0.08838834764831845f;
 }
 
+__global__ void dense_had_in_kernel(const float* x, long stride, const uint16_t* suh, float* xh, int k) {
+    dense_had_in_tile(x,stride,suh,xh,k);
+}
+
 template <int T, int M>
-__global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __restrict__ xh,
+__device__ __forceinline__ void gemv_dense_mr_tile(const float* __restrict__ xh,
                                    const uint16_t* __restrict__ trellis, const uint16_t* __restrict__ svh,
                                    const int* __restrict__ pinv, int ki, int nj, int bits, int cb,
                                    float* __restrict__ z, float* __restrict__ y, long y_stride,
-                                   int rows_valid, int* __restrict__ counters, int n_out = 0, int frac = 0) {
+                                   int rows_valid, int* __restrict__ counters, int n_out, int frac,
+                                   int bx, int by, int parts) {
     const int c = threadIdx.x & 15, sub = threadIdx.x >> 4;
-    const int ns = gridDim.y * 16;
-    const int cid = blockIdx.y * 16 + sub;
+    const int ns = parts * 16;
+    const int cid = by * 16 + sub;
     const int k0 = (ki * cid) / ns, k1 = (ki * (cid + 1)) / ns;
+
     const int words = 16 * bits + 8 * frac, nw = words / 2, n = nj * 16;
+
     const float* xrow[M];
     #pragma unroll
     for (int r = 0; r < M; ++r) xrow[r] = xh + (long) (r < rows_valid ? r : rows_valid - 1) * (ki * 16);
@@ -1387,10 +1419,12 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
             wo[r] = (i0 % nw) | ((i1 % nw) << 8) | (((i1 + 1) * 32 - b2) << 16);
         }
     }
+
     int wf[16];
     if (cb == 2 && frac != 0) {
         #pragma unroll
         for (int r = 0; r < 16; ++r) {
+
             const int b0 = window_end(t0_run + 8 * ((r >> 1) & 3) + ((r & 1) + ((r >> 3) << 1)), bits, 1) - 16 + nw * 32;
             const int b2 = b0 + 16;
             const int i0 = b0 >> 5, i1 = (b2 - 1) >> 5;
@@ -1406,7 +1440,7 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
         const uint32_t* twp[T];
         #pragma unroll
         for (int t = 0; t < T; ++t) {
-            const int j = blockIdx.x * T + t;
+            const int j = bx * T + t;
             twp[t] = (j < nj) ? (const uint32_t*) (trellis + (long) (i * nj + j) * words) : nullptr;
         }
         if (cb != 2) {
@@ -1425,6 +1459,7 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
                 }
             }
         } else {
+
             if (frac != 0) {
                 #pragma unroll
                 for (int r = 0; r < 16; ++r) {
@@ -1476,6 +1511,7 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
             }
         }
     }
+
     __shared__ float red[T][16][16];
     #pragma unroll
     for (int r2 = 0; r2 < M; ++r2) {
@@ -1485,28 +1521,28 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
         if (sub == 0) {
             #pragma unroll
             for (int t = 0; t < T; ++t) {
-                const int j = blockIdx.x * T + t;
+                const int j = bx * T + t;
                 if (j >= nj) break;
                 float s = 0;
                 #pragma unroll
                 for (int k2 = 0; k2 < 16; ++k2) s += red[t][k2][c];
-                z[((long) blockIdx.y * M + r2) * n + j * 16 + c] = s;
+                z[((long) by * M + r2) * n + j * 16 + c] = s;
             }
         }
         __syncthreads();
     }
+
     __threadfence();
     __shared__ int arrival;
     if (threadIdx.x == 0)
-        arrival = (int) atomicAdd(&counters[blockIdx.x >> 1], 1u);
+        arrival = (int) atomicAdd(&counters[bx >> 1], 1u);
     __syncthreads();
-    const int target = 2 * (int) gridDim.y;
+    const int target = 2 * parts;
     if (arrival != target - 1) return;
     __threadfence();
-    if (threadIdx.x == 0) counters[blockIdx.x >> 1] = 0;
+    if (threadIdx.x == 0) counters[bx >> 1] = 0;
     __shared__ float b2[HAD];
-    const int parts = (int) gridDim.y;
-    const int seg0 = (blockIdx.x >> 1) * HAD;
+    const int seg0 = (bx >> 1) * HAD;
     for (int r2 = 0; r2 < rows_valid; ++r2) {
         float value = 0;
         if (threadIdx.x < HAD) {
@@ -1531,6 +1567,32 @@ __global__ void __launch_bounds__(256, 2) gemv_dense_mr_kernel(const float* __re
     }
 }
 
+template<int T, int M>
+__global__ void __launch_bounds__(256,2) gemv_dense_mr_kernel(const float* xh,const uint16_t* tr,
+        const uint16_t* svh,const int* pinv,int ki,int nj,int bits,int cb,float* z,float* y,
+        long stride,int rows,int* counters,int n_out,int frac) {
+    gemv_dense_mr_tile<T,M>(xh,tr,svh,pinv,ki,nj,bits,cb,z,y,stride,rows,counters,n_out,frac,
+                            blockIdx.x,blockIdx.y,gridDim.y);
+}
+
+struct Dense6Group {
+    const uint16_t *tr[4], *su[4], *sv[4];
+    float *xh[4], *z[4], *y[4];
+    int *cnt[4], nj[4], parts[4], end[4];
+};
+__global__ void dense6_many_in(const float* x,int width,Dense6Group g) {
+    const int i=blockIdx.z;
+    dense_had_in_tile(x,width,g.su[i],g.xh[i],width);
+}
+template<int M>
+__global__ void __launch_bounds__(256,2) dense6_many(int ki,int rows,Dense6Group g) {
+    int t=blockIdx.x;
+    const int i=(t>=g.end[0])+(t>=g.end[1])+(t>=g.end[2]);
+    if (i) t-=g.end[i-1];
+    const int p=g.parts[i];
+    gemv_dense_mr_tile<GEMV_T,M>(g.xh[i],g.tr[i],g.sv[i],nullptr,ki,g.nj[i],6,2,g.z[i],
+            g.y[i],g.nj[i]*16,rows,g.cnt[i],0,0,t/p,t%p,p);
+}
 }
 #else
 namespace {
@@ -1571,6 +1633,7 @@ __global__ void prescale_grouped_kernel(const uint16_t* __restrict__ x, long x_s
             __syncthreads();
         }
         xh[(long) (first + m) * k + idx] = b[t] * 0.08838834764831845f;
+
         __syncthreads();
     }
 }
@@ -1601,6 +1664,7 @@ __global__ void __launch_bounds__(256, 6) gemv_grouped_kernel(const float* __res
         const int i0 = b0 >> 5, i1 = (b2 - 1) >> 5;
         wo[r] = (i0 % nw) | ((i1 % nw) << 8) | (((i1 + 1) * 32 - b2) << 16);
     }
+
     const float* xrow = xh + (long) first * (ki * 16);
     float acc[T][MAX_ROWS];
     #pragma unroll
@@ -1640,6 +1704,7 @@ __global__ void __launch_bounds__(256, 6) gemv_grouped_kernel(const float* __res
             }
         }
     }
+
     __shared__ float red[T][16][16];
     #pragma unroll
     for (int m = 0; m < MAX_ROWS; ++m) {
@@ -1689,6 +1754,7 @@ __global__ void __launch_bounds__(256, 4) gemv_grouped_rdna_kernel(const float* 
     const float* xrow = xh + (long) first * (ki * 16);
     int row_stride = ki * 16;
     if constexpr (Fused) {
+
         extern __shared__ float slices[];
         __shared__ float bfly[2][HAD];
         const int pk0 = ki * (int) blockIdx.y / (int) gridDim.y;
@@ -1823,6 +1889,7 @@ __global__ void __launch_bounds__(256, 4) gemv_grouped_rdna_kernel(const float* 
         __syncthreads();
     }
     if constexpr (Fused) {
+
         constexpr int segment_blocks = (HAD / 16) / T;
         const int segment = blockIdx.x / segment_blocks;
         __threadfence();
@@ -1863,6 +1930,7 @@ __global__ void postscale_grouped_kernel(const float* __restrict__ z, const Exl3
                                          const int* __restrict__ gfirst, const int* __restrict__ grows,
                                          uint16_t* __restrict__ y, int n, int parts) {
 #if defined(STRATA_WMMA_GFX11)
+
     const int g = blockIdx.y, tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
     const int base = blockIdx.x * HAD;
     const int first = gfirst[g], rows = grows[g];
@@ -1910,6 +1978,7 @@ __global__ void postscale_grouped_kernel(const float* __restrict__ z, const Exl3
 }
 
 #if defined(STRATA_WMMA_GFX11)
+
 __global__ __launch_bounds__(128) void postscale_swiglu_had_grouped_kernel(
         const float* __restrict__ z_gu, int total_routes,
         const Exl3Mat* __restrict__ gmats_gate, const Exl3Mat* __restrict__ gmats_up,
@@ -1973,7 +2042,6 @@ __global__ __launch_bounds__(128) void postscale_swiglu_had_grouped_kernel(
 
 }
 
-
 namespace {
 template <typename T> struct MoeBuffer {
     T* p = nullptr;
@@ -2008,9 +2076,11 @@ struct Exl3MoeWorkspace::Impl {
     MoeBuffer<float> group_y, group_reconstruct;
     MoeBuffer<uint16_t> wmma_x;
     MoeBuffer<Exl3Group> expert_groups;
+
     MoeBuffer<Exl3Group> recon_groups;
     MoeBuffer<uint16_t> recon_slab, recon_xpad, recon_gu, recon_h;
     MoeBuffer<float> recon_y;
+
     MoeBuffer<Exl3Mat> smallm_gate, smallm_up, smallm_down;
     MoeBuffer<int> smallm_first, smallm_rows;
     cublasHandle_t blas = nullptr;
@@ -2045,6 +2115,7 @@ void Exl3MoeWorkspace::reserve(int routes, int n_in, int n_ff, int n_out, bool i
     w.g.reserve(r * (size_t) n_ff); w.u.reserve(r * (size_t) n_ff); w.h.reserve(r * (size_t) n_ff);
     w.d.reserve(r * (size_t) n_out);
     w.xh.reserve(r * (size_t) std::max(n_in, n_ff));
+
     w.z.reserve(r * (size_t) std::max(n_ff, n_out));
     if (indexed) {
         const size_t gate_parts = ((size_t) n_in + 255) / 256;
@@ -2187,6 +2258,7 @@ uint16_t* moe_run_experts_dev(Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down, i
     float* d_xh = w.xh.p; float* d_z = w.z.p; int* d_pinv = w.pinv.p;
     int gy_g = (k / 16 + 15) / 16; if (gy_g < 1) gy_g = 1;
     int gy_d = (ff / 16 + 15) / 16; if (gy_d < 1) gy_d = 1;
+
     if (input_rows) {
         static const int cap = [] {
             const char* value = std::getenv("STRATA_EXL3_GEMV_SPLIT");
@@ -2194,11 +2266,13 @@ uint16_t* moe_run_experts_dev(Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down, i
         }();
         gy_g = std::min(gy_g, cap); gy_d = std::min(gy_d, cap);
     }
+
 #if defined(STRATA_WMMA_GFX11)
     const int rdna = rdna_level();
 #else
     static constexpr int rdna = 0;
 #endif
+
 #if defined(STRATA_WMMA_GFX11)
     const int fuse = input_rows != nullptr && rdna >= 1 ? [] {
         const char* value = std::getenv("STRATA_EXL3_FUSE");
@@ -2208,6 +2282,7 @@ uint16_t* moe_run_experts_dev(Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down, i
     static constexpr int fuse = 0;
 #endif
     const int actual_fuse = native ? 0 : fuse;
+
     uint16_t* d_xh16 = nullptr;
     int* d_counters = nullptr;
     if (rdna == 2 && fuse == 0) {
@@ -2218,6 +2293,7 @@ uint16_t* moe_run_experts_dev(Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down, i
         const size_t segs = std::max((size_t) ff, (size_t) n) / 128 + 1;
         if ((size_t) n_experts * segs > w.fuse_counters.capacity) {
             w.fuse_counters.reserve((size_t) n_experts * segs);
+
             if (cudaMemsetAsync(w.fuse_counters.p, 0, (size_t) n_experts * segs * sizeof(int), st) != cudaSuccess)
                 throw std::runtime_error("exl3: fused-epilogue counter zeroing failed");
         }
@@ -2227,9 +2303,11 @@ uint16_t* moe_run_experts_dev(Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down, i
                         bool is_down = false) {
 #if defined(STRATA_WMMA_GFX11)
         if (native) {
+
             const int items = (outputs / 128) * n_experts;
             const int ps = std::max(1, std::min(parts, std::min(ki16 / 8, (288 + items - 1) / items)));
             const int widest = ((ki16 / 8 + ps - 1) / ps) * 128;
+
             if (native_rates & 1)
                 band8_dispatch(band8, [&](auto b8) {
                     constexpr bool B8 = decltype(b8)::value;
@@ -2250,12 +2328,14 @@ uint16_t* moe_run_experts_dev(Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down, i
         const dim3 grid((outputs / 16 + GEMV_T - 1) / GEMV_T, parts, n_experts);
         size_t smem = 0;
         if (fuse) {
+
             int widest = 0;
             for (int p = 0; p < parts; ++p)
                 widest = std::max(widest, ((ki16 * (p + 1)) / parts - (ki16 * p) / parts) * 16);
             smem = (size_t) widest * 4;
         }
         if (input_rows) {
+
 #if defined(STRATA_WMMA_GFX11)
             if (fuse >= 2) {
                 const uint16_t* xin = x;
@@ -2342,6 +2422,7 @@ uint16_t* moe_run_experts_dev(Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down, i
     auto prescale = [&](const uint16_t* xin, long stride, Exl3Mat* mats, int kk, long nz,
                         const int* rows) {
         if (actual_fuse) return;
+
         prescale_batched_kernel<Masked><<<dim3(kk / HAD, n_experts), HAD, 0, st>>>(xin, stride, mats, d_xh, kk, d_z, nz, rows, d_xh16);
     };
     prescale(x, x_stride, d_gate, k, (long) n_experts * ff, input_rows);
@@ -2375,6 +2456,7 @@ uint16_t* moe_run_experts(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat*
             up[e].nj != gate[0].nj || down[e].ki != gate[0].nj || down[e].nj != down[0].nj)
             throw std::invalid_argument("exl3: mixed FFN dimensions");
     }
+
     const Exl3TrellisLayout layout = checked_uniform_layout(gate, up, down, n_experts, "FFN");
     const bool band8 = layout == Exl3TrellisLayout::Band8;
     if (band8)
@@ -2384,6 +2466,7 @@ uint16_t* moe_run_experts(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat*
                     throw std::invalid_argument(
                         "exl3: Band8 FFN weights need cb=mul1 K2/K2.5/K3/K4 at 128-multiple dims");
 #if defined(STRATA_WMMA_GFX11)
+
     if (rdna_level() >= 1)
         for (int e = 0; e < n_experts; ++e)
             for (const Exl3Mat* m : {&gate[e], &up[e], &down[e]})
@@ -2402,6 +2485,7 @@ uint16_t* moe_run_experts(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat*
     Exl3Mat* d_up = plan ? const_cast<Exl3Mat*>(plan->up) : w.up.p;
     Exl3Mat* d_down = plan ? const_cast<Exl3Mat*>(plan->down) : w.down.p;
     const size_t msz = (size_t) n_experts * sizeof(Exl3Mat);
+
     if (!plan && (cudaMemcpyAsync(d_gate, gate, msz, cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaMemcpyAsync(d_up, up, msz, cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaMemcpyAsync(d_down, down, msz, cudaMemcpyHostToDevice, st) != cudaSuccess)) {
@@ -2444,6 +2528,7 @@ void exl3_moe_ffn(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat* down, c
     auto& w = (workspace ? *workspace : fallback_moe_workspace(st)).implementation();
     float* d_weights = w.weights.p;
     (void)cudaMemcpyAsync(d_weights, weights, (size_t)n_experts * 4, cudaMemcpyHostToDevice, st);
+
     accum_out_kernel<<<(n + 255) / 256, 256, 0, st>>>(d_d, d_weights, n_experts, n, out);
 }
 
@@ -2465,6 +2550,7 @@ void exl3_moe_rows_slot_table(const Exl3Mat* d_gate_table, const Exl3Mat* d_up_t
         n_in <= 0 || n_in % 128 || n_ff <= 0 || n_ff % 128 || n_out <= 0 || n_out % 128)
         throw std::invalid_argument("exl3: invalid slot-table FFN arguments");
     const auto st = (cudaStream_t) stream;
+
     cudaStreamCaptureStatus capturing = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(st, &capturing) != cudaSuccess) capturing = cudaStreamCaptureStatusActive;
     if (capturing == cudaStreamCaptureStatusNone) {
@@ -2483,6 +2569,7 @@ void exl3_moe_rows_slot_table(const Exl3Mat* d_gate_table, const Exl3Mat* d_up_t
     gather_slot_mats_kernel<<<gb, 64, 0, st>>>(d_gate_table, d_slot_of_route, table_slots, w.gate.p, routes);
     gather_slot_mats_kernel<<<gb, 64, 0, st>>>(d_up_table, d_slot_of_route, table_slots, w.up.p, routes);
     gather_slot_mats_kernel<<<gb, 64, 0, st>>>(d_down_table, d_slot_of_route, table_slots, w.down.p, routes);
+
     uint16_t* rows = moe_run_experts_dev(w.gate.p, w.up.p, w.down.p, routes, x, st, workspace, (long) n_in,
                                          input_rows, n_in, n_ff, n_out, nullptr, 0,
                                          w.layout == Exl3TrellisLayout::Band8);
@@ -2520,6 +2607,7 @@ const uint16_t* exl3_moe_rows_masked(const Exl3Mat* gate, const Exl3Mat* up, con
 #if !defined(STRATA_WMMA_GFX11)
     native_rates = 0;
 #endif
+
     return moe_run_experts_dev<true>(const_cast<Exl3Mat*>(gate), const_cast<Exl3Mat*>(up),
         const_cast<Exl3Mat*>(down), routes, x, (cudaStream_t) stream, workspace,
         n_in, input_rows, n_in, n_ff, n_out, nullptr, native_rates,
@@ -2578,12 +2666,14 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
     float* d_xh = w.xh.p; float* d_z = w.z.p; int* d_pinv = w.pinv.p;
     int gy_g = (k / 16 + 15) / 16; if (gy_g < 1) gy_g = 1;
     int gy_d = (ff / 16 + 15) / 16; if (gy_d < 1) gy_d = 1;
+
     static const int cap = [] {
         const char* value = std::getenv("STRATA_EXL3_GEMV_SPLIT");
         return value ? std::max(1, std::min(16, std::atoi(value))) : std::numeric_limits<int>::max();
     }();
     gy_g = std::min(gy_g, cap); gy_d = std::min(gy_d, cap);
 #if defined(STRATA_WMMA_GFX11)
+
     if (rate_g | rate_u | rate_d) {
         static const bool announced = [] {
             std::fprintf(stderr, "exl3: native RDNA3 grouped GEMV (packed mul1 decode + fdot2, one decode per group)\n");
@@ -2605,6 +2695,7 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
                 else fn(std::integral_constant<int, 8>{}, std::false_type{});
             }
         };
+
         if (fused) {
             static const bool dual_gu_on = [] {
                 const char* e = std::getenv("STRATA_EXL3_DUAL_GU");
@@ -2613,6 +2704,7 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
             const size_t gu_part_need = 2 * (size_t) routes * (size_t) ps_g * (size_t) ff;
             if (dual_gu_on && ps_g == ps_u && w.partials.capacity >= gu_part_need &&
                 w.xh.capacity >= (size_t) routes * (size_t) ff) {
+
                 const int rate_gu = rate_g | rate_u;
                 const size_t smem_gu = (size_t) native_grouped_widest(k / 16, ps_g) * width * 2;
                 const dim3 grid_gu(ff / 128, ps_g, 2 * groups);
@@ -2736,7 +2828,9 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
         return d_d;
     }
 #endif
+
     if (fused) {
+
         static const int tiles = [] {
             const char* v = std::getenv("STRATA_EXL3_MULTIROW_TILES");
             return v && std::atoi(v) == 2 ? 2 : GEMV_T;
@@ -2780,6 +2874,7 @@ uint16_t* moe_run_experts_grouped_dev(const Exl3Mat* d_gate, const Exl3Mat* d_up
         project_fused(d_down, n, gy_d, ff / 16, true);
         return d_d;
     }
+
     const bool rdna = rdna_level() >= 1 && cb == 2;
     auto project = [&](const Exl3Mat* gmats, int outputs, int parts, uint16_t* out) {
         const dim3 grid((outputs / 16 + GEMV_T - 1) / GEMV_T, parts, groups);
@@ -2857,6 +2952,7 @@ bool exl3_native_grouped_plan(const Exl3Mat* gate, const Exl3Mat* up, const Exl3
                               int groups, int max_rows, bool armed, bool fused,
                               int rates[3], int parts[3]) {
     int local_rates[3] = {0, 0, 0}, local_parts[3] = {0, 0, 0};
+
     auto commit = [&](bool value) {
         for (int b = 0; b < 3; ++b) {
             rates[b] = value ? local_rates[b] : 0;
@@ -2866,6 +2962,7 @@ bool exl3_native_grouped_plan(const Exl3Mat* gate, const Exl3Mat* up, const Exl3
     };
     if (!armed || groups < 1 || max_rows < 1 || max_rows > 8 || !gate || !up || !down)
         return commit(false);
+
     const char* k5_env = std::getenv("STRATA_EXL3_NATIVE_GROUPED_K5");
     const int max_kbits = (k5_env && k5_env[0] == '1') ? 5 : 4;
     for (int g = 0; g < groups; ++g) {
@@ -2875,11 +2972,13 @@ bool exl3_native_grouped_plan(const Exl3Mat* gate, const Exl3Mat* up, const Exl3
             if (m.cb != 2 || (m.frac != 0 && m.frac != 1) ||
                 (m.frac ? (m.bits < 2 || m.bits > 4) : (m.bits < 2 || m.bits > max_kbits)))
                 return commit(false);
+
             local_rates[b] |= m.frac
                 ? (m.bits == 2 ? 2 : (m.bits == 3 ? 32 : 64))
                 : (m.bits == 2 ? 1 : m.bits == 3 ? 4 : m.bits == 4 ? 8 : 16);
         }
     }
+
     const int64_t k = (int64_t) gate[0].ki * 16, ff = (int64_t) gate[0].nj * 16,
                   n = (int64_t) down[0].nj * 16;
     const int64_t width = max_rows <= 2 ? max_rows : (max_rows <= 4 ? 4 : 8);
@@ -3003,6 +3102,7 @@ static uint16_t* moe_rows_grouped_impl(const Exl3Mat* gate, const Exl3Mat* up, c
     if (plan && (!plan->gate || !plan->up || !plan->down || !plan->first || !plan->rows))
         throw std::invalid_argument("exl3: invalid grouped FFN device plan");
     int max_rows = 1;
+
     {
         int prefix = 0, widest = 1;
         for (int g = 0; g < groups; ++g) {
@@ -3027,6 +3127,7 @@ static uint16_t* moe_rows_grouped_impl(const Exl3Mat* gate, const Exl3Mat* up, c
             up[g].nj != gate[0].nj || down[g].ki != gate[0].nj || down[g].nj != down[0].nj)
             throw std::invalid_argument("exl3: mixed grouped FFN dimensions");
     }
+
     const Exl3TrellisLayout layout = checked_uniform_layout(gate, up, down, groups, "grouped FFN");
     if (layout == Exl3TrellisLayout::Band8)
         for (int g = 0; g < groups; ++g)
@@ -3035,6 +3136,7 @@ static uint16_t* moe_rows_grouped_impl(const Exl3Mat* gate, const Exl3Mat* up, c
                     throw std::invalid_argument(
                         "exl3: Band8 grouped FFN weights need cb=mul1 K2/K2.5/K3/K4 at 128-multiple dims");
 #if defined(STRATA_WMMA_GFX11)
+
     if (rdna_level() >= 1)
         for (int g = 0; g < groups; ++g)
             for (const Exl3Mat* m : {&gate[g], &up[g], &down[g]})
@@ -3043,6 +3145,7 @@ static uint16_t* moe_rows_grouped_impl(const Exl3Mat* gate, const Exl3Mat* up, c
                         "exl3: STRATA_EXL3_RDNA decodes half-integer bitrates up to K 4.5 (mul1); "
                         "unset it for wider frac tiles");
 #endif
+
     int rate_g = 0, rate_u = 0, rate_d = 0, ps_g = 0, ps_u = 0, ps_d = 0;
 #if defined(STRATA_WMMA_GFX11)
     {
@@ -3063,6 +3166,7 @@ static uint16_t* moe_rows_grouped_impl(const Exl3Mat* gate, const Exl3Mat* up, c
                                     "-row slice of the route order");
     if (fused) {
         const char* f = std::getenv("STRATA_EXL3_FUSE");
+
         const int max_fused_rows = (rate_g | rate_u | rate_d) ? 8 : 4;
         if (rdna_level() != 1 || !f || std::atoi(f) != 3 || max_rows > max_fused_rows ||
             (!(rate_g | rate_u | rate_d) &&
@@ -3078,6 +3182,7 @@ static uint16_t* moe_rows_grouped_impl(const Exl3Mat* gate, const Exl3Mat* up, c
     auto& w = workspace.implementation();
     const cudaStream_t st = (cudaStream_t) stream;
     const size_t msz = (size_t) groups * sizeof(Exl3Mat);
+
     if (!plan && (cudaMemcpyAsync(w.smallm_gate.p, gate, msz, cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaMemcpyAsync(w.smallm_up.p, up, msz, cudaMemcpyHostToDevice, st) != cudaSuccess ||
         cudaMemcpyAsync(w.smallm_down.p, down, msz, cudaMemcpyHostToDevice, st) != cudaSuccess ||
@@ -3088,6 +3193,7 @@ static uint16_t* moe_rows_grouped_impl(const Exl3Mat* gate, const Exl3Mat* up, c
         (void) cudaGetLastError();
         throw std::runtime_error("exl3: grouped FFN plan upload failed");
     }
+
     uint16_t* rows = layout == Exl3TrellisLayout::Band8
         ? moe_run_experts_grouped_dev<true>(plan ? plan->gate : w.smallm_gate.p,
                                             plan ? plan->up : w.smallm_up.p,
@@ -3129,6 +3235,7 @@ const uint16_t* exl3_moe_rows_grouped_device_plan(const Exl3Mat* gate, const Exl
 }
 
 namespace {
+
 template <bool Band8 = false>
 __global__ void decode_group_weight(Exl3Mat m, float* out) {
     const int i = blockIdx.y, j = blockIdx.x, t = threadIdx.x;
@@ -3144,6 +3251,7 @@ __global__ void decode_group_weight(Exl3Mat m, float* out) {
     out[(size_t) (i * 16 + r) * (m.nj * 16) + j * 16 + c] =
         dh2f(decode_window(m.cb, (uint16_t) read_window(tw, t, m.bits, m.frac)));
 }
+
 __global__ void group_had_rows(float* w, int n) {
     __shared__ float tile[HAD][32];
     const int col = blockIdx.x * 32 + threadIdx.x, rb = blockIdx.y * HAD;
@@ -3183,6 +3291,7 @@ __global__ void round_group_output(const float* in, float* out, int64_t count) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) out[i] = __half2float(__float2half_rn(in[i]));
 }
+
 __global__ void widen_group_output(const uint16_t* in, float* out, int64_t count) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) out[i] = dh2f(in[i]);
@@ -3204,6 +3313,7 @@ __global__ void recon_widen_scatter_kernel(const uint16_t* __restrict__ y, float
 
 namespace {
 std::atomic<bool> g_gemm_fp16_out{ false };
+
 std::atomic<bool> g_fp16_out_trace{ false };
 std::once_flag g_gemm_fp16_out_env_once;
 void exl3_gemm_fp16_out_apply_env_once()
@@ -3215,6 +3325,7 @@ void exl3_gemm_fp16_out_apply_env_once()
         if (t && *t && *t != '0') g_fp16_out_trace.store(true);
     });
 }
+
 std::atomic<long long> g_fp16_out_gg_calls{ 0 }, g_fp16_out_gg_rows{ 0 };
 std::atomic<long long> g_fp16_out_rb_calls{ 0 }, g_fp16_out_rb_experts{ 0 }, g_fp16_out_rb_rows{ 0 };
 std::atomic<long long> g_fp16_out_epilogue{ 0 };
@@ -3259,6 +3370,7 @@ void exl3_moe_group_gemm(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
             matrix->ki <= 0 || matrix->ki > INT32_MAX / 16 ||
             matrix->nj <= 0 || matrix->nj > INT32_MAX / 16 || matrix->ki % 8 || matrix->nj % 8)
             throw std::invalid_argument("exl3: invalid grouped GEMM matrix");
+
     const Exl3TrellisLayout layout = checked_uniform_layout(&gate, &up, &down, 1, "grouped GEMM");
     const bool band8 = layout == Exl3TrellisLayout::Band8;
     if (band8)
@@ -3282,6 +3394,7 @@ void exl3_moe_group_gemm(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
     if (cublasSetStream(w.blas, st) != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("exl3: cannot set grouped GEMM stream");
     gather_group_rows<<<(unsigned) (((int64_t) rows * k + 255) / 256), 256, 0, st>>>(x, input_rows, w.group_x.p, rows, k);
+
     const bool fp16_out = exl3_gemm_fp16_out_enabled();
     if (g_fp16_out_trace.load(std::memory_order_relaxed)) {
         g_fp16_out_gg_calls.fetch_add(1, std::memory_order_relaxed);
@@ -3298,6 +3411,7 @@ void exl3_moe_group_gemm(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
         group_had_cols_pack<<<dim3(in, outputs / HAD), HAD, 0, st>>>(
             w.group_reconstruct.p, outputs, m.suh, m.svh, w.group_weight.p);
         const float alpha = 1.0f, beta = 0.0f;
+
         if (cublasGemmEx(w.blas, CUBLAS_OP_N, CUBLAS_OP_N, outputs, rows, in, &alpha,
                          w.group_weight.p, CUDA_R_16F, outputs, input, CUDA_R_16F, in, &beta,
                          fp16_out ? (void*) c16 : (void*) w.group_y.p,
@@ -3313,6 +3427,7 @@ void exl3_moe_group_gemm(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
     if (!fp16_out)
         f32_to_f16_out_kernel<<<(unsigned) ((hidden + 255) / 256), 256, 0, st>>>(w.group_y.p, w.u.p, (int) hidden);
     silu_batched_kernel<<<(unsigned) ((hidden + 255) / 256), 256, 0, st>>>(w.g.p, w.u.p, w.h.p, hidden);
+
     project(down, w.h.p, (uint16_t*) w.group_y.p);
     if (fp16_out)
         widen_group_output<<<(unsigned) (((int64_t) rows * n + 255) / 256), 256, 0, st>>>(
@@ -3333,6 +3448,7 @@ __global__ void recon_tile_kernel(const Exl3Group* __restrict__ groups, uint16_t
     const Exl3Mat& m = down ? groups[e].down : (z & 1) ? groups[e].up : groups[e].gate;
     const int words = 16 * m.bits + 8 * m.frac;
     const int t = threadIdx.x;
+
     for (int base = 0; base < 64; base += 2) {
         const int sub = base + (t >> 8);
         const int pos = t & 255;
@@ -3350,6 +3466,7 @@ __global__ void recon_tile_kernel(const Exl3Group* __restrict__ groups, uint16_t
             dh2f(decode_window(m.cb, (uint16_t) read_window(tw, pos, m.bits, m.frac)));
     }
     __syncthreads();
+
     for (int step = 1; step < HAD; step <<= 1) {
         for (int idx = t; idx < HAD * HAD; idx += 512) {
             const int r = idx >> 7, c = idx & (HAD - 1);
@@ -3363,6 +3480,7 @@ __global__ void recon_tile_kernel(const Exl3Group* __restrict__ groups, uint16_t
     for (int idx = t; idx < HAD * HAD; idx += 512)
         tile[idx >> 7][idx & (HAD - 1)] *= 0.08838834764831845f;
     __syncthreads();
+
     for (int step = 1; step < HAD; step <<= 1) {
         for (int idx = t; idx < HAD * HAD; idx += 512) {
             const int r = idx >> 7, c = idx & (HAD - 1);
@@ -3422,6 +3540,7 @@ bool recon_batch_impl(const Exl3Group* groups, int count, const uint16_t* x,
     for (int i = 0; i < count; ++i) {
         const Exl3Group& g = groups[i];
         if (g.first != prefix || g.rows < 1 || g.rows > 4096) return false;
+
         for (int p = 0; p < 3; ++p) {
             const Exl3Mat& m = p == 0 ? g.gate : p == 1 ? g.up : g.down;
             const Exl3Mat& ref = p == 0 ? groups[0].gate : p == 1 ? groups[0].up : groups[0].down;
@@ -3478,10 +3597,12 @@ bool recon_batch_impl(const Exl3Group* groups, int count, const uint16_t* x,
         step(down ? "recon-down" : "recon-gateup");
     };
     const float alpha = 1.0f, beta = 0.0f;
+
     const bool fp16_out = Strict ? false : exl3_gemm_fp16_out_enabled();
     auto gemm = [&](int m_dim, int k_dim, const uint16_t* a, long lda, long stride_a,
                     const uint16_t* b, long ldb, long stride_b, void* c, long ldc, long stride_c,
                     decltype(CUDA_R_32F) c_type) {
+
         if (cublasGemmStridedBatchedEx(w.blas, CUBLAS_OP_N, CUBLAS_OP_N, m_dim, m_rows, k_dim, &alpha,
                                        a, CUDA_R_16F, lda, stride_a, b, CUDA_R_16F, ldb, stride_b,
                                        &beta, c, c_type, ldc, stride_c, count,
@@ -3491,10 +3612,12 @@ bool recon_batch_impl(const Exl3Group* groups, int count, const uint16_t* x,
     };
     const long plane = (long) m_rows * ff;
     reconstruct(0);
+
     gemm(ff, k, w.recon_slab.p, ff, (long) (2 * one),
          w.recon_xpad.p, k, (long) m_rows * k,
          fp16_out ? (void*) w.recon_gu.p : (void*) w.recon_y.p, ff, plane,
          fp16_out ? CUDA_R_16F : CUDA_R_32F);
+
     gemm(ff, k, w.recon_slab.p + one, ff, (long) (2 * one),
          w.recon_xpad.p, k, (long) m_rows * k,
          fp16_out ? (void*) (w.recon_gu.p + (size_t) count * plane) : (void*) (w.recon_y.p + (size_t) count * plane),
@@ -3507,7 +3630,9 @@ bool recon_batch_impl(const Exl3Group* groups, int count, const uint16_t* x,
     silu_batched_kernel<<<blocks((int64_t) padded * ff), 256, 0, st>>>(
         w.recon_gu.p, w.recon_gu.p + (size_t) count * plane, w.recon_h.p, (int64_t) padded * ff);
     step("silu");
+
     reconstruct(1);
+
     void* down_c = fp16_out ? (void*) (uint16_t*) (w.recon_y.p + (size_t) 2 * count * plane)
                             : (void*) (w.recon_y.p + (size_t) 2 * count * plane);
     gemm(n, ff, w.recon_slab.p, n, (long) one,
@@ -3522,6 +3647,7 @@ bool recon_batch_impl(const Exl3Group* groups, int count, const uint16_t* x,
             w.recon_y.p + (size_t) 2 * count * plane, out, destinations, w.recon_groups.p,
             m_rows, n, count);
     step("scatter");
+
     if (!Strict && g_fp16_out_trace.load(std::memory_order_relaxed)) {
         g_fp16_out_rb_calls.fetch_add(1, std::memory_order_relaxed);
         g_fp16_out_rb_experts.fetch_add(count, std::memory_order_relaxed);
@@ -3536,6 +3662,7 @@ bool recon_batch_impl(const Exl3Group* groups, int count, const uint16_t* x,
 bool exl3_moe_recon_batch(const Exl3Group* groups, int count, const uint16_t* x,
                           const int* input_rows, const int* destinations, float* out, void* stream,
                           Exl3MoeWorkspace& workspace) {
+
     if (groups && count >= 1) {
         const Exl3TrellisLayout tag = groups[0].gate.layout;
         bool mixed = false;
@@ -3687,6 +3814,7 @@ __device__ __forceinline__ void exl3_wmma_decode_raw(
         const uint32_t* raw, const WmmaLanePlan<bits>& lp,
         uint32_t& d00, uint32_t& d01, uint32_t& d10, uint32_t& d11) {
     if (lp.frac_flag != 0) {
+
         const uint32_t r0 = __builtin_amdgcn_alignbit(raw[0], raw[1], lp.sh[0]);
         const uint32_t r1 = __builtin_amdgcn_alignbit(raw[2], raw[3], lp.sh[1]);
         d00 = exl3_wmma_mul1_h2(r0 >> (3 * bits + 2), r0 >> (2 * bits + 1));
@@ -3716,6 +3844,7 @@ __device__ __forceinline__ void exl3_wmma_decode_raw(
         d10 = exl3_wmma_mul1_h2_hashed(rdna_native::hash16(raw[1] >> 12), rdna_native::hash16(raw[1] >> 8));
         d11 = exl3_wmma_mul1_h2_hashed(rdna_native::hash16(raw[1] >> 4),  rdna_native::hash16(raw[1]));
     } else {
+
         auto run4 = [&](uint32_t a, uint32_t b, uint32_t sh, uint32_t& p0, uint32_t& p1) {
             const uint64_t ab = (uint64_t(a) << 32) | b;
             const uint32_t w3 = static_cast<uint32_t>(ab >> sh);
@@ -3797,6 +3926,12 @@ __device__ __forceinline__ void exl3_had32_in4(float& h0, float& h1, float& h2, 
     step(std::integral_constant<int, 16>{});
 }
 
+#ifndef STRATA_EXL3_WMMA_SHUFFLE
+#define STRATA_EXL3_WMMA_SHUFFLE 0
+#endif
+#if defined(__gfx1100__) && STRATA_EXL3_WMMA_SHUFFLE
+#define STRATA_ROUTED_SHUFFLE_B
+#endif
 template <int bits, int row_tiles, bool batched = false, int stg_slots = 8, bool Band8 = false,
           bool gate_up_pair = false, bool fuse_in = false>
 __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __restrict__ input16,
@@ -3844,18 +3979,30 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
     }
     constexpr int warps = 16;
     constexpr int n_group_cols = warps * 16;
+
     constexpr int k_chunk = 8;
     constexpr int kDB = (row_tiles >= 4) ? 2 : 4;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int lo = lane & 15, hi = lane >> 4;
+#if !defined(STRATA_ROUTED_SHUFFLE_B)
     const int n0 = lane >> 2, g4 = lane & 3, wswz = n0 & 4, rswz = lo & 4;
+#endif
     const int rows_total = in_features / 16;
     const int n_groups = (out_features + n_group_cols - 1) / n_group_cols;
+
     alignas(16) __shared__ __half2 sh_a[k_chunk][16 * row_tiles][stg_slots];
+
+#if !defined(STRATA_ROUTED_SHUFFLE_B)
     alignas(16) __shared__ uint32_t sh_bt[warps][16][8];
+#endif
     using v16f16 = _Float16 __attribute__((ext_vector_type(16)));
     using v8f32 = float __attribute__((ext_vector_type(8)));
+#if defined(STRATA_ROUTED_SHUFFLE_B)
+
+    const WmmaLanePlan<bits> lp = make_wmma_lane_plan<bits>((lane & 7)*4 + (lane >> 3), frac);
+#else
     const WmmaLanePlan<bits> lp = make_wmma_lane_plan<bits>(lane, frac);
+#endif
     const int tile_words = 8 * bits + 4 * frac;
     {
         const int subtile = (int) blockIdx.y * warps + wave;
@@ -3890,6 +4037,7 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
             for (int kc = 0; kc < rows_total; kc += k_chunk) {
                 const int kct = min(k_chunk, rows_total - kc);
                 if constexpr (fuse_in) {
+
                     const int k_base = kc * 16 + lane * 4;
                     const uint2 suh_raw = *reinterpret_cast<const uint2*>(suh + k_base);
                     const __half2 sh01 = __builtin_bit_cast(__half2, suh_raw.x);
@@ -3949,15 +4097,34 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
                     }
                 }
                 wmma_block_lds_sync();
+
                 auto tile = [&](int k, const uint32_t (&raw_cur)[4]) {
                     __builtin_amdgcn_sched_barrier(0);
                     uint32_t d00 = 0, d01 = 0, d10 = 0, d11 = 0;
                     if (active) exl3_wmma_decode_raw<bits>(raw_cur, lp, d00, d01, d10, d11);
+#if defined(STRATA_ROUTED_SHUFFLE_B)
+
+                    uint32_t bw[8];
+                    auto exchange = [&](uint32_t a, uint32_t b, int offset) {
+                        const bool odd = lane & 8;
+                        const uint32_t other = __shfl_xor_sync(0xffffffffu, odd ? a : b, 8);
+                        const uint32_t x = odd ? other : a, y = odd ? b : other;
+                        const uint32_t u = __shfl_xor_sync(0xffffffffu, x, 16);
+                        const uint32_t v = __shfl_xor_sync(0xffffffffu, y, 16);
+                        bw[offset] = hi ? u : x;
+                        bw[offset+1] = hi ? v : y;
+                        bw[offset+2] = hi ? x : u;
+                        bw[offset+3] = hi ? y : v;
+                    };
+                    exchange(d00, d10, 0);
+                    exchange(d01, d11, 4);
+#else
                     sh_bt[wave][n0][g4 ^ wswz] = d00;
                     sh_bt[wave][n0][(g4 + 4) ^ wswz] = d01;
                     sh_bt[wave][n0 + 8][g4 ^ wswz] = d10;
                     sh_bt[wave][n0 + 8][(g4 + 4) ^ wswz] = d11;
                     wmma_wave_lds_sync();
+#endif
 #if defined(__gfx1200__) || defined(__gfx1201__)
                     using v8f16 = _Float16 __attribute__((ext_vector_type(8)));
                     const uint4 b4 = *reinterpret_cast<const uint4*>(&sh_bt[wave][lo][(4 * hi) ^ rswz]);
@@ -3970,9 +4137,11 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
                             __builtin_bit_cast(v8f16, a4), b8, acc[rt]);
                     }
 #elif defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
+#if !defined(STRATA_ROUTED_SHUFFLE_B)
                     const uint4 b0 = *reinterpret_cast<const uint4*>(&sh_bt[wave][lo][0 ^ rswz]);
                     const uint4 b1 = *reinterpret_cast<const uint4*>(&sh_bt[wave][lo][4 ^ rswz]);
                     const uint32_t bw[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#endif
                     const v16f16 b = __builtin_bit_cast(v16f16, bw);
                     #pragma unroll
                     for (int rt = 0; rt < row_tiles; ++rt) {
@@ -4000,6 +4169,7 @@ __global__ void __launch_bounds__(512) routed_wmma_kernel(const uint16_t* __rest
                     __builtin_trap();
 #endif
                 };
+
                 int k = 0;
                 for (; k + kDB <= kct; k += kDB) {
                     #pragma unroll
@@ -4169,6 +4339,7 @@ __global__ void __launch_bounds__(256) routed_wmma_down_fused_kernel(
                 __builtin_trap();
 #endif
             };
+
             int k = 0;
             for (; k + kDB <= kct; k += kDB) {
                 #pragma unroll
@@ -4336,6 +4507,7 @@ __global__ void __launch_bounds__(512) routed_wmma_i8_kernel(const uint16_t* __r
     const int lo = lane & 15, hi = lane >> 4;
     const int n0 = lane >> 2, g4 = lane & 3;
     const int rows_total = in_features / 16;
+
     alignas(16) __shared__ uint32_t sh_a_i8[k_chunk][16 * row_tiles][4];
     alignas(16) __shared__ float sh_ascale[16 * row_tiles];
     alignas(16) __shared__ uint16_t sh_bt_i8[warps][16][8];
@@ -4382,6 +4554,7 @@ __global__ void __launch_bounds__(512) routed_wmma_i8_kernel(const uint16_t* __r
         for (int kc = 0; kc < rows_total; kc += k_chunk) {
             const int kct = min(k_chunk, rows_total - kc);
             const int k_elems = kct * 16;
+
             #pragma unroll
             for (int rt = 0; rt < row_tiles; ++rt) {
                 const int m = rt * 16 + wave;
@@ -4449,6 +4622,7 @@ __global__ void __launch_bounds__(512) routed_wmma_i8_kernel(const uint16_t* __r
                 __builtin_trap();
 #endif
             };
+
             int k = 0;
             for (; k + kDB <= kct; k += kDB) {
                 #pragma unroll
@@ -4491,6 +4665,7 @@ static bool exl3_wmma_i8_enabled() {
     static const bool on = [] {
         const char* e = std::getenv("STRATA_EXL3_WMMA_I8");
         if (e && *e) return std::atoi(e) != 0;
+
         int dev = 0;
         cudaDeviceProp p{};
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess) {
@@ -4739,9 +4914,11 @@ bool moe_group_wmma_impl(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
         for (const Exl3Mat* matrix : {&gate, &up, &down})
             if (!matrix->trellis || !matrix->suh || !matrix->svh || matrix->bits < 2 || matrix->bits > 6 ||
                 matrix->frac < 0 || matrix->frac > 1 ||
+
                 matrix->cb != 2 || matrix->ki <= 0 || matrix->ki > INT32_MAX / 16 ||
                 matrix->nj <= 0 || matrix->nj > INT32_MAX / 16 || matrix->ki % 8 || matrix->nj % 8)
                 return false;
+
     }
     if (rows <= 0 || rows > 65535 || !x || !input_rows || !out || gate.ki != up.ki || gate.nj != up.nj ||
         down.ki != gate.nj || gate.ki <= 0 || gate.nj <= 0 || down.nj <= 0)
@@ -4949,6 +5126,7 @@ bool moe_group_wmma_impl(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& 
 bool exl3_moe_group_wmma(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& down, int rows,
                          const uint16_t* x, const int* input_rows, float* out, void* stream,
                          Exl3MoeWorkspace& workspace) {
+
     if (gate.layout != up.layout || up.layout != down.layout) return false;
     if (gate.layout == Exl3TrellisLayout::Band8)
         return moe_group_wmma_impl<true, false>(gate, up, down, rows, x, input_rows, out, stream, workspace);
@@ -4982,6 +5160,7 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
                            const Exl3Group* device_groups) {
     if (!groups || count < 2 || count > 32 || !x || !input_rows || !destinations || !out ||
         !exl3_wmma_device()) return false;
+
     const Exl3TrellisLayout layout = groups[0].gate.layout;
     const bool band8 = layout == Exl3TrellisLayout::Band8;
     if (small_peer && layout != Exl3TrellisLayout::Native) return false;
@@ -4996,6 +5175,7 @@ bool exl3_moe_expert_batch(const Exl3Group* groups, int count, const uint16_t* x
             const Exl3Mat& ref = p == 0 ? groups[0].gate : p == 1 ? groups[0].up : groups[0].down;
             if (m.layout != layout || (band8 && !band8_matrix_valid(m))) return false;
             if (small_peer && ((m.bits < 3 || m.bits > 5) || m.frac != 0)) return false;
+
             if (!m.trellis || !m.suh || !m.svh || m.cb != 2 || m.bits < 2 || m.bits > 6 ||
                 m.frac < 0 || m.frac > 1 || m.bits != ref.bits || m.frac != ref.frac ||
                 m.ki != ref.ki || m.nj != ref.nj ||
@@ -5338,7 +5518,6 @@ void exl3_embed_gather_rows(const uint16_t* table, int64_t n_embd, int64_t n_voc
                                (cudaStream_t) stream>>>(table, n_embd, n_vocab, bf16, tokens, rows, out);
 }
 
-
 __global__ void silu_mul_rows_f32_kernel(const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ h,
                                           int n, long stride) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -5360,6 +5539,7 @@ __global__ void silu_mul_f32_kernel(const float* __restrict__ g, const float* __
 
 __global__ void shared_scalar_gate_kernel(float* __restrict__ out, const float* __restrict__ x,
                                           const uint16_t* __restrict__ w_ginp, int n_embd) {
+
     __shared__ float red[256];
     const int t = threadIdx.x;
     float s = 0;
@@ -5390,6 +5570,7 @@ void exl3_shared_reserve(int n_ff) {
 
 void exl3_shared_expert(const float* x, const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat* down,
                         const uint16_t* w_ginp, float* out, int n_embd, int n_ff, void* stream) {
+
     for (const Exl3Mat* m : {gate, up, down})
         if (m->layout == Exl3TrellisLayout::Band8)
             throw std::invalid_argument("exl3: the shared expert's dense GEMV has no Band8 reader");
@@ -5427,10 +5608,10 @@ void exl3_sigmoid_scale_rows(float* out, const float* g, int n, int rows, void* 
     sigmoid_scale_rows_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) rows), 256, 0, st>>>(out, g, n);
 }
 
-
 void exl3_gemv_f32(const float* x, const uint16_t* suh, const uint16_t* svh, const uint16_t* trellis,
                    int ki, int nj, int bits, int cb, float* y, void* stream, int frac) {
 #if defined(STRATA_WMMA_GFX11)
+
     if (exl3_dense_rdna_enabled()) {
         exl3_dense_gemv_multi(0, x, (long) ki * 16, trellis, suh, svh, ki, nj, bits, cb, 1, y,
                               (long) nj * 16, stream, frac);
@@ -5446,6 +5627,7 @@ void exl3_gemv_f32(const float* x, const uint16_t* suh, const uint16_t* svh, con
 }
 
 namespace {
+
 constexpr int kDenseMrSlots = 4;
 struct DenseMrWs { float* xh = nullptr; float* z = nullptr; int* cnt = nullptr; long cxh = 0, cz = 0, ccnt = 0; };
 DenseMrWs g_dense_mr[kDenseMrSlots];
@@ -5526,10 +5708,10 @@ __global__ __launch_bounds__(128) void dense_had_in_wave32_kernel(
 }
 
 template <int KB, bool FRAC, int MAX_ROWS, bool PRE, int NTW = 1>
-__global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
+__device__ __forceinline__ void rdna_dense_gemv_tile(
         const float* __restrict__ xa, long xa_stride, RdnaDenseLin a,
         const float* __restrict__ xb, long xb_stride, RdnaDenseLin b,
-        float* __restrict__ za, float* __restrict__ zb, int rows) {
+        float* __restrict__ za, float* __restrict__ zb, int rows, int tile_x, int part) {
     static_assert(KB >= 2 && KB <= 5, "single-funnel RDNA3 dense kernel supports K = 2..5");
     static_assert(!FRAC || KB <= 4, "the half-integer arm covers K2.5, K3.5, K4.5");
     static_assert(NTW == 1 || NTW == 2, "NTW must be 1 or 2");
@@ -5538,7 +5720,8 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
     __shared__ float sh_scale[MAX_ROWS], sh_inv[MAX_ROWS], sh_xsum[MAX_ROWS];
     const int tid = (int) threadIdx.x, lane = tid & 31, r = tid >> 5, sel = (int) blockIdx.z;
     const RdnaDenseLin L = sel ? b : a;
-    if ((int) blockIdx.x * 8 * NTW >= L.nj) return;
+    if (tile_x * 8 * NTW >= L.nj) return;
+
     const __half2 f_inv = __half2half2(__ushort_as_half((uint16_t) 0x1eee));
     const __half2 f_bias = __half2half2(__ushort_as_half((uint16_t) 0xc931));
     auto mul1_f = [&](uint32_t p0, uint32_t p1) {
@@ -5550,7 +5733,7 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
     const float* x = sel ? xb : xa;
     const long xs = sel ? xb_stride : xa_stride;
     float* zout = sel ? zb : za;
-    const int part = (int) blockIdx.y, kt0 = part * L.tiles_per_part;
+    const int kt0 = part * L.tiles_per_part;
     const int kt1 = min(kt0 + L.tiles_per_part, L.ki);
     const int rounds = ((kt1 - kt0) * 16) >> 7;
 
@@ -5616,7 +5799,7 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
     }
     __syncthreads();
 
-    const int wave = tid >> 5, nt0 = ((int) blockIdx.x * 8 + wave) * NTW;
+    const int wave = tid >> 5, nt0 = (tile_x * 8 + wave) * NTW;
     const bool active0 = nt0 < L.nj;
     const bool active1 = (NTW == 2) && (nt0 + 1 < L.nj);
     constexpr bool kTwoWord = !FRAC && (KB == 2 || KB == 3 || KB == 4);
@@ -5790,8 +5973,15 @@ __global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
     }
 }
 
+template <int KB, bool FRAC, int MR, bool PRE, int NTW>
+__global__ __launch_bounds__(256) void rdna_dense_gemv_kernel(
+        const float* xa, long sa, RdnaDenseLin a, const float* xb, long sb, RdnaDenseLin b,
+        float* za, float* zb, int rows) {
+    rdna_dense_gemv_tile<KB, FRAC, MR, PRE, NTW>(xa, sa, a, xb, sb, b, za, zb, rows, blockIdx.x, blockIdx.y);
+}
+
 template <bool FUSED_SWIGLU>
-__global__ __launch_bounds__(128) void rdna_dense_postscale_kernel(
+__device__ __forceinline__ void rdna_dense_postscale_tile(
         const float* __restrict__ za, const float* __restrict__ zb,
         RdnaDenseLin a, RdnaDenseLin b,
         float* __restrict__ ya, long ya_stride, float* __restrict__ yb, long yb_stride) {
@@ -5839,6 +6029,35 @@ __global__ __launch_bounds__(128) void rdna_dense_postscale_kernel(
             if (idx < L.n_out) dst[idx] = va[i];
         }
     }
+}
+
+template<bool Fused>
+__global__ __launch_bounds__(128) void rdna_dense_postscale_kernel(
+        const float* za, const float* zb, RdnaDenseLin a, RdnaDenseLin b,
+        float* ya, long sa, float* yb, long sb) {
+    rdna_dense_postscale_tile<Fused>(za, zb, a, b, ya, sa, yb, sb);
+}
+
+struct DenseGroup {
+    RdnaDenseLin mat[4];
+    float *z[4], *y[4];
+    int end[4];
+};
+
+template<int Bits, bool Frac, int MR>
+__global__ __launch_bounds__(256) void dense_many(const float* x, int width, int rows, DenseGroup group) {
+    int t = blockIdx.x;
+    const int i = (t >= group.end[0]) + (t >= group.end[1]) + (t >= group.end[2]);
+    if (i) t -= group.end[i-1];
+    const auto m = group.mat[i];
+    rdna_dense_gemv_tile<Bits,Frac,MR,true,1>(x,width,m,nullptr,0,m,group.z[i],nullptr,rows,
+                                              t / m.parts,t % m.parts);
+}
+
+__global__ __launch_bounds__(128) void dense_many_post(DenseGroup group) {
+    const int i = blockIdx.z;
+    const auto m = group.mat[i];
+    rdna_dense_postscale_tile<false>(group.z[i],group.z[i],m,m,group.y[i],m.n_out,group.y[i],m.n_out);
 }
 
 template <bool PRE, bool FRAC = false>
@@ -5897,6 +6116,7 @@ bool exl3_dense_mr_rdna_enabled() {
 #if !defined(STRATA_WMMA_GFX11)
     return false;
 #else
+
     const char* e = std::getenv("STRATA_EXL3_DENSE_LEGACY");
     if (e && e[0] == '1') return false;
     e = std::getenv("STRATA_EXL3_DENSE_MR_RDNA");
@@ -5923,7 +6143,7 @@ void exl3_dense_mr_reserve_pair_shape(int slot, int ki, int nj, int max_rows) {
     plan_rdna_dense_mode(ki, nj, true, false, per_d, parts_d);
     plan_rdna_dense_mode(ki, nj, true, true, per_d2, parts_d2);
     parts_d = std::max(parts_d, parts_d2);
-    const long xh_need = std::max<long>(8L * k, (long) ((std::max(8, max_rows) * (long) k + 1) / 2));
+    const long xh_need = std::max<long>(32L * k, (long) ((std::max(8, max_rows) * (long) k + 1) / 2));
     if (xh_need > w.cxh) {
         (void) cudaFree(w.xh); w.xh = nullptr;
         if (cudaMalloc(&w.xh, (size_t) xh_need * 4) != cudaSuccess) std::abort();
@@ -5932,17 +6152,19 @@ void exl3_dense_mr_reserve_pair_shape(int slot, int ki, int nj, int max_rows) {
     const long z_single = (long) std::max(parts_leg, parts_s) * 8 * n;
     const long z_dual = (long) parts_d * 8 * n * 2;
     const long z_wmma = (long) std::max(8, max_rows) * n;
-    const long z_need = std::max({z_single, z_dual, z_wmma});
+
+    const long z_many = nj <= 768 ? 4L * parts_leg * 8 * n : 0L;
+    const long z_need = std::max({z_single, z_dual, z_wmma, z_many});
     if (z_need > w.cz) {
         (void) cudaFree(w.z); w.z = nullptr;
         if (cudaMalloc(&w.z, (size_t) z_need * 4) != cudaSuccess) std::abort();
         w.cz = z_need;
     }
-    if (n / HAD > w.ccnt) {
+    if (4*n / HAD > w.ccnt) {
         (void) cudaFree(w.cnt); w.cnt = nullptr;
-        if (cudaMalloc(&w.cnt, (size_t) (n / HAD) * 4) != cudaSuccess) std::abort();
-        if (cudaMemset(w.cnt, 0, (size_t) (n / HAD) * 4) != cudaSuccess) std::abort();
-        w.ccnt = n / HAD;
+        if (cudaMalloc(&w.cnt, (size_t) (4*n / HAD) * 4) != cudaSuccess) std::abort();
+        if (cudaMemset(w.cnt, 0, (size_t) (4*n / HAD) * 4) != cudaSuccess) std::abort();
+        w.ccnt = 4*n / HAD;
     }
 #else
     (void) slot; (void) ki; (void) nj; (void) max_rows;
@@ -5951,6 +6173,93 @@ void exl3_dense_mr_reserve_pair_shape(int slot, int ki, int nj, int max_rows) {
 
 void exl3_dense_mr_reserve_shape(int slot, int ki, int nj) {
     exl3_dense_mr_reserve_pair_shape(slot, ki, nj, 8);
+}
+
+bool exl3_dense_project_many(int slot, const float* x, int width, int rows,
+                             const Exl3Mat* const* mats, float* const* outputs,
+                             const int* widths, int count, void* stream) {
+#if defined(STRATA_WMMA_GFX11)
+    const char* opt = std::getenv("STRATA_EXL3_DENSE_MANY");
+    if ((opt && *opt == '0') || slot < 0 || count < 3 || count > 4 || rows < 1 || rows > 8 ||
+        !exl3_dense_mr_rdna_enabled()) return false;
+    auto& w = g_dense_mr[slot % kDenseMrSlots];
+    if (mats[0] && mats[0]->bits == 6) {
+
+        if (rows == 8) return false;
+        Dense6Group g{};
+        int blocks=0, counters=0;
+        long used=0;
+        const int tile=rows<=1 ? 1 : rows<=2 ? 2 : rows<=4 ? 4 : 8;
+        if (width<=0 || width%HAD || (long)width*rows*count>w.cxh) return false;
+        for (int i=0;i<count;++i) {
+            const auto* p=mats[i];
+            if (!p || p->bits!=6 || p->cb!=2 || p->frac || p->ki*16!=width ||
+                p->nj<=0 || p->nj%8 || p->nj*16!=widths[i] ||
+                p->layout!=Exl3TrellisLayout::Native) return false;
+            int parts=1;
+            while (parts<16 && p->nj/GEMV_T*parts<256 && p->ki>=(parts+1)*16) ++parts;
+            const long need=(long)parts*tile*widths[i];
+            if (used+need>w.cz || counters+widths[i]/HAD>w.ccnt) return false;
+            g.tr[i]=p->trellis; g.su[i]=p->suh; g.sv[i]=p->svh;
+            g.nj[i]=p->nj; g.parts[i]=parts;
+            g.xh[i]=w.xh+(long)i*width*rows; g.z[i]=w.z+used;
+            g.cnt[i]=w.cnt+counters; g.y[i]=outputs[i];
+            counters+=widths[i]/HAD; used+=need;
+            blocks+=parts*(p->nj/GEMV_T);
+            g.end[i]=blocks;
+        }
+        auto st=(cudaStream_t)stream;
+        dense6_many_in<<<dim3(width/HAD,rows,count),HAD,0,st>>>(x,width,g);
+        switch (tile) {
+            case 1: dense6_many<1><<<blocks,256,0,st>>>(width/16,rows,g); break;
+            case 2: dense6_many<2><<<blocks,256,0,st>>>(width/16,rows,g); break;
+            case 4: dense6_many<4><<<blocks,256,0,st>>>(width/16,rows,g); break;
+            default: dense6_many<8><<<blocks,256,0,st>>>(width/16,rows,g);
+        }
+        return true;
+    }
+    DenseGroup group{};
+    long used = 0;
+    int blocks = 0, post = 0;
+    for (int i = 0; i < count; ++i) {
+        const auto* p = mats[i];
+        if (!p || p->layout != Exl3TrellisLayout::Native || p->ki*16 != width ||
+            p->nj*16 != widths[i] || (p->nj & 7) || p->nj <= 0 ||
+            !dense_mr_rdna_shape(p->ki,p->bits,p->cb,p->frac) ||
+            p->bits != mats[0]->bits || p->frac != mats[0]->frac) return false;
+        auto& m = group.mat[i];
+        m = {p->trellis,p->suh,p->svh,p->ki,p->nj,widths[i]};
+        plan_rdna_dense(m.ki,m.nj,false,m.tiles_per_part,m.parts);
+        const long need = (long)rows*m.parts*m.n_out;
+        if (used + need > w.cz) return false;
+        group.z[i] = w.z + used;
+        group.y[i] = outputs[i];
+        used += need;
+        blocks += (m.nj/8)*m.parts;
+        group.end[i] = blocks;
+        post = std::max(post,(m.n_out+511)/512);
+    }
+    auto st = (cudaStream_t)stream;
+    auto launch = [&]<int B, bool F>() {
+        if (rows <= 2) dense_many<B,F,2><<<blocks,256,0,st>>>(x,width,rows,group);
+        else if (rows <= 4) dense_many<B,F,4><<<blocks,256,0,st>>>(x,width,rows,group);
+        else dense_many<B,F,8><<<blocks,256,0,st>>>(x,width,rows,group);
+    };
+    switch (2*mats[0]->bits + mats[0]->frac) {
+        case 4: launch.template operator()<2,false>(); break;
+        case 5: launch.template operator()<2,true>(); break;
+        case 6: launch.template operator()<3,false>(); break;
+        case 7: launch.template operator()<3,true>(); break;
+        case 8: launch.template operator()<4,false>(); break;
+        case 9: launch.template operator()<4,true>(); break;
+        case 10: launch.template operator()<5,false>(); break;
+        default: return false;
+    }
+    dense_many_post<<<dim3(post,rows,count),128,0,st>>>(group);
+    return true;
+#else
+    return false;
+#endif
 }
 
 void exl3_dense_gemv_multi(int slot, const float* x, long x_stride, const uint16_t* trellis,
@@ -6080,6 +6389,7 @@ void exl3_dense_gemv_pair_multi(int slot, const float* x, long x_stride,
         float* zb = w.z + z_one;
         cudaStream_t st = (cudaStream_t) stream;
         const unsigned post_bx = (unsigned) (((n / 128) + 3) / 4);
+
         for (int r0 = 0; r0 < rows; r0 += 8) {
             const int rv = std::min(8, rows - r0);
             const float* xin = x + (long) r0 * x_stride;
@@ -6097,9 +6407,11 @@ void exl3_dense_gemv_pair_multi(int slot, const float* x, long x_stride,
         }
         return;
     }
+
     exl3_dense_gemv_multi(slot, x, x_stride, tr_a, suh_a, svh_a, ki, nj, bits, cb, rows, ya, ya_stride, stream, frac);
     exl3_dense_gemv_multi(slot, x, x_stride, tr_b, suh_b, svh_b, ki, nj, bits, cb, rows, yb, yb_stride, stream, frac);
     if (fuse_swiglu) {
+
         if (ya_stride == n) {
             exl3_silu_mul_f32(ya, yb, ya, (long) rows * n, stream);
         } else {
@@ -6210,6 +6522,7 @@ __global__ __launch_bounds__(256) void exl3_ar_plan_x16_kernel(
         Exl3Mat* dst_m = (p == 0 ? d_gate : (p == 1 ? d_up : d_down)) + g;
         if (g < ng) {
             const int eid = s_geid[g];
+
             if ((unsigned) eid >= (unsigned) table_stride) {
                 reinterpret_cast<uint4*>(dst_m)[u] = make_uint4(0, 0, 0, 0);
                 continue;
@@ -6252,6 +6565,7 @@ __global__ __launch_bounds__(128) void postscale_grouped_scatter_f32_kernel(
         dst[lane + 96] = __half2float(__float2half_rn((a1 - a3) * 0.08838834764831845f * svh[3]));
     }
 }
+
 __global__ __launch_bounds__(128) void postscale_grouped_p2p_signal_kernel(
         const float* __restrict__ z, const Exl3Mat* __restrict__ gmats,
         const int* __restrict__ gfirst, const int* __restrict__ grows,
@@ -6318,6 +6632,52 @@ __global__ __launch_bounds__(128) void postscale_grouped_p2p_signal_kernel(
     }
 }
 
+__device__ __forceinline__ void p2p_compact_routes(
+        const int32_t* ids, const uint8_t* skip, int routes, int k, int width,
+        int* expert, int* first, int* rows, int* input, int* dest, int& ng, int& nr) {
+    __shared__ int sizes[kExl3P2pMaxRoutes];
+    const int t=threadIdx.x;
+    const bool active=t<routes && !skip[t];
+    const int e=active ? ids[t] : -1;
+    int rank=0, count=0, leader=t;
+    if (active) {
+        for (int j=0;j<routes;++j) {
+            if (!skip[j] && ids[j]==e) {
+                leader=min(leader,j);
+                rank+=j<t;
+                ++count;
+            }
+        }
+    }
+    sizes[t]=leader==t ? count : 0;
+    __syncthreads();
+    if (active || t==0) {
+        int start=0, group=0;
+        for (int j=0;j<routes;++j) {
+            if (active && j==leader) {
+                input[start+rank]=t/k;
+                dest[start+rank]=t;
+                if (rank%width==0) {
+                    const int g=group+rank/width;
+                    expert[g]=e;
+                    first[g]=start+rank;
+                    rows[g]=min(width,count-rank);
+                }
+                if (t!=0) break;
+            }
+            start+=sizes[j];
+            group+=(sizes[j]+width-1)/width;
+        }
+        if (t==0) { ng=group; nr=start; }
+    }
+    __syncthreads();
+}
+
+static bool p2p_compact_enabled() {
+    const char* e=std::getenv("STRATA_EXL3_EP_COMPACT");
+    return !e || *e!='0';
+}
+
 __global__ __launch_bounds__(256) void p2p_publish_and_plan_inline_kernel(
         const Exl3Mat* __restrict__ d_gpu0_layer_table,
         const uint8_t* __restrict__ d_peer_layer_bitmap,
@@ -6335,7 +6695,7 @@ __global__ __launch_bounds__(256) void p2p_publish_and_plan_inline_kernel(
         int32_t* __restrict__ mapped_ids,
         Exl3P2pLayerSummary* __restrict__ mapped_summary,
         uint32_t* __restrict__ mapped_seq, uint32_t ring,
-        bool peer_graph_on,
+        bool peer_graph_on, bool compact,
         Exl3Mat* __restrict__ d_gate, Exl3Mat* __restrict__ d_up, Exl3Mat* __restrict__ d_down,
         int* __restrict__ d_gfirst, int* __restrict__ d_grows,
         int* __restrict__ d_in_rows, int* __restrict__ d_dest) {
@@ -6458,7 +6818,11 @@ __global__ __launch_bounds__(256) void p2p_publish_and_plan_inline_kernel(
     }
 
     if (inline_hits) {
-        if (tid == 0) {
+        if (compact) {
+            __shared__ int total;
+            p2p_compact_routes(s_ids,s_done,routes,k,max_width,s_geid,s_gfirst,s_grows,
+                               s_in_rows,s_dest,s_ngroups,total);
+        } else if (tid == 0) {
             int ng = 0, out_r = 0;
             for (int i = 0; i < routes; ++i) {
                 if (s_done[i]) continue;
@@ -6556,7 +6920,7 @@ __global__ __launch_bounds__(256) void p2p_wait_and_plan_peer_kernel(
         int* __restrict__ d_gfirst, int* __restrict__ d_grows,
         int* __restrict__ d_in_rows, int* __restrict__ d_dest,
         int* __restrict__ d_peer_ng,
-        uint32_t* __restrict__ primary_peer_done_uncached) {
+        uint32_t* __restrict__ primary_peer_done_uncached, bool compact) {
     __shared__ int s_aborted, s_empty_sentinel, s_ngroups, s_peer_routes;
     __shared__ int32_t s_ids[kExl3P2pMaxRoutes];
     __shared__ uint8_t s_done[kExl3P2pMaxRoutes];
@@ -6617,7 +6981,10 @@ __global__ __launch_bounds__(256) void p2p_wait_and_plan_peer_kernel(
     }
     __syncthreads();
 
-    if (tid == 0) {
+    if (compact) {
+        p2p_compact_routes(s_ids,s_done,routes,k,max_width,s_geid,s_gfirst,s_grows,
+                           s_in_rows,s_dest,s_ngroups,s_peer_routes);
+    } else if (tid == 0) {
         int ng = 0, out_r = 0;
         for (int i = 0; i < routes; ++i) {
             if (s_done[i]) continue;
@@ -6647,8 +7014,10 @@ __global__ __launch_bounds__(256) void p2p_wait_and_plan_peer_kernel(
         }
         s_ngroups = ng;
         s_peer_routes = out_r;
-        *d_peer_ng = ng;
-        if (ng == 0 && primary_peer_done_uncached != nullptr) {
+    }
+    if (tid == 0) {
+        *d_peer_ng = s_ngroups;
+        if (s_ngroups == 0 && primary_peer_done_uncached != nullptr) {
             __threadfence_system();
             p2p_store32_rel(primary_peer_done_uncached, *d_peer_win_gen);
         }
@@ -6910,7 +7279,7 @@ void exl3_p2p_publish_inline_hits(
         xm, ids, n_tok, k, n_embd,
         d_x16_local, peer_x16_uncached, peer_ids_uncached,
         peer_x_seq_uncached, dev_gen, prim_done_uncached, peer_done_uncached,
-        d_non_gpu0_mask, mapped_ids, mapped_summary, mapped_seq, ring, peer_graph_on,
+        d_non_gpu0_mask, mapped_ids, mapped_summary, mapped_seq, ring, peer_graph_on, p2p_compact_enabled(),
         d_gate, d_up, d_down, d_gfirst, d_grows, d_in_rows, d_dest);
 
     if (inline_hits) {
@@ -7001,7 +7370,7 @@ void exl3_p2p_peer_graph_layer(
         d_peer_win_gen, d_peer_aborted, mapped_abort, p2p_spin_backoff_enabled(),
         n_tok, k, n_embd, d_peer_x16_cached,
         d_gate, d_up, d_down, d_gfirst, d_grows, d_in_rows, d_dest, d_peer_ng,
-        primary_peer_done_uncached);
+        primary_peer_done_uncached, p2p_compact_enabled());
 
     if (rate_gu != 0 && rate_d != 0) {
         exl3_launch_dual_gu_core(d_gate, d_up, d_down, d_gfirst, d_grows, d_in_rows,

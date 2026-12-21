@@ -635,6 +635,73 @@ class Launch(unittest.TestCase):
             self.assertFalse(run.experts.probe_avx512bw())
             self.assertTrue(run.experts.probe_avx2())
 
+    def test_control_vectors_and_decensor(self):
+        default_args = self.config()["args"]
+        for flag in ("--control-vector", "--control-vector-scaled", "--cvec-mode",
+                     "--control-vector-layer-range", "--cvec-dir"):
+            self.assertNotIn(flag, default_args)
+
+        with patch.dict(os.environ, {"HOME": self.tmp.name}):
+            c_dec = self.config("--decensor", "~/cvecs/refusal.gguf")["args"]
+        expected_dec = str(Path(self.tmp.name) / "cvecs" / "refusal.gguf")
+        self.assertIn("--control-vector-scaled", c_dec)
+        self.assertEqual(c_dec[c_dec.index("--control-vector-scaled") + 1], f"{expected_dec}:1")
+        self.assertEqual(c_dec[c_dec.index("--cvec-mode") + 1], "project")
+
+        c_pos = self.config("--decensor", "/tmp/refusal.gguf", "--decensor-strength", "0.85",
+                            "--cvec-mode", "project-pos")["args"]
+        self.assertEqual(c_pos[c_pos.index("--control-vector-scaled") + 1], "/tmp/refusal.gguf:0.85")
+        self.assertEqual(c_pos[c_pos.index("--cvec-mode") + 1], "project-pos")
+
+        with patch.dict(os.environ, {"STRATA_EXL3_DECENSOR": "/tmp/env_refusal.gguf"}):
+            c_env = run.make_config(run.parser().parse_args(["--model-dir", str(self.model)]))["args"]
+        self.assertEqual(c_env[c_env.index("--control-vector-scaled") + 1], "/tmp/env_refusal.gguf:1")
+        self.assertEqual(c_env[c_env.index("--cvec-mode") + 1], "project")
+
+        with patch.dict(os.environ, {"HOME": self.tmp.name}):
+            c_full = self.config(
+                "--control-vector", "~/a.gguf",
+                "--control-vector", "/opt/b.gguf",
+                "--control-vector-scaled", "~/c.gguf:0.5,/opt/d.gguf:-0.25",
+                "--control-vector-mode", "add",
+                "--control-vector-layer-range", "10", "32",
+                "--cvec-dir", "single:20",
+            )["args"]
+        cv_vals = [c_full[i + 1] for i, tok in enumerate(c_full) if tok == "--control-vector"]
+        self.assertEqual(cv_vals, [str(Path(self.tmp.name) / "a.gguf"), "/opt/b.gguf"])
+        cvs_vals = [c_full[i + 1] for i, tok in enumerate(c_full) if tok == "--control-vector-scaled"]
+        self.assertEqual(cvs_vals, [f"{Path(self.tmp.name) / 'c.gguf'}:0.5,/opt/d.gguf:-0.25"])
+        self.assertEqual(c_full[c_full.index("--cvec-mode") + 1], "add")
+        lr_idx = c_full.index("--control-vector-layer-range")
+        self.assertEqual(c_full[lr_idx + 1:lr_idx + 3], ["10", "32"])
+        self.assertEqual(c_full[c_full.index("--cvec-dir") + 1], "single:20")
+
+        for bad_strength in ("0", "-0.5", "nan", "inf"):
+            with self.subTest(bad_strength=bad_strength), \
+                    self.assertRaisesRegex(run.experts.Refused, "--decensor-strength must be > 0"):
+                self.config("--decensor", "/tmp/refusal.gguf", "--decensor-strength", bad_strength)
+        for start, end in (("0", "10"), ("-1", "5"), ("20", "19")):
+            with self.subTest(start=start, end=end), self.assertRaises(run.experts.Refused):
+                self.config("--control-vector", "/tmp/a.gguf", "--control-vector-layer-range", start, end)
+
+    def test_control_vectors_refused_on_mimo(self):
+        mimo = Path(self.tmp.name) / "mimo_cvec"
+        make_mimo_model(mimo)
+        (mimo / "tokenizer").mkdir()
+        (mimo / "tokenizer/vocab.json").write_text("{}")
+        for opts in (
+            ("--decensor", "/tmp/refusal.gguf"),
+            ("--control-vector", "/tmp/a.gguf"),
+            ("--control-vector-scaled", "/tmp/a.gguf:1.0"),
+            ("--cvec-mode", "project"),
+            ("--control-vector-layer-range", "8", "24"),
+            ("--cvec-dir", "per-layer"),
+        ):
+            with self.subTest(opts=opts), \
+                    self.assertRaisesRegex(run.experts.Refused, "--family qwen only"):
+                run.make_config(run.parser().parse_args(
+                    ["--model-dir", str(mimo), "--family", "mimo", *opts]))
+
 
 class HipBlasLtDetection(unittest.TestCase):
     def setUp(self):

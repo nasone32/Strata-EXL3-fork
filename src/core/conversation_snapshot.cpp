@@ -42,7 +42,9 @@ bool layout(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index
     const int64_t cells = ((upto + s.page_size - 1) / s.page_size) * s.page_size;
     const size_t per = st.kv_q4 ? (size_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                               : (size_t) g.head_dim * (int8_keys ? 1 : 2);
+
     const int64_t pooled = index && upto > 0 ? upto / s.idx_block + 1 : 0;
+
     const int rotated = st.kv_rot && !st.kv_q4 && !st.kv_hybrid ? 16 : 0;
     l = {(st.kv_hybrid ? 3 : qsa_kv_format(st)) + rotated, cells, pooled, s.page_size, 0, 0, 0, 0, 0};
     using conversation_detail::product;
@@ -107,6 +109,7 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
 bool transfer(void* dst, const void* src, size_t n, std::string& error) {
     if (!n) return true;
     if (!src || !dst) { error = "conversation snapshot: missing state buffer"; return false; }
+
     const cudaError_t e = conversation_detail::copy_nonblocking(dst, src, n);
     if (e == cudaSuccess) return true;
     error = std::string("conversation snapshot copy: ") + cudaGetErrorString(e);
@@ -159,6 +162,7 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     for (size_t i = 0; i < dst.size(); ++i) {
+
         const size_t keep = i == 4 ? (index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0)
                                   : l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
         if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
@@ -201,6 +205,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
+
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
@@ -212,6 +217,38 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     const auto status = cudaGetLastError();
     if (status == cudaSuccess) return true;
     error = std::string("conversation snapshot residency restore: ") + cudaGetErrorString(status);
+    return false;
+}
+
+bool conversation_kv_copy_direct(const QsaState& src_st, const QsaState& dst_st, const ModelGeometry& g,
+                                 int64_t upto, bool include_index, std::string& error) {
+    Layout ls{}, ld{};
+    if (!layout(src_st, g, upto, include_index, ls, error) ||
+        !layout(dst_st, g, upto, include_index, ld, error)) return false;
+    if (!valid(src_st, ls, upto, error) || !valid(dst_st, ld, upto, error)) return false;
+    if (ls.format != ld.format || ls.cells != ld.cells || ls.page_size != ld.page_size ||
+        ls.pooled_rows != ld.pooled_rows || ls.data != ld.data || ls.value_data != ld.value_data ||
+        ls.scales != ld.scales || ls.value_scales != ld.value_scales || ls.pooled != ld.pooled) {
+        error = "conversation snapshot: incompatible K/V layouts for direct copy";
+        return false;
+    }
+    const auto src = pools(src_st);
+    const auto dst = pools(dst_st);
+    const std::array<size_t, 5> sizes = {ls.data, ls.value_data, ls.scales, ls.value_scales, ls.pooled};
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        if (!transfer(dst[i], src[i], sizes[i], error)) return false;
+    }
+    if (dst_st.kv_mode == 1) strata::kernels::kv_stream_reset(dst_st.map, nullptr);
+    if (dst_st.kv_mode == 2 && upto > 0) {
+        auto shapes = strata::kernels::qsa_real_shapes();
+        shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
+        const int64_t end = (upto + shapes.page_size - 1) / shapes.page_size;
+        strata::kernels::kv_ring_restore(qsa_attn_pools(dst_st), dst_st.host, qsa_kv_format(dst_st),
+                                         std::max<int64_t>(0, end - dst_st.n_slots), end, dst_st.n_slots, shapes, nullptr);
+    }
+    const auto status = cudaGetLastError();
+    if (status == cudaSuccess) return true;
+    error = std::string("conversation snapshot direct residency restore: ") + cudaGetErrorString(status);
     return false;
 }
 

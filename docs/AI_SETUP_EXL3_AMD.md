@@ -6,6 +6,10 @@ wizard or prebuilt upstream binaries.
 
 For native Windows AMD HIP, use [AI_SETUP_EXL3_WINDOWS.md](AI_SETUP_EXL3_WINDOWS.md).
 
+**For NemoChonk, read [NemoChonk](#nemochonk) before following the Qwen
+instructions.** Use the common hardware checks and Qwen3.8 build. The
+NemoChonk section covers model files, launch flags and exceptions.
+
 Supported models in this fork:
 1. **Qwen4-35B-A3B EXL3** ([`3.05 bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-3.05bpw)
    and [`4.5 bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw)), with its
@@ -25,6 +29,7 @@ Supported models in this fork:
    8-bit MLA KV latent + FP16 RoPE) to save ~2.72 GiB VRAM at 500k context with minimal
    perplexity impact (`--kv fp16` remains default on Hy4 when omitted).
 4. **MiMo-V2.6-Flash-MOPD EXL3** (`2.20 bpw`, experimental).
+5. **[NemoChonk Nano 95B-A7B Preview EXL3-INT8](#nemochonk)** (`--revision 3.25bpw`, `--family mistral5`).
 
 All RDNA3/RDNA4 speed optimizations (`fdot2` trellis GEMVs, `DualGU` fused MoE chains,
 `AllResidentGraph` zero-doorbell capture, `16x16x16` WMMA prefill, rank-ordered overflow-only
@@ -379,7 +384,7 @@ cmake -S . -B build-qwen4-exl3-hip -G Ninja -DCMAKE_BUILD_TYPE=Release \
 cmake --build build-qwen4-exl3-hip --target strata -j4
 ```
 
-### Option A2: Building for Qwen3.8-Flash-Next (or MiMo) (`build-hip-exl3/strata`)
+### Option A2: Building for Qwen3.8-Flash-Next, NemoChonk or MiMo (`build-hip-exl3/strata`)
 
 ```sh
 cmake -S . -B build-hip-exl3 -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -436,6 +441,131 @@ cmake --build build-hy4-exl3-hip --target strata-hy4 -j4
 ```
 
 ---
+
+## NemoChonk
+
+Use Steps 1–2 and Step 4 (Python environment and **Option A2**).
+Run the commands below from the repository root. Skip Qwen's PLE,
+tokenizer conversion, expert packing, vision Python and external drafter
+steps. Ask whether the user wants images before downloading a projector.
+
+### Get the text model
+
+The only supported quant is
+[kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8)
+at **`--revision 3.25bpw`**. The `main` branch has no weights.
+Check the license, available disk (about 40 GiB for text, plus build,
+download cache and optional images) and existing downloads first.
+Reuse a complete local copy when available.
+
+```sh
+.venv/bin/python -m pip install -U huggingface_hub
+MODEL="$HOME/models/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8-3.25bpw"
+.venv/bin/hf download kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8 \
+  --revision 3.25bpw --local-dir "$MODEL"
+(cd "$MODEL" && sha256sum -c SHA256SUMS)
+```
+
+Check all six shards, including the two `.int8_w32.safetensors` files,
+`model.safetensors.index.json`, `config.json`, `params.json`,
+`quantization_config.json` and `tekken.json`. Keep the original filenames.
+The loader also accepts `tokenizer/tekken.json`. The bundled MTP weights
+are already in the shards.
+
+### Choose the launcher
+
+Use the one-GPU example first unless the user has a working peer pair.
+On a 24 GiB RX 7900 XTX with a Ryzen 9 7950X and 96 GiB RAM the single
+GPU example planned a 22.11 GiB host arena. Allow additional memory
+for the OS, model loading, server, KV and images. Check `free -h` and
+the process memory limit. If RAM is tight, start with `--parallel 1`
+and try `--prefill 1024` before increasing context.
+
+```sh
+LAUNCH=./examples/nemochonk-exl3-1gpu.sh
+# For two GPUs, select this instead:
+# LAUNCH=./examples/nemochonk-exl3-2gpu-peer.sh
+"$LAUNCH" --model-dir "$MODEL" --dry-run
+"$LAUNCH" --model-dir "$MODEL"
+```
+
+Inspect the JSON for the intended GPU IDs, `arch: mistral5`, model and
+`build-hip-exl3/strata`. Pass `--engine-bin /absolute/path/to/strata`
+for a custom build. A dry run checks configuration only. Both samples
+start one slot with `--max-context 65536 --prefill 4096 --kv q8_0
+--draft mtp --spec 2`. The shared launcher alone defaults to prefill 512
+and spec 4. For a longer session, append `--max-context 500000
+--kv-resident 131072` and verify memory use before adding more slots.
+
+- One GPU: use `--gpu 0` and omit peer flags. Two GPUs: `--peer-device 1`
+  indexes the visible pair. Omit `--layer-split`, `--peer-slots` and
+  `--peer-prefill-pipe`. Automatic expert parallelism requires a compatible
+  `gfx1100` pair and bidirectional P2P. Omit `--peer-p2p off` on two GPUs.
+  The examples reserve 640 MiB on the headless primary and 1700 MiB on
+  the display peer. Pass `--reserve 1700` for a display primary. The
+  generic launcher defaults to `2048/4096` MiB. Check `M5EP` or
+  `M5EP_CACHE` on startup. If peer access fails, use the one-GPU script.
+- Keep `--max-context` at least 256. `--prefill auto` selects 512;
+  numeric chunks must be `1..8192`. Use `--parallel 1..4` even with
+  `--batch-mtp`. Use one slot for `--slot-save-path`.
+- `--kv q8_0` (`q8`) enables automatic streaming. `--kv-resident 0`
+  disables it; a positive size must be at least 256. With `--kv fp32`
+  omit the size or use `0`. FP16, unrotated INT8 and Q4 are unavailable.
+- MTP is bundled. `--draft suffix` is also available. Use `--spec 0..7`
+  (`0` disables drafts; MTP depth at most 3). Omit `--no-mtp`, DFlash2,
+  `--mtp-dir`, `--spec-min-p`, residency, expert placement/repacking,
+  control-vector, QSA and PLE flags. `--prompt-cache` and
+  `--prompt-cache-every` are supported.
+- For one GPU, check `expert cache planned` for the number of covered
+  blocks and slots. When experts spill to RAM, compare the default
+  `--cpu auto` with `--cpu off` and, for a fixed cap,
+  `--cpu on --cpu-threads 14 --cpu-experts 2` on a 16-core host. Reduce
+  the workers on smaller CPUs. Check `M5CPU` for the selected ISA and
+  `M5EXPERTCACHE` for CPU routes. No CPU work is needed with all experts
+  in VRAM. See [the HIP notes](MISTRAL5_HIP.md) for the placement policy.
+- Keep checkpoint sampling (`1.0/1.0/0/0.005` for temperature/top-p/top-k/min-p)
+  and reasoning (`none`, `low`, `high`, `max`; default from Tekken or `high`).
+  `--reasoning-preserve off` drops previous thinking from later prompts.
+- Check inherited `STRATA_M5_KV_Q8` and `STRATA_M5_MTP` when omitting the
+  corresponding flags. CLI values take precedence. The binary alone has
+  different defaults; see the [launcher table](../README.md#nemochonk).
+
+### Optional image input
+
+Download only the [ggml-org Q8_0 projector](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf)
+from the GGUF repository (about 1.8 GiB). Keep using the EXL3 text model.
+Build the separate `strata-vision` encoder against the llama.cpp source
+fetched in Option A2. If `STRATA_GGML_DIR` was set, use that checkout as
+`LLAMA_DIR` instead. Stop any previous server on port 8085 first.
+
+```sh
+PROJ=mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf
+.venv/bin/hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF "$PROJ" --local-dir "$MODEL"
+LLAMA_DIR="$PWD/build-hip-exl3/_deps/strata_llamacpp-src"
+cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DLLAMA_DIR="$LLAMA_DIR" -DSTRATA_VISION_HIP=OFF
+cmake --build build-vision --target strata-vision -j4
+"$LAUNCH" --model-dir "$MODEL" --vision cpu --mmproj "$MODEL/$PROJ" --dry-run
+"$LAUNCH" --model-dir "$MODEL" --vision cpu --mmproj "$MODEL/$PROJ"
+```
+
+`--vision yes` means CPU for NemoChonk. The CPU build needs no PyTorch.
+For GPU encoding, use a separate `build-vision-hip` directory with
+`-DSTRATA_VISION_HIP=ON -DCMAKE_PREFIX_PATH=/opt/rocm -DCMAKE_HIP_ARCHITECTURES=gfx1100`
+(substitute the actual GPU target), build `strata-vision` there and pass
+`--vision-exe "$PWD/build-vision-hip/bin/strata-vision"` with `--vision gpu`
+or, on a peer pair, `--vision peer`. Allow extra VRAM on the encoder GPU.
+If the encoder fails, check the exact projector path and executable, and
+try the CPU build. Omit `--vision-python`.
+
+### Verify and hand over
+
+Keep the server on `127.0.0.1:8085` unless the user requests remote
+access and supplies an API key. Verify `/v1/models` and a short chat
+request using the curl checks in Step 7. Use the returned model ID.
+If images are enabled, attach a known image in the web UI and check
+the answer. Report the launcher, GPU assignment, reserves, context
+and tested features. See [Mistral5 HIP](MISTRAL5_HIP.md) for diagnostics.
 
 ## Step 5: Speculative Decoding Setup (Bundled MTP, Qwen3.8 MTP / DFlash2, or Hy4 DFly2)
 

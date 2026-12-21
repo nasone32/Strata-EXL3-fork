@@ -652,6 +652,15 @@ class Event:
 THINK_END = "</think>"
 CALL_START = "<tool_call>"
 CALL_END = "</tool_call>"
+QWEN_CONTROLS = (THINK_OPEN, THINK_END, CALL_START, CALL_END)
+_LITERAL_GT = "\udc00"
+_CONTROL_WIDTH = max(map(len, QWEN_CONTROLS))
+
+
+def _literal_text(text: str) -> str:
+    return text.replace(_LITERAL_GT, ">")
+
+
 HY4_CALLS_START = "<tool_calls:opensource>"
 HY4_CALLS_END = "</tool_calls:opensource>"
 HY4_CALL_START = "<tool_call:opensource>"
@@ -741,7 +750,8 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
     return "unknown", None
 
 
-def forced_call(tool_choice, tools: list[dict] | None, *, hy4_tools: bool = False) -> str | None:
+def forced_call(tool_choice, tools: list[dict] | None, *, hy4_tools: bool = False,
+                mistral5_tools: bool = False) -> str | None:
     """`tool_choice` -> the text that opens the call the reply must make, or None (the model decides).
     There is no grammar here: the server writes this opening itself, so the model can only go on with a call.
     "required" / Anthropic "any": any of the tools; a named function: that one.  A value it cannot honour (an
@@ -754,8 +764,12 @@ def forced_call(tool_choice, tools: list[dict] | None, *, hy4_tools: bool = Fals
     if kind == "required" and len(names) == 1:
         kind, name = "named", next(iter(names))
     if kind == "required" and names:
+        if mistral5_tools:
+            return "[TOOL_CALLS]"
         return HY4_CALLS_START + HY4_CALL_START if hy4_tools else CALL_START + "\n<function="
     if kind == "named" and name in names:
+        if mistral5_tools:
+            return f"[TOOL_CALLS]{name}[ARGS]"
         return HY4_CALLS_START + HY4_CALL_START + name if hy4_tools else CALL_START + f"\n<function={name}>\n"
     print(f"[strata] tool_choice {json.dumps(tool_choice)[:200]} is not supported here (or names no tool of the "
           "request): the model decides, as with \"auto\"", flush=True)
@@ -985,6 +999,7 @@ class OutputParser:
     def _track(self, text: str) -> str:
         """Follow the reasoning text that has gone out: the open code fence, the current line, and the backticks of
         the current paragraph.  Returns the text."""
+        text = _literal_text(text)
         if "\n" not in text:
             if text:
                 self._line_parts.append(text)
@@ -1081,7 +1096,7 @@ class OutputParser:
             if s:
                 out.append(Event("tool_args", s, call=self.scall))
         while True:
-            rest = self.buf[self.sp:]
+            rest = _literal_text(self.buf[self.sp:])
             if self.ss == "name":
                 a = rest.find("<function=")
                 b = rest.find(">", a + 10) if a >= 0 else -1
@@ -1184,6 +1199,26 @@ class OutputParser:
                     best = max(best, n)
         return best
 
+    def feed_control(self, marker: str) -> list[Event]:
+        """A single declared tokenizer ID. Keep XML quoting and tool argument rules."""
+        if marker not in QWEN_CONTROLS:
+            raise ValueError("unrecognized Qwen control token")
+        return self.feed(marker)
+
+    def feed_plain(self, delta: str) -> list[Event]:
+        """Ordinary BPE pieces cannot open/close a dedicated control span.
+
+        Include the held suffix so splitting a literal tag between tokens makes
+        no difference. Leave function/parameter XML to the existing scanner.
+        """
+        if ">" in delta:
+            prefix = self.buf[-(_CONTROL_WIDTH-1):]
+            text = prefix + delta
+            for tag in QWEN_CONTROLS:
+                text = text.replace(tag, tag[:-1] + _LITERAL_GT)
+            delta = text[len(prefix):]
+        return self.feed(delta)
+
     def feed(self, delta: str) -> list[Event]:
         self.buf += delta
         out: list[Event] = []
@@ -1222,7 +1257,7 @@ class OutputParser:
                     try:
                         name = body[:end].strip()[len("<function="):].split(">", 1)[0].strip()
                         if name in self.schemas:
-                            call = parse_tool_call(body[:end], self.schemas.get(name))
+                            call = parse_tool_call(_literal_text(body[:end]), self.schemas.get(name))
                     except ValueError:
                         pass
                     raw = self.buf[:len(CALL_START) + end + len(CALL_END)]
@@ -1390,7 +1425,7 @@ class OutputParser:
                 i = self.buf.find(CALL_END)
                 if i < 0:
                     return out
-                call = json_tool_call(self.buf[:i].strip(), self.schemas)
+                call = json_tool_call(_literal_text(self.buf[:i]).strip(), self.schemas)
                 if call is None:
                     out.append(Event("content", self._track(CALL_START + self.buf[:i + len(CALL_END)])))
                 else:
@@ -1465,13 +1500,14 @@ class OutputParser:
         if self.buf:
             kind = {"reasoning": "reasoning", "rcall": "reasoning", "content": "content"}.get(self.state, "content")
             text = CALL_START + self.buf if self.state in ("call", "json") and not self.bare else self.buf
-            out.append(Event(kind, text))
+            out.append(Event(kind, _literal_text(text)))
             self.buf = ""
         return out
 
     def _finish_call(self, body: str) -> list[Event]:
         """A whole call body in the template's form -> its tool_call event.  With recover, one that still does not
         parse is the text it is instead of an error that ends the request."""
+        body = _literal_text(body)
         name = body.strip()[len(FUNC_START):].split(">", 1)[0].strip()
         bare, self.bare = self.bare, False
         try:

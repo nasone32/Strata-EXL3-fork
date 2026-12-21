@@ -1,7 +1,7 @@
 # Portable EXL3 sample launchers
 
 Sample launchers for **Qwen4-35B-A3B EXL3** (`3.05` and `4.5 bpw`), **Qwen3.8-Flash-Next EXL3**
-(`3.05` and `4.05 bpw`), and **Tencent Hy4-Flash EXL3** (`3.08` and `3.56 bpw`) on 1 or 2 AMD
+(`3.05` and `4.05 bpw`), **NemoChonk Nano EXL3-INT8** (`3.25bpw`) and **Tencent Hy4-Flash EXL3** (`3.08` and `3.56 bpw`) on 1 or 2 AMD
 RDNA3 / RDNA4 GPUs. None of these scripts hardcode machine-specific paths, PCI bus IDs, or GPU slot
 counts, and none of them paste long `STRATA_*` / `HY4_*` environment recipes: the C++ engines select
 the RDNA3/RDNA4 fast kernel, prefill, automatic 100%-VRAM sizing, in-RAM Band-8 / `Avx2Swz2`, BAR1
@@ -9,6 +9,8 @@ P2P, RAM KV streaming, and online adaptation defaults automatically at startup.
 
 | Script | Model family | GPUs | Default behavior |
 | --- | --- | --- | --- |
+| `nemochonk-exl3-1gpu.sh` | NemoChonk Nano 95B-A7B Preview | 1 GPU | GPU 0, 640 MiB reserve, automatic CPU help for RAM experts. |
+| `nemochonk-exl3-2gpu-peer.sh` | NemoChonk Nano 95B-A7B Preview | 2 GPUs | GPU 0 + peer 1, 640/1700 MiB reserves, bidirectional P2P required. |
 | `qwen4-35b-exl3-1gpu.sh` | Qwen4-35B-A3B EXL3 | 1 GPU | Keeps 100% of experts in VRAM (`0 GiB` RAM arena) automatically when they fit within `--reserve` (e.g. `3.05 bpw` on 24 GB), or offloads overflow experts to fast Band-8/`Avx2Swz2` RAM with CPU help. Auto-extracts bundled EXL3 MTP (`--spec 3` default; pass `--spec N` to tune), streams `ngram_embedding.safetensors` from SSD (`--ple-io direct`), and auto-enables RAM KV streaming (`--kv-resident 131072`) if `--max-context` exceeds VRAM. |
 | `qwen4-35b-exl3-2gpu-peer.sh` | Qwen4-35B-A3B EXL3 | 2 GPUs | Primary GPU 0 (`x16`) + overflow-only peer GPU 1 (`x4`) with automatic BAR1 P2P (`--peer-p2p auto`) and `0 GiB` expert RAM when primary + peer VRAM fit all experts. Auto-extracts bundled MTP (`--spec 3`). Append `--peer-prefill-pipe --reserve 1024` to enable experimental 2-GPU chunk pipeline prefill without low-VRAM paging warnings. |
 | `qwen-exl3-1gpu.sh` | Qwen3.8-Flash-Next EXL3 | 1 GPU | Auto VRAM cache (`640 MiB` headless reserve), fast 16-thread in-RAM Band-8 expert pool (`--repack-in-memory`, automatic on AVX-512BW + RDNA3/RDNA4), bounded CPU singleton-miss help (`STRATA_EXL3_CPU_HYBRID=3`). Accepts `--draft mtp --mtp-dir` (default), `--draft dflash2 --dflash2-dir`, or `--draft auto-df2` (`--no-mtp` is refused in server mode). |
@@ -20,7 +22,16 @@ P2P, RAM KV streaming, and online adaptation defaults automatically at startup.
 
 ## Quick start
 
+For NemoChonk, follow the [download and build instructions](../README.md#nemochonk).
+Both examples use bundled MTP (`--spec 2`), Q8 KV, 65536 context and
+`--prefill 4096`. For images, build `strata-vision` and append
+`--vision cpu --mmproj "$MODEL/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"`.
+
 ```sh
+# NemoChonk Nano (Linux HIP, 3.25bpw revision only)
+./examples/nemochonk-exl3-1gpu.sh --model-dir "$MODEL"
+./examples/nemochonk-exl3-2gpu-peer.sh --model-dir "$MODEL"
+
 # Qwen4-35B-A3B EXL3 (3.05 or 4.5 bpw) — 1 GPU or 2 GPUs (MTP & tokenizer auto-built from model dir on first start)
 ./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-3.05bpw
 ./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw

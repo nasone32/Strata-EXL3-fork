@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import collections
+import copy
 import base64
 import hashlib
 import hmac
@@ -57,10 +58,11 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
-from serve.frontend import (THINK_END, ChatTemplate, Event, OutputParser, anthropic_to_messages,
+from serve.frontend import (THINK_END, QWEN_CONTROLS, ChatTemplate, Event, OutputParser, anthropic_to_messages,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages,
                             tool_choice_of, unmark_think_literals)
 from serve.mcp import McpCancelled, hub_from_config
+from serve.mistral5_tools import Mistral5OutputParser, mistral5_template_caps
 from serve import runconfig
 from serve import logit_bias as bias_api
 from serve.winjob import contain
@@ -209,6 +211,7 @@ SESSION_WAIT_MAX_S = 3600
 PP_CHUNK_MAX = 32768
 PP_FLOOR_TOK_S = 50.0
 PP_SLACK = 3.0
+
 
 def _timeout_env(name: str, default: float) -> float | None:
     try:
@@ -702,6 +705,51 @@ def btrace(*a):
 
 EOS_IDS = {248044, 248046}
 
+
+def configure_qwen_tokenizer(tok, pack, args):
+    """Resolve the same stop set for the native engine, scheduler and HTTP stream."""
+    specials = tok.special_tokens
+    tok.qwen_controls = ({specials[tag]: tag for tag in QWEN_CONTROLS}
+                         if all(tag in specials for tag in QWEN_CONTROLS) else {})
+    explicit = "--eos-ids" in args
+    if explicit:
+        pos = len(args) - args[::-1].index("--eos-ids")
+        if pos == len(args):
+            raise ValueError("--eos-ids requires a comma-separated list")
+        ids = [int(x) for x in args[pos].split(",")]
+    elif "eos_token_id" in pack:
+        ids = pack["eos_token_id"]
+        if not isinstance(ids, list):
+            ids = [ids]
+    else:
+        ids = [specials[tag] for tag in ("<|endoftext|>", IM_END) if tag in specials]
+        for tag in ("<|endoftext|>", IM_END):
+            declared = pack.get("special_ids") or {}
+            if tag in declared and declared[tag] != specials.get(tag):
+                raise ValueError(f"Qwen tokenizer: inconsistent ID for {tag}")
+    if not ids or any(type(i) is not int or not 0 <= i < len(tok.tokens) for i in ids):
+        raise ValueError("Qwen tokenizer needs valid EOS IDs in the vocabulary")
+    tok.qwen_eos = set(ids)
+    if not explicit:
+        args.extend(["--eos-ids", ",".join(map(str, sorted(tok.qwen_eos)))])
+    return tok.qwen_eos
+
+
+def mistral5_eos_ids(tokenizer) -> set[int]:
+    """Mistral stop IDs declared by the loaded tokenizer, never a numeric family assumption."""
+    declared = getattr(tokenizer, "eos_token_id", None)
+    values = declared if isinstance(declared, (list, tuple, set, frozenset)) else (declared,)
+    ids = set()
+    for value in values:
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("Mistral 5 tokenizer must declare a non-negative integer eos_token_id; "
+                             f"got {declared!r}")
+        ids.add(value)
+    if not ids:
+        raise ValueError("Mistral 5 tokenizer must declare eos_token_id")
+    return ids
+
+
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
 
@@ -719,6 +767,16 @@ class StrataEngine:
     gpu_busy = None
     last_err = None
     batch = 0
+    is_mistral5 = False
+    serial_lp = False
+
+    @property
+    def eos_ids(self):
+        return EOS_IDS if getattr(self, "_eos_ids", None) is None else self._eos_ids
+
+    @eos_ids.setter
+    def eos_ids(self, values):
+        self._eos_ids = set(values)
 
     @property
     def last(self):
@@ -747,6 +805,9 @@ class StrataEngine:
         self.ended, self.unloaded = True, True
         self.max_context = int(args[args.index("--max-context") + 1]) if "--max-context" in args else 4096
         self.can_stop = False
+        self.serial_lp = False
+        self.batch_lp = False
+        self._eos_ids = None
         self.last = {}
         self.info = {}
         self.prefill_tok_s_mean = None
@@ -810,6 +871,8 @@ class StrataEngine:
                 f = line.split()
                 self.max_context = int(f[1])
                 self.can_stop = "stop" in f[2:]
+                self.serial_lp = "serial_lp" in f[2:]
+                self.batch_lp = "batch_lp" in f[2:]
                 break
         loading.set()
         if self.max_context <= 0:
@@ -857,7 +920,7 @@ class StrataEngine:
             self.info["version"] = str(self.info["engine"])
         self.ended = False
         self.lines: queue.Queue = queue.Queue()
-        asked = next((int(args[args.index(k) + 1]) for k in ("--batch", "--slots") if k in args), 0)
+        asked = next((int(args[args.index(k) + 1]) for k in PARALLEL_FLAGS if k in args), 0)
         self.batch = int(self.info.get("batch_slots") or 0)
         if asked and self.batch != asked:
             print(f"[strata] parallel requests: {asked} asked, the engine runs {self.batch or 'one at a time'} "
@@ -890,6 +953,7 @@ class StrataEngine:
             self.waiting = 0
             self.admitting = 0
             self.wait_lens: list[list[int]] = []
+            self.prefill_waiters = {}
             self.ctl_epoch = 0
             self.ctl = threading.Lock()
             self.batch_text_running = 0
@@ -1089,7 +1153,7 @@ class StrataEngine:
                 raise EngineDied("the engine did not answer the VRAM command")
 
     @staticmethod
-    def sampling_keys(sampling: dict) -> str:
+    def sampling_keys(sampling: dict, mistral5: bool = False) -> str:
         keys = ""
         k = top_logprobs(sampling)
         if k is not None:
@@ -1102,7 +1166,8 @@ class StrataEngine:
             keys += f" top_p={float(tp)!r}"
         tk = sampling.get("top_k")
         if isinstance(tk, int) and not isinstance(tk, bool) and tk >= 0:
-            keys += f" top_k={tk if 1 <= tk <= 64 else 64}"
+            wire_top_k = 0 if mistral5 and tk == 0 else (tk if 1 <= tk <= 64 else 64)
+            keys += f" top_k={wire_top_k}"
         mp = sampling.get("min_p")
         if isinstance(mp, (int, float)) and 0.0 < float(mp) <= 1.0:
             keys += f" min_p={float(mp)!r}"
@@ -1165,7 +1230,7 @@ class StrataEngine:
         except (OSError, AttributeError):
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
-    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, on_lp=None):
+    def _control(self, cancel, on_token, stop_when=None, on_quiet=None, on_lp=None, hint=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
         for each `T`; returns ("done", None) at DONE, or ("badm", continues) at BADM (after DONE).  `stop_when()`
         true sends STOP once (the request is then read to its DONE).  `on_quiet()` runs whenever the engine has been
@@ -1190,6 +1255,11 @@ class StrataEngine:
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
             if not line.startswith(("PP ", "INFO")):
                 btrace("ctl<", self._ctl_mode, line.strip()[:60])
+            if hint is not None and line.startswith("INFO m5_prefilled="):
+                b, length = map(int, line.split("=", 1)[1].split(":"))
+                if b == hint[0] and 0 < length < len(hint[1]):
+                    self.slot_held[b] = hint[1][:length]
+                continue
             if line.startswith("LP "):
                 if on_lp is not None:
                     on_lp(line)
@@ -1368,13 +1438,16 @@ class StrataEngine:
 
     YIELDS_MAX = 2
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, prefill=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first."""
         entry = [plen]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
+            if prefill is not None:
+                self.prefill_waiters[id(entry)] = (cancel, *prefill)
+                self.slot_cv.notify_all()
         beat = time.monotonic()
         try:
             while True:
@@ -1400,12 +1473,29 @@ class StrataEngine:
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
+                if prefill is not None:
+                    self.prefill_waiters.pop(id(entry), None)
         with self.slot_cv:
             self.ctl_epoch += 1
             self.slot_cv.notify_all()
         return True
 
     SOLO_AGAIN_MAX = 2
+
+    def _prefill_hint(self, prompt):
+        """Under ctl, offer one idle slot for a waiting prompt. No ownership
+        transfers: the waiter still admits normally and may be cancelled."""
+        with self.slot_cv:
+            for cancel, ids, keys, limit in self.prefill_waiters.values():
+                if cancel.is_set() or len(ids)*2 <= len(prompt):
+                    continue
+                b = self.pick_slot(ids)
+                if b is None:
+                    return None
+                held = self.slot_held[b]
+                if len(ids) >= (len(held) if held and ids[:len(held)] == held else 0) + 64:
+                    return b, ids, keys, limit
+        return None
     SOLO_AGAIN_MIN_LEFT = 32
 
     def _may_go_solo(self, left: int, times: int, embeddings) -> bool:
@@ -1555,18 +1645,22 @@ class StrataEngine:
         A request with pictures (embeddings: BGENI) always takes a slot, alone or not: the engine gives the slot its
         own image-position table, so it reads and decodes beside the others, it never gives way (BYIELD) and never
         goes back to the solo path; its slot then holds the conversation for its next turn (pictures included)."""
+        self._check_mistral5_lp_path(sampling, embeddings, batched=True)
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen
-        keys = self.sampling_keys(sampling or {})
+        keys = self.sampling_keys(sampling or {}, getattr(self, "is_mistral5", False))
         on_lp = lp_sink(sampling)
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
         reused0 = None
         carry = {}
-        ok = yield from self._take_control(cancel, len(prompt))
+        pair = (getattr(self, "info", {}).get("m5_pair") == 1 and not embeddings
+                and len(prompt) >= 64 and " ckpt=0" not in keys and " pin=" not in keys)
+        ok = yield from self._take_control(cancel, len(prompt),
+                                           prefill=(prompt, keys, left) if pair else None)
         if not ok:
             return
         holding, born = True, self.gen
@@ -1587,6 +1681,8 @@ class StrataEngine:
                         return
                     holding, born = True, self.gen
                 with self.slot_cv:
+                    if pair and not out and not self.waiting and not all(self.slot_busy):
+                        self.slot_cv.wait_for(lambda: self.waiting or cancel.is_set(), timeout=0.003)
                     alone = not any(self.slot_busy) and self.waiting == 0
                 if alone and left > 1 and not embeddings:
                     head = f"GEN {left}{keys}"
@@ -1636,7 +1732,7 @@ class StrataEngine:
                     if slot is None:
                         finish = (self.last or {}).get("finish") if isinstance(self.last, dict) else None
                         left = int(max_new) - len(out)
-                        if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in EOS_IDS):
+                        if cancel.is_set() or left <= 0 or finish in ("stop", "length") or (out and out[-1] in self.eos_ids):
                             if not embeddings and not cancel.is_set() and finish in ("stop", "length") and out:
                                 self._main_keeps(prompt, out)
                             return
@@ -1700,7 +1796,12 @@ class StrataEngine:
                             "started": time.time(), "first_token": None}
                     self.slot_live[slot] = live
                     self._last_done = None
-                    self._send(f"{head} {','.join(str(int(t)) for t in prompt)}")
+                    hint = self._prefill_hint(prompt) if pair and not yields else None
+                    request = f"{head} {','.join(str(int(t)) for t in prompt)}"
+                    if hint is not None:
+                        b, other, other_keys, limit = hint
+                        request += f"\tBGEN {b} {limit}{other_keys} {','.join(map(str, other))}"
+                    self._send(request)
                     self.slot_held[slot] = []
                     phase = "admit"
                     self._ctl_mode, self._ctl_result, self._yielded = "batch", None, None
@@ -1714,7 +1815,7 @@ class StrataEngine:
                             self._send(f"BYIELD {slot}")
                             asked = True
                     try:
-                        for x in self._control(cancel, pending.append, on_quiet=ask, on_lp=on_lp):
+                        for x in self._control(cancel, pending.append, on_quiet=ask, on_lp=on_lp, hint=hint):
                             while pending:
                                 t = pending.pop(0)
                                 out.append(t)
@@ -1797,7 +1898,7 @@ class StrataEngine:
                             self.slot_held[slot] = []
                             raise EngineNonFinite("the engine's logits became non-finite (#879)")
                         if (going_solo and f[3:4] == ["cancel"] and not cancel.is_set() and len(out) < int(max_new)
-                                and not (out and out[-1] in EOS_IDS)):
+                                and not (out and out[-1] in self.eos_ids)):
                             carry_leg(carry, self.last)
                             self.slot_live[slot] = None
                             self.slot_used[slot] = time.time()
@@ -1834,7 +1935,7 @@ class StrataEngine:
             except EngineDied:
                 pass
             bdone_in = False
-            if phase == "slot" and slot is not None and out and out[-1] in EOS_IDS and self.gen == born:
+            if phase == "slot" and slot is not None and out and out[-1] in self.eos_ids and self.gen == born:
                 bd = self._bdone_after_eos(slot)
                 if bd is not None:
                     self._apply_bdone(bd.split())
@@ -1896,6 +1997,15 @@ class StrataEngine:
         best = max(free, key=held_prefix)
         if held_prefix(best) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 1):
             return best
+        if len(prompt) >= 256:
+            def shared_prefix(b):
+                h = self.slot_held[b]
+                if not h:
+                    return 0
+                return _first_difference(prompt, h, min(len(prompt) - 1, len(h)))
+            best_shared = max(free, key=shared_prefix)
+            if shared_prefix(best_shared) >= (self.SLOT_PREFIX_MIN if self.slot_groups > 1 else 256):
+                return best_shared
         busy_in = {}
         for b in range(self.batch):
             if self.slot_busy[b]:
@@ -1917,10 +2027,25 @@ class StrataEngine:
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
 
+    def _check_mistral5_lp_path(self, sampling, embeddings=None, batched: bool = False) -> None:
+        """Check the running engine again after any restart or batch promotion."""
+        if not self.is_mistral5 or mistral5_logprobs(sampling or {}) is None:
+            return
+        if batched or int(getattr(self, "batch", 0) or 0):
+            if not getattr(self, "batch_lp", False):
+                raise ValueError("Mistral 5 logprobs are serial GEN only on this engine; missing READY batch_lp")
+            if embeddings is not None and not getattr(self, "batch_vision", False):
+                return
+        if embeddings is not None:
+            raise ValueError("Mistral 5 logprobs are serial text GEN only; GENI is unsupported")
+        if not getattr(self, "serial_lp", False):
+            raise ValueError("Mistral 5 logprobs require READY serial_lp; this engine cannot emit the requested records")
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
         the HTTP layer turns it into an SSE comment, which keeps clients' watchdogs calm and notices a client that
         has gone.  A consumer that stops early (or `cancel`) makes the engine STOP, so it does not run to max_new."""
+        self._check_mistral5_lp_path(sampling, embeddings)
         if not self.alive():
             raise EngineDied("the engine is unavailable; this request was not sent")
         bias_api.validate_request(sampling or {}, self, None)
@@ -1985,13 +2110,15 @@ class StrataEngine:
                 self.slot_cv.notify_all()
 
     def _generate_solo(self, ids, max_new, sampling, cancel, embeddings):
+        self._check_mistral5_lp_path(sampling, embeddings)
         proc, lines, can_stop = self.proc, self.lines, self.can_stop
         if proc is None:
             raise EngineDied("the engine is unavailable; this request was not sent")
         self.progress, self.progress_ms, self.reused = None, 0, 0
         self.prefill_tok_s_mean = None
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        keys = self.sampling_keys(sampling or {}, getattr(self, "is_mistral5", False))
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else \
+            f"GEN {int(max_new)}{keys}"
         on_lp = lp_sink(sampling)
         try:
             proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
@@ -2367,7 +2494,8 @@ class Vision:
             args.append(absolute(cfg["script"]))
         else:
             args += ["--mmproj", absolute(cfg["mmproj"])]
-        args += ["--model", absolute(cfg["model"])]
+        if cfg.get("model"):
+            args += ["--model", absolute(cfg["model"])]
         if cfg.get("gpu"):
             args.append("--gpu")
         if cfg.get("threads"):
@@ -2713,10 +2841,15 @@ def engine_args(cfg: dict) -> list[str]:
     config: "auto" by default, or the first layer of each later GPU's share, e.g. "18" or "16,32"; see
     layer_split_value)."""
     args = list(cfg["args"])
+    if cfg.get("arch") == "mistral5":
+        if layer_split_of(cfg) or "--layer-split" in args:
+            raise ValueError("NemoChonk: use --peer-device 1 for two GPUs; remove --layer-split")
+    elif "--parallel" in args:
+        args[args.index("--parallel")] = "--batch"
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
-        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
+        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args and "--reserve" not in args:
             args += ["--vram-reserve-mib", "700"]
             note += " and --vram-reserve-mib 700"
         print(f'[strata] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
@@ -2735,13 +2868,29 @@ def engine_args(cfg: dict) -> list[str]:
 
 
 PARALLEL_MAX = 8
+PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")
 
 
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
     (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
     is said and passed on: the engine warns and adjusts (recommend, never force)."""
-    if "--batch" in args or "--slots" in args:
+    flags = [i for i, name in enumerate(args) if name in PARALLEL_FLAGS]
+    if cfg.get("arch") == "mistral5":
+        if len(flags) > 1:
+            raise ValueError("NemoChonk: specify --parallel 1..4 only once (aliases: --batch, --slots)")
+        n = cfg.get("parallel")
+        if flags:
+            try:
+                n = int(args[flags[0]+1])
+            except (ValueError, IndexError, TypeError):
+                raise ValueError("NemoChonk: use --parallel 1..4") from None
+        elif n is None or n is False:
+            return []
+        if type(n) is not int or not 1 <= n <= 4:
+            raise ValueError("NemoChonk: use --parallel 1..4, including with --batch-mtp")
+        return [] if flags or n == 1 else ["--parallel", str(n)]
+    if flags:
         return []
     n = cfg.get("parallel")
     if n is None or n is False:
@@ -3041,6 +3190,14 @@ class Detokenizer:
             return bool(self.inc.getstate()[0])
         return self.tok.decode(self.ids).endswith("\ufffd")
 
+    def flush(self) -> str:
+        """Flush any buffered incomplete UTF-8 sequence before a non-text control token."""
+        if self.inc is not None and self.inc.getstate()[0]:
+            out = self.inc.decode(b"", final=True)
+            self.inc.reset()
+            return out
+        return ""
+
     def push(self, t: int) -> str:
         if self.inc is not None:
             return self.inc.decode(self.tok.token_bytes(t))
@@ -3108,6 +3265,8 @@ class StopMatcher:
         held, self.held = self.held, ""
         return held
 
+
+
 _WIN_DEVICES = {"con", "prn", "aux", "nul", "conin$", "conout$", *(f"com{i}" for i in "123456789\u00b9\u00b2\u00b3"),
                 *(f"lpt{i}" for i in "123456789\u00b9\u00b2\u00b3")}
 
@@ -3153,8 +3312,18 @@ def slot_save_dir(value, base: str | None = None) -> str:
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
-                 fit_max_tokens: bool = False):
+                 fit_max_tokens: bool = False, arch: str | None = None):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.arch = arch
+        self.is_mistral5 = arch == "mistral5" or (arch is None and getattr(tokenizer, "is_mistral5", False))
+        if hasattr(engine, "sampling_keys"):
+            engine.is_mistral5 = self.is_mistral5
+            for replica in getattr(engine, "engines", ()):
+                if hasattr(replica, "sampling_keys"):
+                    replica.is_mistral5 = self.is_mistral5
+        if self.is_mistral5:
+            self.template = copy.copy(self.template)
+            self.template.caps = mistral5_template_caps(self.template)
         self.literals = literal_tags(getattr(tokenizer, "control_tokens", ()))
         self.fit_max_tokens = fit_max_tokens
         self.aliases: list[str] = []
@@ -3214,8 +3383,15 @@ class Service:
         self.hy4_tools = False
         self.images = None
         self.restore_after_load = None
-        self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
-                            tokenizer.encode("<|endoftext|>", parse_special=True))
+        if getattr(tokenizer, "is_mistral5", False):
+            self.stop_ids = mistral5_eos_ids(tokenizer)
+            if hasattr(self.engine, "eos_ids"):
+                self.engine.eos_ids = set(self.stop_ids)
+        elif hasattr(tokenizer, "qwen_eos"):
+            self.stop_ids = set(tokenizer.qwen_eos)
+        else:
+            self.stop_ids = set(tokenizer.encode(IM_END, parse_special=True) +
+                                tokenizer.encode("<|endoftext|>", parse_special=True))
 
     def loaded(self) -> bool:
         return not hasattr(self.engine, "alive") or self.engine.alive()
@@ -3626,7 +3802,7 @@ class Service:
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
-        self.shared = clean_shared_defaults(defaults)
+        self.shared = clean_shared_defaults(defaults, mistral5=self.is_mistral5)
         if self.shared_path:
             try:
                 if self.shared:
@@ -3642,11 +3818,99 @@ class Service:
         "reasoning_effort" (#1641).  Every API reads it here (the Responses API did not: 0.1.44.1)."""
         return self.shared.get("reasoning_effort") or self.config_effort
 
+    def request_with_sampling_defaults(self, req: dict) -> dict:
+        """The effective Mistral sampling fields, using _run's exact defaults/request precedence for LP gating."""
+        if not self.is_mistral5:
+            return req
+        defaults = {**self.sampling_defaults, **self.shared}
+        if not defaults:
+            return req
+        return {**defaults, **{k: v for k, v in (req or {}).items() if v is not None}}
+
+    def validate_family_request(self, req: dict, api: str = "openai", run=None, embeddings=None,
+                                check_capability: bool = True) -> None:
+        """Check LP syntax and API before streaming, then the native capabilities after loading."""
+        if not self.is_mistral5:
+            return
+        k = mistral5_logprobs(req)
+        if k is None:
+            return
+        if api != "openai":
+            raise ValueError("Mistral 5 logprobs are supported only for OpenAI Chat Completions; "
+                             f"the {api} API is unsupported")
+        if run is not None:
+            raise ValueError("Mistral 5 logprobs do not support caller-supplied/MCP run paths; use a direct serial "
+                             "OpenAI Chat Completions request")
+        engines = getattr(self.engine, "engines", None) or [self.engine]
+        if embeddings is not None and not all(getattr(e, "batch", 0) and not getattr(e, "batch_vision", False)
+                                             for e in engines):
+            raise ValueError("Mistral 5 logprobs do not support GENI/image generation; use serial text GEN only")
+        replicas = getattr(self.engine, "engines", None)
+        if replicas is not None:
+            batched = any(int(getattr(engine, "batch", 0) or 0) for engine in replicas)
+            capable = bool(replicas) and all(bool(getattr(engine, "serial_lp", False)) for engine in replicas)
+        else:
+            batched = bool(getattr(self.engine, "batch", 0))
+            capable = bool(getattr(self.engine, "serial_lp", False))
+        if batched and check_capability and any(getattr(e, "batch", 0) and not getattr(e, "batch_lp", False)
+                                                for e in engines):
+            raise ValueError("Mistral 5 logprobs on batch/BGEN require READY batch_lp")
+        if check_capability and not capable:
+            raise ValueError("Mistral 5 logprobs require an engine that advertises READY serial_lp; "
+                             "this engine does not emit serial LP records")
+
+    def family_template_kwargs(self, req: dict, kwargs: dict, api: str) -> dict:
+        """Keep Mistral's low/high/max efforts intact through the generic Qwen-oriented frontend."""
+        if not getattr(self.tok, "is_mistral5", False):
+            return kwargs
+        out = dict(kwargs)
+        builder = getattr(self.tok, "model_settings_builder", None)
+        if builder is not None:
+            out["model_settings_builder"] = builder
+        if out.get("enable_thinking") is False:
+            return out
+        missing = object()
+        value = missing
+        if api == "anthropic":
+            output = req.get("output_config")
+            if isinstance(output, dict) and output.get("effort"):
+                value = output["effort"]
+        else:
+            reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
+            if api == "openai":
+                value = req.get("reasoning_effort", missing)
+            if value is missing or value is None or value == "":
+                value = reasoning.get("effort", missing)
+            if api == "openai":
+                ctk = req.get("chat_template_kwargs")
+                if isinstance(ctk, dict) and "reasoning_effort" in ctk:
+                    value = ctk["reasoning_effort"]
+        if (value is missing or value is None or value == "") and api == "anthropic" \
+                and "reasoning_effort" in out:
+            value = out["reasoning_effort"]
+        if value is missing or value is None or value == "":
+            value = self.effort_default() or missing
+        if (value is missing or value is None or value == "") and "reasoning_effort" in out:
+            value = out["reasoning_effort"]
+        if value is missing or value is None or value == "":
+            return out
+        resolve = getattr(self.tok, "resolve_reasoning_effort", None)
+        if resolve is not None and (builder is not None
+                                    or getattr(self.tok, "reasoning_effort_values", None) is not None):
+            effort = resolve(value)
+        else:
+            effort = {"low": "low", "high": "high", "max": "max", "maximum": "max"}.get(
+                str(value).strip().lower(), value)
+        out["reasoning_effort"] = effort
+        out.pop("enable_thinking", None)
+        return out
+
     def with_shared(self, req: dict, api: str) -> dict:
         """The request with the shared thinking level and max tokens filled in where it has none of its own."""
         s = self.shared
         effort = self.effort_default()
-        if not s and not effort:
+        preserve = s.get("preserve_reasoning") if isinstance(s, dict) else None
+        if not s and not effort and preserve is None:
             return req
         req = dict(req)
         if "max_tokens" in s and not req.get("max_tokens") and not req.get("max_completion_tokens"):
@@ -3662,6 +3926,10 @@ class Service:
                     req["thinking"] = {"type": "disabled"}
                 else:
                     req["output_config"] = {"effort": effort}
+        if preserve is not None:
+            ctk = req.get("chat_template_kwargs")
+            if not (isinstance(ctk, dict) and "preserve_thinking" in ctk):
+                req["chat_template_kwargs"] = {**(ctk or {}), "preserve_thinking": preserve}
         return req
 
     def start_telemetry(self):
@@ -3958,8 +4226,14 @@ class Service:
             if self.vision is None:
                 raise ValueError("this server was started without the vision encoder (run setup again and choose "
                                  "'vision'), so it cannot read images")
-            pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
-            start = self.tok.encode(VISION_START, parse_special=True)[0]
+            if self.is_mistral5:
+                pad = self.tok.encode("[IMG]", parse_special=True)[0]
+                end_tok = self.tok.encode("[IMG_END]", parse_special=True)[0]
+                literal = self.tok.encode("[IMG]", parse_special=False)
+            else:
+                pad = self.tok.encode(IMAGE_PAD, parse_special=True)[0]
+                start = self.tok.encode(VISION_START, parse_special=True)[0]
+                literal = self.tok.encode(IMAGE_PAD, parse_special=False)
             def fetch(src):
                 if cancel is not None and cancel.is_set():
                     raise ClientGone()
@@ -3973,10 +4247,11 @@ class Service:
                                else [self.vision.encode(src) for src in images])
                 finally:
                     self.last_image_at = time.time()
-            literal = self.tok.encode(IMAGE_PAD, parse_special=False)
             out, k = [], 0
             for j, t in enumerate(ids):
-                if t == pad and j > 0 and ids[j - 1] == start:
+                is_img_marker = (t == pad and j + 1 < len(ids) and ids[j + 1] == end_tok) if self.is_mistral5 \
+                    else (t == pad and j > 0 and ids[j - 1] == start)
+                if is_img_marker:
                     if k == len(encoded):
                         raise ValueError("the prompt and its images do not match")
                     out += [pad] * encoded[k][1]
@@ -4139,24 +4414,28 @@ class Service:
                   f"{el:.0f} s", flush=True)
         return now
 
-    def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
+    def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
+            api: str = "openai") -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
+        self.validate_family_request(sampling or {}, api=api, check_capability=False)
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
         try:
-            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force)
+            yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force, api=api)
         finally:
             if ka is not None:
                 ka.release()
 
-    def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
+    def _run(self, ids, thinking, tools, max_new, sampling, cancel, force=None,
+             api: str = "openai") -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).
         `force` (forced_call): the opening of the call the reply must make - see prepare()."""
         defaults = {**self.sampling_defaults, **self.shared}
         if defaults:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        self.validate_family_request(sampling or {}, api=api, check_capability=False)
         budget = self.reasoning_budget(sampling) if thinking else None
         if budget and max_new and max_new > 0:
             reserve = min(max(ANSWER_RESERVE_MIN, max_new // 4), max_new // 2)
@@ -4164,9 +4443,32 @@ class Service:
                 print(f"[strata] thinking capped at {max_new - reserve} of max_tokens {max_new} to leave room for "
                       f"the answer (budget {budget})", flush=True)
                 budget = max(1, max_new - reserve)
-        parser = OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
-                              hy4_tools=self.hy4_tools)
+        parser = (Mistral5OutputParser(thinking=thinking, tools=tools, stream_tools=True) if self.is_mistral5 else
+                  OutputParser(thinking=thinking, tools=tools, stream_tools=True, recover=self.tool_call_recovery,
+                               hy4_tools=self.hy4_tools))
         detok, n, finish = Detokenizer(self.tok), 0, "length"
+        mistral5_specials = getattr(self.tok, "special_id_to_str", None) if isinstance(parser, Mistral5OutputParser) else None
+        qwen_controls = getattr(self.tok, "qwen_controls", None) if not self.hy4_tools else None
+
+        def push_token(t: int):
+            if qwen_controls:
+                marker = qwen_controls.get(t)
+                if marker is not None:
+                    flushed = detok.flush()
+                    return parser.feed_plain(flushed) + parser.feed_control(marker), flushed + marker
+                piece_out = detok.push(t)
+                return parser.feed_plain(piece_out), piece_out
+            if mistral5_specials is not None:
+                marker = mistral5_specials.get(t)
+                if marker in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"):
+                    flushed = detok.flush()
+                    out_evs = parser.feed_plain(flushed) if flushed else []
+                    out_evs.extend(parser.feed_control(marker))
+                    return out_evs, flushed
+                piece_out = detok.push(t)
+                return parser.feed_plain(piece_out), piece_out
+            piece_out = detok.push(t)
+            return parser.feed(piece_out), piece_out
         run_tok, run_len, repeated = None, 0, False
         thinking_n = 0
         stop_list = stop_strings(sampling)
@@ -4202,6 +4504,7 @@ class Service:
         raw_ids = []
         emb, self.embeddings.path = getattr(self.embeddings, "path", None), None
         img_keys, self.embeddings.keys = getattr(self.embeddings, "keys", None), None
+        self.validate_family_request(sampling or {}, api=api, embeddings=emb, check_capability=False)
         if emb and img_keys:
             sampling = {**(sampling or {}), "strata_img_keys": img_keys}
         segments = []
@@ -4254,6 +4557,7 @@ class Service:
                             with self.status_lock:
                                 self.status["queued"] -= 1
                         raise
+                    self.validate_family_request(sampling or {}, api=api, embeddings=emb, check_capability=True)
                     with self.status_lock:
                         if par:
                             self.status["queued"] -= 1
@@ -4306,9 +4610,9 @@ class Service:
                                 if self.repeat_stop_tokens and run_len >= self.repeat_stop_tokens:
                                     repeated = True
                                     break
-                                piece = detok.push(t)
+                                raw_evs, piece = push_token(t)
                                 tail = (tail + piece)[-2:]
-                                evs = cut(parser.feed(piece))
+                                evs = cut(raw_evs)
                                 self._note(n, evs, st, rate)
                                 last_print = self._progress(last_print, st=st)
                                 for ev in evs:
@@ -4414,7 +4718,9 @@ class Service:
                                 and parser.buf != THINK_END
                                 and (stops is None or stops.hit is None) and not cancel.is_set()):
                             close_retried = True
-                            close_str = "</think>" if "\n</think>\n\n" not in self.template.source else REASONING_CLOSE
+                            separated = ("\n</think>\n\n" in self.template.source
+                                         or "\\n</think>\\n\\n" in self.template.source)
+                            close_str = REASONING_CLOSE if separated else "</think>"
                             extra = self.tok.encode(close_str, parse_special=True)
                             if max_new - n - len(extra) >= 1:
                                 print("[strata] the reply ended inside its thinking with no answer: closing the "
@@ -4423,7 +4729,9 @@ class Service:
                                     n += 1
                                     raw_ids.append(t)
                                     thinking_n += parser.state in ("reasoning", "rcall")
-                                    evs = cut(parser.feed(detok.push(t)))
+                                    raw_evs, piece = push_token(t)
+                                    tail = (tail + piece)[-2:]
+                                    evs = cut(raw_evs)
                                     self._note(n, evs, st, rate)
                                     for ev in evs:
                                         yield "event", ev
@@ -4448,7 +4756,7 @@ class Service:
                             n += 1
                             raw_ids.append(t)
                             thinking_n += parser.state in ("reasoning", "rcall")
-                            evs = cut(parser.feed(detok.push(t)))
+                            evs = cut(push_token(t)[0])
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev
@@ -4528,6 +4836,10 @@ class Service:
                                                f"(main {vm * 100.0 / vt:.1f}% + peer {vp * 100.0 / vt:.1f}%)")
                                 else:
                                     hit_msg = f", VRAM {vm * 100.0 / vt:.1f}% hit (main)"
+                                if getattr(self.tok, "is_mistral5", False):
+                                    print("strata serve: decode VRAM hit rate: "
+                                          f"{min(vt, vm + (vp or 0)) * 100.0 / vt:.1f}% "
+                                          f"({vm}+{vp or 0} / {vt} routes)", flush=True)
                             else:
                                 hit_msg = f", expert cache {hit_rate*100:.1f}% hit" if hit_rate is not None else ""
                                 if hit_msg and pcie_share:
@@ -4665,6 +4977,9 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
     `mcp_names`: the MCP tools this request offered; any other call is one of the request's own tools and ends the
     turn as always (the client answers it).  MCP calls written in the same answer are then not run (their results
     could not reach the model before the client's)."""
+    if getattr(svc, "is_mistral5", False):
+        svc.validate_family_request(svc.request_with_sampling_defaults(sampling), api="openai",
+                                    run=True, check_capability=True)
     max_rounds = int(hub.settings["max_rounds"])
     total, rounds, done = 0, 0, None
     messages = list(messages)
@@ -4766,6 +5081,29 @@ def prompt_progress(svc: Service):
             "time_ms": int(getattr(engine, "progress_ms", 0) or 0)}
 
 
+def mistral5_logprobs(req: dict):
+    """Strict Mistral request decoding: None is off, otherwise K is exactly 0..20 (never clamped).
+
+    False/null/-1 retain the disabled sentinel.  OpenAI's true + top_logprobs form and the legacy integer form are
+    accepted; malformed values fail here rather than disappearing in sampling_keys().
+    """
+    lp = (req or {}).get("logprobs")
+    if lp is None or lp is False or (type(lp) is int and lp == -1):
+        return None
+    if lp is True:
+        if "top_logprobs" not in req:
+            return 0
+        k = req.get("top_logprobs")
+        if type(k) is not int or not 0 <= k <= 20:
+            raise ValueError("Mistral 5 top_logprobs must be an integer in 0..20 when logprobs=true")
+        return k
+    if type(lp) is int:
+        if not 0 <= lp <= 20:
+            raise ValueError("Mistral 5 logprobs must be -1 (off) or an integer in 0..20")
+        return lp
+    raise ValueError("Mistral 5 logprobs must be false, true, -1, or an integer in 0..20")
+
+
 def top_logprobs(req: dict):
     """The K for the engine's logprobs=K, or None when the request did not ask (OpenAI: logprobs=true, top_logprobs
     0..20; the legacy completions form, logprobs=N, is taken as N)."""
@@ -4803,11 +5141,14 @@ def logprob_entry(tok, line: str):
 def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None, force=None):
     """`run`: the events to send instead of Service.run's (run_with_mcp); its ("mcp", {...}) items become chunks with
     an empty delta and a `strata_mcp` field, which only the web app reads.  `force`: see Service.run."""
+    lp_req = svc.request_with_sampling_defaults(req) if getattr(svc, "is_mistral5", False) else req
+    if getattr(svc, "is_mistral5", False):
+        svc.validate_family_request(lp_req, api="openai", run=run, check_capability=run is not None)
     cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(time.time())
     model = svc.model_for(req)
     want_progress = bool(req.get("return_progress"))
     lps = None
-    if top_logprobs(req) is not None and run is None:
+    if top_logprobs(lp_req) is not None and run is None:
         lps = req["strata_logprobs"] = []
     lp_at = 0
 
@@ -4954,6 +5295,7 @@ def structured_chunks(chunks, validator):
 
 
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None):
+    svc.validate_family_request(svc.request_with_sampling_defaults(req), api="anthropic")
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model_for(req), "content": [],
@@ -4964,7 +5306,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed, finished = set(), set()
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force):
+    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, api="anthropic"):
         if kind == "ping":
             yield None
             continue
@@ -5869,16 +6211,21 @@ def make_handler(svc: Service):
 
         def _openai(self, req):
             req = svc.with_shared(req, "openai")
+            family_req = svc.request_with_sampling_defaults(req)
+            svc.validate_family_request(family_req, api="openai", check_capability=False)
             bias_api.normalize(req.get("logit_bias"), len(getattr(svc.tok, "tokens", ())) or None)
             messages, tools, kw = openai_to_messages(req, keep_tool_ids=svc.hy4_tools)
+            kw = svc.family_template_kwargs(req, kw, "openai")
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":
                 tools = None
-            force = forced_call(req.get("tool_choice"), tools, hy4_tools=svc.hy4_tools)
+            force = forced_call(req.get("tool_choice"), tools, hy4_tools=svc.hy4_tools,
+                                mistral5_tools=svc.is_mistral5)
             messages, validator = prepare_format(req.get("response_format"), messages)
             if validator is not None and (tools or req.get("strata_mcp")):
                 raise ValueError("structured response_format with tools/MCP is not supported")
             svc.load()
+            svc.validate_family_request(family_req, api="openai", check_capability=True)
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)
             bias_api.validate_request(req, svc.engine, len(getattr(svc.tok, "tokens", ())) or None)
             use_mcp = req.get("strata_mcp") is True and svc.mcp is not None
@@ -5976,7 +6323,7 @@ def make_handler(svc: Service):
             def events():
                 yield from asm.start()
                 done = None
-                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel):
+                for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, api="responses"):
                     if kind == "ping":
                         yield None
                     elif kind == "event":
@@ -6040,10 +6387,12 @@ def make_handler(svc: Service):
                 pass
 
         def _responses_prepare(self, req, cancel=None):
+            svc.validate_family_request(svc.request_with_sampling_defaults(req), api="responses")
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
             kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
+            kw = svc.family_template_kwargs(req, kw, "responses")
             try:
                 self._no_local_images(messages)
             except ValueError as e:
@@ -6100,19 +6449,24 @@ def make_handler(svc: Service):
             """Anthropic's token count, which Claude Code asks for its context figures: the prompt this server would
             read for the same request, rendered and tokenized - the model does not run."""
             req = svc.with_shared(req, "anthropic")
+            svc.validate_family_request(svc.request_with_sampling_defaults(req), api="anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, keep_tool_ids=svc.hy4_tools)
+            kw = svc.family_template_kwargs(req, kw, "anthropic")
             stop_strings(req)
             check_request_sampling(req)
             self._json(200, {"input_tokens": len(svc.encode_prompt(messages, tools, kw))})
 
         def _anthropic(self, req):
+            svc.validate_family_request(svc.request_with_sampling_defaults(req), api="anthropic")
             svc.load()
             req = svc.with_shared(req, "anthropic")
             messages, tools, kw = anthropic_to_messages(req, svc.anthropic_think_unasked, keep_tool_ids=svc.hy4_tools)
+            kw = svc.family_template_kwargs(req, kw, "anthropic")
             self._no_local_images(messages)
             if tool_choice_of(req.get("tool_choice"))[0] == "none":
                 tools = None
-            force = forced_call(req.get("tool_choice"), tools, hy4_tools=svc.hy4_tools)
+            force = forced_call(req.get("tool_choice"), tools, hy4_tools=svc.hy4_tools,
+                                mistral5_tools=svc.is_mistral5)
             max_new = int(req.get("max_tokens") or 0)
             svc.reasoning_budget(req)
             stop_strings(req)
@@ -6439,14 +6793,29 @@ def origins_of(value, key: str, wildcard: bool) -> list[str]:
     return out
 
 
-SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "seed", "max_tokens",
-               "experimental_speed_projection")
+SHARED_KEYS = ("reasoning_effort", "reasoning_budget_tokens", "temperature", "top_p", "top_k", "min_p", "seed",
+               "max_tokens", "experimental_speed_projection")
 QWEN_DEFAULT_SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
 QWEN_DEFAULT_REASONING_EFFORT = "xhigh"
+MISTRAL5_DEFAULT_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005}
+MISTRAL5_DEFAULT_REASONING_EFFORT = "high"
+FAMILY_DEFAULT_SAMPLING = {
+    "qwen4exp": QWEN_DEFAULT_SAMPLING,
+    "qwen35moe": QWEN_DEFAULT_SAMPLING,
+    "mistral5": MISTRAL5_DEFAULT_SAMPLING,
+}
+FAMILY_DEFAULT_REASONING_EFFORT = {
+    "qwen4exp": QWEN_DEFAULT_REASONING_EFFORT,
+    "qwen35moe": QWEN_DEFAULT_REASONING_EFFORT,
+    "mistral5": MISTRAL5_DEFAULT_REASONING_EFFORT,
+}
 
 
-def clean_shared_defaults(d) -> dict:
-    """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
+def clean_shared_defaults(d, mistral5: bool = False) -> dict:
+    """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one.
+
+    Mistral alone accepts top_k=0 here; the default remains the other families' 1..64 contract.
+    """
     if d is None:
         return {}
     if not isinstance(d, dict):
@@ -6457,17 +6826,21 @@ def clean_shared_defaults(d) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if value not in ("none", "low", "medium", "high", "xhigh"):
-                raise ValueError("reasoning_effort: none, low, medium, high or xhigh")
+            if value not in ("none", "low", "medium", "high", "xhigh", "max"):
+                raise ValueError("reasoning_effort: none, low, medium, high, xhigh or max")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
         elif key == "top_p":
             if not number or not 0 < value <= 1:
                 raise ValueError("top_p: 0 < top_p <= 1")
+        elif key == "min_p":
+            if not number or not 0 <= value <= 1:
+                raise ValueError("min_p: 0 <= min_p <= 1")
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise ValueError("top_k: an integer 1..64")
+            minimum = 0 if mistral5 else 1
+            if not number or value != int(value) or not minimum <= value <= 64:
+                raise ValueError(f"top_k: an integer {minimum}..64")
             value = int(value)
         elif key in ("seed", "max_tokens"):
             if not number or value != int(value) or value <= 0:
@@ -6480,9 +6853,12 @@ def clean_shared_defaults(d) -> dict:
         elif key == "experimental_speed_projection":
             if not isinstance(value, bool):
                 raise ValueError("experimental_speed_projection: true or false")
+        elif key == "preserve_reasoning":
+            if not isinstance(value, bool):
+                raise ValueError("preserve_reasoning: true or false")
         else:
             raise ValueError(f"unknown setting {key!r}")
-        out[key] = float(value) if key in ("temperature", "top_p") else value
+        out[key] = float(value) if key in ("temperature", "top_p", "min_p") else value
     return out
 
 
@@ -6550,8 +6926,11 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.min_p={value!r}: expected 0 <= min_p <= 1")
             out[key] = float(value)
         elif key == "top_k":
-            if not number or value != int(value) or not 1 <= value <= 64:
-                raise SystemExit(f"[strata] config sampling.top_k={value!r}: the sampled path takes an integer 1..64")
+            min_top_k = 0 if cfg.get("arch") == "mistral5" else 1
+            if not number or value != int(value) or not min_top_k <= value <= 64:
+                raise SystemExit(f"[strata] config sampling.top_k={value!r}: expected an integer "
+                                 f"{min_top_k}..64" + (" (0 selects full-vocabulary top-k off)"
+                                                       if min_top_k == 0 else ""))
             out[key] = int(value)
         elif key == "presence_penalty":
             if not number or value < 0:
@@ -6632,7 +7011,8 @@ def check_request_sampling(req) -> None:
     replaced the configured default in run()'s merge and sampling_keys dropped it, so the reply was greedy.  Only
     types are checked: a number (int or float, never bool) for temperature, top_p, min_p and the three penalties; an
     integer (never bool or float) for top_k, penalty_last_n and seed.  Ranges behave as before (a temperature <= 0 is
-    greedy, top_k 0 or above 64 is clamped, a seed <= 0 is unset), and an absent or null field is not checked."""
+    greedy, a seed <= 0 is unset).  Mistral top_k=0 means full-vocabulary off; other families and values above 64
+    retain their documented 64-candidate compatibility mapping.  An absent or null field is not checked."""
     if isinstance(req, dict):
         if req.get("repeat_penalty") is not None and req.get("repetition_penalty") is None:
             req["repetition_penalty"] = req["repeat_penalty"]
@@ -6663,7 +7043,7 @@ def check_request_sampling(req) -> None:
 
 
 FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b",
-                      "mimo_v2": "mimo-v2.6-flash"}
+                      "mimo_v2": "mimo-v2.6-flash", "mistral5": "nemo-chonk-nano-95b"}
 
 FAMILY_EOS_IDS = {"mimo_v2": {151645}}
 FAMILY_DRAFT_HINT = {"mimo_v2": "the draft heads share the model's own vocabulary (there is no --draft-vocab on "
@@ -6676,8 +7056,22 @@ def family_of(cfg: dict) -> str:
     return cfg.get("arch") or "qwen4exp"
 
 
+def family_sampling_defaults(cfg: dict) -> dict:
+    """Explicit config sampling wins; otherwise use only the named family's own defaults."""
+    if "sampling" in cfg:
+        return sampling_defaults_from_config(cfg)
+    defaults = FAMILY_DEFAULT_SAMPLING.get(family_of(cfg))
+    return dict(defaults) if defaults else {}
+
+
+def family_reasoning_effort(cfg: dict) -> str | None:
+    """The config's effort, else the named family's default (None for MiMo and unknown families)."""
+    configured = cfg.get("reasoning_effort")
+    return configured if configured is not None else FAMILY_DEFAULT_REASONING_EFFORT.get(family_of(cfg))
+
+
 def family_eos_ids(cfg: dict) -> set:
-    """The family's stop ids; qwen4exp / qwen35moe / a config without an "arch" keep the shipped default."""
+    """Table-driven stop IDs; Mistral is resolved later from its loaded tokenizer, not from this table."""
     return FAMILY_EOS_IDS.get(family_of(cfg), DEFAULT_EOS_IDS)
 
 
@@ -6687,21 +7081,20 @@ def family_draft_hint(cfg: dict) -> str:
 
 
 def apply_model_family(cfg: dict) -> None:
-    """The one place a family's own values (above) reach the serving path's module constants: this process
-    serves one model, and EOS_IDS / DRAFT_HEAD_HINT are read at call time, so rebinding them here covers the
-    engine's whole life (start failures included) without touching their readers.  Families the tables do not
-    name get the same objects back, byte-identical; tests patch the constants directly and never run this."""
+    """Apply table-driven family values before startup.  Engine readers keep the existing dynamic EOS_IDS default;
+    main() replaces it from a Mistral tokenizer before construction, and Service also attaches that declared set
+    to its engine as an override.  Families the tables do not name get the same objects back, byte-identical."""
     global EOS_IDS, DRAFT_HEAD_HINT
     EOS_IDS, DRAFT_HEAD_HINT = family_eos_ids(cfg), family_draft_hint(cfg)
 
 
 def default_model_name(cfg: dict) -> str:
-    """The config's "model_name", else its family's name ("arch": qwen4exp, qwen35moe, mimo_v2), else
-    Flash-Next's."""
+    """The config's "model_name", else its family's name (including mimo_v2 and mistral5), else Flash-Next's."""
     return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(family_of(cfg), "qwen3.8-flash-next")
 
 
 def main() -> int:
+    global EOS_IDS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--engine", choices=["mock", "strata"], default="mock")
     ap.add_argument("--config", help="strata engine config (JSON: exe, args, cwd, tokenizer, model_name), "
@@ -6764,9 +7157,13 @@ def main() -> int:
     apply_model_family(cfg)
     tok = ByteTokenizer()
     tpath = Path(a.tokenizer)
-    if a.engine == "strata" and not (tpath / "vocab.json").exists():
+    has_tekken = (tpath / "tekken.json").is_file()
+    if a.engine == "strata" and not (tpath / "vocab.json").exists() and not has_tekken:
         ap.error(f"the model's tokenizer is missing ({tpath / 'vocab.json'}); run setup again")
-    if (tpath / "vocab.json").exists():
+    if has_tekken and not (tpath / "vocab.json").exists():
+        from tekken_tokenizer import TekkenTokenizer
+        tok = TekkenTokenizer.from_dir(tpath)
+    elif (tpath / "vocab.json").exists():
         import strata_tokenizer as ST
         vocab = json.loads((tpath / "vocab.json").read_text(encoding="utf-8"))
         tokens = [None] * len(vocab)
@@ -6778,15 +7175,17 @@ def main() -> int:
             if (tpath / "tokenizer.json").exists() else {}
         tok = ST.Tokenizer(tokens, merges, types, pre_pattern=tcfg.get("pre_pattern"),
                            normalizer=tcfg.get("normalizer"))
+        if a.engine == "strata" and cfg and family_of(cfg) == "qwen4exp":
+            EOS_IDS = configure_qwen_tokenizer(tok, tcfg, cfg["args"])
+    if getattr(tok, "is_mistral5", False):
+        EOS_IDS = mistral5_eos_ids(tok)
     hub = hub_from_config(cfg, a.mcp_config)
     if a.engine == "strata":
         if not cfg:
             ap.error("--engine strata needs --config")
         vision = None
         env = child_env(cfg)
-        sampling_defaults = sampling_defaults_from_config(cfg)
-        if cfg.get("arch") != "mimo_v2" and "sampling" not in cfg:
-            sampling_defaults = dict(QWEN_DEFAULT_SAMPLING)
+        sampling_defaults = family_sampling_defaults(cfg)
         if sampling_defaults:
             pretty = ", ".join(f"{k}={v}" for k, v in sampling_defaults.items())
             print(f"[strata] sampling defaults: {pretty}", flush=True)
@@ -6807,7 +7206,10 @@ def main() -> int:
                             env=vision_env(cfg, env), lazy=lazy)
         print("model unloaded; the first request loads it ..." if lazy else
               "loading the model (the first start takes a minute or two) ...", flush=True)
-        warn_budget_over_ram(engine_args(cfg) if "args" in cfg else [])
+        try:
+            warn_budget_over_ram(engine_args(cfg) if "args" in cfg else [])
+        except ValueError as exc:
+            ap.error(str(exc))
         if layer_split_of(cfg):
             try:
                 split = layer_split_value(cfg)
@@ -6847,10 +7249,13 @@ def main() -> int:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
     tpl = tpath / "chat_template.jinja"
+    if not tpl.exists() and cfg.get("arch") == "mistral5":
+        tpl = ROOT / "serve" / "chat_template_mistral5.jinja"
     svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
-                  fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True)
+                  fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True,
+                  arch=family_of(cfg))
     svc.reasoning_close_retry = cfg.get("reasoning_close_retry") is True
     if cfg.get("images"):
         icfg = {k: (os.path.abspath(os.path.join(cfg.get("cwd") or ".", v))
@@ -6871,11 +7276,19 @@ def main() -> int:
         raise SystemExit(f"[strata] config \"prevent_sleep\" must be true or false, not {cfg['prevent_sleep']!r}")
     from serve.keepawake import KeepAwake
     svc.keep_awake = KeepAwake.create(cfg.get("prevent_sleep") is True)
-    raw_effort = cfg.get("reasoning_effort")
-    if raw_effort is None and a.engine == "strata" and cfg.get("arch") != "mimo_v2":
-        raw_effort = QWEN_DEFAULT_REASONING_EFFORT
+    raw_effort = family_reasoning_effort(cfg) if a.engine == "strata" else cfg.get("reasoning_effort")
+    if a.engine == "strata" and cfg.get("reasoning_effort") is None \
+            and getattr(tok, "model_settings_builder", None) is not None:
+        raw_effort = getattr(tok, "default_reasoning_effort", None)
     if raw_effort is not None:
         try:
+            if getattr(tok, "is_mistral5", False) and raw_effort != "none":
+                resolve = getattr(tok, "resolve_reasoning_effort", None)
+                if resolve is not None and (getattr(tok, "model_settings_builder", None) is not None
+                                            or getattr(tok, "reasoning_effort_values", None) is not None):
+                    raw_effort = resolve(raw_effort)
+                elif raw_effort not in ("low", "high", "max"):
+                    raise ValueError("reasoning_effort: low, high or max")
             svc.config_effort = clean_shared_defaults({"reasoning_effort": raw_effort}).get("reasoning_effort")
         except ValueError as e:
             raise SystemExit(f"[strata] config {e}")
@@ -6985,12 +7398,27 @@ def main() -> int:
     if a.config:
         svc.shared_path = str(Path(a.config).with_suffix("")) + ".shared-settings.json"
         try:
-            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")))
+            svc.shared = clean_shared_defaults(json.loads(Path(svc.shared_path).read_text(encoding="utf-8")),
+                                               mistral5=svc.is_mistral5)
             if svc.shared:
                 print("[strata] other apps use the Chat settings: " +
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
         except (OSError, ValueError):
             svc.shared = {}
+    if a.engine == "strata" and cfg.get("reasoning_preserve") is not None \
+            and "preserve_reasoning" not in svc.shared:
+        if not getattr(svc, "is_mistral5", False):
+            print("[strata] config reasoning_preserve ignored: this model's template does not use it", flush=True)
+        else:
+            try:
+                default_preserve = clean_shared_defaults(
+                    {"preserve_reasoning": bool(cfg["reasoning_preserve"])}).get("preserve_reasoning")
+            except ValueError as e:
+                raise SystemExit(f"[strata] config {e}")
+            if default_preserve is not None:
+                svc.shared = {**svc.shared, "preserve_reasoning": default_preserve}
+                print(f"[strata] preserve reasoning: {str(default_preserve).lower()} (a request's "
+                      "chat_template_kwargs.preserve_thinking can set its own)", flush=True)
     if hub is not None:
         import atexit
         svc.mcp = hub

@@ -69,6 +69,35 @@ int run(int ki, int nj, int bits, int cb, int rows, uint32_t seed) {
     std::vector<float> ym((size_t)rows * n), yold(n);
     chk(cudaMemcpy(ym.data(), d_ym, ym.size() * 4, cudaMemcpyDeviceToHost), "cym");
     chk(cudaMemcpy(yold.data(), d_yold, (size_t)n * 4, cudaMemcpyDeviceToHost), "cyold");
+#if defined(STRATA_USE_HIP)
+    if (cb == 2 && rows <= 8 && (nj == 40 || nj == 160 || nj == 768)) {
+        using namespace strata::kernels;
+        exl3_dense_mr_reserve_shape(0,ki,nj);
+        float* tmp = nullptr;
+        chk(cudaMalloc(&tmp,4*ym.size()*sizeof(float)),"many");
+        Exl3Mat a{d_tr,d_suh,d_svh,ki,nj,bits,cb}, b=a;
+        b.nj = nj==768 ? 32 : 8;
+        const Exl3Mat* mats[]={&a,&b,&b,&a};
+        const int widths[]={n,b.nj*16,b.nj*16,n};
+        float* outs[]={tmp,tmp+ym.size(),tmp+2*ym.size(),tmp+3*ym.size()};
+        std::vector<float> small(rows*widths[1]), result(ym.size());
+        exl3_dense_gemv_multi(0,d_x,k,d_tr,d_suh,d_svh,ki,b.nj,bits,cb,rows,d_ym,widths[1],nullptr);
+        chk(cudaMemcpy(small.data(),d_ym,small.size()*4,cudaMemcpyDeviceToHost),"small");
+        for (int count : {3,4}) {
+            if (!exl3_dense_project_many(0,d_x,k,rows,mats,outs,widths,count,nullptr)) {
+                std::printf("multi%d K%d unavailable\n",count,bits);
+                ok=false; break;
+            }
+            for (int i=0;i<count;++i) {
+                const auto& ref=widths[i]==n ? ym : small;
+                chk(cudaMemcpy(result.data(),outs[i],ref.size()*4,cudaMemcpyDeviceToHost),"multi");
+                if (std::memcmp(result.data(),ref.data(),ref.size()*4)) ok=false;
+            }
+            std::printf("multi%d K%d rows=%d %s\n",count,bits,rows,ok?"PASS":"FAIL");
+        }
+        (void)cudaFree(tmp);
+    }
+#endif
     (void)cudaFree(d_x); (void)cudaFree(d_suh); (void)cudaFree(d_svh); (void)cudaFree(d_tr);
     (void)cudaFree(d_ym); (void)cudaFree(d_yold);
     if (!ok) return 1;
@@ -84,6 +113,7 @@ int run(int ki, int nj, int bits, int cb, int rows, uint32_t seed) {
         }
         worst = std::max(worst, std::sqrt(num) / (std::sqrt(den) + 1e-30));
     }
+
     double num = 0, den = 0;
     for (int j = 0; j < n; ++j) {
         double acc = 0;
@@ -197,6 +227,7 @@ double rel_vec(const float* a, const float* b, long n) {
     for (long j = 0; j < n; ++j) { const double d = (double)a[j] - (double)b[j]; num += d * d; den += (double)b[j] * (double)b[j]; }
     return std::sqrt(num) / (std::sqrt(den) + 1e-30);
 }
+
 double rel_silu_product(const float* ya, const float* yb, const float* yf, int n) {
     double num = 0, den = 0;
     for (int j = 0; j < n; ++j) {
@@ -405,6 +436,7 @@ int run_ar_table() {
         (void)!cudaMemcpy(parts.data(), d_parts, parts.size() * 4, cudaMemcpyDeviceToHost);
         (void)cudaFree(d_table); (void)cudaFree(d_parts); d_parts = nullptr;
         int expert_bad = 0, null_bad = 0, sentinel_bad = 0;
+
         const int expert_groups[2] = {0, 1}, absent_groups[3] = {2, 3, 4};
         for (int g : expert_groups)
             if (got_g[g].trellis != proj[0].trellis || got_d[g].trellis != proj[2].trellis) {
@@ -436,8 +468,8 @@ int run_ar_table() {
     return fails;
 }
 
-
 int run_matrix_both_arms() {
+
     const int rates[7][2] = {{2, 0}, {2, 1}, {3, 0}, {3, 1}, {4, 0}, {4, 1}, {5, 0}};
     struct Case { Fixture f; const Matrix* a; const Matrix* b; std::vector<float> x; };
     std::deque<Matrix> mats;
@@ -453,6 +485,7 @@ int run_matrix_both_arms() {
         cases.push_back({{"K/128x128 dual", bits, frac, 8, 37, 5, 0, 3, true, false}, a, b, {}});
         cases.push_back({{"K/128x128 dual", bits, frac, 13, 3, 2, 0, 0, true, false}, a, b, {}});
     }
+
     auto add = [&](Matrix m) { mats.push_back(std::move(m)); return &mats.back(); };
     const Matrix* big = add(make_matrix(160, 160, 4, 0, 900));
     const Matrix* big_b = add(make_matrix(160, 160, 4, 0, 901));
@@ -479,13 +512,14 @@ int run_matrix_both_arms() {
     int fails = 0, legacy_bad = 0;
     for (size_t i = 0; i < cases.size(); ++i) {
         const Case& c = cases[i];
-        legacy_bad += check_fixture(c.f, *c.a, c.b, c.x, outs[0][i], nullptr, "MR_RDNA=0", true);
+        legacy_bad += check_fixture(c.f, *c.a, c.b, c.x, outs[0][i], nullptr, "MR_RDNA=0",           true);
         std::printf("  ");
         fails += check_fixture(c.f, *c.a, c.b, c.x, outs[1][i], &outs[0][i], "MR_RDNA=1");
     }
     std::printf("matrix: %zu fixtures, legacy arm failures=%d, MR_RDNA=1 arm failures=%d\n", cases.size(), legacy_bad, fails);
     return fails + legacy_bad;
 }
+
 int run_bench() {
     struct Shape { const char* name; int ki, nj; bool dual, swiglu; };
     const Shape shapes[] = {
@@ -567,6 +601,7 @@ int main(int argc, char** argv) {
     fails += run_matrix_both_arms();
     fails += run_ar_table();
     ::setenv("STRATA_EXL3_DENSE_MR_RDNA", "1", 1);
+
     fails += run(160, 640, 5, 2, 1, 21);
     fails += run(160, 640, 5, 2, 5, 22);
     fails += run(160, 640, 5, 2, 8, 23);
@@ -577,6 +612,8 @@ int main(int argc, char** argv) {
     fails += run(16, 24, 4, 1, 5, 28);
     fails += run(16, 16, 2, 0, 5, 29);
     fails += run(8, 40, 6, 2, 5, 30);
+    fails += run(160,768,6,2,3,31);
+
     fails += run_bits(160, 640, 5, 2, 2, 31);
     fails += run_bits(160, 640, 5, 2, 3, 32);
     fails += run_bits(160, 640, 5, 2, 4, 33);

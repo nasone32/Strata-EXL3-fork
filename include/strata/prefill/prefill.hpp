@@ -39,6 +39,7 @@ namespace strata::prefill {
 
 class Prefill {
 public:
+
     bool draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                   std::string& err, const char** why = nullptr);
     Prefill();
@@ -54,13 +55,17 @@ public:
               bool borrow_spill = false);
 
     bool relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::string& err);
+
     bool sync_streams(std::string& err);
     int64_t chunk() const;
 
     static void set_pinned_share(double share);
     static double pinned_share();
+
     static int64_t stream_all_min_tokens();
+
     static void set_ring_override(int slots);
+
     static void set_ring_budget(int slots, int64_t small_max);
 
     static uint64_t bytes_needed(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
@@ -72,7 +77,9 @@ public:
                                          bool src = true, int n_taps = 0);
 
     static int64_t ring_max_slots();
+
     static int64_t ring_default_slots();
+
     static int64_t ring_cap_for(int64_t old_chunk);
 
     static int64_t ring_slots_for(int64_t chunk);
@@ -88,6 +95,8 @@ public:
     const PrefillStats& stats() const { return stats_; }
 
     bool set_peer(core::PeerExperts* peer, int64_t cap_rows, std::string& err);
+
+    std::function<bool(int64_t layer, const float* R_rows, int64_t T, int64_t pos0, void* stream, std::string& err)> on_layer_r;
 
     std::function<bool(const float* R_rows, int64_t T, int64_t pos0, std::string& err)> on_chunk;
 
@@ -127,6 +136,7 @@ public:
     bool set_stage_helper(Prefill* helper, std::string& err);
 
     void set_cpu_pool(kernels::cpu::ExpertPool* pool);
+
     static void arm_cpu_share(bool applies, bool by_default = false);
 
 private:
@@ -136,6 +146,7 @@ private:
     kernels::Exl3ExpertStream* exl3_experts_ = nullptr;
     std::vector<int> tap_layers_;
     std::vector<int> tap_slot_;
+
     bool run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err);
     bool drain_pipeline(std::string& err);
 

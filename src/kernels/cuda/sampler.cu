@@ -35,6 +35,7 @@ __device__ __forceinline__ float philox_uniform(uint64_t seed, uint64_t counter)
     for (int i = 0; i < 10; ++i) {
         philox4x32_round(c0, c1, c2, c3, (uint32_t) i, 0u);
     }
+
     return (float) (c0 >> 8) * (1.0f / 16777216.0f);
 }
 
@@ -78,6 +79,7 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
 
     extern __shared__ unsigned int penal_bits[];
     const int bits_words = (int) ((n_vocab + 31) / 32);
+
     const bool use_bits = hrow != nullptr && hlen > 0 && bits_words > 0;
     if (use_bits) {
         for (int w = threadIdx.x; w < bits_words; w += blockDim.x) penal_bits[w] = 0u;
@@ -117,11 +119,13 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
             const int oi = __shfl_down_sync(0xFFFFFFFFu, wi, off);
             if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
         }
+
         if (lane == 0) out[t] = (wi < n_vocab) ? wi : 0;
     }
 }
 
 #if !defined(__HIPCC__)
+
 constexpr int kAmCtas = 8;
 constexpr int kAmThreads = 1024;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
@@ -137,6 +141,7 @@ __device__ __forceinline__ void am_merge(float ov, int oi, float& bv, int& best)
     if (ov > bv || (ov == bv && oi < best)) { bv = ov; best = oi; }
 }
 #endif
+
 __global__ void __launch_bounds__(kAmThreads) sampler_greedy_cluster_kernel(const float* __restrict__ logits,
                                                                             int n_vocab, int* __restrict__ out) {
 #if STRATA_AM_CLUSTER
@@ -238,6 +243,7 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
     __shared__ float sv[32];
     __shared__ int si[32];
     for (int i = 0; i < k; ++i) {
+
         float bv = __int_as_float(0xff800000);
         int best = n_vocab;
         for (int v = threadIdx.x; v < n_vocab; v += blockDim.x) {
@@ -284,11 +290,13 @@ __global__ void sampler_kernel(const float* __restrict__ logits, int n_vocab, in
         if (cut < p.min_keep) cut = p.min_keep < k ? p.min_keep : k;
         n_keep = cut;
     }
+
     if (p.min_p > 0.0f) {
         const float thresh = sel_logit[0] + logf(p.min_p);
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
+
     auto scaled = [&](int i) { return sel_logit[i] * inv_t; };
     float smx = scaled(0);
     for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, scaled(i));
@@ -366,11 +374,13 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
         n_keep = cut;
         __syncwarp();
     }
+
     if (p.min_p > 0.0f) {
         const float thresh = sel_logit[0] + logf(p.min_p);
         for (int i = 0; i < n_keep; ++i)
             if (sel_logit[i] < thresh) { n_keep = i; break; }
     }
+
     float smx = sel_logit[0] * inv_t;
     for (int i = 1; i < n_keep; ++i) smx = fmaxf(smx, sel_logit[i] * inv_t);
     for (int i = lane; i < n_keep; i += 32) ex[i] = exp((double) (sel_logit[i] * inv_t) - (double) smx);
@@ -469,6 +479,7 @@ sampler_one_block_kernel(const float* __restrict__ logits, int n_vocab, const in
             if (lane == 0) { sel_ids[i] = (wi < n_vocab) ? wi : 0; sel_logit[i] = wv; }
         }
         __syncthreads();
+
         prev_v = sel_logit[i];
         prev_i = sel_ids[i];
     }
@@ -539,6 +550,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
         if (hlen < 0) hlen = 0;
         hrow += history_len - hlen;
     }
+
     __shared__ unsigned int bits[kSplitBlockSpan / 32];
     const bool use_bits = hrow != nullptr && hlen > 0;
     if (use_bits) {
@@ -573,6 +585,7 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
     int prev_i = -1;
     int i = 0;
     for (; i < k; ++i) {
+
         float b0 = __int_as_float(0xff800000), b1 = __int_as_float(0xff800000);
         int i0 = n_vocab, i1 = n_vocab;
 #pragma unroll
@@ -859,10 +872,12 @@ spec_draft_merge_kernel(const int2* __restrict__ cand, int n_blocks, int nv, int
                 if ((double) u < cum) { pi = i; break; }
             }
             pick[0] = pi;
+
             prob[0] = n_keep > 0 ? (float) ex[gate_pick ? pi : 0] : 1.0f;
         }
         __syncwarp();
     }
+
     for (int i = lane; i < strata::core::kSpecQEntries; i += 32) {
         if (i < n_keep) {
             const int s = sel_ids[i];
@@ -907,6 +922,7 @@ spec_verify_merge_kernel(const int2* __restrict__ cand, int n_blocks, int n_voca
     const int32_t* qid = qbuf + (size_t) t * strata::core::kSpecQStride;
     const float* qpr = (const float*) (qid + strata::core::kSpecQEntries);
     const bool has_q = t < n_q;
+
     int dec = 0, point = 1;
     if (lane == 0 && d >= 0) {
         double pd = 0.0;
@@ -1057,6 +1073,7 @@ bool sample_greedy_cluster(const float* logits, int n_tokens, int n_vocab, int* 
 #else
     if (n_tokens <= 0 || n_vocab <= 0) return true;
     if (n_tokens > 65535) return false;
+
     static int ok[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
@@ -1110,23 +1127,28 @@ void sample_tokens(const float* logits, int n_tokens, int n_vocab, const int* hi
                                ? (unsigned) ((n_vocab + 31) / 32) * sizeof(unsigned)
                                : 0;
     if (p.greedy || p.temperature <= 0.0f) {
+
         static const bool multi = [] {
             const char* v = std::getenv("STRATA_ARGMAX_MULTI");
             return !v || std::atoi(v) != 0;
         }();
+
         const int gthreads = 1024;
         if (!(multi && shmem == 0 && !p.logit_bias && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, (cudaStream_t) stream>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
     } else if (sampled_path() == SampledPath::Old) {
+
         sampler_kernel<<<(unsigned) n_tokens, 1024, shmem, (cudaStream_t) stream>>>(
             logits, n_vocab, n_tokens, history, history_len, p, out);
     } else {
+
         const int k = sampled_k(p.top_k, n_vocab);
         const int n_blocks = (n_vocab + kSplitBlockSpan - 1) / kSplitBlockSpan;
         int2* scratch = nullptr;
         if (sampled_path() == SampledPath::Split && n_blocks <= kSplitMaxBlocks && n_tokens <= kSplitMaxRows &&
             !stream_capturing(stream))
+
             scratch = split_scratch(stream, (size_t) (n_tokens > 16 ? n_tokens : 16) * n_blocks * kSelMax);
         if (scratch != nullptr) {
             sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0,
@@ -1183,6 +1205,7 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
     coupled_penalize_kernel<<<1, 1024, (unsigned) ((nv + 31) / 32) * sizeof(unsigned), s>>>(logits, nv, id_to_sub,
                                                                                            id_vocab, params, ring, cap, j);
     coupled_check("coupled_penalize");
+
     sampler_split_part_kernel<<<dim3((unsigned) n_blocks, 1u), kSplitWarps * 32, 0, s>>>(
         logits, nv, nullptr, 0, SamplerParams{}, kpart, n_blocks, (int2*) scratch);
     coupled_check("coupled_draft split part");
@@ -1190,7 +1213,6 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
                                           cap, j, out_id, out_prob);
     coupled_check("coupled_draft merge");
 }
-
 
 bool sample_tokens_spec(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                         const SamplerParams& p, const int32_t* dtok, const int32_t* qbuf, int n_q, int* out,
@@ -1236,6 +1258,58 @@ void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const in
                                              ring, cap, j, out_id, out_prob,
                                              qrows + (size_t) j * strata::core::kSpecQStride, gate_pick, tscale);
     coupled_check("spec_draft merge");
+}
+
+__global__ void raw_logprob_merge(const float* logits, int n, int id, int k,
+                                  const int2* cand, int blocks, RawLogprobs* out) {
+    __shared__ int2 lists[kSplitMaxBlocks*20];
+    __shared__ double sums[256];
+    __shared__ float peak;
+    const int t=threadIdx.x;
+    for (int j=t;j<blocks*k;j+=256) lists[j]=cand[j];
+    __syncthreads();
+    if (t<32) {
+        warp_merge_lists(lists,blocks,k,k,n,[&](int i,float v,int token) {
+            if (!t) {
+                if (!i) peak=v;
+                out->ids[i]=token;
+                out->values[i]=v;
+            }
+        });
+    }
+    __syncthreads();
+    double s=0;
+    for (int j=t;j<n;j+=256) s+=exp((double)logits[j]-peak);
+    sums[t]=s;
+    __syncthreads();
+    for (int d=128;d;d>>=1) {
+        if (t<d) sums[t]+=sums[t+d];
+        __syncthreads();
+    }
+    if (!t) {
+        const double lse=(double)peak+log(sums[0]);
+        out->chosen=(double)logits[id]-lse;
+        for (int i=0;i<k;++i) out->values[i]-=lse;
+    }
+}
+
+bool raw_logprobs(const float* logits,int vocab,int id,int k,void* scratch,size_t bytes,
+                  RawLogprobs& host,void* stream) {
+    if (!scratch || !logits || id<0 || id>=vocab || k<0 || k>20 || k>vocab) return false;
+    const int blocks=coupled_blocks(vocab), take=std::max(1,k);
+    const size_t used=(size_t)blocks*take*sizeof(int2);
+    if (blocks>kSplitMaxBlocks || used+sizeof(host)>bytes) return false;
+    auto st=(cudaStream_t)stream;
+    auto* out=reinterpret_cast<RawLogprobs*>((uint8_t*)scratch+used);
+    sampler_split_part_kernel<<<blocks,kSplitWarps*32,0,st>>>(
+        logits,vocab,nullptr,0,SamplerParams{},take,blocks,(int2*)scratch);
+    raw_logprob_merge<<<1,256,0,st>>>(logits,vocab,id,take,(int2*)scratch,blocks,out);
+    if (cudaGetLastError()!=cudaSuccess ||
+        cudaMemcpyAsync(&host,out,sizeof(host),cudaMemcpyDeviceToHost,st)!=cudaSuccess ||
+        cudaStreamSynchronize(st)!=cudaSuccess || !std::isfinite(host.chosen)) return false;
+    for (int i=0;i<k;++i)
+        if (host.ids[i]<0 || host.ids[i]>=vocab || !std::isfinite(host.values[i])) return false;
+    return true;
 }
 
 bool sampler_gumbel_env() {

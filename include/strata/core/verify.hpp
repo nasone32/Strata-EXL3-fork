@@ -52,6 +52,7 @@ struct VerifyExternalGraph {
     void (*copy_misses)(void*, const float*, float*, int, void*) = nullptr;
     bool (*begin_host)(void*, int) = nullptr;
     void (*end_host)(void*, int) = nullptr;
+
     void* peer_user = nullptr;
     void (*copy_peer)(void*, float*, int, const uint32_t*, uint32_t, void*) = nullptr;
     void (*release_peer)(void*) = nullptr;
@@ -78,6 +79,7 @@ struct VerifyExl3AllResident {
 };
 
 struct VerifyHits {
+
     bool external_experts = false;
     VerifyExternalGraph external_graph;
     VerifyPeerP2P peer_p2p;
@@ -99,6 +101,7 @@ public:
     void set_remote_expert_opt(RemoteExpertOpt* opt) { remote_opt_ = opt; }
 
     void diag(std::FILE* f) const;
+
     void trace_dump(std::FILE* f) const;
 
     bool release_gpu_waits(int timeout_ms);
@@ -107,20 +110,26 @@ public:
               const NativeHead* head, int max_t, std::string& err);
 
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
+
     bool copy_logits(int t, float* host) const;
+    bool compact_logprobs(int t, int id, int k, strata::kernels::RawLogprobs& host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
+
     int nonfinite_row() const { return next_ != nullptr && !last_stage() ? next_->nonfinite_row() : nf_row_; }
     int64_t nonfinite_pos() const { return next_ != nullptr && !last_stage() ? next_->nonfinite_pos() : nf_pos_; }
+
     bool nonfinite_in(int t) const {
         if (next_ != nullptr && !last_stage()) return next_->nonfinite_in(t);
         return t >= 0 && t < 32 && ((nf_mask_ >> t) & 1u) != 0;
     }
     static bool nan_guard_on();
+
     void set_sampling(const strata::kernels::SamplerParams& sp) {
         sampling_ = sp;
         sampling_.logit_bias = logit_bias_host_.empty() ? nullptr : logit_bias_device_;
         if (next_) next_->set_sampling(sp);
     }
+
     bool set_logit_bias(const std::vector<float>& bias, std::string& err);
 
     void set_history(const int32_t* history, int history_len) {
@@ -128,11 +137,13 @@ public:
         hist_len_ = history_len;
         if (next_) next_->set_history(history, history_len);
     }
+
     void set_spec_q(const int32_t* q, int n_q) {
         spec_q_ = q;
         spec_nq_ = n_q;
         if (next_) next_->set_spec_q(q, n_q);
     }
+
     int64_t spec_windows = 0;
 
     void set_head_sampling(bool on) { head_sampling_ = on; if (next_) next_->set_head_sampling(on); }
@@ -140,39 +151,53 @@ public:
     void set_stage(int64_t layer_begin, int64_t layer_end, const float* handoff_in, float* handoff_out) {
         lb_ = layer_begin; le_ = layer_end; hand_in_ = handoff_in; hand_out_ = handoff_out;
     }
+
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
 
     bool commit(int n_keep, std::string& err);
 
     bool init_slots(const std::vector<SessionState*>& slots, std::string& err);
     int n_slots() const { return (int) slots_.size(); }
+
     bool run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err);
+
     bool run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool, void* user,
                        int32_t* out, std::string& err);
+
     bool commit_slots(std::string& err);
+
     bool commit_slot_prefixes(const int* keep, std::string& err);
+
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
 
     bool batch_launch(int base, int S, const int32_t* tokens, const int64_t* pos, std::string& err);
+
     int batch_poll(PoolMultiFn pool, void* user, std::string& err);
     bool batch_busy() const { return b_running_; }
+
     void set_slot_sampling(int slot, const strata::kernels::SamplerParams& sp) {
         if (slot >= 0 && slot < (int) slot_sp_.size()) slot_sp_[(size_t) slot] = sp;
         if (next_) next_->set_slot_sampling(slot, sp);
     }
+
     void set_slot_mrope(bool on) {
         slot_mrope_ = on;
         if (next_) next_->set_slot_mrope(on);
     }
     const int32_t* batch_out() const { return b_out_; }
     bool last_stage() const { return g_ != nullptr && le_ == g_->n_layers; }
+
     static void set_commit_async(bool on);
+
     bool wait_commit(std::string& err);
 
     void set_stream(cudaStream_t s) { ext_stream_ = s; }
+
     void set_always_publish(bool on) { always_publish_ = on; }
+
     bool set_adapt_gate(AdaptGate* g) {
         if (g != nullptr && device_plan_) return false;
         adapt_gate_ = g;
@@ -181,15 +206,23 @@ public:
     double ms_gate = 0;
     cudaStream_t stream() const { return cs_; }
     int device() const { return device_; }
+
     bool capture_all(std::string& err);
     bool pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string& err);
+
     bool prestage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2], std::string& err);
+
     int service(PoolMultiFn pool, void* user, std::string& err);
     bool in_flight() const { return fl_active_; }
+
     bool done(std::string& err);
+
     bool pl_finish(int32_t* out, std::string& err);
+
     bool pl_commit_async(int n_keep, std::string& err);
+
     void absorb_stats(Verifier& o);
+
     void diag_pipelined(std::FILE* f, const char* name) const;
 
     bool window_logprobs(const int32_t* targets, int T, int64_t pos0, int32_t extra_id, std::FILE* out,
@@ -203,16 +236,20 @@ public:
     bool taps_on() const { return tap_dev_ != nullptr; }
 
     GpuPlanSink* plan_sink() { return &sink_; }
+
     void set_split(bool on) { split_ = on; }
+
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
+
     std::string profile_report();
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
     bool capture(int T, std::string& err);
+
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;
     bool slot_mrope_ = false;
@@ -236,6 +273,7 @@ private:
         for (int t = 0; t < S; ++t) k.push_back(rows[t]);
         return k;
     }
+
     bool b_running_ = false;
     int64_t b_k_ = 0, b_steps_ = 0;
     std::chrono::steady_clock::time_point b_last_;
@@ -248,11 +286,14 @@ private:
     void* arena_b_ = nullptr;
     int64_t last_pos_b_[8] = {};
     bool capture_batch(const int* rows, int S, int hbase, std::string& err);
+
     bool evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err);
+
     bool instantiate_evicting(cudaGraphExec_t& ex, cudaGraph_t graph, const std::vector<int>& key, const char* what,
                               std::string& err);
     void collect_profile();
     void accumulate_profile(const unsigned long long* stamps);
+
     cudaStream_t ext_stream_ = nullptr;
     bool always_publish_ = false;
     bool adapt_gate_wait(int32_t layer, std::string& err);
@@ -290,6 +331,7 @@ private:
     unsigned long long* rr_stats_ = nullptr;
     std::atomic<bool> released_{false};
     bool all_resident_ = false;
+
     bool ar_off_ = false;
     bool ar_on() const { return all_resident_ && !ar_off_; }
     void refresh_ar();
@@ -310,11 +352,13 @@ private:
     bool copy_used_ = false;
     bool capture_commit(std::string& err);
     bool record_window(int T, cudaStream_t cs, std::string& err);
+
     void trace_ev(const char* what, int64_t step, int64_t layer, int64_t aux) const;
     unsigned long long* trace_h_ = nullptr;
     unsigned long long* trace_m_ = nullptr;
     size_t trace_n_ = 0;
     static constexpr int kProfPer = 33;
+
     bool prof_on_ = false;
     unsigned long long* prof_ = nullptr;
     std::vector<unsigned long long> prof_h_;
@@ -336,6 +380,7 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaStream_t sh_cs_ = nullptr;
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr;
+
     bool df_branch_ = false;
     cudaStream_t df_side_[2] = {};
     cudaEvent_t df_fork_ = nullptr;
@@ -382,6 +427,7 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+
     std::vector<int> tap_req_;
     std::vector<int> tap_layers_;
     std::vector<int> tap_slot_;

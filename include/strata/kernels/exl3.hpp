@@ -7,9 +7,11 @@
 #include "strata/core/exl3_layout.hpp"
 
 namespace strata::kernels {
+
 struct Exl3WorkspaceOom : std::runtime_error {
     Exl3WorkspaceOom() : std::runtime_error("exl3 MoE workspace allocation failed: out of memory") {}
 };
+
 struct Exl3PeerOutputRecord {
     uint32_t ready = 0, expected = 0, aborted = 0;
     int32_t rank[512];
@@ -120,16 +122,19 @@ void exl3_gemv_f32(const float* x, const uint16_t* suh, const uint16_t* svh, con
 void exl3_dense_gemv_multi(int slot, const float* x, long x_stride, const uint16_t* trellis,
                            const uint16_t* suh, const uint16_t* svh, int ki, int nj, int bits, int cb,
                            int rows, float* y, long y_stride, void* stream, int frac = 0, int n_out = 0);
+
 void exl3_dense_gemv_pair_multi(int slot, const float* x, long x_stride,
                                 const uint16_t* tr_a, const uint16_t* suh_a, const uint16_t* svh_a,
                                 const uint16_t* tr_b, const uint16_t* suh_b, const uint16_t* svh_b,
                                 int ki, int nj, int bits, int cb, int rows,
                                 float* ya, long ya_stride, float* yb, long yb_stride,
                                 void* stream, bool fuse_swiglu = false, int frac = 0);
+
 void exl3_dense_mr_reserve_shape(int slot, int ki, int nj);
 void exl3_dense_mr_reserve_pair_shape(int slot, int ki, int nj, int max_rows = 8);
 bool exl3_dense_mr_available();
 bool exl3_dense_rdna_enabled();
+
 bool exl3_dense_mr_rdna_enabled();
 
 void exl3_silu_mul_f32(const float* g, const float* u, float* h, long n, void* stream);
@@ -142,9 +147,15 @@ struct Exl3Mat {
     int ki = 0, nj = 0, bits = 0, cb = 2;
     int frac = 0;
     Exl3TrellisLayout layout = Exl3TrellisLayout::Native;
+
     int words() const { return 16 * bits + 8 * frac; }
 };
+
 static_assert(sizeof(void*) != 8 || sizeof(Exl3Mat) == 48, "Exl3Mat must keep its 48-byte ABI");
+
+bool exl3_dense_project_many(int slot, const float* x, int width, int rows,
+                             const Exl3Mat* const* mats, float* const* outputs,
+                             const int* widths, int count, void* stream);
 
 struct Exl3Group { Exl3Mat gate, up, down; int first = 0, rows = 0; };
 
@@ -155,13 +166,19 @@ public:
     Exl3MoeWorkspace(const Exl3MoeWorkspace&) = delete;
     Exl3MoeWorkspace& operator=(const Exl3MoeWorkspace&) = delete;
     void reserve(int routes, int n_in, int n_ff, int n_out, bool indexed = false);
+
     void reserve_runtime_scratch(int routes, int n_in, int n_ff, int n_out);
+
     void reserve_group_scratch(int routes, int n_in, int n_ff, int n_out, bool wmma_scratch);
+
     bool group_tile_fits(int routes, int n_in, int n_ff, int n_out, bool wmma_scratch) const;
     void reserve_expert_batch(int groups, int routes, int n_in, int n_ff, int n_out);
+
     void reserve_recon_batch(int experts_cap, int rows_cap, int n_in, int n_ff, int n_out);
+
     void reserve_small_m(int routes, int groups, int n_in, int n_ff, int n_out);
     size_t allocated_bytes() const;
+
     void set_trellis_layout(Exl3TrellisLayout layout);
     Exl3TrellisLayout trellis_layout() const;
     struct Impl;
@@ -191,23 +208,29 @@ struct Exl3MoeDevicePlan {
 };
 
 struct Exl3Band8Matrices { const Exl3Mat *gate, *up, *down; };
+
 bool exl3_experimental_band8_rows(Exl3Band8Matrices packed,
     const int* group_first, const int* group_rows, int groups, int routes,
     const uint16_t* x, const int* input_rows, uint16_t* out, void* stream,
     Exl3MoeWorkspace& workspace, bool fused = false, int forced_parts = 0);
+
 bool exl3_experimental_band8_reconstruct(const Exl3Mat& packed, uint16_t* out, void* stream);
+
 bool exl3_experimental_band8_indexed_dot(const Exl3Mat* packed, const Exl3Mat* device_packed,
     int routes, const float* xh, size_t xh_elements, float* partials, size_t partial_elements,
     int parts, void* stream);
+
 bool exl3_experimental_band8_group_wmma(const Exl3Mat& gate, const Exl3Mat& up, const Exl3Mat& down,
     int rows, const uint16_t* x, const int* input_rows, float* out, void* stream,
     Exl3MoeWorkspace& workspace);
 bool exl3_experimental_band8_recon_batch(const Exl3Group* groups, int count, const uint16_t* x,
     const int* input_rows, const int* destinations, float* out, void* stream,
     Exl3MoeWorkspace& workspace);
+
 void exl3_moe_rows_indexed_device_plan(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat* down,
                             int routes, const uint16_t* x, const int* input_rows, uint16_t* out,
                             const Exl3MoeDevicePlan& plan, void* stream, Exl3MoeWorkspace& workspace);
+
 const uint16_t* exl3_moe_rows_grouped_device_plan(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat* down,
                             const int* group_first, const int* group_rows, int groups,
                             int routes, const uint16_t* x, const int* input_rows,
@@ -273,6 +296,7 @@ void exl3_moe_rows(const Exl3Mat* gate, const Exl3Mat* up, const Exl3Mat* down, 
                    int k, const uint16_t* x, uint16_t* out, void* stream, Exl3MoeWorkspace* workspace = nullptr);
 
 void exl3_embed_gather(const uint16_t* row, int64_t n, bool bf16, float* out, void* stream);
+
 void exl3_embed_gather_rows(const uint16_t* table, int64_t n_embd, int64_t n_vocab, bool bf16,
                             const int32_t* tokens, int rows, float* out, void* stream);
 
@@ -284,6 +308,7 @@ void exl3_gemv_reserve(int max_k, int max_n);
 
 bool exl3_ar_device_supported();
 void exl3_ar_reserve_workspace(Exl3MoeWorkspace& workspace, int max_routes, int n_in, int max_ff, int n_out);
+
 void exl3_ar_launch_grouped(const Exl3Mat* d_layer_table, int layer_bits, int layer_frac, bool band8,
                             int n_experts, const float* xm, const int32_t* ids, int n_tok, int k,
                             int n_embd, int n_ff, uint16_t* d_x16,

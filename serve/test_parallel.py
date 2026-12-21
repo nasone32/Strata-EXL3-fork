@@ -208,6 +208,19 @@ class ParallelArgs(unittest.TestCase):
         self.assertEqual(parallel_args({"parallel": "4"}, []), [])
         self.assertEqual(parallel_args({"parallel": True}, []), [])
         self.assertEqual(parallel_args({"parallel": 12}, []), ["--batch", "12"])
+
+    def test_nemochonk_parallel_aliases_and_cap(self):
+        cfg = {"arch": "mistral5", "parallel": 4, "args": []}
+        self.assertEqual(engine_args(cfg), ["--parallel", "4"])
+        for alias in ("--parallel", "--batch", "--slots"):
+            self.assertEqual(engine_args(dict(cfg, args=[alias, "2"])), [alias, "2"])
+            with self.assertRaisesRegex(ValueError, "1..4"):
+                engine_args(dict(cfg, args=[alias, "5", "--batch-mtp"]))
+        with self.assertRaisesRegex(ValueError, "1..4"):
+            engine_args(dict(cfg, parallel=8))
+        with self.assertRaisesRegex(ValueError, "--peer-device"):
+            engine_args(dict(cfg, gpu=[0,1]))
+
     def test_parallel_above_the_window_says_so_unless_batch_mtp(self):
         import contextlib, io, os
         def said(args, env):

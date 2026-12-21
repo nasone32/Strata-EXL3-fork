@@ -407,6 +407,32 @@ not in the schedule.
   ~500 ms/token of uploads against 14-27 ms.  `STRATA_EXL3_QUANT_THREADS` sets the quantizer's thread count and
   `STRATA_EXL3_DENSE=exl3` keeps the trellis.
 
+  On HIP, `STRATA_EXL3_DENSE_MANY=1` groups compatible Q/K/V projections
+  in the trellis verifier (`STRATA_EXL3_DENSE=exl3`, `STRATA_EXL3_DENSE_MV=1`).
+  It keeps each projection's scales and split-K partition count. The grouped
+  entry point accepts three or four outputs; the Qwen verifier uses three.
+  Incompatible shapes, insufficient reserved scratch, and eight-row K6
+  windows use the separate launches. Set `STRATA_EXL3_DENSE_MANY=0` for
+  comparison. Requantized native projections keep their own dispatch.
+
+  The routed WMMA kernel uses LDS staging by default. To exchange the
+  two halves of the decoded weight fragment with wave shuffles on gfx1100,
+  compile `src/kernels/cuda/exl3.cu` with `-DSTRATA_EXL3_WMMA_SHUFFLE=1`.
+  This is a compile-time switch; the other GPU targets keep LDS staging.
+
+  The HIP P2P planner groups GPU 0 and peer hits in shared memory.
+  `STRATA_EXL3_EP_COMPACT=1` assigns one thread per route, preserving
+  first-occurrence order, token destinations and group-width splits.
+  Set it to `0` to use the serial planner inside each block. This does
+  not change how RAM misses or all-resident windows are scheduled.
+
+  `STRATA_COMPACT_LOGPROBS=1` uses the HIP verifier's sampler scratch
+  after a completed window for `LP` and `BLP`. The device computes the
+  raw full-vocabulary log normalizer and top IDs before any sampling
+  transformations. It returns a 248-byte record per requested token.
+  Set `0` for the CPU path, also used if scratch is unavailable or
+  the record is invalid. Equal scores on the device favor lower IDs.
+
   **The bytes are also a cost on a machine whose reads are the bottleneck.**  The Q8_0 dense weights are 1.5 GiB
   more than the trellis, and the expert cache is sized from what is free after them: 17 fewer slots per layer,
   about 4.6% of the miss rate, which on a cold machine is ~41 MB/token of extra reads, ~130 ms at the SATA

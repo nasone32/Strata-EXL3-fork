@@ -77,6 +77,7 @@ inline std::vector<std::string> apply_exl3_fast_defaults(bool rdna34, bool nativ
         {"STRATA_EXL3_EXPERT_BATCH", "1"}, {"STRATA_EXL3_PEER_BATCH", "1"},
         {"STRATA_EXL3_RESIDENT_DIRECT_DMA", "1"},
         {"STRATA_EXL3_STAGE_INLINE", "2"},
+        {"STRATA_CVEC_FUSE", "1"},
     };
     const std::pair<const char*, const char*> serial_prefill_defaults[] = {
         {"STRATA_EXL3_PF_SMALL_WMMA_SILU", "1"},

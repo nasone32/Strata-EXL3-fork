@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CTX = 4096
 ANSWER = "xy" * 1000
 
+
 class RecordingEngine(MockEngine):
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         self.last_max_new = max_new
@@ -3629,6 +3630,16 @@ class ReasoningCloseRetry(unittest.TestCase):
         self.assertEqual(c["message"]["content"], EndsInsideThinkingEngine.ANSWER)
         self.assertIn("two plus two is four", c["message"]["reasoning_content"])
         self.assertEqual(c["finish_reason"], "stop")
+
+    def test_a_tight_template_keeps_its_close_tight(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "chat_template.jinja"
+            path.write_text("{{ '<|im_start|>assistant\\n<think>\\n' }}", encoding="utf-8")
+            self.svc.template = ChatTemplate(path)
+            self.svc.reasoning_close_retry = True
+            self.chat()
+        self.assertEqual(len(self.engine.prompts), 2)
+        self.assertTrue(self.tok.decode(self.engine.prompts[1]).endswith("</think>"))
 
     def test_a_reply_that_answered_is_not_touched(self):
         self.svc.reasoning_close_retry = True

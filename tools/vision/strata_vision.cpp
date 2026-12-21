@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -33,6 +34,44 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     img = rest.substr(0, sp);
     out = rest.substr(sp + 1);
     return !img.empty() && !out.empty();
+}
+
+std::string write_vocab_stub_gguf(int n_embd) {
+    std::error_code ec;
+    const auto temp = std::filesystem::temp_directory_path(ec);
+    if (ec) return {};
+    gguf_context* g = gguf_init_empty();
+    if (!g) return {};
+    gguf_set_val_str(g, "general.architecture", "llama");
+    gguf_set_val_u32(g, "llama.context_length", 4096);
+    gguf_set_val_u32(g, "llama.embedding_length", (uint32_t)(n_embd > 0 ? n_embd : 3072));
+    gguf_set_val_u32(g, "llama.block_count", 1);
+    gguf_set_val_u32(g, "llama.feed_forward_length", 4096);
+    gguf_set_val_u32(g, "llama.attention.head_count", 1);
+    gguf_set_val_str(g, "tokenizer.ggml.model", "gpt2");
+    static const char* toks[] = {
+        "<s>", "<unk>", "[IMG]", "[IMG_BREAK]", "[IMG_END]",
+        "<|vision_start|>", "<|vision_end|>", "<|image_pad|>"
+    };
+    const int32_t types[] = {3, 3, 3, 3, 3, 3, 3, 3};
+    static const char* merges[] = {"a b"};
+    gguf_set_arr_str(g, "tokenizer.ggml.tokens", toks, (size_t)(sizeof(toks) / sizeof(toks[0])));
+    gguf_set_arr_str(g, "tokenizer.ggml.merges", merges, 1);
+    gguf_set_arr_data(g, "tokenizer.ggml.token_type", GGUF_TYPE_INT32, types,
+                      (size_t)(sizeof(types) / sizeof(types[0])));
+#if defined(_WIN32)
+    const auto path = (temp / ("strata-vision-stub-" + std::to_string((unsigned long long)
+        std::chrono::steady_clock::now().time_since_epoch().count()) + ".gguf")).string();
+#else
+    auto path = (temp / "strata-vision-stub-XXXXXX").string();
+    const int fd = mkstemp(path.data());
+    if (fd < 0) { gguf_free(g); return {}; }
+    close(fd);
+#endif
+    const bool ok = gguf_write_to_file(g, path.c_str(), true);
+    gguf_free(g);
+    if (!ok) std::remove(path.c_str());
+    return ok ? path : std::string();
 }
 
 }
@@ -63,16 +102,19 @@ int main(int argc, char** argv) {
         }
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); return 2; }
     }
-    if (mmproj.empty() || model.empty()) {
-        std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> --model <model.gguf> [--gpu] [--threads N] "
+    if (mmproj.empty()) {
+        std::fprintf(stderr, "usage: strata-vision --mmproj <mmproj.gguf> [--model <model.gguf>] [--gpu] [--threads N] "
                              "[--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto]\n");
         return 2;
     }
+
     if (!gpu) {
 #ifdef _WIN32
         _putenv_s("CUDA_VISIBLE_DEVICES", "-1");
+        _putenv_s("HIP_VISIBLE_DEVICES", "-1");
 #else
         setenv("CUDA_VISIBLE_DEVICES", "-1", 1);
+        setenv("HIP_VISIBLE_DEVICES", "-1", 1);
 #endif
     }
     llama_log_set(quiet_log, nullptr);
@@ -81,6 +123,7 @@ int main(int argc, char** argv) {
 
     const auto load_t0 = std::chrono::steady_clock::now();
 #if !defined(_WIN32) && !defined(__APPLE__)
+
     if (const char* ra = std::getenv("STRATA_READ_AHEAD"); ra == nullptr || std::atoi(ra) != 0) {
         const int fd = open(mmproj.c_str(), O_RDONLY);
         if (fd >= 0) {
@@ -91,17 +134,34 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    int n_embd = 0;
+    {
+        gguf_init_params gp{true, nullptr};
+        gguf_context* gg = gguf_init_from_file(mmproj.c_str(), gp);
+        const int64_t k = gg ? gguf_find_key(gg, "clip.vision.projection_dim") : -1;
+        if (k >= 0) n_embd = (int) gguf_get_val_u32(gg, k);
+        if (gg) gguf_free(gg);
+    }
+    if (n_embd <= 0) { std::printf("ERR the vision encoder has no projection_dim\n"); std::fflush(stdout); return 1; }
+    std::string stub_path;
+    if (model.empty()) {
+        stub_path = write_vocab_stub_gguf(n_embd);
+        model = stub_path;
+    }
     llama_model_params mp = llama_model_default_params();
     mp.vocab_only = true;
-    llama_model* text = llama_model_load_from_file(model.c_str(), mp);
+    llama_model* text = !model.empty() ? llama_model_load_from_file(model.c_str(), mp) : nullptr;
+    if (!stub_path.empty()) std::remove(stub_path.c_str());
     if (!text) { std::printf("ERR cannot open the text model %s\n", model.c_str()); std::fflush(stdout); return 1; }
 
     mtmd_context_params cp = mtmd_context_params_default();
     cp.use_gpu = gpu;
     cp.print_timings = false;
     cp.warmup = false;
+
     if (!gpu && !fa_given && ggml_cpu_has_avx512()) fa = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     cp.flash_attn_type = fa;
+
     if (threads <= 0 && !gpu) threads = std::max(1u, std::thread::hardware_concurrency() / 2);
     if (threads > 0) cp.n_threads = threads;
     if (max_tokens > 0) cp.image_max_tokens = max_tokens;
@@ -114,15 +174,7 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "strata-vision: model files loaded in %.1f s\n",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - load_t0).count());
-    int n_embd = 0;
-    {
-        gguf_init_params gp{true, nullptr};
-        gguf_context* gg = gguf_init_from_file(mmproj.c_str(), gp);
-        const int64_t k = gg ? gguf_find_key(gg, "clip.vision.projection_dim") : -1;
-        if (k >= 0) n_embd = (int) gguf_get_val_u32(gg, k);
-        if (gg) gguf_free(gg);
-    }
-    if (n_embd <= 0) { std::printf("ERR the vision encoder has no projection_dim\n"); std::fflush(stdout); return 1; }
+
     if (!gpu) std::fprintf(stderr, "strata-vision: on the CPU, %d threads, no warm-up\n", threads);
     else {
         const auto warm_t0 = std::chrono::steady_clock::now();
@@ -175,9 +227,15 @@ int main(int argc, char** argv) {
         if (err.empty()) {
             const mtmd_image_tokens* it = mtmd_input_chunk_get_tokens_image(ichunk);
             const int n = (int) mtmd_input_chunk_get_n_tokens(ichunk);
+
             const mtmd_decoder_pos last = mtmd_image_tokens_get_decoder_pos(it, 0, (size_t) n - 1);
-            const int nx = (int) last.x + 1, ny = (int) last.y + 1;
-            if (nx * ny != n) err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";
+            int nx = (int) last.x + 1, ny = (int) last.y + 1;
+            if (!mtmd_decode_use_mrope(ctx)) {
+                nx = n;
+                ny = 1;
+            } else if (nx * ny != n) {
+                err = "the image grid is not rectangular (" + std::to_string(n) + " tokens)";
+            }
             const float* embd = mtmd_get_output_embd(ctx);
             FILE* f = err.empty() ? std::fopen(out.c_str(), "wb") : nullptr;
             if (err.empty() && !f) err = "cannot write " + out;

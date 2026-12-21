@@ -95,6 +95,7 @@ int run(const char* name, const std::vector<float>& logits, int n_tokens, const 
     check(cudaMalloc(&d_l, logits.size() * sizeof(float)), "malloc logits");
     check(cudaMalloc(&d_o, (size_t) n_tokens * sizeof(int)), "malloc out");
     check(cudaMemcpy(d_l, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice), "copy");
+
     check(cudaMemset(d_o, 0xFF, (size_t) n_tokens * sizeof(int)), "fill out");
     int* d_h = nullptr;
     if (hist_len > 0) {
@@ -174,6 +175,7 @@ int sampled_reference(const std::vector<float>& l, const std::vector<int>& hist,
         taken[(size_t) best] = 1;
         sel_ids.push_back(best); sel_logit.push_back(bv);
     }
+
     const int n_sel = (int) sel_ids.size();
     int n_keep = n_sel;
     if (p.top_p < 1.0f) {
@@ -432,6 +434,7 @@ int main(int argc, char** argv) {
         else { std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench]\n"); return 2; }
     }
     {
+
         auto on = [](const char* n) { const char* e = std::getenv(n); return e && *e && std::strcmp(e, "0") != 0; };
         std::printf("  sampled path: %s\n", on("STRATA_OLD_SAMPLER")         ? "sampler_kernel (STRATA_OLD_SAMPLER)"
                                             : on("STRATA_SAMPLER_ONE_BLOCK") ? "one block (STRATA_SAMPLER_ONE_BLOCK)"
@@ -443,6 +446,33 @@ int main(int argc, char** argv) {
     }
     int bad = 0;
     const int NV = 512, NT = 4;
+#if defined(STRATA_USE_HIP)
+    {
+        constexpr int vocab=248320;
+        std::vector<float> logits(vocab,-15.f);
+        for (int i=0;i<20;++i) logits[4096*i+7]=10.f-i*0.25f;
+        double sum=0;
+        for (float x:logits) sum+=std::exp(double(x)-10.);
+        const double lse=10.+std::log(sum);
+        float* dev=nullptr;
+        void* scratch=nullptr;
+        const auto bytes=strata::kernels::sampler_graph_scratch_bytes(1,vocab);
+        check(cudaMalloc(&dev,vocab*sizeof(float)),"raw logits");
+        check(cudaMalloc(&scratch,bytes),"raw scratch");
+        check(cudaMemcpy(dev,logits.data(),vocab*sizeof(float),cudaMemcpyHostToDevice),"raw upload");
+        for (int k : {0,1,20}) {
+            strata::kernels::RawLogprobs lp{};
+            bool ok=strata::kernels::raw_logprobs(dev,vocab,vocab-1,k,scratch,bytes,lp,nullptr)
+                    && std::abs(lp.chosen-(-15.-lse))<1e-7;
+            for (int i=0;i<k;++i)
+                ok=ok && lp.ids[i]==4096*i+7 && std::abs(lp.values[i]-(10.-i*0.25-lse))<1e-7;
+            std::printf("raw logprobs k=%d %s\n",k,ok?"PASS":"FAIL");
+            if (!ok) ++bad;
+        }
+        check(cudaFree(dev),"raw free");
+        check(cudaFree(scratch),"scratch free");
+    }
+#endif
 
     {
         std::vector<float> l(NV * NT), bias(NV, 0.0f), adjusted;
@@ -475,6 +505,7 @@ int main(int argc, char** argv) {
         std::vector<float> unchanged(l.size());
         check(cudaMemcpy(unchanged.data(), raw.l, l.size() * sizeof(float), cudaMemcpyDeviceToHost), "raw logits");
         if (unchanged != l) ++bad;
+
         const int vocab = 248320;
         std::vector<float> large(vocab, 100), bans(vocab, -std::numeric_limits<float>::infinity());
         bans[109266] = 0; large[109266] = -50;
@@ -504,6 +535,7 @@ int main(int argc, char** argv) {
         p.min_keep = 1; p.greedy = true;
         std::vector<float> l((size_t) NV * NT, -1000.0f);
         for (int t = 0; t < NT; ++t) {
+
             l[(size_t) t * NV + 0] = 3.0f;
             for (int v = 1; v < 8; ++v) l[(size_t) t * NV + v] = 2.6f - 0.05f * (float) v;
         }
@@ -513,6 +545,7 @@ int main(int argc, char** argv) {
             want[(size_t) t] = reference_pick(row, p, false);
             other[(size_t) t] = reference_pick(row, p, true);
         }
+
         int cut_spec = 0, cut_alt = 0;
         for (int t = 0; t < NT; ++t) {
             const std::vector<float> row(l.begin() + (size_t) t * NV, l.begin() + (size_t) (t + 1) * NV);
@@ -524,6 +557,7 @@ int main(int argc, char** argv) {
                     distinguishable ? "yes" : "*** NO - THE FIXTURE CANNOT SEE THE ORDER ***", cut_spec,
                     cut_alt);
         if (!distinguishable) ++bad;
+
         bad += run("greedy over this fixture", l, NT, p, want);
     }
 
@@ -557,8 +591,8 @@ int main(int argc, char** argv) {
         cudaFree(d_l); cudaFree(d_a); cudaFree(d_b);
     }
 
-
     {
+
         auto penal = [](float logit, int count, const strata::kernels::SamplerParams& p) {
             if (count <= 0) return logit;
             if (logit <= 0.0f) logit *= p.penalty_repeat; else logit /= p.penalty_repeat;
@@ -950,6 +984,7 @@ int main(int argc, char** argv) {
                         if (!std::equal(expect.begin(), expect.end(), rows.begin() + (size_t) t * h)) ++wrong;
                         ++cases;
                     }
+
                     std::vector<int32_t> old((size_t) h, -1);
                     const int take0 = (int) std::min<int64_t>(h, (int64_t) n_tail + 1);
                     for (int j = 0; j < take0 - 1; ++j) old[(size_t) (h - take0 + j)] = tail[(size_t) (n_tail - (take0 - 1) + j)];
@@ -1003,22 +1038,26 @@ int main(int argc, char** argv) {
             std::vector<float> l((size_t) nv * T);
             for (auto& v : l) v = std::floor(g(rng) * 4.0f) / 4.0f;
             auto spread = [&](int j) { return (int) (((int64_t) j * 7919 + 13) % nv); };
+
             float* r0 = l.data();
             for (int j = 0; j < 320; ++j) r0[spread(j)] = j < 20 ? 6.25f : 6.0f;
             r0[nv / 2] = inf;
             r0[nv - 1] = inf;
+
             float* r1 = l.data() + (size_t) nv;
             for (int v = 0; v < nv; ++v) {
                 r1[v] = -std::fabs(r1[v]);
                 if (r1[v] == 0.0f) r1[v] = (v & 1) ? 0.0f : -0.0f;
             }
             r1[3] = inf;
+
             float* r2 = l.data() + (size_t) 2 * nv;
             for (int v = 0; v < nv; ++v) r2[v] = -inf;
             for (int j = 0; j < 10; ++j) r2[spread(j + 400)] = j < 5 ? 1.0f : 0.5f;
             r2[spread(500)] = qnan;
             r2[spread(501)] = qnan;
             r2[spread(502)] = inf;
+
             float* r3 = l.data() + (size_t) 3 * nv;
             std::vector<int> hist((size_t) T * H, -1);
             int* h3 = hist.data() + (size_t) 3 * H;
@@ -1065,6 +1104,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+
         std::printf("  %-34s %s (%d of %d positions differ; %d sentinel positions)\n", "top_k list under ties",
                     wrong || !sentinels ? "*** WRONG ***" : "matches", wrong, probes, sentinels);
         bad += wrong + (sentinels == 0);

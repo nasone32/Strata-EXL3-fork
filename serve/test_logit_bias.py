@@ -39,6 +39,8 @@ class LogitBias(unittest.TestCase):
                 validate_request({'logit_bias': {'1': -100}}, engine, 10)
             self.assertEqual(validate_request({}, engine, 10), {})
         self.assertEqual(validate_request({'logit_bias': {'1': -100}}, SimpleNamespace(info={'logit_bias': 1}), 10), {1: -100})
+        native = SimpleNamespace(info={'logit_bias': 1, 'batch_bias': 1}, batch=4)
+        self.assertEqual(validate_request({'logit_bias': [[1, False]]}, native, 10), {1: -100})
 
     def test_http_rejects_before_stream(self):
         tok = ByteTokenizer()

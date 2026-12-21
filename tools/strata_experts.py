@@ -251,6 +251,15 @@ def detect_family(model_dir: str, weight_map: dict[str, str]) -> tuple[str, dict
         if mimo_geometry is None:
             raise Refused(f"not a usable MiMo v2 model dir: {mimo_error}")
         return "mimo_v2", mimo_geometry
+    try:
+        cfg_path = Path(model_dir) / "config.json"
+        cfg_text = cfg_path.read_text(encoding="utf-8")
+        if '"model_type": "mistral5"' in cfg_text or '"mistral5"' in cfg_text and '"hybrid_layer_pattern"' in cfg_text:
+            cfg_j = json.loads(cfg_text)
+            if cfg_j.get("model_type") == "mistral5" or "hybrid_layer_pattern" in cfg_j:
+                return "mistral5", {"model_type": "mistral5"}
+    except (OSError, ValueError):
+        pass
     if qwen_grid:
         return "qwen4exp", {"grid": qwen_grid}
     raise Refused(
@@ -269,6 +278,11 @@ def expert_prefixes(family: str, geometry: dict) -> tuple[list[str], dict]:
     generate.cpp STRATA_QWEN_BAND8 block builds.
     """
     prefixes: list[str] = []
+    if family == "mistral5":
+        raise Refused(
+            "Mistral 5 packed-expert repack is unsupported: its two-projection mul24 layout is not "
+            "the three-projection mul1 Band-8 format; use the native expert path"
+        )
     if family == "mimo_v2":
         moe_layers = [l for l, m in enumerate(geometry["moe_layer"]) if m != 0]
         n_expert = geometry["n_expert"]
@@ -477,6 +491,8 @@ def load_descriptor(path: str) -> dict:
     if d["schema"] != SCHEMA or d["schema_version"] != SCHEMA_VERSION:
         raise Refused(f"{p}: descriptor schema {d['schema']}/{d['schema_version']} is not "
                       f"{SCHEMA}/{SCHEMA_VERSION}")
+    if d["family"] == "mistral5":
+        raise Refused(f"{p}: Mistral 5 packed-expert artifacts are unsupported (two-projection mul24 layout)")
     if d["family"] not in FAMILIES:
         raise Refused(f"{p}: unknown family {d['family']!r}")
     string_keys = ("created_utc", "tool", "model_dir", "model_dir_canonical", "cache_root")
@@ -693,7 +709,7 @@ def cmd_repack(args, root: Path) -> int:
     weight_map = read_weight_map(model_dir)
     family, geometry = detect_family(model_dir, weight_map)
     if args.family != "auto":
-        want = {"mimo": "mimo_v2", "qwen": "qwen4exp"}[args.family]
+        want = {"mimo": "mimo_v2", "qwen": "qwen4exp", "mistral5": "mistral5"}[args.family]
         if family != want:
             raise Refused(f"--family {args.family} refused: {model_dir} detects as {family}")
     prefixes, summary = expert_prefixes(family, geometry)
@@ -1327,6 +1343,8 @@ def apply_auto_profile(cfg, cfg_env, notes, family, model_dir, probe_env):
         else:
             notes.append("CPU assistance skipped: no AVX-512BW on this CPU (probe or "
                          "STRATA_EXPERTS_AVX512BW=1|0)")
+    elif family == "mistral5":
+        notes.append("auto profile skipped: Mistral 5 keeps its native two-projection mul24 expert path")
     else:
         notes.append("auto profile skipped: model family unknown (no --exl3 model dir "
                      "to detect, or detection refused); the config is unchanged")
@@ -1578,7 +1596,7 @@ def cmd_config(args, root: Path) -> int:
     weight_map = read_weight_map(model_dir)
     family, _ = detect_family(model_dir, weight_map)
     if args.family != "auto":
-        want = {"mimo": "mimo_v2", "qwen": "qwen4exp"}[args.family]
+        want = {"mimo": "mimo_v2", "qwen": "qwen4exp", "mistral5": "mistral5"}[args.family]
         if family != want:
             raise Refused(f"--family {args.family} refused: {model_dir} detects as {family}")
     engine = args.engine or str(root / "build-hip-exl3" / "strata")
@@ -1604,7 +1622,7 @@ def cmd_config(args, root: Path) -> int:
                   "drafter settings are config-specific and left to you (untouched)",
                   file=sys.stderr)
     cfg = {"exe": engine, "cwd": str(root),
-           **({"arch": "mimo_v2"} if family == "mimo_v2" else {}),
+           **({"arch": family} if family in ("mimo_v2", "mistral5") else {}),
            "backend": "hip", "tokenizer": str(Path(args.tokenizer).expanduser()),
            "lib_dirs": [], "gpu": gpus,
            "env": {"HIP_VISIBLE_DEVICES": ",".join(str(g) for g in gpus)},
@@ -1655,7 +1673,7 @@ def main(argv: list[str] | None = None) -> int:
                           help="pack into this existing cache root instead of the directory "
                                "next to --output (reuse an earlier generation by fingerprint; "
                                "a mismatching model builds a NEW generation there)")
-    p_repack.add_argument("--family", choices=("auto", "mimo", "qwen"), default="auto",
+    p_repack.add_argument("--family", choices=("auto", "mimo", "qwen", "mistral5"), default="auto",
                           help="override the auto-detected family (refuses a mismatch)")
     p_repack.add_argument("--helper", help="path to the exl3_band8_build binary "
                                            "(default: $STRATA_EXPERTS_HELPER, then "
@@ -1737,7 +1755,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cfg.add_argument("--output", required=True,
                        help="where to write the config JSON (refused if it exists, "
                             "unless --force)")
-    p_cfg.add_argument("--family", choices=("auto", "mimo", "qwen"), default="auto",
+    p_cfg.add_argument("--family", choices=("auto", "mimo", "qwen", "mistral5"), default="auto",
                        help="override the auto-detected family (refuses a mismatch)")
     p_cfg.add_argument("--engine", help="the engine executable "
                                         "(default: build-hip-exl3/strata of this checkout)")

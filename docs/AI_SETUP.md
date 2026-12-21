@@ -1,10 +1,13 @@
 # Setting up this fork with an AI assistant
 
-For **Qwen4-35B-A3B EXL3**, **Qwen3.8-Flash-Next EXL3**, **Tencent Hy4-Flash EXL3**, or the experimental
+For **Qwen4-35B-A3B EXL3**, **Qwen3.8-Flash-Next EXL3**, **NemoChonk Nano EXL3-INT8**, **Tencent Hy4-Flash EXL3**, or the experimental
 MiMo-V2.6 EXL3 path in [nasone32/Strata-EXL3-fork](https://github.com/nasone32/Strata-EXL3-fork),
 follow **[AI_SETUP_EXL3_AMD.md](AI_SETUP_EXL3_AMD.md)**.
 
 That guide covers:
+- [NemoChonk Nano 95B-A7B Preview on Linux](AI_SETUP_EXL3_AMD.md#nemochonk):
+  use the `3.25bpw` revision, built-in Tekken support and bundled MTP.
+  Optional images use the Q8_0 projector and `strata-vision`.
 - Inspecting the user's Linux/ROCm hardware (RDNA3 `gfx11*` and RDNA4 `gfx12*`,
   8–24+ GB cards, single-GPU and dual-GPU topologies, AVX-512 CPU, and free RAM)
 - Compiling `strata` (Qwen / MiMo) and `strata-hy4` (Hy4-Flash)
@@ -27,7 +30,7 @@ EXL3, if the user hasn't specified whether they need images, ask whether they
 want text-only serving or vision. For text-only serving, omit `--vision` and
 skip the PyTorch setup.
 
-If the user chooses vision, check for a suitable PyTorch environment before
+For Qwen vision, check for a suitable PyTorch environment before
 installing anything. Test it on the requested CPU or AMD GPU. If none works,
 create and install one for the user, verify it, and use its interpreter in the
 launch command. Follow [Set up the vision Python](AI_SETUP_EXL3_AMD.md#set-up-the-vision-python)

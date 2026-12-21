@@ -6,14 +6,18 @@
 
 namespace strata::kernels {
 
+inline constexpr int kCvecMaxDirs = 4;
+
 struct Cvec {
     const float* dir = nullptr;
     const float* s = nullptr;
     const int* on = nullptr;
     int mode = 0;
+    int n_dirs = 1;
     int first = 0, last = -1;
     int64_t n_embd = 0, hc = 0;
     bool loaded() const { return dir != nullptr; }
+
     bool covers(int64_t l) const { return loaded() && l >= first && l <= last && l < (int64_t) steered.size() && steered[(size_t) l]; }
     std::vector<bool> steered;
 };
@@ -21,7 +25,7 @@ struct Cvec {
 const Cvec& cvec();
 
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
-                 int64_t n_embd, int64_t hc, std::string& err);
+                 int64_t n_embd, int64_t hc, std::string& err, int n_dirs = 1);
 
 bool cvec_replicate(std::string& err);
 
