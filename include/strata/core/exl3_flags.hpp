@@ -45,7 +45,10 @@ inline std::vector<std::string> apply_exl3_defaults() {
     return set;
 }
 
-inline std::vector<std::string> apply_exl3_fast_defaults(bool rdna34, bool native_serial = false) {
+enum class Exl3Gfx1100Model { Other, Qwen38, Qwen4 };
+
+inline std::vector<std::string> apply_exl3_fast_defaults(bool rdna34, bool native_serial = false,
+                                                        Exl3Gfx1100Model model = Exl3Gfx1100Model::Other) {
     std::vector<std::string> changed;
     if (!rdna34) return changed;
     const std::pair<const char*, const char*> defaults[] = {
@@ -99,6 +102,14 @@ inline std::vector<std::string> apply_exl3_fast_defaults(bool rdna34, bool nativ
         changed.emplace_back(key);
     };
     for (const auto& [key, value] : defaults) set_default(key, value);
+    if (model != Exl3Gfx1100Model::Other) {
+        set_default("STRATA_Q8_SPLIT_SUM", "1");
+        set_default("STRATA_GR_DOWN_CACHED", "1");
+        if (native_serial && model == Exl3Gfx1100Model::Qwen38) {
+            set_default("STRATA_EXL3_P2P_ORDERED_DMA", "1");
+            set_default("STRATA_EXL3_P2P_PROTECT_PROMOS", "1");
+        }
+    }
     if (native_serial) {
         for (const auto& [key, value] : serial_prefill_defaults) set_default(key, value);
         const char* borrow_env = exl3_env("STRATA_EXL3_PEER_PREFILL_BORROW");

@@ -177,6 +177,8 @@ int sweep(bool exact, cudaStream_t s, Totals& t) {
 int bunch_parity(cudaStream_t s) {
     struct B { int n_out; };
     const struct { int n_in; int m; B b[3]; } cases[] = {
+        {2048, 3, {{8192}, {512}, {512}}},
+        {2048, 2, {{8192}, {4096}, {0}}},
         {2560, 3, {{2048}, {512}, {512}}},
         {2560, 2, {{10240}, {640}, {0}}},
         {4096, 3, {{12288}, {768}, {768}}},
@@ -541,6 +543,7 @@ int wide_parity(cudaStream_t s) {
     }
 
     {
+
         native_mmvq_set_multi_exact(false);
         if (strata::kernels::native_mmvq_bunch_supported(8, 4096, 4)) {
             std::printf("guard: bunch_supported true under multi_exact off - FAIL\n");
@@ -588,6 +591,7 @@ int wide_parity(cudaStream_t s) {
         native_mmvq_set_multi_exact(true);
     }
     {
+
         const int n_in = 1024, n_out = 2048;
         std::mt19937 rng(78u);
         const std::vector<uint8_t> w = q8_0_weights(rng, n_in, n_out);
@@ -621,6 +625,7 @@ int wide_parity(cudaStream_t s) {
         cudaFree(y2);
     }
     {
+
         void* odd = reinterpret_cast<void*>(0x10002);
         void* aligned = reinterpret_cast<void*>(0x10000);
         float* odd_y = reinterpret_cast<float*>(0x1000a);
@@ -653,6 +658,7 @@ int wide_parity(cudaStream_t s) {
         }
     }
     {
+
         void* dummy = reinterpret_cast<void*>(16);
         const bool widths_ok = !native_q8_0_mmvq_wide(dummy, dummy, nullptr, 4096, 768, 8, s) &&
                                !native_q8_0_mmvq_wide(dummy, dummy, nullptr, 4096, 768, 24, s);
@@ -713,7 +719,9 @@ int main() {
                     bad, bad_off);
         return 1;
     }
+
 #if defined(STRATA_HIP_GFX906)
+
     if (off.powerless_cases != 0 && !(std::getenv("STRATA_MMVQ_WAVE") && std::string(std::getenv("STRATA_MMVQ_WAVE")) == "0")) {
         std::printf("\nmmvq_multi_parity: ok (gfx906 wave64 layout: every column count runs the same exact kernel, "
                     "so the negative control has no other layout to find; mmvq_multi_parity_cuda_layout checks it).\n");

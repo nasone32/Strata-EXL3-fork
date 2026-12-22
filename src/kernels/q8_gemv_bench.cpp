@@ -16,10 +16,17 @@ namespace K = strata::kernels;
 namespace {
 struct Shape { const char* what; int n_in, n_out; };
 const Shape SHAPES[] = {
+#ifdef STRATA_QWEN4_35B
+    {"GDN qkv 2048->8192", 2048, 8192}, {"GDN gate 2048->4096", 2048, 4096}, {"GDN/QSA out 4096->2048", 4096, 2048},
+    {"QSA q 2048->8192", 2048, 8192}, {"QSA k/v 2048->512", 2048, 512}, {"HC down 8192->256", 8192, 256},
+    {"HC up 256->8192", 256, 8192}, {"shared gate/up 2048->512", 2048, 512}, {"shared down 512->2048", 512, 2048},
+    {"head 2048->248320", 2048, 248320},
+#else
     {"GDN qkv 2560->10240", 2560, 10240},  {"GDN gate 2560->6144", 2560, 6144}, {"GDN/QSA out 6144->2560", 6144, 2560},
     {"QSA q 2560->12288", 2560, 12288},    {"QSA k/v 2560->512", 2560, 512},    {"HC down 10240->320", 10240, 320},
     {"HC up 320->10240", 320, 10240},      {"shared gate/up 2560->640", 2560, 640}, {"shared down 640->2560", 640, 2560},
     {"head 2560->248320", 2560, 248320},
+#endif
 };
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", w, cudaGetErrorString(e)); std::exit(1); }

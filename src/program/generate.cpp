@@ -508,6 +508,7 @@ struct Options {
 
     int peer_device = -1;
     int peer_p2p = -1;
+    int peer_balance = -1;
     int64_t qsa_indexer = 0;
     int64_t experts_used = 0;
     bool moe_token_alpha = strata::core::exl3_flag("STRATA_MOE_TOKEN_ALPHA", nullptr, false);
@@ -880,6 +881,7 @@ void usage() {
                  "                       computes its experts' prompt rows).  Not with --layer-split or\n"
                  "                       --expert-cache-device1..3.  Default output unchanged without it.\n"
                  "  --peer-p2p off|auto|on  direct PCIe BAR1 peer-to-peer decode mode (default: auto; --enable-p2p = auto)\n"
+                 "  --peer-balance auto|on|off|PERCENT  Qwen4 peer placement (default auto; 1..75 percent on peer)\n"
                  "  --peer-prefill-pipe  experimental 2-GPU chunk pipeline prefill (clones upper layers onto peer GPU for\n"
                  "                       parallel 2-stage prompt processing while keeping decode on primary + peer tier)\n"
                  "  --qsa-indexer CELLS  QSA sparse-attention selection budget per query in cells (default: 2048;\n"
@@ -1075,7 +1077,7 @@ struct Exl3Drive {
                       (a.primary_ms-b.primary_ms)-(a.finish_ms-b.finish_ms))/calls);
     }
     ~Exl3Drive() {
-        if (cpu != nullptr && (cpu_rows > 0 || routes_seen > 0))
+        if ((cpu || p2p_cpu) && (cpu_rows > 0 || routes_seen > 0))
             std::fprintf(stderr, "strata generate: EXL3 cpu tier summary: %lld of %lld routed rows computed on "
                          "the CPU (%.1f%%)\n", (long long) cpu_rows, (long long) routes_seen,
                          routes_seen > 0 ? 100.0 * (double) cpu_rows / (double) routes_seen : 0.0);
@@ -1110,6 +1112,8 @@ struct Exl3Drive {
     }
 
     strata::kernels::cpu::Exl3CpuMoe* cpu = nullptr;
+    strata::kernels::cpu::Exl3CpuMoe* p2p_cpu = nullptr;
+    int p2p_cpu_quota = 0;
     std::vector<uint8_t> cpu_flag;
     std::vector<int> cpu_ids, cpu_tok, cpu_row;
     int64_t cpu_rows = 0;
@@ -1395,10 +1399,22 @@ void configure_exl3_peer_p2p(strata::core::VerifyHits& vh, Exl3Drive& drive, int
                  (size_t) n_layers * (size_t) std::max(1, drive.peer->p2p_table_stride()));
         const bool want_inline = ih_auto ? auto_inline_cond : (ih_env[0] != '0');
         if (want_inline || peer_graph_ready) {
+            strata::kernels::Exl3ExpertStream::P2pCpu assist;
+            if (drive.p2p_cpu && want_inline) {
+                assist.user = &drive;
+                assist.quota = drive.p2p_cpu_quota;
+                assist.start = [](void* u, int layer, const float* x, const int* ids,
+                                  const int* tok, const int* rows, int count, float* out) {
+                    auto& d = *static_cast<Exl3Drive*>(u);
+                    d.p2p_cpu->run_rows_bg(layer, x, d.n_embd, ids, tok, rows, count, out, d.n_embd);
+                    d.cpu_rows += count;
+                };
+                assist.join = [](void* u) { static_cast<Exl3Drive*>(u)->p2p_cpu->run_rows_join(); };
+            }
             drive.p2p_inline_hits = drive.stream->enable_p2p_inline_hits(
                 strata::kernels::kVerifyMaxT, drive.p2p_routed_k,
                 drive.peer->p2p_primary_peer_bitmap(), drive.peer->p2p_table_stride(),
-                want_inline);
+                want_inline, &assist);
             drive.p2p_transport = drive.stream->p2p_transport_enabled();
         }
     }
@@ -3080,6 +3096,19 @@ int main(int argc, char** argv) {
         else if (a == "--peer-device") o.peer_device = std::atoi(next("--peer-device"));
         else if (a == "--peer-prefill-pipe") o.peer_prefill_pipe = true;
         else if (a == "--enable-p2p") o.peer_p2p = 1;
+        else if (a == "--peer-balance") {
+            const std::string mode = next("--peer-balance");
+            if (mode == "auto") o.peer_balance = -1;
+            else if (mode == "on") o.peer_balance = -2;
+            else if (mode == "off") o.peer_balance = 0;
+            else if (!mode.empty() && mode.size() <= 2 && mode[0] != '0' &&
+                     mode.find_first_not_of("0123456789") == std::string::npos && std::atoi(mode.c_str()) <= 75)
+                o.peer_balance = std::atoi(mode.c_str());
+            else {
+                std::fprintf(stderr, "strata generate: --peer-balance needs auto, on, off or 1..75\n");
+                return 2;
+            }
+        }
         else if (a == "--peer-p2p") {
             const std::string pm = next("--peer-p2p");
             if (pm == "off" || pm == "0" || pm == "false") o.peer_p2p = 0;
@@ -3209,6 +3238,7 @@ int main(int argc, char** argv) {
                                      "ignored here (the window is --spec as given)\n");
         }
     }
+    bool q4_balance = false;
     if (!o.exl3_dir.empty()) {
         strata::core::apply_exl3_defaults();
 #if defined(STRATA_USE_HIP)
@@ -3220,16 +3250,37 @@ int main(int argc, char** argv) {
         constexpr bool fast_defaults = true;
 #endif
         bool measured = fast_defaults && cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
+        bool gfx1100 = measured, both_xtx = devices == 2;
         for (int d = 0; measured && d < devices; ++d) {
             cudaDeviceProp p{};
             measured = cudaGetDeviceProperties(&p, d) == cudaSuccess &&
                        strata::kernels::gfx_arch_is_rdna34_wmma(p.gcnArchName);
+            gfx1100 = gfx1100 && measured && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1100");
+            both_xtx = both_xtx && std::strstr(p.name, "7900 XTX") && p.totalGlobalMem >= (23ull << 30);
         }
         if (fast_defaults && !measured) (void) cudaGetLastError();
         const char* band8 = strata::core::exl3_env("STRATA_QWEN_BAND8");
         const bool is_band8 = band8 && std::strcmp(band8, "0") != 0;
         const bool native_serial = o.layer_split.empty() && !is_band8;
-        const auto defaults = strata::core::apply_exl3_fast_defaults(measured, native_serial);
+        using Model = strata::core::Exl3Gfx1100Model;
+        const auto model = !gfx1100 ? Model::Other :
+            strata::core::kCompiledGeometry.n_embd == 2048 ? Model::Qwen4 : Model::Qwen38;
+        const auto defaults = strata::core::apply_exl3_fast_defaults(measured, native_serial, model);
+
+        const bool tested_pair = model == Model::Qwen4 && both_xtx && o.max_context == 65536 &&
+            o.prefill_chunk == 8192 && (use_df2 ? o.spec == 6 : o.spec == 3);
+        q4_balance = measured && strata::core::kCompiledGeometry.n_embd == 2048 &&
+            native_serial && devices == 2 && o.serve && o.batch == 0 &&
+            o.peer_device == 1 && o.peer_p2p != 0 && !o.peer_prefill_pipe && !o.spec_split &&
+            (o.peer_p2p > 0 || !strata::core::exl3_env("STRATA_EXL3_PEER_P2P")) &&
+            !strata::core::exl3_flag("STRATA_EXL3_VERIFY_HITS", nullptr, false) &&
+            !strata::core::exl3_flag("STRATA_EXL3_PEER_DEVICE_OUT", nullptr, false) &&
+            !strata::core::exl3_env("STRATA_PEER_HOT") &&
+            o.peer_balance != 0 && (o.peer_balance != -1 || tested_pair);
+        if (o.peer_device == 1 && model == Model::Qwen4 && o.peer_balance != 0 && !q4_balance)
+            std::fprintf(stderr, "strata generate: peer balance skipped (%s); keeping original placement\n",
+                         !both_xtx && o.peer_balance == -1 ? "unmeasured GPU pair" :
+                         !tested_pair && o.peer_balance == -1 ? "unmeasured workload" : "incompatible configuration");
         if (measured && !native_serial && o.layer_split.empty()) {
             for (const auto& [k, v] : {
                      std::pair{"STRATA_EXL3_PF_SMALL_WMMA_SILU", "1"},
@@ -6722,6 +6773,16 @@ int main(int argc, char** argv) {
 
     if (remote_opt && !remote_opt->init(err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
     Drive drive;
+
+    bool balanced = false;
+retry_exl3_placement:
+    if (balanced) {
+        std::fprintf(stderr, "strata generate: peer balance unavailable; retrying overflow-only placement\n");
+        balanced = q4_balance = false;
+        err.clear();
+        (void) cudaGetLastError();
+        (void) cudaSetDevice(0);
+    }
     Exl3Drive exl3_drive;
     exl3_drive.failed = &drive.d.failed;
     std::shared_ptr<strata::Exl3ResidentBacking> exl3_resident;
@@ -6738,7 +6799,7 @@ int main(int argc, char** argv) {
     bool exl3_peer_all_in_vram = false;
     if (!o.exl3_dir.empty()) {
 
-        const int exl3_slots = exl3_cache_slots;
+        int exl3_slots = exl3_cache_slots;
         const int df2_n_taps = use_df2 ? (int) df2.tap_layers().size() : 0;
         auto reserve_for = [&](const strata::core::SessionState& state, const strata::core::NativeHead& head) {
             int device = 0;
@@ -6809,6 +6870,29 @@ int main(int argc, char** argv) {
                             cudaMemGetInfo(&p_free, &p_tot) == cudaSuccess &&
                             p_free > p_keep + rem_b) {
                             exl3_peer_all_in_vram = true;
+
+                            const int peer_percent = o.peer_balance > 0 ? o.peer_balance : 50;
+                            const int target = (int) g.n_expert - ((int) g.n_expert * peer_percent + 50) / 100;
+                            const size_t peer_need = (g.n_expert - target) * per_slot * 106 / 100;
+                            int forward = 0, reverse = 0;
+                            if (q4_balance && exl3_slots < 0 && prim_fit > target &&
+                                g.n_expert == 256 && K == 8 && profile.size() == (size_t) (g.n_expert * g.n_layers) &&
+                                all_exp_b > (16ull << 30) && all_exp_b < (18ull << 30) &&
+                                p_free > p_keep + peer_need &&
+                                cudaDeviceCanAccessPeer(&forward, prev_d, o.peer_device) == cudaSuccess && forward &&
+                                cudaDeviceCanAccessPeer(&reverse, o.peer_device, prev_d) == cudaSuccess && reverse) {
+                                exl3_slots = target;
+                                balanced = true;
+                                std::fprintf(stderr, "strata generate: Qwen4 P2P balance: %d primary, %lld peer "
+                                             "experts/layer (--peer-balance off for overflow only)\n",
+                                             target, (long long) g.n_expert - target);
+                            } else if (q4_balance) {
+                                std::fprintf(stderr, "strata generate: peer balance skipped: need %d primary ranks "
+                                             "and %zu MiB peer headroom, have %zu ranks and %zu MiB; "
+                                             "check profile, geometry and peer access\n",
+                                             target, (p_keep + peer_need) >> 20, prim_fit, p_free >> 20);
+                                (void) cudaGetLastError();
+                            }
                             std::fprintf(stderr, "strata generate: all %lldx%lld routed experts fit across primary "
                                                  "+ peer GPU VRAM within reserves -> keeping 100%% in VRAM "
                                                  "(0 GiB RAM expert arena)\n",
@@ -7167,9 +7251,15 @@ int main(int argc, char** argv) {
 #if !defined(_WIN32)
         if (auto_batch_cold) setenv("STRATA_EXL3_BATCH_COLD_SCRATCH", "1", 0);
 #endif
-        exl3_stream = std::make_unique<strata::kernels::Exl3ExpertStream>(o.exl3_dir, (int) g.n_embd, (int) g.n_layers,
-                    exl3_slots, nullptr, exl3_ram, reserve_for(ss, native_head), 0, multi_gpu ? (int) split_at[0] : (int) g.n_layers,
-                    (int) o.prefill_chunk,"model.language_model.layers.",exl3_resident, main_loan_bytes);
+        try {
+            exl3_stream = std::make_unique<strata::kernels::Exl3ExpertStream>(o.exl3_dir, (int) g.n_embd, (int) g.n_layers,
+                        exl3_slots, nullptr, exl3_ram, reserve_for(ss, native_head), 0, multi_gpu ? (int) split_at[0] : (int) g.n_layers,
+                        (int) o.prefill_chunk,"model.language_model.layers.",exl3_resident, main_loan_bytes);
+        } catch (const std::exception& e) {
+            if (!balanced) throw;
+            std::fprintf(stderr, "strata generate: primary allocation failed: %s\n", e.what());
+            goto retry_exl3_placement;
+        }
 #if !defined(_WIN32)
         if (auto_batch_cold) unsetenv("STRATA_EXL3_BATCH_COLD_SCRATCH");
         if (auto_front_full) unsetenv("STRATA_EXL3_FRONT_FULL_MID");
@@ -7200,6 +7290,7 @@ int main(int argc, char** argv) {
             const double fill_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - fill_t0).count();
             if (!fill_ok) {
                 std::fprintf(stderr, "strata generate: the EXL3 profile fill failed: %s\n", ferr.c_str());
+                if (balanced) goto retry_exl3_placement;
                 return 1;
             }
             std::fprintf(stderr, "strata generate: EXL3 cache pre-filled %lld pairs (%.2f GiB) from %s in %.1f s "
@@ -7443,6 +7534,10 @@ int main(int argc, char** argv) {
                     for (int64_t l = 0; l < g.n_layers && (int64_t) ranked.size() < bound; ++l)
                         consider((int32_t) l, e);
             }
+            if (balanced && ranked.size() != (size_t) ((g.n_expert - exl3_stream->slots_per_layer()) * g.n_layers)) {
+                std::fprintf(stderr, "strata generate: peer budget cannot cover the full balanced complement\n");
+                goto retry_exl3_placement;
+            }
             if (ranked.empty() && exl3_stream->slots_per_layer() >= (int) g.n_expert && !exl3_resident_peer) {
                 std::fprintf(stderr, "strata generate: primary GPU already holds all %lldx%lld experts (%d slots/layer); "
                              "leaving EXL3 peer device %d idle\n",
@@ -7520,6 +7615,10 @@ int main(int argc, char** argv) {
             }
             if (ok) break;
             peer_exl3.reset();
+            if (balanced) {
+                std::fprintf(stderr, "strata generate: balanced peer allocation failed: %s\n", err.c_str());
+                goto retry_exl3_placement;
+            }
             if (!auto_peer || !vram_short || entries.size() <= 1 || attempt >= 5) {
                 std::fprintf(stderr, "strata generate: the EXL3 peer tier failed to initialize "
                              "with %zu experts: %s\n", entries.size(), err.c_str());
@@ -7655,6 +7754,9 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    if (balanced && !exl3_drive.p2p_active) goto retry_exl3_placement;
+    if (!balanced && (o.peer_balance > 0 || o.peer_balance == -2))
+        std::fprintf(stderr, "strata generate: peer balance not applied; using original placement\n");
 
     if (exl3_cpu_tier_deferred) {
         const char* ct = std::getenv("STRATA_EXL3_CPU_TIER");
@@ -7665,7 +7767,18 @@ int main(int argc, char** argv) {
             (exl3_stream && peer_exl3 && peer_exl3->valid() &&
              (int64_t) exl3_stream->slots_per_layer() * g.n_layers + peer_exl3->resident() >=
                  g.n_layers * g.n_expert);
-        if (exl3_drive.p2p_active) {
+        const char* quota_env = strata::core::exl3_env("STRATA_EXL3_P2P_CPU_SINGLETONS");
+        const int quota = quota_env ? std::clamp(std::atoi(quota_env), 0, 8) : 0;
+        if (exl3_drive.p2p_active && cpu_wanted && quota && exl3_resident && !exl3_resident_peer &&
+            !primary_all_vram && !peer_all_vram && g.n_embd == 2560) {
+            exl3_cpu_tier_deferred();
+
+            exl3_drive.p2p_cpu = exl3_drive.cpu;
+            exl3_drive.cpu = nullptr;
+            exl3_drive.cpu_hybrid_groups = 0;
+            exl3_drive.cpu_hybrid_peer = false;
+            exl3_drive.p2p_cpu_quota = quota;
+        } else if (exl3_drive.p2p_active) {
             if (cpu_wanted)
                 std::fprintf(stderr, "strata generate: EXL3 CPU expert tier skipped while BAR1 P2P is active "
                                      "(P2P keeps activations/outputs on-GPU; pass --peer-p2p off to force "
@@ -8258,7 +8371,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
         }
-        std::fprintf(stderr, "strata generate: token graph captured (48 layers, one launch per token)\n");
+        std::fprintf(stderr, "strata generate: token graph captured (%lld layers, one launch per token)\n",
+                     (long long) g.n_layers);
     }
 
     double ms_ple = 0, ms_embed = 0, ms_layers = 0, ms_head = 0, ms_readback = 0, ms_sample = 0;

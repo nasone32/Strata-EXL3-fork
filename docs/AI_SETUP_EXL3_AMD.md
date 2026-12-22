@@ -32,7 +32,7 @@ Supported models in this fork:
 5. **[NemoChonk Nano 95B-A7B Preview EXL3-INT8](#nemochonk)** (`--revision 3.25bpw`, `--family mistral5`).
 
 All RDNA3/RDNA4 speed optimizations (`fdot2` trellis GEMVs, `DualGU` fused MoE chains,
-`AllResidentGraph` zero-doorbell capture, `16x16x16` WMMA prefill, rank-ordered overflow-only
+`AllResidentGraph` zero-doorbell capture, `16x16x16` WMMA prefill, rank-ordered automatic
 peer placement, automatic C++ **PCIe BAR1 peer-to-peer (`--peer-p2p auto`)** with live RTT
 probing, fast multi-threaded **in-RAM Band-8 / `Avx2Swz2`** packing, direct `O_DIRECT` SSD PLE
 streaming, automatic long-context RAM KV streaming, and Hy4 online **`--expert-adapt`**) are
@@ -103,9 +103,9 @@ If an integrated GPU (`gfx1036` on Ryzen 7000/9000 CPUs) appears as ROCm device 
   of routed experts in GPU VRAM** (`0 GiB` RAM expert arena, CPU tier skipped). For example:
   - **Qwen4-35B `3.05 bpw` on 1× 24 GB GPU** (with standard `64K`–`200K` `q8_0` KV) fits all
     `40×256` experts (~11.5 GiB) inside VRAM with `0 GiB` expert RAM!
-  - **Qwen4-35B `4.5 bpw` on 2× 24 GB GPUs** fits ~`220–226` hottest experts/layer on GPU 0 and
-    **only the remaining ~`30–36` overflow experts/layer (~2 GiB)** on Peer GPU 1, using `0 GiB`
-    expert RAM!
+  - **Qwen4-35B `4.5 bpw` on 2× 24 GB GPUs** can keep all experts in VRAM. With
+    `--peer-balance off`, GPU 0 held about `220–226` experts per layer and GPU 1
+    held the remaining `30–36` on the tested pair. See Step 3.2 for balanced placement.
 - **When routed experts exceed VRAM on 1 GPU:** `strata` automatically stages experts into fast
   in-RAM `Band-8` (AVX-512BW) or `Avx2Swz2` (AVX2) with CPU singleton-miss help.
 - **Fast SSD N-Gram PLE (`--ple-io direct` default):** On both Qwen4-35B and Qwen3.8, the
@@ -149,9 +149,26 @@ If an integrated GPU (`gfx1036` on Ryzen 7000/9000 CPUs) appears as ROCm device 
 - Check the full upstream PCIe bridge path in Step 1 (`current_link_width` all the way to
   the root port): `rocm-smi` often reports endpoint capability `x16` even when an upstream
   chipset bridge restricts the slot to `x4`.
-- **Overflow-only peer filling:** By default on Qwen (`--peer-device 1`), Peer GPU 1 is populated
-  **only** with the ranked experts that did not fit on Primary GPU 0 (if Primary GPU 0 already
-  holds `256/256` experts/layer, Peer GPU 1 is left cleanly idle).
+- **Qwen4-35B `4.5 bpw` expert placement (`--peer-balance auto|on|off|PERCENT`):**
+  - Omit the option for `auto`. With two RX 7900 XTX cards, one slot,
+    `--max-context 65536 --prefill 8192`, it tries **50/50 (128 experts per layer
+    on each GPU)** for both MTP `--spec 3` and DFlash2 `--spec 6`.
+    Other setups, including mismatched GPUs, keep the original overflow placement.
+  - `on` tries the same 50/50 split on other supported RDNA3/4 pairs.
+    `off` fills GPU 0 first and sends only overflow to GPU 1.
+  - `--peer-balance 50` explicitly requests the same split as `on`. A number from `1` to
+    `75` requests the percentage of experts per layer on GPU 1, rounded to the nearest
+    expert. When all experts fit across both GPUs, this assignment stays fixed
+    during decode. GPU 0 keeps the hottest ranks from the startup profile.
+    Equal expert counts do not guarantee equal work. For a slower peer, benchmark
+    `--peer-balance 30` against `off` with the same
+    prompts, drafter and context before selecting a setting.
+  - Use automatic cache sizing, the complete expert profile, the usual top-8 routing,
+    `--resident all`, one slot and BAR1 P2P. Keep both VRAM reserves intact. If all
+    experts already fit on GPU 0, the peer can stay idle. If the split cannot fit,
+    allocation fails or P2P is unavailable, the engine uses the original placement.
+    Check `Qwen4 P2P balance`, `peer subset` and `P2P active` in the startup log,
+    then check `peer summary` for actual routed rows at shutdown.
 - **Direct PCIe BAR1 P2P is enabled by default (`--peer-p2p auto`, alias `--enable-p2p`)**
   on 2-GPU launches for both `strata` and `strata-hy4` (~3 ms startup RTT & integrity probe,
   with automatic host-staging fallback if P2P is blocked or slower).
@@ -639,8 +656,10 @@ Always test with `--dry-run` first, then start the server cleanly:
 ./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --parallel 2 --max-context 65536 --kv q8_0
 ./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --parallel 4 --max-context 250000 --kv-resident 131072 --kv q8_0
 
-# 2 GPUs (fastest PCIe x16 slot first; overflow-only peer + auto BAR1 P2P):
-./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3
+# 2 GPUs (fastest PCIe x16 slot first; automatic placement and BAR1 P2P):
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --max-context 65536 --prefill 8192 --peer-balance auto
+# Request 128 experts per layer on each GPU:
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --max-context 65536 --prefill 8192 --peer-balance 50
 
 # Highly experimental (--experts 16, range 1..32, default 8): routes 16 experts per token/layer to explore
 # higher quality at the expense of speed (~2× routed-expert work per token). Do NOT enable unless the user asks.

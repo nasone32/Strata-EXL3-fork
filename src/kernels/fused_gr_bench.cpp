@@ -1,4 +1,5 @@
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -30,6 +31,7 @@ static std::vector<uint8_t> q8_0_of_bf16(const std::vector<uint16_t>& w, size_t 
             amax = std::fmax(amax, std::fabs(v[i]));
         }
         const float d = amax / 127.f, id = d != 0.f ? 1.f / d : 0.f;
+
         uint32_t x; std::memcpy(&x, &d, 4);
         const uint32_t sign = (x >> 16) & 0x8000u;
         int32_t e = (int32_t) ((x >> 23) & 0xff) - 127 + 15;
@@ -51,7 +53,8 @@ int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const int t_lo = argc > 2 ? std::atoi(argv[2]) : 1, t_hi = argc > 3 ? std::atoi(argv[3]) : 6;
     const int cold_sets = argc > 4 ? std::atoi(argv[4]) : 0;
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, TM = K::kFusedGrMaxT;
+    constexpr auto g = strata::core::kCompiledGeometry;
+    const int N = g.n_embd, HC = g.hc, D = N * HC, LR = g.hc_lr, TM = K::kFusedGrMaxT;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -181,6 +184,7 @@ int main(int argc, char** argv) {
             for (size_t i = (size_t) T * LR; i < (size_t) T * (LR + N); ++i) { nm += std::pow(o[1][i] - o[0][i], 2); dm += std::pow(o[0][i], 2); }
             double rn = 0;
             for (size_t i = (size_t) T * (LR + N); i < o[0].size(); ++i) rn = std::fmax(rn, std::fabs(o[1][i] - o[0][i]));
+
             double qn = 0, qd2 = 0;
             for (int t = 0; t < T; ++t) for (int g = 0; g < N / 32; ++g) {
                 const uint8_t* b = &img[((size_t) t * (N / 32) + g) * 36];
@@ -197,6 +201,7 @@ int main(int argc, char** argv) {
         }
     }
     if (cold_sets > 1) {
+
         std::vector<uint16_t*> cwd(cold_sets), cwu(cold_sets), cwi(cold_sets);
         const std::vector<uint8_t> qd = q8_0_of_bf16(wd, D), qu = q8_0_of_bf16(wu, LR);
         std::vector<uint8_t*> cqd(cold_sets), cqu(cold_sets);
@@ -246,6 +251,7 @@ int main(int argc, char** argv) {
             float ms = 0;
             cudaEventElapsedTime(&ms, e0, e1);
             cudaMemcpy(hst.data(), dst, hst.size() * 8, cudaMemcpyDeviceToHost);
+
             std::vector<double> n_, d_, u_;
             for (int i = 1; i < iters; ++i) {
                 const unsigned long long* p = &hst[(size_t) i * 4];

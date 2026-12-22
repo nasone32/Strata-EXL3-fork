@@ -168,9 +168,12 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
 ./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-3.05bpw
 ./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw
 
-# 2 GPUs — put your fastest PCIe slot (x16) first; Peer GPU 1 receives ONLY the overflow experts
-#          that do not fit on GPU 0 (0 GiB expert RAM when GPU 0 + GPU 1 hold all experts, BAR1 P2P auto):
+# 2 GPUs — put your fastest PCIe slot (x16) first. Placement and BAR1 P2P default to auto:
 ./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw
+# 2 GPUs with DFlash2, one slot, 64K context, greedy decoding:
+./examples/qwen4-35b-exl3-2gpu-dflash2.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --dflash2-dir /path/to/Qwen4-35B-A3B-DFlash2-EXL3-4.00bpw
+# Slower peer: try 30% of the experts on GPU 1, or use --peer-balance off for overflow only.
+./examples/qwen4-35b-exl3-2gpu-peer.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --peer-balance 30
 
 # 1M Context (1,048,576 tokens) — automatically offloads KV to pinned RAM with 128K resident in VRAM:
 ./examples/qwen4-35b-exl3-1gpu.sh --model-dir /path/to/Qwen4-35B-A3B-EXL3-4.5bpw --max-context 1048576 --kv fp16
@@ -222,10 +225,23 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
   experts are automatically staged
   in fast in-RAM `Band-8` (AVX-512BW) or `Avx2Swz2` (AVX2) with CPU singleton-miss help (or pass
   `--resident 0` on 16–32 GB RAM PCs to stream from SSD).
-- **2-GPU overflow-only peer placement (`x16` primary + `x4` peer):** Always list the GPU in the
-  fastest PCIe slot (`x16`) first (`--gpu 0,1 --peer-device 1`). By default, Peer GPU 1 is filled
-  **only** with the cold experts that did not fit on Primary GPU 0, linked via automatic **PCIe BAR1 P2P**
-  (`--peer-p2p auto`). When `GPU 0 + GPU 1` hold all `40×256` experts, `0 GiB` of expert RAM is allocated.
+- **Qwen4 two-GPU placement (`--peer-balance auto|on|off|PERCENT`):** List the primary first
+  (`--gpu 0,1 --peer-device 1`). `off` fills GPU 0 first and sends only overflow to GPU 1.
+  `auto` (default) tries a **50/50 split** on two RX 7900 XTX cards with 4.5 bpw,
+  one slot, `--max-context 65536 --prefill 8192`, MTP spec 3 or DFlash2 spec 6.
+  Other configurations, including mismatched cards, keep overflow placement.
+  `on` tries the same 128/128 split on other supported RDNA3/4 pairs.
+  A number from `1` to `75` requests
+  a percentage of experts per layer on GPU 1, rounded to the nearest expert.
+  The profile selects which experts each GPU holds. The split stays fixed during
+  decode, so the percentage of routed work can differ. For a slower
+  peer compare `--peer-balance 30` with `--peer-balance off` on your workload.
+  Balancing requires automatic cache sizing, a complete expert profile, BAR1 P2P
+  and room for all experts across both cards within the VRAM reserves. If the
+  requested split cannot fit, the peer allocation fails or the P2P probe fails,
+  Strata falls back to the original placement. Check the `Qwen4 P2P balance`
+  and `peer subset` startup messages. The setting does not change `--parallel`,
+  pipeline prefill, `--resident peer` or manually capped expert caches.
 - **Fast SSD N-Gram PLE (`--ple-io direct` default):** The 15.7 GB `ngram_embedding.safetensors` 128-D
   PLE table stays on SSD and streams via 64-thread async `O_DIRECT` + a 4M-row hot cache + 8-thread
   parallel batch gather (zero multi-GB RAM residency needed).

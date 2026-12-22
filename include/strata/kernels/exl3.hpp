@@ -69,7 +69,8 @@ void exl3_p2p_publish_inline_hits(
     uint32_t* mapped_seq, uint32_t ring, bool peer_graph_on,
     Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down,
     int* d_gfirst, int* d_grows, int* d_in_rows, int* d_dest,
-    float* parts_out, void* stream, Exl3MoeWorkspace* inline_workspace);
+    float* parts_out, void* stream, Exl3MoeWorkspace* inline_workspace,
+    uint16_t* cpu_x16 = nullptr);
 
 void exl3_p2p_launch_miss_grouped(
     const Exl3Mat* d_gate, const Exl3Mat* d_up, const Exl3Mat* d_down,

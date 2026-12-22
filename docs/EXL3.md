@@ -812,6 +812,21 @@ environment variable, including `0`, still overrides a default):
 - **Rank-ordered peer placement (`STRATA_PEER_HOT=0`)**, contiguous Peer arena (`STRATA_EXL3_PEER_ARENA=1`
   when `STRATA_EXL3_PEER_PREFILL_BORROW` is off), lock-free inline `fd == -3` Direct-DMA staging,
   Primary FP16 D2H + F16C/AVX2 widening, and `STRATA_DF2_MIN_P=0.25` confidence windowing for DFlash2.
+- **Qwen3.8 and Qwen4 EXL3 on `gfx1100`** (all visible GPUs): `STRATA_Q8_SPLIT_SUM=1` distributes
+  Q8_0 reductions across waves and `STRATA_GR_DOWN_CACHED=1` reads normalized
+  activations through cache for the wave32 down projection. Both apply at
+  widths 4–6 on Qwen3.8 and 3–6 on [Qwen4](../mistral_qwen_comparison/16_qwen4_decode.md).
+  The Qwen3.8 native path without layer splitting or Band-8 also enables
+  `STRATA_EXL3_P2P_ORDERED_DMA=1` for contiguous pinned misses and
+  `STRATA_EXL3_P2P_PROTECT_PROMOS=1` to avoid overwriting scratch slots
+  awaiting promotion. Set any switch to `0` to disable it. `STRATA_EXL3_PROF=1`
+  prints ordered DMA waves and stale promotions at shutdown.
+  See [two-card measurements and limitations](../mistral_qwen_comparison/15_qwen38_decode_changes.md).
+- **Optional CPU assistance with BAR1 P2P:** for Qwen3.8 with `--resident all`,
+  `--cpu on` and inline GPU hits, set `STRATA_EXL3_P2P_CPU_SINGLETONS=4`
+  to compute up to four cold, single-use experts per layer per verify window
+  on CPU. The default is zero; the maximum is eight. `--cpu off` disables it.
+  The peer graph stays active. Check `cpu` in the decode VRAM hit report.
 - **Long-context serial prefill defaults:** 5-kernel fused WMMA MoE chain (`gather_h128_gate_up_f16`,
   paired `gate+up` WMMA, `postscale_silu_down_in_f16`, `row_tiles=4` at `>=56` rows, zero-scratch
   descriptor pointers, `stg_slots=12` 32-bank conflict-free 128-bit LDS + CTA scalar SRD `raw_buffer_load_b128`

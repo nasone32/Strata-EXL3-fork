@@ -433,6 +433,8 @@ def parser():
                    help="peer index within the visible --gpu list; usually 1")
     p.add_argument("--peer-p2p", choices=("off", "auto", "on"), default=None,
                    help="PCIe BAR1 peer-to-peer decode mode (default: engine auto probe)")
+    p.add_argument("--peer-balance", metavar="auto|on|off|PERCENT",
+                   help="Qwen4: auto tries 50/50 on tested pairs, on tries 50/50, off uses overflow, or set peer share 1..75")
     p.add_argument("--enable-p2p", dest="peer_p2p", action="store_const", const="auto",
                    help="alias for --peer-p2p auto")
     p.add_argument("--peer-prefill-pipe", action="store_true",
@@ -745,6 +747,11 @@ def make_config(a):
         a.spec = 3 if (qwen4_moe and a.draft == "mtp") else 4
     if getattr(a, "peer_prefill_pipe", False) and (a.family != "qwen" or a.peer_device is None):
         raise experts.Refused("--peer-prefill-pipe requires --family qwen with --peer-device")
+    if getattr(a, "peer_balance", None) is not None:
+        if a.family != "qwen" or a.peer_device is None:
+            raise experts.Refused("--peer-balance requires --family qwen with --peer-device")
+        if a.peer_balance not in ("auto", "on", "off") and a.peer_balance not in map(str, range(1, 76)):
+            raise experts.Refused("--peer-balance must be auto, on, off, or a peer percentage from 1 to 75")
     parallel = getattr(a, "parallel", None)
     batch_mtp_opt = getattr(a, "batch_mtp", None)
     if parallel is not None and parallel < 1:
@@ -1047,6 +1054,8 @@ def make_config(a):
                 env[k] = os.environ.get(k, v)
             if a.peer_device is not None and a.resident != "peer":
                 env["STRATA_EXL3_CPU_HYBRID_PEER"] = os.environ.get("STRATA_EXL3_CPU_HYBRID_PEER", "1")
+                if "STRATA_EXL3_P2P_CPU_SINGLETONS" in os.environ:
+                    env["STRATA_EXL3_P2P_CPU_SINGLETONS"] = os.environ["STRATA_EXL3_P2P_CPU_SINGLETONS"]
             if (a.peer_device is None and a.resident == "all" and not a.experts and not a.repack_in_memory
                     and bw_probe is False and experts.probe_avx2() is True):
                 env["STRATA_QWEN_AVX2_SWZ2"] = "0" if a.repack_in_memory is False else "memory"
@@ -1123,6 +1132,8 @@ def make_config(a):
         args += ["--peer-device", str(a.peer_device)]
         if getattr(a, "peer_p2p", None) is not None and a.family in ("qwen", "mistral5"):
             args += ["--peer-p2p", a.peer_p2p]
+        if getattr(a, "peer_balance", None) is not None:
+            args += ["--peer-balance", a.peer_balance]
         if getattr(a, "peer_prefill_pipe", False) and a.family == "qwen":
             args += ["--peer-prefill-pipe"]
             env["STRATA_EXL3_PREFILL_BORROW"] = os.environ.get("STRATA_EXL3_PREFILL_BORROW", "0")

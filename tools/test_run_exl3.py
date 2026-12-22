@@ -208,6 +208,17 @@ class Launch(unittest.TestCase):
             p = self.config('--peer-device', '1', *args)['args']
             self.assertEqual(p[p.index('--peer-p2p') + 1], expected)
 
+    def test_peer_balance(self):
+        self.assertNotIn('--peer-balance', self.config('--peer-device', '1')['args'])
+        for value in ('auto', 'on', 'off', '1', '30', '75'):
+            args = self.config('--peer-device', '1', '--peer-balance', value)['args']
+            self.assertEqual(args[args.index('--peer-balance') + 1], value)
+        for value in ('0', '76', '0.5', 'fast'):
+            with self.assertRaisesRegex(run.experts.Refused, 'peer-balance'):
+                self.config('--peer-device', '1', '--peer-balance', value)
+        with self.assertRaisesRegex(run.experts.Refused, 'peer-device'):
+            self.config('--peer-balance', 'on')
+
     def test_engine_log_is_opt_in(self):
         path = Path(self.tmp.name) / "engine diagnostics.log"
         self.assertNotIn("log", self.config())

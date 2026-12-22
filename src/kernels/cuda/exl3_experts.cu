@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <iterator>
+#include <limits>
 #include <mutex>
 #include <cstdio>
 #include <cstdlib>
@@ -79,6 +80,7 @@ Exl3Mat upload(const Exl3Linear& L, std::vector<void*>& allocs, cudaStream_t st,
     M.svh = (const uint16_t*) alloc((size_t) L.out() * 2, L.svh);
     M.ki = L.ki; M.nj = L.nj; M.bits = L.bits; M.frac = L.frac; M.cb = L.cb;
     M.layout = L.layout;
+
     return M;
 }
 
@@ -124,7 +126,6 @@ void Exl3ExpertStore::run(const uint16_t* x, const int* ids, const float* weight
     }
     exl3_moe_ffn(g.data(), u.data(), d.data(), weights, k, x, out, stream, impl_->workspace.get());
 }
-
 
 namespace {
 
@@ -205,6 +206,7 @@ struct VerifyGraphBuffers {
     float* graph_out = nullptr;
     MappedBuffer<float> reference, actual;
     long long checked_rows = 0;
+
     bool window_hits = false;
     int window_hit_tokens = 0;
     long long window_hit_routes = 0, window_miss_routes = 0, window_layers = 0,
@@ -277,6 +279,10 @@ struct P2pInlineHitsBuffers {
     MappedBuffer<Exl3Mat> host_table;
     StreamBuffer<Exl3Mat> device_table;
     MappedBuffer<Exl3P2pLayerSummary> summary;
+    Exl3ExpertStream::P2pCpu assist;
+    MappedBuffer<uint16_t> cpu_x16;
+    MappedBuffer<float> cpu_out;
+    std::vector<float> cpu_x;
     StreamBuffer<uint32_t> d_non_gpu0_mask;
     StreamBuffer<uint32_t> d_prim_blk_cnt;
     StreamBuffer<uint32_t> d_dummy_done;
@@ -293,9 +299,17 @@ struct P2pInlineHitsBuffers {
     std::vector<int> scratch_slot_layer;
     std::vector<int> scratch_slot_expert;
     std::vector<P2pPendingPromo> pending_promos;
+    std::vector<uint8_t> in_chunk;
+    std::vector<uint8_t> keep_until_refresh;
+    bool protect_promos = false;
+    bool ordered_dma = false;
+    long long direct_waves = 0, wrapped_promos = 0;
     long long inline_hit_routes = 0, miss_routes = 0, zero_miss_layers = 0, total_layers = 0;
     long long d2d_promotions = 0, scratch_l2_hits = 0;
     ~P2pInlineHitsBuffers() {
+        if (total_layers && inline_armed && std::getenv("STRATA_EXL3_PROF"))
+            std::fprintf(stderr, "strata P2P scratch: %lld ordered DMA waves, %lld stale promotions\n",
+                         direct_waves, wrapped_promos);
         if (miss_plan_host) (void) cudaFreeHost(miss_plan_host);
         if (miss_plan_dev) (void) cudaFree(miss_plan_dev);
         if (total_layers > 0 && inline_armed)
@@ -356,6 +370,7 @@ __global__ void verify_gather_kernel(const Exl3Mat* table, const int32_t* ids, i
         if (weights && mapped_weights)
             for (int i = threadIdx.x; i < routes; i += blockDim.x) mapped_weights[i] = weights[i];
     }
+
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile uint32_t*) seq = ring;
@@ -452,6 +467,7 @@ __global__ void signal_p2p_primary_done_kernel(uint32_t* prim_done, uint32_t win
 struct Exl3ExpertStream::Impl {
     std::string dir;
     std::unique_ptr<Exl3Model> model;
+
     std::unordered_map<std::string, Exl3Linear> slot_caps;
     Exl3Linear capacity(const std::string& base) {
         auto it = slot_caps.find(base);
@@ -461,6 +477,7 @@ struct Exl3ExpertStream::Impl {
         slot_caps.emplace(base, L);
         return L;
     }
+
     Exl3TrellisLayout layout = Exl3TrellisLayout::Native;
     bool swz2_arena = false;
     Exl3TrellisLayout gpu_layout(const Exl3Linear& L) const {
@@ -483,6 +500,7 @@ struct Exl3ExpertStream::Impl {
     int n_embd = 2560;
     int n_layers = 48;
     int layer_lo = 0, layer_hi = 48;
+
     std::string expert_prefix = "model.language_model.layers.";
     std::string expert_base(int layer, int expert) const {
         return expert_prefix + std::to_string(layer) + ".mlp.experts." + std::to_string(expert) + ".";
@@ -499,6 +517,7 @@ struct Exl3ExpertStream::Impl {
                   size_t trb = 0, suhb = 0, svhb = 0; };
     struct Blocks {
         std::vector<Slot> g, u, d; std::vector<Exl3Mat> gm, um, dm;
+
         std::vector<cudaEvent_t> used;
     };
 
@@ -581,16 +600,19 @@ struct Exl3ExpertStream::Impl {
     bool cold_adapt = false;
     bool cold_scratch = false;
     float cold_init_freq = 1.5f;
+
     bool batch_cold_scratch = false;
     bool batch_cold_tokens_explicit = false;
     bool batch_mtp_interleaved = true;
     int batch_cold_tokens = 4;
     float batch_draft_w = 0.5f;
     float batch_decay = 0.9f;
+
     void observe_batch(Layer& lay, const int32_t* ids, int tokens, int k) {
         ++lay.frequency.windows;
         for (auto& c : lay.frequency.count) c *= batch_decay;
         for (int t = 0; t < tokens; ++t) {
+
             const float w = tokens > batch_cold_tokens
                 ? ((batch_mtp_interleaved && (t & 1)) ? batch_draft_w : 1.0f)
                 : (t == 0) ? 1.0f : (t == 1) ? 0.5f : 0.25f;
@@ -611,6 +633,7 @@ struct Exl3ExpertStream::Impl {
         if (frequency_policy && layer >= 0 && layer < (int) layers.size())
             layers[layer].frequency.observe(ids, count, frequency_every, frequency_decay, 1.f / tokens);
     }
+
     std::array<float, 512> slot_scores(const Layer& layer) const {
         std::array<float, 512> score{};
         if (frequency_policy || batch_cold_scratch) {
@@ -623,6 +646,9 @@ struct Exl3ExpertStream::Impl {
         }
         return score;
     }
+    static float promotion_score(const Layer& layer, int expert, int rows) {
+        return layer.frequency.count[(size_t) expert] + (rows >= 2 ? 0.75f : 0.f);
+    }
     bool prefer_victim(const Layer& layer, const std::array<float, 512>& score, int a, int b,
                        bool by_frequency) const {
         if (b < 0) return true;
@@ -633,6 +659,7 @@ struct Exl3ExpertStream::Impl {
     bool auto_loan_sizing = false;
     uint8_t* arena = nullptr;
     size_t arena_bytes = 0, arena_rank_bytes = 0;
+
     int active = 0;
     struct TailRecord { int layer; int expert; int slot; uint32_t tick; };
     struct {
@@ -643,6 +670,7 @@ struct Exl3ExpertStream::Impl {
     } loan;
 
     std::vector<uint8_t> ram;
+
     const uint8_t* own_table = nullptr;
     const uint8_t* pending_table = nullptr;
     Exl3ExpertStream::RouteObserver route_observer = nullptr;
@@ -659,6 +687,7 @@ struct Exl3ExpertStream::Impl {
             (pending_table && layer >= 0 && layer < own_layers && expert >= 0 && expert < own_expert &&
              pending_table[(size_t) layer * own_expert + expert] != 0);
     }
+
     bool scratch_contiguous = false;
     void scratch_plane_sizes(size_t (&trb)[3], size_t (&suhb)[3], size_t (&svhb)[3], Exl3Linear (&L)[3]) {
         static const char* projs[3] = {"gate_proj", "up_proj", "down_proj"};
@@ -673,6 +702,7 @@ struct Exl3ExpertStream::Impl {
             }
         }
     }
+
     bool alloc_scratch_contiguous(int count, std::string* err) {
         const int from = (int) scratch.g.size();
         if (count <= from) return true;
@@ -723,7 +753,9 @@ struct Exl3ExpertStream::Impl {
             }
         return true;
     }
+
     bool grow_scratch(int count, std::string* err) {
+
         if (count <= (int) scratch.g.size()) {
             const bool complete = (int) scratch.u.size() >= count && (int) scratch.d.size() >= count &&
                                   (!pipe_stage || (int) scratch.used.size() >= count);
@@ -743,6 +775,7 @@ struct Exl3ExpertStream::Impl {
                 svhb = std::max(svhb, (size_t) Sz.out() * 2);
             }
             for (int i = (int) slots.size(); i < count; ++i) {
+
                 Slot sl{};
                 Exl3Mat m{};
                 auto release = [&]() {
@@ -861,6 +894,7 @@ struct Exl3ExpertStream::Impl {
     long long prof_routes = 0, prof_groups = 0;
     long long prof_row_hist[8] = {};
     long long prof_arm_routes[5] = {};
+
     double prof_plan_ms = 0, prof_prep_ms = 0, prof_join_ms = 0;
 
     bool pipe_stage = false;
@@ -874,7 +908,9 @@ struct Exl3ExpertStream::Impl {
     bool recon_batch = false;
     int recon_batch_max = 8;
     long long recon_groups = 0, recon_calls = 0, recon_rows = 0, recon_rejects = 0, recon_singles = 0;
+
     long long wmma_group_calls = 0, group_gemm_calls = 0;
+
     int* recon_scratch_rows = nullptr;
     int* recon_scratch_dest = nullptr;
     std::vector<int> recon_rows_host, recon_dest_host;
@@ -902,6 +938,7 @@ struct Exl3ExpertStream::Impl {
     long long small_m_stays[3] = {};
     int small_m_envelope = 0;
     bool small_m_trace = false;
+
     std::vector<int> sm_gfirst[2], sm_grows[2];
     bool singleton_grouped = false;
     bool append_small_group(int pass, int& prefix, int rows, const Exl3Mat& g,
@@ -929,6 +966,7 @@ struct Exl3ExpertStream::Impl {
         return true;
     }
     std::vector<Exl3Mat> sm_gg[2], sm_gu[2], sm_gd[2];
+
     struct WaveHost {
         std::vector<Exl3Mat> gates, ups, downs;
         std::vector<Exl3Mat> route_g, route_u, route_d;
@@ -979,6 +1017,7 @@ struct Exl3ExpertStream::Impl {
             return *this;
         }
     } wave_host[2], default_host;
+
     std::vector<uint8_t> tmp_drop, tmp_resident, tmp_pinned, tmp_recon_done, tmp_wave_scratch, tmp_group_hit;
     std::vector<int> tmp_wave_slots, tmp_ne, tmp_noff, tmp_ndest;
     std::vector<uint16_t> tmp_rate_key;
@@ -986,6 +1025,7 @@ struct Exl3ExpertStream::Impl {
     std::vector<Exl3Mat> s_gm, s_um, s_dm, s_hg, s_hu, s_hd, s_mg, s_mu, s_md;
     std::vector<int> s_hrow, s_mrow, s_identity;
     cudaEvent_t wave_done[2] = {nullptr, nullptr};
+
     std::vector<cudaEvent_t> pipe_ev;
     double pipe_stage_ms = 0, pipe_ffn_ms = 0, pipe_overlap_ms = 0;
     long long pipe_waves = 0;
@@ -994,12 +1034,14 @@ struct Exl3ExpertStream::Impl {
                  uint8_t* ram_dst = nullptr;
                  const uint8_t* ram_src = nullptr;
                  cudaEvent_t wait = nullptr;
+
                  int swz_bits = 0;
                  uint32_t swz_ki = 0, swz_nj = 0;
                };
     struct PackedExpert {
         std::array<const uint16_t*, 9> pieces{};
         std::array<size_t, 9> bytes{};
+
         std::array<int, 9> swz_bits{};
         std::array<uint32_t, 9> swz_ki{}, swz_nj{};
         bool any_swz() const {
@@ -1007,23 +1049,28 @@ struct Exl3ExpertStream::Impl {
             return false;
         }
     };
+
     std::unique_ptr<std::array<PackedExpert, 512>> packed_sources;
     size_t packed_count = 0;
     long long packed_jobs = 0;
     std::vector<Job> jobs;
     std::vector<std::thread> workers;
+
     struct Stage { uint8_t* buf[2] = {nullptr, nullptr}; cudaEvent_t done[2] = {nullptr, nullptr}; int turn = 0; };
     std::vector<Stage> stage;
     size_t stage_bytes = 0;
     bool pinned_mmap = false;
     bool pack_stage = false;
+
     bool resident_direct_dma = false;
     long long direct_dma_jobs = 0;
     long long direct_dma_bytes = 0;
     long long direct_dma_fallback = 0;
+
     std::atomic<long long> swz2_pieces{0};
     std::map<std::string, int> fds;
     std::mutex api_mu;
+
     uint16_t* d_hit = nullptr;
     uint16_t* d_miss = nullptr;
     int* d_hit_rows = nullptr;
@@ -1039,6 +1086,7 @@ struct Exl3ExpertStream::Impl {
     bool work_quit = false;
     int n_workers = 0;
     int stage_inline = 0;
+
     bool stage_wake_limit = false;
     int stage_inline_memcpy = 1;
     std::atomic<uint32_t> inline_stage_cursor{0};
@@ -1054,6 +1102,7 @@ struct Exl3ExpertStream::Impl {
 
     static void copy_packed_expert(uint8_t* dst, const PackedExpert& packed, size_t total_bytes) {
         if (packed.any_swz()) {
+
             size_t at = 0;
             for (size_t p = 0; p < packed.pieces.size(); ++p) {
                 if (packed.swz_bits[p] != 0)
@@ -1092,16 +1141,20 @@ struct Exl3ExpertStream::Impl {
         if (j.bytes == 0) return;
         const uint16_t* src = j.src;
         if (j.fd == -3) {
+
             const std::lock_guard<std::mutex> lk(api_mu);
             if (j.wait != nullptr && !staged(cudaStreamWaitEvent(work_stream, j.wait, 0))) return;
             staged(cudaMemcpyAsync(j.dst, j.src, j.bytes, cudaMemcpyHostToDevice, work_stream));
             return;
         }
+
         if ((j.ram_src != nullptr || (pinned_mmap && j.fd < 0) || j.fd == -2 || j.swz_bits != 0) &&
                 stg.buf[0] != nullptr) {
+
             const int b = stg.turn;
             stg.turn ^= 1;
             if (stg.done[b] != nullptr && !staged(cudaEventSynchronize(stg.done[b]))) return;
+
             const void* host_src = j.ram_src != nullptr ? (const void*) j.ram_src : (const void*) j.src;
             if (j.fd == -2) {
                 const PackedExpert& pk = *(const PackedExpert*) j.src;
@@ -1112,6 +1165,7 @@ struct Exl3ExpertStream::Impl {
                 }
                 copy_packed_expert(stg.buf[b], pk, j.bytes);
             } else if (j.swz_bits != 0) {
+
                 strata::exl3_avx2_swz2_unpermute((const uint16_t*) host_src, (uint16_t*) stg.buf[b],
                                                  j.swz_ki, j.swz_nj, j.swz_bits);
                 swz2_pieces.fetch_add(1, std::memory_order_relaxed);
@@ -1134,6 +1188,7 @@ struct Exl3ExpertStream::Impl {
 #endif
             if (got == (long long) j.bytes) {
                 src = (const uint16_t*) stg.buf[b];
+
                 if (j.ram_dst != nullptr) {
                     static std::atomic<int> fdbg{0};
                     if (std::getenv("STRATA_EXL3_RAM_DEBUG") != nullptr && fdbg.fetch_add(1) < 10)
@@ -1141,6 +1196,7 @@ struct Exl3ExpertStream::Impl {
                     std::memcpy(j.ram_dst, stg.buf[b], j.bytes);
                 }
                 {
+
                     const std::lock_guard<std::mutex> lk(api_mu);
                     if (j.wait != nullptr && !staged(cudaStreamWaitEvent(work_stream, j.wait, 0))) return;
                     staged(cudaMemcpyAsync(j.dst, src, j.bytes, cudaMemcpyHostToDevice, work_stream));
@@ -1152,6 +1208,7 @@ struct Exl3ExpertStream::Impl {
         }
         {
             if (j.swz_bits != 0)
+
                 throw std::runtime_error("exl3: an Avx2Swz2 expert needs the pinned staging buffers");
             if (j.ram_dst) std::memcpy(j.ram_dst, src, j.bytes);
             const std::lock_guard<std::mutex> lk(api_mu);
@@ -1167,6 +1224,7 @@ struct Exl3ExpertStream::Impl {
         const Slot* slots[] = {gs, us, ds};
         const Exl3Linear* linears[] = {&Lg, &Lu, &Ld};
         std::array<size_t, 9> sizes{};
+
         bool swz_expert = false;
         for (int i = 0; i < 3; ++i)
             swz_expert = swz_expert || linears[i]->layout == Exl3TrellisLayout::Avx2Swz2;
@@ -1232,6 +1290,7 @@ struct Exl3ExpertStream::Impl {
             ++cache_statistics_value.staged_experts;
             for (const size_t bytes : sizes) cache_statistics_value.staged_bytes += bytes;
         }
+
         static const bool no_pread = strata::core::exl3_flag("STRATA_EXL3_NO_PREAD", nullptr, true);
         std::string b, bg, bu, bd, path;
         if (!no_pread && ram_src == nullptr) {
@@ -1250,6 +1309,7 @@ struct Exl3ExpertStream::Impl {
             const int fd = (!no_pread && model->locate(base + plane, path, off, bytes) && bytes == n) ? fd_of(path) : -1;
             Job j{dst, src, fd, off, n, ram_dst != nullptr ? ram_dst + ro[(size_t) piece] : nullptr};
             if (trellis && L.layout == Exl3TrellisLayout::Avx2Swz2) {
+
                 j.swz_bits = L.bits;
                 j.swz_ki = (uint32_t) L.ki;
                 j.swz_nj = (uint32_t) L.nj;
@@ -1266,6 +1326,7 @@ struct Exl3ExpertStream::Impl {
         push(ds->tr, bd, ".trellis", Ld.trellis, sizes[6], Ld, true);
         push(ds->suh, bd, ".suh", Ld.suh, sizes[7], Ld, false);
         push(ds->svh, bd, ".svh", Ld.svh, sizes[8], Ld, false);
+
         if (pack_stage && packed_count < packed_sources->size() &&
             ram_src == nullptr && ram_dst == nullptr && jobs.size() == job0 + 9 &&
             std::all_of(stage.begin(), stage.end(), [](const Stage& s) { return s.buf[0] && s.buf[1]; })) {
@@ -1285,13 +1346,16 @@ struct Exl3ExpertStream::Impl {
                 off += j.bytes;
             }
             if (contiguous && off <= stage_bytes) {
+
                 bool direct = false;
+
                 if (resident_direct_dma && sources.any_swz()) ++direct_dma_fallback;
                 if (resident_direct_dma && !sources.any_swz()) {
                     size_t src_off = 0;
                     bool src_contiguous = true;
                     for (size_t p = 0; p < 9; ++p) {
                         const Job& j = jobs[job0 + p];
+
                         src_contiguous = src_contiguous && j.bytes <= SIZE_MAX - src_off &&
                             (uintptr_t) j.src == (uintptr_t) sources.pieces[0] + src_off;
                         src_off += j.bytes;
@@ -1333,12 +1397,14 @@ struct Exl3ExpertStream::Impl {
         const size_t job0 = jobs.size();
         queue_expert(expert, &blocks.g[(size_t) slot], &blocks.u[(size_t) slot], &blocks.d[(size_t) slot], g, u, d);
         if (pipe_stage && slot_wait) {
+
             const cudaEvent_t ev = blocks.used[(size_t) slot];
             for (size_t i = job0; i < jobs.size(); ++i) jobs[i].wait = ev;
         }
         auto set = [this](Exl3Mat& m, const Exl3Linear& L) {
             m.ki = L.ki; m.nj = L.nj; m.bits = L.bits; m.frac = L.frac; m.cb = L.cb;
             m.layout = gpu_layout(L);
+
         };
         set(blocks.gm[(size_t) slot], g); set(blocks.um[(size_t) slot], u); set(blocks.dm[(size_t) slot], d);
     }
@@ -1383,6 +1449,7 @@ struct Exl3ExpertStream::Impl {
             std::all_of(stage.begin(), stage.end(), [](const Stage& s) { return s.buf[0] && s.buf[1]; });
         bool all_ram_packed = host_decode && stage_inline > 0 && have_all_pinned &&
                               jobs.size() <= stage.size() * 2;
+
         int inline_memcpy = 0;
         for (size_t i = 0; all_ram_packed && i < jobs.size(); ++i) {
             if (jobs[i].fd != -3 && ++inline_memcpy > stage_inline_memcpy) {
@@ -1396,6 +1463,7 @@ struct Exl3ExpertStream::Impl {
                                    jobs.size() <= (size_t)stage_inline) ||
                                   all_direct || all_ram_packed;
         if (workers.empty() || small_inline) {
+
             if (all_direct) {
                 for (const Job& j : jobs) {
                     if (j.wait != nullptr && !staged(cudaStreamWaitEvent(work_stream, j.wait, 0))) break;
@@ -1421,6 +1489,7 @@ struct Exl3ExpertStream::Impl {
             ++work_gen;
         }
         if (stage_wake_limit) {
+
             for (int i = 0; i < target; ++i) worker_cv[(size_t)i]->notify_one();
             if (limited && target < n_workers) { ++limited_waves; skipped_acks += n_workers - target; }
         } else work_cv.notify_all();
@@ -1434,6 +1503,7 @@ struct Exl3ExpertStream::Impl {
 
     void worker_loop(int wid) {
         strata::aux_cpus::pin_current_thread();
+
         if (cudaSetDevice(device) != cudaSuccess) {
             std::fprintf(stderr, "exl3: staging worker cannot select device %d\n", device);
             std::abort();
@@ -1446,6 +1516,7 @@ struct Exl3ExpertStream::Impl {
                 cv.wait(lk, [&] { return work_quit || work_gen != seen; });
                 if (work_quit) return;
                 seen = work_gen;
+
                 if (stage_wake_limit && wid >= work_target) continue;
             }
             for (;;) {
@@ -1488,6 +1559,7 @@ struct Exl3ExpertStream::Impl {
         for (auto& cv : worker_cv) cv->notify_all();
         for (std::thread& t : workers) if (t.joinable()) t.join();
         if (arena || pinned_plan) {
+
             if (compute_stream) (void) cudaStreamSynchronize(compute_stream);
             if (work_stream) (void) cudaStreamSynchronize(work_stream);
         }
@@ -1512,6 +1584,7 @@ struct Exl3ExpertStream::Impl {
         for (Layer& l : layers)
             for (cudaEvent_t e : l.used) if (e != nullptr) (void) cudaEventDestroy(e);
         if (work_stream != nullptr) (void) cudaStreamDestroy(work_stream);
+
         if (scratch_contiguous)
             for (Slot& s : scratch.g) (void) cudaFree(s.tr);
         else
@@ -1522,6 +1595,7 @@ struct Exl3ExpertStream::Impl {
         if (arena) (void) cudaFree(arena);
         if (recon_scratch_rows) { (void) cudaFree(recon_scratch_rows); recon_scratch_rows = nullptr; }
         if (recon_scratch_dest) { (void) cudaFree(recon_scratch_dest); recon_scratch_dest = nullptr; }
+
         for (WaveHost& b : wave_host) b.release(compute_stream);
         default_host.release(compute_stream);
         workspace.reset();
@@ -1596,6 +1670,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             if (cudaEventCreate(&event) != cudaSuccess) throw std::runtime_error("exl3: profiling event creation failed");
     if (const char* wmma = std::getenv("STRATA_EXL3_WMMA"); wmma && wmma[0] && wmma[0] != '0')
         impl_->wmma_group = true;
+
     impl_->wave_sync = strata::core::exl3_flag("STRATA_EXL3_WAVESYNC", nullptr, true);
     impl_->pipe_stage = strata::core::exl3_flag("STRATA_EXL3_PIPE", nullptr, true);
     if (const char* v = std::getenv("STRATA_EXL3_EXPERT_BATCH"); v && v[0]) {
@@ -1603,6 +1678,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
     }
     if (const char* v = std::getenv("STRATA_EXL3_PREFILL_INDEXED_BATCH"))
         impl_->prefill_indexed_batch = (n_embd == 2560 || n_embd == 2048) && v[0] == '1' && !v[1];
+
     if (const char* v = std::getenv("STRATA_EXL3_RECON_BATCH"); v && v[0]) {
         impl_->recon_batch = v[0] != '0';
         if (const char* m = std::getenv("STRATA_EXL3_RECON_BATCH_MAX"); m && m[0])
@@ -1611,6 +1687,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
     impl_->overlap_stage = strata::core::exl3_flag("STRATA_EXL3_OVERLAP", nullptr, true);
     if (const char* v = std::getenv("STRATA_EXL3_SMALL_M"); v && v[0] && v[0] != '0')
         impl_->small_m = true;
+
     if (const char* v = std::getenv("STRATA_EXL3_PRIMARY_MULTIROW");
         v && ((v[0] == 'a' || v[0] == 'A') || std::atoi(v) > 0)) {
         if (exl3_fused_multirow_supported()) {
@@ -1656,6 +1733,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
     impl_->arena_requested = strata::core::exl3_flag("STRATA_EXL3_PREFILL_BORROW", nullptr, true);
     if (const char* v = std::getenv("STRATA_EXL3_CPU_TIER"); v && v[0] && v[0] != '0')
         impl_->cpu_tier = true;
+
     impl_->dir = model_dir;
     impl_->expert_prefix = layer_prefix;
     impl_->model = std::make_unique<Exl3Model>(model_dir, std::move(expert_backing));
@@ -1673,6 +1751,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
                         throw std::runtime_error("exl3: variable-bit expert geometry differs: " + name);
                     if (candidate.words() > largest.words()) largest = candidate;
                 }
+
                 largest.trellis = nullptr; largest.suh = nullptr; largest.svh = nullptr;
                 impl_->slot_caps.emplace(stem + "0." + proj, largest);
             }
@@ -1680,8 +1759,10 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         std::fprintf(stderr, "exl3: variable-bit slot capacities scanned across all routed experts\n");
     }
     impl_->layout = impl_->model->expert_layout();
+
     impl_->swz2_arena = impl_->layout == Exl3TrellisLayout::Avx2Swz2;
     if (impl_->swz2_arena) impl_->layout = Exl3TrellisLayout::Native;
+
     impl_->workspace->set_trellis_layout(impl_->layout);
     impl_->n_embd = n_embd;
     impl_->n_layers = n_layers;
@@ -1699,6 +1780,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
                 throw std::runtime_error("exl3: device dispatch plan allocation failed");
         }
     }
+
     if (impl_->small_m) {
         int ff = 0;
         for (int l = layer_lo; l < layer_hi; ++l)
@@ -1729,6 +1811,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             impl_->sm_gd[p].reserve((size_t) impl_->small_m_envelope);
         }
     }
+
     if (!strata::platform::create_pooled_stream(strata::platform::kExpertWorkStream, &impl_->work_stream) ||
         cudaEventCreateWithFlags(&impl_->stage_done, cudaEventDisableTiming) != cudaSuccess) {
         std::fprintf(stderr, "strata generate: EXL3 expert stream: no staging stream\n");
@@ -1746,12 +1829,14 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             std::abort();
         }
     (void) stream;
+
     if (const char* v = std::getenv("STRATA_EXL3_STAGE_INLINE_MEMCPY"); v && v[0])
         impl_->stage_inline_memcpy = std::max(0, std::min(64, std::atoi(v)));
     const char* nw = std::getenv("STRATA_EXL3_WORKERS");
     impl_->n_workers = nw != nullptr ? std::atoi(nw) : 4;
     if (impl_->n_workers < 0 || impl_->n_workers > 32)
         throw std::invalid_argument("exl3: STRATA_EXL3_WORKERS must be in [0,32]");
+
     impl_->ram_slot_bytes.assign((size_t) n_layers, 0);
     impl_->ram_off.assign((size_t) n_layers, {});
     for (int l = layer_lo; l < layer_hi; ++l) {
@@ -1772,6 +1857,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         if (impl_->pack_stage) impl_->stage_bytes = std::max(impl_->stage_bytes, off);
     }
     if (ram_cache_bytes > 0) {
+
         if (impl_->layout != Exl3TrellisLayout::Native)
             throw std::invalid_argument("exl3: ram_cache_bytes > 0 is not supported beside a packed "
                                         "(band-8) expert backing - the backing is the single host copy; pass 0");
@@ -1802,6 +1888,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             else if (cudaEventCreateWithFlags(&stg.done[b], cudaEventDisableTiming) != cudaSuccess) stg.done[b] = nullptr;
         }
         if (!stg.buf[0] || !stg.buf[1] || !stg.done[0] || !stg.done[1]) {
+
             for (int b = 0; b < 2; ++b) {
                 if (stg.buf[b]) (void) cudaFreeHost(stg.buf[b]);
                 if (stg.done[b]) (void) cudaEventDestroy(stg.done[b]);
@@ -1827,6 +1914,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         cudaMalloc((void**) &impl_->d_miss, (size_t) mk * n_embd * 2) != cudaSuccess ||
         cudaMalloc((void**) &impl_->d_hit_rows, (size_t) mk * sizeof(int)) != cudaSuccess ||
         cudaMalloc((void**) &impl_->d_miss_rows, (size_t) mk * sizeof(int)) != cudaSuccess) std::abort();
+
     const std::string b0 = impl_->expert_prefix + std::to_string(layer_lo) + ".mlp.experts.0.";
     auto setup_scratch = [&](std::vector<Impl::Slot>& slots, std::vector<Exl3Mat>& mats, const char* proj) {
         Exl3Linear L = impl_->capacity(b0 + proj);
@@ -1853,12 +1941,14 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         }
     };
     if (impl_->scratch_contiguous) {
+
         if (!impl_->alloc_scratch_contiguous(mk, nullptr)) std::abort();
     } else {
     setup_scratch(impl_->scratch.g, impl_->scratch.gm, "gate_proj");
     setup_scratch(impl_->scratch.u, impl_->scratch.um, "up_proj");
     setup_scratch(impl_->scratch.d, impl_->scratch.dm, "down_proj");
     }
+
     auto make_used = [](Impl::Blocks& blocks, size_t n) {
         blocks.used.assign(n, nullptr);
         for (cudaEvent_t& e : blocks.used)
@@ -1869,6 +1959,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
     };
     if (impl_->pipe_stage) make_used(impl_->scratch, (size_t) mk);
     if (impl_->cold_scratch && mk < 32) (void) impl_->grow_scratch(32, nullptr);
+
     int max_ff = 0;
     impl_->layer_ff_cache.assign((size_t) n_layers, 0);
     for (int l = layer_lo; l < layer_hi; ++l) {
@@ -1887,10 +1978,12 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         impl_->workspace->reserve_runtime_scratch(8 * mk, n_embd, max_ff, n_embd);
     impl_->multi->reserve(8, 8 * mk, n_embd);
     if (prefill_tokens > 0) {
+
         impl_->multi->reserve(std::max(8, prefill_tokens), 4096, n_embd, false);
         impl_->workspace->reserve(4096, n_embd, max_ff, n_embd);
         if (impl_->expert_batch)
             impl_->workspace->reserve_expert_batch(24, 4096, n_embd, max_ff, n_embd);
+
         if (impl_->recon_batch) {
             impl_->workspace->reserve_recon_batch(impl_->recon_batch_max, 4096, n_embd, max_ff, n_embd);
             if (cudaMalloc((void**) &impl_->recon_scratch_rows, (size_t) 2 * 4096 * sizeof(int)) != cudaSuccess ||
@@ -1938,6 +2031,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
                 per_slot += (size_t) L.ki * L.nj * (2 * L.words()) + (size_t) (L.in() + L.out()) * 2;
             }
         }
+
         if (impl_->batch_cold_scratch && slots_per_layer != 0) {
             const int have_slots = (int) impl_->scratch.g.size();
             size_t one = 0, free_b = 0, total_b = 0;
@@ -1954,6 +2048,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
             static bool batch_reported = false;
             const int grown = fit >= want && impl_->grow_scratch(want, nullptr) ? want : have_slots;
             if (grown < 32) {
+
                 impl_->batch_cold_scratch = false;
             }
             if (!batch_reported) {
@@ -2025,6 +2120,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
         impl_->layers.resize((size_t) n_layers);
         for (int l = layer_lo; l < layer_hi; ++l) impl_->layers[(size_t) l].cap = per_layer_cap[(size_t) l];
         if (impl_->pipe_stage && impl_->cache > 0) {
+
             size_t free_before = 0, free_after = 0, total_b = 0;
             (void) cudaMemGetInfo(&free_before, &total_b);
             for (int l = layer_lo; l < layer_hi; ++l) make_used(impl_->layers[(size_t) l], (size_t) impl_->layers[(size_t) l].cap);
@@ -2084,6 +2180,7 @@ Exl3ExpertStream::Exl3ExpertStream(const std::string& model_dir, int n_embd, int
                 sizes.push_back(planes);
             }
             arena_layout = std::make_unique<Exl3ArenaLayout>(sizes, impl_->cache);
+
             size_t raw_rank = 0;
             for (const auto& layer : sizes)
                 for (size_t bytes : layer) {
@@ -2239,6 +2336,7 @@ void Exl3ExpertStream::overlap_debug(long long* splits, long long* fallbacks) co
 
 void Exl3ExpertStream::small_m_debug(long long* calls, long long* routes, long long* stays,
                                      size_t* workspace_bytes, bool* enabled) const {
+
     if (calls) *calls = impl_->small_m_calls;
     if (routes) *routes = impl_->small_m_routes;
     if (stays) std::copy(std::begin(impl_->small_m_stays), std::end(impl_->small_m_stays), stays);
@@ -2249,6 +2347,7 @@ void Exl3ExpertStream::small_m_debug(long long* calls, long long* routes, long l
 void Exl3ExpertStream::resident_direct_dma_debug(long long* jobs, long long* bytes,
                                                  long long* fallbacks, bool* enabled,
                                                  long long* swz2_pieces) const {
+
     if (jobs) *jobs = impl_->direct_dma_jobs;
     if (bytes) *bytes = impl_->direct_dma_bytes;
     if (fallbacks) *fallbacks = impl_->direct_dma_fallback;
@@ -2257,6 +2356,7 @@ void Exl3ExpertStream::resident_direct_dma_debug(long long* jobs, long long* byt
 }
 
 void Exl3ExpertStream::set_owned_elsewhere(const uint8_t* table, int64_t n_layers, int64_t n_expert) {
+
     const bool on = table != nullptr && n_layers > 0 && n_expert > 0;
     if (on && impl_->loan.ranks > 0)
         throw std::runtime_error("exl3: ownership exclusion cannot be enabled during an active loan");
@@ -2269,12 +2369,14 @@ void Exl3ExpertStream::set_owned_elsewhere(const uint8_t* table, int64_t n_layer
         (void) cudaSetDevice(prev);
         if (!grown) throw std::runtime_error("exl3: ownership exclusion scratch growth failed");
     }
+
     impl_->own_table = on ? table : nullptr;
     impl_->own_layers = n_layers;
     impl_->own_expert = n_expert;
     impl_->own_excl.store(0, std::memory_order_relaxed);
     impl_->clear_meta_cache();
     if (on) {
+
         const std::lock_guard<std::mutex> lk(impl_->api_mu);
         for (int64_t l = 0; l < (int64_t) impl_->layers.size(); ++l) {
             auto& lay = impl_->layers[(size_t) l];
@@ -2299,6 +2401,7 @@ bool Exl3ExpertStream::holds(int64_t layer, int32_t expert) const {
 }
 
 bool Exl3ExpertStream::excluded_elsewhere(int64_t layer, int32_t expert) const {
+
     return impl_ != nullptr && impl_->admission_excluded(layer, expert);
 }
 
@@ -2320,6 +2423,7 @@ bool Exl3ExpertStream::warmup_fill(const std::vector<std::pair<int32_t, int32_t>
         int previous;
         ~RestoreDevice() { (void) cudaSetDevice(previous); }
     } restore{previous};
+
     std::vector<std::vector<int>> bucket(impl_->layers.size());
     for (const auto& pr : ranked) {
         const int32_t l = pr.first, e = pr.second;
@@ -2363,12 +2467,14 @@ bool Exl3ExpertStream::warmup_fill(const std::vector<std::pair<int32_t, int32_t>
                     lay.frequency.count[(size_t) e] = impl_->cold_init_freq * (1.0f + r_frac);
                 }
                 if (first.first < 0) { first = {l, e}; first_slot = s; }
+
                 for (const Exl3Mat* m : {&lay.gm[(size_t) s], &lay.um[(size_t) s], &lay.dm[(size_t) s]})
                     bytes += (int64_t) m->ki * m->nj * (2 * m->words()) + ((int64_t) m->ki + m->nj) * 32;
                 ++filled;
             }
             if (!impl_->jobs.empty()) impl_->stage_parallel();
             impl_->jobs.clear();
+
             if (l == impl_->layer_lo && std::getenv("STRATA_EXL3_FILL_DEBUG") != nullptr) {
                 if (impl_->work_stream) (void) cudaStreamSynchronize(impl_->work_stream);
                 uint8_t probe[4] = {0, 0, 0, 0};
@@ -2381,10 +2487,12 @@ bool Exl3ExpertStream::warmup_fill(const std::vector<std::pair<int32_t, int32_t>
         err = std::string("exl3: the warmup fill failed: ") + e.what();
         return false;
     }
+
     if (impl_->work_stream != nullptr && cudaStreamSynchronize(impl_->work_stream) != cudaSuccess) {
         err = "exl3: the warmup fill's uploads did not complete";
         return false;
     }
+
     if (first.first >= 0) {
         const int l = first.first, e = first.second;
         const std::string base = impl_->expert_base(l, e);
@@ -2468,11 +2576,13 @@ Exl3ExpertStream::Loan Exl3ExpertStream::lend_tail(int ranks) {
         out.epoch = impl_->loan.epoch;
         return out;
     }
+
     if (ranks < impl_->loan.ranks || ranks > impl_->cache - 1) return out;
     const int new_active = impl_->cache - ranks;
     const int was_active = impl_->active;
     if (impl_->compute_stream && cudaStreamSynchronize(impl_->compute_stream) != cudaSuccess) return out;
     if (impl_->work_stream && cudaStreamSynchronize(impl_->work_stream) != cudaSuccess) return out;
+
     std::vector<Impl::TailRecord> add;
     add.reserve((size_t) (was_active - new_active) * (size_t) (impl_->layer_hi - impl_->layer_lo));
     for (int l = impl_->layer_lo; l < impl_->layer_hi; ++l) {
@@ -2485,6 +2595,7 @@ Exl3ExpertStream::Loan Exl3ExpertStream::lend_tail(int ranks) {
     }
     impl_->loan.saved.reserve(impl_->loan.saved.size() + add.size());
     impl_->loan.restored.assign((size_t) (impl_->layer_hi - impl_->layer_lo), {});
+
     impl_->clear_meta_cache();
     for (const Impl::TailRecord& r : add) impl_->layers[(size_t) r.layer].erase_expert(r.expert);
     impl_->loan.saved.insert(impl_->loan.saved.end(),
@@ -2510,6 +2621,7 @@ bool Exl3ExpertStream::restore_tail() {
         ~RestoreDevice() { (void) cudaSetDevice(previous); }
     } restore{previous};
     if (impl_->loan.ranks == 0) return false;
+
     if (impl_->compute_stream && cudaStreamSynchronize(impl_->compute_stream) != cudaSuccess) return false;
     if (impl_->work_stream && cudaStreamSynchronize(impl_->work_stream) != cudaSuccess) return false;
     const int owned = impl_->layer_hi - impl_->layer_lo;
@@ -2586,12 +2698,14 @@ bool Exl3ExpertStream::restore_tail() {
         if (cudaStreamSynchronize(impl_->work_stream) != cudaSuccess)
             throw std::runtime_error("loan restore drain failed");
     } catch (const std::exception& error) {
+
         (void) cudaStreamSynchronize(impl_->work_stream);
         std::fprintf(stderr, "exl3 stream: loan restore failed: %s; every layer's residency invalidated\n",
                      error.what());
         ok = false;
     }
     if (ok) {
+
         for (int li = 0; li < owned; ++li) {
             Impl::Layer& L = impl_->layers[(size_t) (impl_->layer_lo + li)];
             L.slot_of.swap(next_slot_of[(size_t) li]);
@@ -2604,6 +2718,7 @@ bool Exl3ExpertStream::restore_tail() {
         for (const Place& p : places)
             impl_->layers[(size_t) p.layer].tick[(size_t) p.slot] = ++impl_->layers[(size_t) p.layer].clock;
     } else {
+
         for (Impl::Layer& L : impl_->layers) { L.clear_map(); L.filled = 0; }
         for (Impl::RamLayer& rl : impl_->ram_layers) { rl.clear_map(); rl.filled = 0; }
         for (std::vector<int>& r : impl_->loan.restored) r.clear();
@@ -2660,6 +2775,7 @@ void Exl3ExpertStream::enable_verify_graph(int max_tokens, int k) {
     if (impl_->verify_graph) return;
     if (max_tokens < 1 || max_tokens > 8 || k < 1 || k > impl_->max_k)
         throw std::invalid_argument("exl3: invalid verifier graph capacity");
+
     if (impl_->batch_cold_scratch) {
         const int want = std::max(32, 8 * k);
         const int have = (int) impl_->scratch.g.size();
@@ -2706,7 +2822,9 @@ void Exl3ExpertStream::enable_verify_graph(int max_tokens, int k) {
     v->x.reserve((size_t) max_tokens * n);
     v->workspace.reserve(routes, n, v->max_ff, n, true);
     v->workspace.reserve_runtime_scratch(routes, n, v->max_ff, n);
+
     v->workspace.set_trellis_layout(impl_->layout);
+
     impl_->workspace->reserve_runtime_scratch(8 * impl_->max_k, n, v->max_ff, n);
     impl_->verify_graph = std::move(v);
     if (impl_->small_m) {
@@ -2720,24 +2838,30 @@ void Exl3ExpertStream::enable_verify_graph(int max_tokens, int k) {
 
 void Exl3ExpertStream::refresh_verify_graph(void* stream, int window_tokens) {
     auto& v = *impl_->verify_graph;
+
     if (window_tokens < 0 || window_tokens > v.max_tokens)
         throw std::invalid_argument("exl3: refresh_verify_graph window_tokens must be in "
                                     "[0, " + std::to_string(v.max_tokens) + "] (got " +
                                     std::to_string(window_tokens) + ")");
+
     v.host_active = false;
+
     if (v.decode_ready) {
         std::atomic_thread_fence(std::memory_order_release);
         *(volatile uint32_t*) v.decode_abort.host = 0;
     }
     if (v.check) std::fill_n(v.completed.host, impl_->n_layers, 0u);
+
     v.window_hit_tokens = v.window_hits && window_tokens > 1 &&
                                   impl_->active >= window_tokens * v.k
                               ? window_tokens : 0;
     const int need = window_tokens > 1 ? window_tokens * v.k
                                        : (v.decode_ready ? v.k : v.max_tokens * v.k);
+
     for (int l = impl_->layer_lo; l < impl_->layer_hi; ++l) {
         Exl3Mat* table = v.table.host + (size_t) l * 3 * 512;
         std::fill_n(table, 3 * 512, Exl3Mat{});
+
         const int lay_act = impl_->layer_active(l);
         if (lay_act < need) continue;
         const auto& c = impl_->layers[l];
@@ -2804,6 +2928,7 @@ void Exl3ExpertStream::verify_graph_publish(int layer, const float* x, const int
     auto& v = *impl_->verify_graph;
     if (tokens < 1 || tokens > v.max_tokens || k != v.k)
         throw std::runtime_error("exl3: verifier graph shape changed");
+
     const bool window = v.decode_ready && tokens > 1;
     const Exl3Mat* table = v.device_table.p + (size_t) layer * 3 * 512;
     if (window && v.window_hit_tokens < tokens) table = nullptr;
@@ -2827,6 +2952,7 @@ bool Exl3ExpertStream::verify_graph_begin_host(int layer) {
     if (impl_->route_observer) impl_->route_observer(impl_->route_observer_user, layer, rec.ids, rec.routes);
     ++v.layers; v.hit_routes += rec.routes - rec.misses; v.miss_routes += rec.misses;
     v.all_hit_layers += rec.misses == 0;
+
     if (impl_->cache > 0) {
         auto& c = impl_->layers[layer];
         bool seen[512] = {};
@@ -2990,7 +3116,7 @@ void Exl3ExpertStream::launch_all_resident_graph(int layer, const float* xm, con
 }
 
 bool Exl3ExpertStream::enable_p2p_inline_hits(int max_tokens, int k, const uint8_t* d_peer_bitmap,
-                                              int peer_bitmap_stride, bool allow_inline_hits) {
+                                               int peer_bitmap_stride, bool allow_inline_hits, const P2pCpu* cpu) {
     std::unique_lock<std::mutex> lock(impl_->run_mu);
     int previous = -1;
     if (cudaGetDevice(&previous) != cudaSuccess || cudaSetDevice(impl_->device) != cudaSuccess) return false;
@@ -3065,6 +3191,7 @@ bool Exl3ExpertStream::enable_p2p_inline_hits(int max_tokens, int k, const uint8
         const size_t raw_plan = (size_t) max_routes * (3 * sizeof(Exl3Mat) + 4 * sizeof(int));
         p2p->miss_plan_stride = (raw_plan + 255u) & ~size_t(255u);
         try {
+
             while (impl_->scratch.used.size() < impl_->scratch.gm.size()) {
                 cudaEvent_t ev = nullptr;
                 if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess)
@@ -3102,6 +3229,16 @@ bool Exl3ExpertStream::enable_p2p_inline_hits(int max_tokens, int k, const uint8
             p2p->scratch_slot_gen.assign(n_scr, 0);
             p2p->scratch_slot_layer.assign(n_scr, -1);
             p2p->scratch_slot_expert.assign(n_scr, -1);
+            p2p->in_chunk.resize(n_scr);
+            if (cpu && cpu->quota > 0 && cpu->quota <= 8 && cpu->start && cpu->join) {
+                p2p->cpu_x16.allocate((size_t) impl_->n_layers * max_tokens * impl_->n_embd);
+                p2p->cpu_x.resize((size_t) max_tokens * impl_->n_embd);
+                p2p->cpu_out.allocate((size_t) impl_->n_layers * cpu->quota * impl_->n_embd);
+                p2p->assist = *cpu;
+            }
+            p2p->keep_until_refresh.resize(n_scr);
+            p2p->protect_promos = strata::core::exl3_flag("STRATA_EXL3_P2P_PROTECT_PROMOS", nullptr, false);
+            p2p->ordered_dma = strata::core::exl3_flag("STRATA_EXL3_P2P_ORDERED_DMA", nullptr, false);
             p2p->pending_promos.reserve(256);
             p2p->inline_armed = true;
         } catch (const std::exception&) {
@@ -3155,6 +3292,7 @@ void Exl3ExpertStream::refresh_p2p_inline_hits() {
     } restore{previous};
 
     bool enqueued_gpu_work = false;
+
     if (!p2p.pending_promos.empty() && impl_->cache > 0) {
         const bool freq_sel = impl_->frequency_policy || impl_->batch_cold_scratch;
         for (const P2pPendingPromo& pr : p2p.pending_promos) {
@@ -3167,8 +3305,10 @@ void Exl3ExpertStream::refresh_p2p_inline_hits() {
             if (pr.scr_slot < 0 || (size_t) pr.scr_slot >= p2p.scratch_slot_gen.size() ||
                 p2p.scratch_slot_gen[(size_t) pr.scr_slot] != pr.scr_gen ||
                 p2p.scratch_slot_layer[(size_t) pr.scr_slot] != pr.layer ||
-                p2p.scratch_slot_expert[(size_t) pr.scr_slot] != pr.expert)
+                p2p.scratch_slot_expert[(size_t) pr.scr_slot] != pr.expert) {
+                ++p2p.wrapped_promos;
                 continue;
+            }
 
             std::array<float, 512> score{};
             if (freq_sel) score = impl_->slot_scores(cache);
@@ -3184,8 +3324,7 @@ void Exl3ExpertStream::refresh_p2p_inline_hits() {
                 }
                 if (cache_slot < 0) continue;
                 if ((impl_->cold_scratch || impl_->batch_cold_scratch) && freq_sel) {
-                    const float miss_score = cache.frequency.count[(size_t) pr.expert] +
-                                             (pr.grp_rows >= 2 ? 0.75f : 0.f);
+                    const float miss_score = impl_->promotion_score(cache, pr.expert, pr.grp_rows);
                     if (miss_score < score[(size_t) cache_slot]) continue;
                 }
                 (void) cache.evict_slot(cache_slot);
@@ -3238,6 +3377,7 @@ void Exl3ExpertStream::refresh_p2p_inline_hits() {
         }
         p2p.pending_promos.clear();
     }
+    std::fill(p2p.keep_until_refresh.begin(), p2p.keep_until_refresh.end(), 0u);
 
     const bool global_rescan = !p2p.initialized ||
                                p2p.last_active != impl_->active ||
@@ -3320,7 +3460,8 @@ void Exl3ExpertStream::capture_p2p_publish_inline(
         inline_on ? p2p.grows.p : nullptr,
         inline_on ? p2p.in_rows.p : nullptr,
         inline_on ? p2p.dest.p : nullptr,
-        parts_out, stream, inline_on ? &p2p.inline_workspace : nullptr);
+        parts_out, stream, inline_on ? &p2p.inline_workspace : nullptr,
+        inline_on && p2p.assist.quota ? p2p.cpu_x16.device + (size_t) layer * p2p.max_tokens * impl_->n_embd : nullptr);
 }
 
 void Exl3ExpertStream::capture_p2p_join_inline(
@@ -3333,6 +3474,12 @@ void Exl3ExpertStream::capture_p2p_join_inline(
     exl3_p2p_verify_join_scatter_masked(
         prim_parts16_uncached, prim_done_uncached, peer_done_uncached,
         dev_gen, m_flag, d_mask_l, routes_cap, impl_->n_embd, parts_out, stream);
+}
+
+struct CpuDestinations { int route[8]; };
+__global__ void scatter_cpu_misses(const float* rows, uint16_t* parts, CpuDestinations dest, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) parts[dest.route[blockIdx.y] * n + i] = __half_as_ushort(__float2half_rn(rows[blockIdx.y * n + i]));
 }
 
 bool Exl3ExpertStream::run_p2p_misses_only(
@@ -3364,6 +3511,7 @@ bool Exl3ExpertStream::run_p2p_misses_only(
     } restore{previous};
 
     try {
+
         if (impl_->cache > 0) {
             auto& cache = impl_->layers[(size_t) layer];
             if (impl_->batch_cold_scratch && !impl_->frequency_policy) {
@@ -3425,16 +3573,81 @@ bool Exl3ExpertStream::run_p2p_misses_only(
         const uint16_t* d_x16_l = p2p.x16_cached.p + (size_t) layer * (size_t) p2p.max_tokens * (size_t) n;
         const auto st = impl_->compute_stream;
 
+        const bool protect = p2p.protect_promos && impl_->cache > 0 &&
+            (impl_->cold_scratch || impl_->batch_cold_scratch) &&
+            (impl_->frequency_policy || impl_->batch_cold_scratch);
+        float threshold = 0.f;
+        if (protect) {
+            const auto& cache = impl_->layers[(size_t) layer];
+            const int active = impl_->layer_active(layer);
+            if (cache.filled >= active) {
+                threshold = std::numeric_limits<float>::max();
+                const auto scores = impl_->slot_scores(cache);
+                for (int s = 0; s < active; ++s)
+                    if (cache.tick[s] <= p2p.window_start_clock[layer])
+                        threshold = std::min(threshold, scores[s]);
+            }
+        }
+
+        int cpu_ids[8], cpu_tok[8], cpu_rows[8], nc = 0;
+        CpuDestinations dest{};
+        auto& assist = p2p.assist;
+        struct Join {
+            P2pCpu& svc;
+            bool running = false;
+            void finish() { if (running) { running = false; svc.join(svc.user); } }
+            ~Join() { finish(); }
+        } job{assist};
+        const size_t out_off = (size_t) layer * assist.quota * n;
+        if (assist.quota) {
+            const auto& cache = impl_->layers[layer];
+            int candidates[kExl3P2pMaxRoutes], count = 0, uploads = 0;
+            for (int i = 0; i < n_mg; ++i) {
+                const int e = mg[i].expert;
+                bool hit = false;
+                for (int s = 0; s < scratch_cap; ++s)
+                    if (p2p.scratch_slot_layer[s] == layer && p2p.scratch_slot_expert[s] == e) { hit = true; break; }
+                if (hit) continue;
+                ++uploads;
+                if (mg[i].count == 1 && !impl_->admission_excluded(layer, e) &&
+                    (!protect || impl_->promotion_score(cache, e, 1) < threshold))
+                    candidates[count++] = i;
+            }
+            const int limit = std::min({assist.quota, count, (uploads + 1) / 2});
+            if (limit) {
+                std::partial_sort(candidates, candidates + limit, candidates + count, [&](int a, int b) {
+                    return impl_->promotion_score(cache, mg[a].expert, 1) < impl_->promotion_score(cache, mg[b].expert, 1);
+                });
+                const auto* x = p2p.cpu_x16.host + (size_t) layer * p2p.max_tokens * n;
+                for (; nc < limit; ++nc) {
+                    auto& group = mg[candidates[nc]];
+                    dest.route[nc] = miss_routes_order[group.first_route];
+                    cpu_ids[nc] = group.expert;
+                    cpu_tok[nc] = dest.route[nc] / k;
+                    cpu_rows[nc] = nc;
+                    const int off = cpu_tok[nc] * n;
+                    cpu::f16_to_f32_exact(x + off, p2p.cpu_x.data() + off, n);
+                    group.count = 0;
+                }
+                n_mg = std::remove_if(mg, mg + n_mg, [](const MissGroup& g) { return !g.count; }) - mg;
+                assist.start(assist.user, layer, p2p.cpu_x.data(), cpu_ids, cpu_tok, cpu_rows, nc, p2p.cpu_out.host + out_off);
+                job.running = true;
+            }
+        }
         for (int c0 = 0; c0 < n_mg; c0 += scratch_cap) {
             const int c1 = std::min(c0 + scratch_cap, n_mg);
             const bool final_chunk = (c1 == n_mg);
             if (c0 > 0) {
+
                 if (cudaStreamSynchronize(st) != cudaSuccess)
                     throw std::runtime_error("exl3: multi-chunk P2P miss sync failed");
             }
             impl_->jobs.clear();
             impl_->cur_layer = layer;
-            std::vector<uint8_t> in_chunk((size_t) scratch_cap, 0u);
+            auto& in_chunk = p2p.in_chunk;
+            if (in_chunk.size() != (size_t) scratch_cap)
+                throw std::runtime_error("exl3: P2P scratch capacity changed");
+            std::fill(in_chunk.begin(), in_chunk.end(), 0u);
             int slot_of_mg[kExl3P2pMaxRoutes];
             for (int gi = c0; gi < c1; ++gi) {
                 slot_of_mg[gi] = -1;
@@ -3455,6 +3668,17 @@ bool Exl3ExpertStream::run_p2p_misses_only(
                     while (in_chunk[(size_t) (p2p.scratch_cursor % (uint64_t) scratch_cap)])
                         ++p2p.scratch_cursor;
                     scr_s = (int) (p2p.scratch_cursor++ % (uint64_t) scratch_cap);
+                    if (protect && p2p.keep_until_refresh[scr_s]) {
+                        for (int step = 1; step < scratch_cap; ++step) {
+                            const int alt = (scr_s + step) % scratch_cap;
+                            if (!in_chunk[alt] && !p2p.keep_until_refresh[alt]) {
+                                scr_s = alt;
+                                p2p.scratch_cursor += step;
+                                break;
+                            }
+                        }
+                    }
+                    p2p.keep_until_refresh[scr_s] = 0;
                     in_chunk[(size_t) scr_s] = 1u;
                     slot_of_mg[gi] = scr_s;
                     p2p.scratch_slot_layer[(size_t) scr_s] = -1;
@@ -3473,12 +3697,22 @@ bool Exl3ExpertStream::run_p2p_misses_only(
                     ++impl_->misses;
                 }
                 if (impl_->cache > 0 && !impl_->admission_excluded(layer, eid)) {
+                    if (protect) {
+                        p2p.keep_until_refresh[scr_s] =
+                            impl_->promotion_score(impl_->layers[layer], eid, mg[gi].count) >= threshold;
+                    }
                     p2p.pending_promos.push_back(P2pPendingPromo{
                         layer, eid, scr_s, p2p.scratch_slot_gen[(size_t) scr_s], mg[gi].count});
                 }
             }
 
-            if (!impl_->jobs.empty()) {
+            if (p2p.ordered_dma && !impl_->jobs.empty() &&
+                std::all_of(impl_->jobs.begin(), impl_->jobs.end(), [](const auto& j) { return j.fd == -3; })) {
+                for (const auto& j : impl_->jobs)
+                    if (cudaMemcpyAsync(j.dst, j.src, j.bytes, cudaMemcpyHostToDevice, st) != cudaSuccess)
+                        throw std::runtime_error("exl3: P2P direct upload failed");
+                ++p2p.direct_waves;
+            } else if (!impl_->jobs.empty()) {
                 impl_->stage_parallel(true);
                 if (cudaEventRecord(impl_->stage_done, impl_->work_stream) != cudaSuccess ||
                     cudaStreamWaitEvent(st, impl_->stage_done, 0) != cudaSuccess)
@@ -3548,7 +3782,7 @@ bool Exl3ExpertStream::run_p2p_misses_only(
                 d_x16_l, n, ff,
                 parts16_uncached,
                 p2p.d_prim_blk_cnt.p + layer,
-                final_chunk ? prim_done_uncached : p2p.d_dummy_done.p,
+                final_chunk && !nc ? prim_done_uncached : p2p.d_dummy_done.p,
                 win_gen, (void*) st, *impl_->workspace);
             if (cudaGetLastError() != cudaSuccess)
                 throw std::runtime_error("exl3: P2P miss FFN launch failed");
@@ -3557,6 +3791,14 @@ bool Exl3ExpertStream::run_p2p_misses_only(
                 if (cudaEventRecord(impl_->scratch.used[(size_t) slot_of_mg[gi]], st) != cudaSuccess)
                     throw std::runtime_error("exl3: P2P scratch slot event record failed");
             }
+        }
+        if (nc) {
+            job.finish();
+            scatter_cpu_misses<<<dim3((n + 255) / 256, nc), 256, 0, st>>>(
+                p2p.cpu_out.device + out_off, parts16_uncached, dest, n);
+            if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("P2P CPU scatter failed");
+            signal_p2p_primary_done_kernel<<<1, 1, 0, st>>>(prim_done_uncached, win_gen, nullptr);
+            if (cudaGetLastError() != cudaSuccess) throw std::runtime_error("P2P CPU signal failed");
         }
         (void) cudaStreamQuery(st);
         return true;
@@ -3620,6 +3862,7 @@ void Exl3ExpertStream::enable_decode_handoff(int k, int max_tokens) {
         throw std::invalid_argument("exl3: invalid handoff capacity");
     const bool small_m = impl_->small_m;
     enable_verify_graph(max_tokens, k);
+
     if (max_tokens > 1) impl_->small_m = small_m;
     auto& v = *impl_->verify_graph;
     if (v.max_tokens != max_tokens || v.k != k) throw std::invalid_argument("exl3: incompatible handoff capacity");
@@ -3646,6 +3889,7 @@ void Exl3ExpertStream::decode_handoff(int layer, const float* x, const int32_t* 
                                      const float*& host_x, const uint8_t*& hits) {
     auto& v = *impl_->verify_graph;
     if (!v.decode_ready || v.host_active) throw std::runtime_error("exl3: overlapping decode handoff");
+
     const uint32_t ring = ++v.decode_ring;
     verify_graph_publish(layer, x, ids, 1, k, v.decode_x.device, v.decode_ids.device,
                          v.decode_seq.device + layer, ring, stream);
@@ -3654,6 +3898,7 @@ void Exl3ExpertStream::decode_handoff(int layer, const float* x, const int32_t* 
     verify_graph_hits(layer, x, ids, 1, k, out, ring, stream);
     const auto started = std::chrono::steady_clock::now();
     while (*(volatile uint32_t*) (v.decode_seq.host + layer) != ring) {
+
         const auto status = cudaEventQuery(v.decode_ready);
         if (status != cudaSuccess && status != cudaErrorNotReady)
             throw std::runtime_error("exl3: decode publication failed");
@@ -3704,6 +3949,7 @@ void Exl3ExpertStream::collect_decode_handoff(int layer, uint32_t ring, void* po
         throw std::runtime_error("exl3: invalid handoff record");
     if (rows == v.k) verify_graph_begin_host(layer);
     else {
+
         const auto& rec = v.record.host[layer];
         bool any_hit = false;
         for (int r = 0; r < rows; ++r) any_hit |= rec.hit[r] != 0;
@@ -3737,11 +3983,13 @@ void Exl3ExpertStream::complete_decode_handoff(int layer, uint32_t ring, void* s
 }
 
 void Exl3ExpertStream::abort_decode_handoff() {
+
     std::atomic_thread_fence(std::memory_order_release);
     *(volatile uint32_t*) impl_->verify_graph->decode_abort.host = 1;
 }
 
 void Exl3ExpertStream::recover_host_service() {
+
     if (impl_->verify_graph) impl_->verify_graph->host_active = false;
 }
 
@@ -3750,6 +3998,7 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
     if (k == 0) return true;
     if (k < 0 || k > impl_->max_k || layer < impl_->layer_lo || layer >= impl_->layer_hi ||
         x_f32 == nullptr || ids == nullptr || out == nullptr) return false;
+
     if (cpu_rows != nullptr && !impl_->cpu_tier) cpu_rows = nullptr;
     if (cpu_rows != nullptr) std::memset(cpu_rows, 0, (size_t) k);
     for (int i = 0; i < k; ++i) if (ids[i] < 0 || ids[i] >= 512) return false;
@@ -3773,6 +4022,7 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
     const long n = impl_->n_embd;
     static const bool timing_env = std::getenv("STRATA_EXL3_TIME") != nullptr;
     const bool timing = timing_env && !device_io;
+
     static const bool run_stage = strata::core::exl3_flag("STRATA_EXL3_RUN_STAGE", nullptr, false);
     const auto t_call0 = std::chrono::steady_clock::now();
     const auto t_up0 = std::chrono::steady_clock::now();
@@ -3809,6 +4059,7 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
 
     impl_->jobs.clear();
     impl_->ram_pinned.assign((size_t) impl_->ram_slots, 0);
+
     const int active = (impl_->cache > 0 && layer >= 0 && layer < (int) impl_->layers.size())
         ? impl_->layer_active(layer) : impl_->active;
     auto& gm = impl_->s_gm; auto& um = impl_->s_um; auto& dm = impl_->s_dm;
@@ -3823,6 +4074,7 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
                           k <= active) ? &impl_->layers[(size_t) layer] : nullptr;
     impl_->cur_layer = layer;
     if (device_io) {
+
         const int ff = ((size_t) layer < impl_->layer_ff_cache.size() && impl_->layer_ff_cache[(size_t) layer] > 0)
             ? impl_->layer_ff_cache[(size_t) layer]
             : impl_->model->linear(impl_->expert_base(layer, ids[0]) + "gate_proj").out();
@@ -3841,6 +4093,7 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
             if (resident) {
                 ++impl_->hits;
             } else if (impl_->admission_excluded(layer, e)) {
+
                 ++impl_->misses;
                 ++impl_->own_excl;
                 mrow.push_back(i);
@@ -3851,6 +4104,7 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
                 continue;
             } else {
                 ++impl_->misses;
+
                 if (cpu_rows != nullptr && cache->filled >= active) {
                     static const int cpu_cap = [] {
                         const char* v = std::getenv("STRATA_EXL3_CPU_MAX_PER_CALL");
@@ -3874,6 +4128,7 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
                     }
                     for (int candidate = 0; (verify_graph_host_active() || impl_->frequency_policy) && candidate < active; ++candidate) {
                         bool pinned = false;
+
                         for (int q = 0; q < k; ++q) {
                             pinned |= cache->find_slot(ids[q]) == candidate;
                         }
@@ -3883,6 +4138,7 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
                                 pinned |= cache->find_slot(rec.ids[q]) == candidate;
                             }
                         }
+
                         if (!pinned && impl_->prefer_victim(*cache, score, candidate, s, impl_->frequency_policy)) s = candidate;
                     }
                     if (s < 0) throw std::runtime_error("exl3: no unpinned decode admission slot");
@@ -3909,7 +4165,9 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
             um[(size_t) i] = impl_->scratch.um[(size_t) i];
             dm[(size_t) i] = impl_->scratch.dm[(size_t) i];
         }
+
         impl_->stage_parallel(run_stage || device_io);
+
         if (!impl_->jobs.empty() &&
             (cudaEventRecord(impl_->stage_done, impl_->work_stream) != cudaSuccess ||
              cudaStreamWaitEvent(st, impl_->stage_done, 0) != cudaSuccess))
@@ -3922,12 +4180,15 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
         } else {
             exl3_moe_rows(gm.data(), um.data(), dm.data(), ids, k, impl_->d_x, impl_->d_rows, stream, impl_->workspace.get());
         }
+
         impl_->jobs.clear();
     }
+
     if (!hrow.empty())
         dispatch(0, hg, hu, hd, hrow, impl_->d_hit);
     impl_->stage_parallel(run_stage || device_io);
     const auto t_up1 = std::chrono::steady_clock::now();
+
     if (!impl_->jobs.empty()) {
         (void) cudaEventRecord(impl_->stage_done, impl_->work_stream);
         (void) cudaStreamWaitEvent(st, impl_->stage_done, 0);
@@ -3954,9 +4215,11 @@ bool Exl3ExpertStream::run_single_impl(int layer, const float* x_f32, const int*
     if (device_io) return cudaGetLastError() == cudaSuccess;
     if (cudaMemcpyAsync(out, impl_->d_out, (size_t) n * k * 4, cudaMemcpyDeviceToHost, st) != cudaSuccess) return false;
     const cudaError_t se = cudaStreamSynchronize(st);
+
     if (impl_->work_stream != nullptr && !impl_->jobs.empty())
         (void) cudaStreamSynchronize(impl_->work_stream);
     if (se != cudaSuccess) std::fprintf(stderr, "exl3 stream run(layer=%d): %s\n", layer, cudaGetErrorString(se));
+
     if (cpu_rows != nullptr)
         for (int i = 0; i < k; ++i)
             if (cpu_rows[i] != 0) std::memset(out + (size_t) i * n, 0, (size_t) n * sizeof(float));
@@ -4076,6 +4339,7 @@ void Exl3ExpertStream::observe_decode_window(int layer, const int32_t* ids, int 
 
 void Exl3ExpertStream::classify(int layer, const int32_t* ids, int tokens, int k, uint8_t* flags) const
 {
+
     if (flags == nullptr || tokens <= 0 || k <= 0) return;
     const int64_t routes = (int64_t) tokens * k;
     if (routes <= 0 || routes > (1 << 20)) return;
@@ -4111,6 +4375,7 @@ void Exl3ExpertStream::classify(int layer, const int32_t* ids, int tokens, int k
         }
         return;
     }
+
     std::vector<int> present;
     present.reserve((size_t) routes);
     for (int64_t i = 0; i < routes; ++i)
@@ -4143,6 +4408,7 @@ bool Exl3ExpertStream::run_multi_complement(int layer, const float* x_f32, const
 }
 
 bool Exl3ExpertStream::window_complement_device_ready(int tokens, int k) const {
+
     return impl_ != nullptr && impl_->primary_pack && impl_->pinned_plan &&
            tokens > 0 && k > 0 && (int64_t) tokens * k <= impl_->pinned_plan_capacity;
 }
@@ -4176,6 +4442,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                                  : (x_f32 != nullptr && out != nullptr);
     if (tokens < 0 || k <= 0 || k > impl_->max_k || layer < impl_->layer_lo || layer >= impl_->layer_hi ||
         !io_ok || !ids || tokens > INT32_MAX / k) return false;
+
     if (cpu_rows != nullptr && (!impl_->cpu_tier || device_io)) cpu_rows = nullptr;
     if (cpu_rows != nullptr) std::memset(cpu_rows, 0, (size_t) tokens * (size_t) k);
     const std::lock_guard<std::mutex> lock(impl_->run_mu);
@@ -4198,6 +4465,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
         const auto prof_t0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         plan.build(ids, tokens, k, 512);
         if (cpu_skip) {
+
             auto& drop = impl_->tmp_drop;
             drop.assign(plan.experts.size(), 0);
             for (size_t g = 0; g < plan.experts.size(); ++g) {
@@ -4211,6 +4479,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             if (plan.experts.empty()) return true;
         }
         if ((!device_io || window_device) && verify_graph_host_active()) {
+
             const auto& rec = impl_->verify_graph->record.host[layer];
             auto& drop = impl_->tmp_drop;
             drop.assign(plan.experts.size(), 0);
@@ -4253,8 +4522,10 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             f32_to_f16_rows_kernel<<<(unsigned) ((input_elements + 255) / 256), 256, 0, st>>>(
                 device_io ? x_f32 : batch.input.p, batch.x.p, input_elements);
         }
+
         const bool device_small = device_io && tokens <= 8 &&
             strata::core::exl3_flag("STRATA_EXL3_DEVICE_SMALL_M", nullptr, false);
+
         const bool small_m_on = impl_->small_m && (!device_io || device_small || window_device) &&
                                 (impl_->own_table == nullptr || skip_owned || (device_small && cpu_skip)) &&
                                 std::min(tile, tokens * k) <= impl_->small_m_envelope;
@@ -4263,11 +4534,13 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                          layer, tokens, k, plan.experts.size(), (int) small_m_on);
         impl_->cur_layer = layer;
         auto* cache = impl_->cache > 0 ? &impl_->layers[(size_t) layer] : nullptr;
+
         const bool batch_cold = cache != nullptr && impl_->batch_cold_scratch;
         const bool batch_select = batch_cold && tokens > impl_->batch_cold_tokens;
         const bool frequency_selection = batch_select ||
             (impl_->frequency_policy && (!device_io || impl_->frequency_prefill || window_device));
         if (cache && batch_cold && !impl_->frequency_policy) {
+
             if (!device_io && impl_->pre_observed_layer == layer) impl_->pre_observed_layer = -1;
             impl_->observe_batch(*cache, ids, tokens, k);
         } else if (cache && impl_->frequency_policy) {
@@ -4292,6 +4565,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             }
             if (batch_cold && !observed) impl_->observe_batch(*cache, ids, tokens, k);
         }
+
         const int active = cache ? impl_->layer_active(layer) : impl_->active;
         if (cache && cache->resident_count > 0) {
             const auto prof_t1 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -4303,6 +4577,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             if (prof) impl_->prof_plan_ms += std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - prof_t1).count();
         }
+
         if (cpu_rows != nullptr && cache != nullptr) {
             int fill_room = active - cache->filled;
             static const int cpu_cap = [] {
@@ -4330,7 +4605,9 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             if (any) plan.drop_groups(drop);
         }
         const int wave_size = cache ? active : impl_->max_k;
+
         Impl::WaveHost& default_host = impl_->default_host;
+
         const bool pipeline = device_io && !window_device && impl_->pipe_stage && !device_small;
         auto reserve_host = [&](Impl::WaveHost& bank) {
             bank.input_rows.reserve((size_t) tile);
@@ -4419,6 +4696,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             exl3_moe_rows_grouped(g,u,d,first,counts,groups,rows,batch.x.p,row_index,output,
                                    (void*)st,*impl_->workspace,impl_->primary_multirow!=0);
         };
+
         const bool wave_arm = device_io && !window_device && !device_small && (impl_->wave_sync || impl_->pipe_stage);
         const bool indexed_batch = wave_arm && impl_->prefill_indexed_batch;
         constexpr int indexed_batch_rows = 64;
@@ -4455,6 +4733,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     else {
                         (void) cudaGetLastError();
 #if defined(_WIN32) && defined(STRATA_USE_HIP)
+
                         throw std::runtime_error("exl3: pinned route staging failed");
 #endif
                     }
@@ -4478,6 +4757,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             else ensure_wave_pinned(default_host);
             if (impl_->expert_batch && impl_->wmma_group) {
                 impl_->workspace->reserve_expert_batch(24, tile, n, ff, n);
+
                 for (auto& b : impl_->wave_host) b.groups.reserve(24 * plan.experts.size());
                 default_host.groups.reserve(24 * plan.experts.size());
             }
@@ -4487,11 +4767,13 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     default_host.groups.reserve((size_t) impl_->recon_batch_max * plan.experts.size());
             }
         }
+
         struct StreamDrain {
             cudaStream_t stream;
             bool armed = true;
             ~StreamDrain() { if (armed) (void) cudaStreamSynchronize(stream); }
         } drain{st};
+
         const auto sync_compute = [&]() {
             const auto started = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const cudaError_t se = cudaStreamSynchronize(st);
@@ -4503,6 +4785,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             return se;
         };
         if (timing && pipeline) {
+
             const size_t want = (plan.experts.size() + (size_t) wave_size - 1) / (size_t) wave_size * 4;
             while (impl_->pipe_ev.size() < want) {
                 cudaEvent_t e = nullptr;
@@ -4515,6 +4798,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             if (impl_->small_m_trace)
                 std::fprintf(stderr, "smtrace wave first=%zu end=%zu routes=%d\n",
                              first, end, plan.offsets[end] - plan.offsets[first]);
+
             if (pipeline && cudaEventSynchronize(impl_->wave_done[wave & 1]) != cudaSuccess)
                 throw std::runtime_error("exl3: wave bank release failed");
             Impl::WaveHost& bank = pipeline ? impl_->wave_host[wave & 1] : default_host;
@@ -4522,12 +4806,15 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             auto& route_g = bank.route_g; auto& route_u = bank.route_u; auto& route_d = bank.route_d;
             auto& input_rows = bank.input_rows;
             gates.clear(); ups.clear(); downs.clear(); bank.groups.clear(); impl_->jobs.clear();
+
             impl_->ram_pinned.assign((size_t) impl_->ram_slots, 0);
+
             auto& pinned = impl_->tmp_pinned;
             pinned.assign(cache ? (size_t) active : 0, 0);
             std::array<float, 512> score{};
             if (cache && frequency_selection) score = impl_->slot_scores(*cache);
             if (cache && verify_graph_host_active()) {
+
                 const auto& rec = impl_->verify_graph->record.host[layer];
                 for (int r = 0; r < rec.routes; ++r) if (rec.hit[r]) {
                     const int s = cache->find_slot(rec.ids[r]);
@@ -4536,13 +4823,16 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 }
             }
             int scratch_slot = 0;
+
             auto& wave_slots = impl_->tmp_wave_slots;
             wave_slots.assign(pipeline ? end - first : 0, 0);
+
             auto& recon_done = impl_->tmp_recon_done;
             recon_done.assign(wave_arm && impl_->recon_batch ? end - first : 0, 0);
             auto& wave_scratch = impl_->tmp_wave_scratch;
             if (impl_->own_table != nullptr && pipeline) wave_scratch.assign(end - first, 0);
             else wave_scratch.clear();
+
             const bool want_split = impl_->overlap_stage && (!device_io || p2p_async) && cache != nullptr &&
                                     !verify_graph_host_active();
             auto& group_hit = impl_->tmp_group_hit;
@@ -4551,6 +4841,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             const size_t wg_count = end - first;
             if (wave_arm && !want_split && impl_->expert_batch && impl_->wmma_group &&
                 !impl_->recon_batch && wg_count > 1) {
+
                 if (cache != nullptr) {
                     for (size_t g = first; g < end; ++g) {
                         if (impl_->admission_excluded(layer, plan.experts[g])) continue;
@@ -4642,6 +4933,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                             const int grp_rows = plan.offsets[group + 1] - plan.offsets[group];
                             const float miss_score = frequency_selection
                                 ? cache->frequency.count[expert] + (grp_rows >= 2 ? 0.75f : 0.f) : 0.f;
+
                             if ((!device_io || window_device) && (impl_->cold_scratch || batch_select) &&
                                 frequency_selection &&
                                 miss_score < score[(size_t) slot] &&
@@ -4671,6 +4963,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     ++impl_->misses;
                     if (own) {
                         ++impl_->own_excl;
+
                         if (scratch_slot >= (int) impl_->scratch.gm.size())
                             throw std::runtime_error("exl3: a window has more non-cache groups than scratch slots");
                         slot = scratch_slot++;
@@ -4691,6 +4984,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 impl_->prof_groups += (long long) (end - first);
                 impl_->prof_routes += (long long) (plan.offsets[end] - plan.offsets[first]);
             }
+
             const int route_base = plan.offsets[first];
             const int route_end = plan.offsets[end];
             const int total_routes = route_end - route_base;
@@ -4705,6 +4999,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 overlap_arm = nh > 0 && nh < total_routes;
             }
             if (want_split && !overlap_arm) ++impl_->ov_fallbacks;
+
             int sm_groups[2] = {0, 0}, sm_widest[2] = {0, 0};
             const bool sm_candidate = small_m_on && (tokens >= 2 || impl_->singleton_grouped);
             if (overlap_arm) {
@@ -4743,6 +5038,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         const int rows = plan.offsets[wg + 1] - plan.offsets[wg];
                         ++impl_->group_hist[rows < 16 ? 0 : rows < 24 ? 1 : rows < 64 ? 2 : rows < 256 ? 3 : 4];
                     }
+
                 const int n_in = (int) gates[0].ki * 16, n_ff = (int) gates[0].nj * 16;
                 impl_->workspace->reserve(std::max(nh, total_routes - nh), n_in, n_ff, n, true);
             }
@@ -4752,6 +5048,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 if (pipeline) (void) cudaEventRecord(impl_->pipe_ev[wave * 4 + 0], impl_->work_stream);
             }
             if (overlap_arm) {
+
                 if (!pack_primary && cudaMemcpyAsync(batch.input_rows.p, input_rows.data(), (size_t) total_routes * sizeof(int),
                                     cudaMemcpyHostToDevice, st) != cudaSuccess)
                     throw std::runtime_error("exl3: overlap route upload failed");
@@ -4834,6 +5131,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     ++next_wait_sub;
                 }
             };
+
             if (wave_arm) {
                 const bool use_pinned_routes = bank.pinned_routes != nullptr &&
                                                (size_t) total_routes <= bank.pinned_routes_cap;
@@ -4887,6 +5185,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 }
             }
             if (overlap_arm) {
+
                 const int nm = total_routes - nh;
                 const bool sm_miss = small_m_take(1, nm, sm_groups[1], sm_widest[1]);
                 if (impl_->small_m_trace)
@@ -4930,6 +5229,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                             impl_->ffn_ms += ms;
                     }
                 } else {
+
                 auto* host_rows16 = reinterpret_cast<uint16_t*>(batch.host_output);
                 if (impl_->small_m_trace) std::fprintf(stderr, "smtrace overlap-flush begin\n");
                 if (cudaMemcpyAsync(host_rows16, batch.rows.p, (size_t) total_elements * sizeof(uint16_t),
@@ -4955,6 +5255,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                                           out + (size_t) bank.ov_dest[(size_t) i] * n, (size_t) n);
                 }
                 ++impl_->ov_splits;
+
                 if (timing && impl_->ov_ev[0] != nullptr && impl_->ov_ev[1] != nullptr) {
                     auto since0 = [&](cudaEvent_t e) {
                         float ms = -1;
@@ -4969,6 +5270,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     }
                 }
             } else {
+
             size_t group = first;
             if (timing && wave_arm) {
                 (void) cudaEventRecord(impl_->profile[2], st);
@@ -4980,6 +5282,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     const int rows = plan.offsets[group+1]-route;
                     ++impl_->group_hist[rows<16?0:rows<24?1:rows<64?2:rows<256?3:4];
                 }
+
                 if (wave_arm && impl_->recon_batch && route == plan.offsets[group] &&
                     recon_done[(size_t) (group - first)]) {
                     route = plan.offsets[group + 1];
@@ -5004,6 +5307,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                             if (timing) ++impl_->split_stops[2];
                             break;
                         }
+
                         if (gates[g - first].bits != gates[group - first].bits ||
                             gates[g - first].frac != gates[group - first].frac) {
                             if (timing) ++impl_->split_stops[2];
@@ -5039,6 +5343,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                                 ++impl_->group_hist[rows < 24 ? 1 : rows < 64 ? 2 : rows < 256 ? 3 : 4];
                             }
                         }
+
                         for (int g = 0; pipeline && g < groups; ++g)
                             if (cudaEventRecord((!wave_scratch.empty() && wave_scratch[group + g - first]
                                                      ? &impl_->scratch : wave_blocks)
@@ -5053,6 +5358,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         else ++impl_->standalone_groups;
                     }
                 }
+
                 if (wave_arm && impl_->recon_batch && route == plan.offsets[group] &&
                     !recon_done[(size_t) (group - first)]) {
                     const size_t begin = bank.groups.size();
@@ -5081,6 +5387,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     }
                     const int groups = (int) (bank.groups.size() - begin);
                     if (groups >= 2) {
+
                         if (cudaMemcpyAsync(impl_->recon_scratch_rows, impl_->recon_rows_host.data(),
                                             (size_t) total * sizeof(int), cudaMemcpyHostToDevice, st) != cudaSuccess ||
                             cudaMemcpyAsync(impl_->recon_scratch_dest, impl_->recon_dest_host.data(),
@@ -5095,8 +5402,11 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                             impl_->recon_groups += groups;
                             impl_->recon_rows += total;
                             ++impl_->recon_calls;
+
                             impl_->ffn_launches += 9 - (exl3_gemm_fp16_out_enabled() ? 1 : 0);
+
                         }
+
                         for (int g = 0; pipeline && g < groups; ++g) {
                             const size_t member = (size_t) impl_->recon_members[(size_t) g];
                             if (cudaEventRecord((!wave_scratch.empty() && wave_scratch[member]
@@ -5115,9 +5425,11 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         else ++impl_->recon_singles;
                     }
                 }
+
                 int count = std::min(tile, ((device_io && !window_device) ? plan.offsets[group + 1] : route_end) - route);
                 size_t indexed_end = group + 1;
                 if (indexed_batch && count < 16 && route == plan.offsets[group]) {
+
                     const Exl3TrellisLayout ref_lay = gates[group - first].layout;
                     auto eligible = [&](size_t g) {
                         const auto& a = gates[g-first];
@@ -5149,6 +5461,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 }
                 const bool indexed_coalesced = indexed_end > group + 1;
                 const size_t tile_off = wave_arm ? (size_t) (route - route_base) : 0;
+
                 const size_t tile_group0 = group;
                 if (!wave_arm) {
                     input_rows.clear(); route_g.clear(); route_u.clear(); route_d.clear();
@@ -5174,8 +5487,10 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                 if (timing && !wave_arm) (void) cudaEventRecord(impl_->profile[2], st);
                 if (device_io && !window_device && count >= 16 && !indexed_coalesced) {
                     if (prof) impl_->prof_arm_routes[1] += count;
+
                     if (wave_arm && !impl_->workspace->group_tile_fits(count, tile_g[0].ki * 16, tile_g[0].nj * 16,
                                                                       n, impl_->wmma_group))
+
                         throw std::runtime_error("exl3: wave-arm workspace would grow under queued tiles");
                     if (impl_->wmma_group &&
                         exl3_moe_group_wmma(tile_g[0], tile_u[0], tile_d[0], count, batch.x.p,
@@ -5187,6 +5502,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                         ++impl_->group_gemm_calls;
                     }
                 } else {
+
                     bool sm_tile = false;
                     if (impl_->small_m_trace)
                         std::fprintf(stderr, "smtrace tile route=%d count=%d group0=%d\n",
@@ -5279,6 +5595,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     if (cudaEventElapsedTime(&ms, impl_->profile[2], impl_->profile[3]) == cudaSuccess) impl_->ffn_ms += ms;
                 }
                 route += count;
+
                 if (pipeline && route >= plan.offsets[group + 1])
                     for (size_t g = group; g < indexed_end; ++g)
                         if (cudaEventRecord((!wave_scratch.empty() && wave_scratch[g - first] ? &impl_->scratch : wave_blocks)
@@ -5293,13 +5610,16 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
                     if (pipeline) (void) cudaEventRecord(impl_->pipe_ev[wave * 4 + 3], st);
                 }
                 if (pipeline) {
+
                     if (cudaEventRecord(impl_->wave_done[wave & 1], st) != cudaSuccess)
                         throw std::runtime_error("exl3: wave event failed");
                 } else {
+
                     const cudaError_t se = sync_compute();
                     if (se != cudaSuccess) throw std::runtime_error("exl3: device FFN failed");
                 }
                 if (timing && !pipeline) {
+
                     float ms = 0;
                     if (cudaEventElapsedTime(&ms, impl_->profile[2], impl_->profile[3]) == cudaSuccess) impl_->ffn_ms += ms;
                 }
@@ -5310,11 +5630,13 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             }
         }
         if (pipeline) {
+
             if (sync_compute() != cudaSuccess) throw std::runtime_error("exl3: device FFN failed");
             if (cudaStreamSynchronize(impl_->work_stream) != cudaSuccess)
                 throw std::runtime_error("exl3: staging stream drain failed");
         }
         if (timing && pipeline && !plan.experts.empty()) {
+
             const size_t waves = (plan.experts.size() + (size_t) wave_size - 1) / (size_t) wave_size;
             auto at = [&](size_t idx) {
                 float ms = 0;
@@ -5337,6 +5659,7 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             impl_->pipe_ffn_ms += ffnms;
             impl_->pipe_overlap_ms += ovms;
             impl_->pipe_waves += (long long) waves;
+
             impl_->up_ms += stagems;
             impl_->ffn_ms += ffnms;
         }
@@ -5438,8 +5761,10 @@ bool Exl3ExpertStream::run_multi_impl(int layer, const float* x_f32, const int32
             (void) cudaStreamQuery(st);
         }
         drain.armed = false;
+
         return true;
     } catch (const std::exception& e) {
+
         (void) cudaStreamSynchronize(st);
         (void) cudaStreamSynchronize(impl_->work_stream);
         for (auto& cache : impl_->layers) { cache.clear_map(); cache.filled = 0; }

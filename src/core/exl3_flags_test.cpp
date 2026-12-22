@@ -37,6 +37,7 @@ int main() {
     CHECK(exl3_env(exl3, shared) != nullptr && std::string(exl3_env(exl3, shared)) == "0");
     put(exl3, "2");
     CHECK(std::string(exl3_env(exl3, shared)) == "2");
+
     put(exl3, "");
     CHECK(std::string(exl3_env(exl3, shared)) == "1");
     put(shared, "");
@@ -94,6 +95,10 @@ int main() {
 
     unset("STRATA_EXL3_RDNA"); unset("STRATA_EXL3_FUSE");
     unset("STRATA_SELECT_WMMA"); unset("STRATA_SELECT_ALT_MIN_TOKENS");
+    unset("STRATA_Q8_SPLIT_SUM");
+    unset("STRATA_GR_DOWN_CACHED");
+    unset("STRATA_EXL3_P2P_ORDERED_DMA");
+    unset("STRATA_EXL3_P2P_PROTECT_PROMOS");
     CHECK(apply_exl3_fast_defaults(false).empty());
     CHECK(std::getenv("STRATA_EXL3_RDNA") == nullptr);
     CHECK(std::getenv("STRATA_SELECT_WMMA") == nullptr);
@@ -134,6 +139,7 @@ int main() {
     CHECK(std::string(std::getenv("STRATA_GDN_PP")) == "0");
     CHECK(std::getenv("STRATA_EXL3_PEER_DEVICE_OUT") == nullptr);
     CHECK(std::getenv("STRATA_EXL3_PEER_PREFILL_BORROW") == nullptr);
+
     unset("STRATA_EXL3_PEER_ARENA");
     put("STRATA_EXL3_PEER_PREFILL_BORROW", "400");
     (void)apply_exl3_fast_defaults(true, true);
@@ -142,6 +148,24 @@ int main() {
     CHECK(std::getenv("STRATA_QWEN_BAND8") == nullptr);
     CHECK(std::getenv("STRATA_EXL3_RESIDENT") == nullptr);
     CHECK(std::getenv("STRATA_EXL3_CPU_TIER") == nullptr);
+    CHECK(!exl3_env("STRATA_Q8_SPLIT_SUM") && !exl3_env("STRATA_GR_DOWN_CACHED"));
+    using Model = strata::core::Exl3Gfx1100Model;
+    CHECK(apply_exl3_fast_defaults(false, false, Model::Qwen4).empty());
+    CHECK(apply_exl3_fast_defaults(true, false, Model::Qwen4).size() == 2);
+    (void)apply_exl3_fast_defaults(true, true, Model::Qwen4);
+    CHECK(exl3_flag("STRATA_Q8_SPLIT_SUM", nullptr, false));
+    CHECK(exl3_flag("STRATA_GR_DOWN_CACHED", nullptr, false));
+    CHECK(apply_exl3_fast_defaults(true, false, Model::Qwen38).empty());
+    CHECK(!exl3_env("STRATA_EXL3_P2P_ORDERED_DMA") && !exl3_env("STRATA_EXL3_P2P_PROTECT_PROMOS"));
+    (void)apply_exl3_fast_defaults(true, true, Model::Qwen38);
+    for (const char* key : {"STRATA_Q8_SPLIT_SUM", "STRATA_GR_DOWN_CACHED",
+                            "STRATA_EXL3_P2P_ORDERED_DMA", "STRATA_EXL3_P2P_PROTECT_PROMOS"}) {
+        CHECK(exl3_flag(key, nullptr, false));
+        put(key, "0");
+        (void)apply_exl3_fast_defaults(true, true, Model::Qwen38);
+        (void)apply_exl3_fast_defaults(true, true, Model::Qwen4);
+        CHECK(!exl3_flag(key, nullptr, true));
+    }
     std::printf(fails ? "exl3_flags_test: %d FAILED\n" : "exl3_flags_test: OK\n", fails);
     return fails ? 1 : 0;
 }

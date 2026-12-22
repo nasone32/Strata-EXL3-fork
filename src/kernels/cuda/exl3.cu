@@ -6695,7 +6695,7 @@ __global__ __launch_bounds__(256) void p2p_publish_and_plan_inline_kernel(
         int32_t* __restrict__ mapped_ids,
         Exl3P2pLayerSummary* __restrict__ mapped_summary,
         uint32_t* __restrict__ mapped_seq, uint32_t ring,
-        bool peer_graph_on, bool compact,
+        bool peer_graph_on, bool compact, uint16_t* cpu_x16,
         Exl3Mat* __restrict__ d_gate, Exl3Mat* __restrict__ d_up, Exl3Mat* __restrict__ d_down,
         int* __restrict__ d_gfirst, int* __restrict__ d_grows,
         int* __restrict__ d_in_rows, int* __restrict__ d_dest) {
@@ -6796,6 +6796,7 @@ __global__ __launch_bounds__(256) void p2p_publish_and_plan_inline_kernel(
                 *reinterpret_cast<const uint32_t*>(&h3));
             prim4[i] = packed;
             peer4[i] = packed;
+            if (cpu_x16 && s_n_miss) reinterpret_cast<uint4*>(cpu_x16)[i] = packed;
         }
         if (peer_graph_on && peer_ids_uncached != nullptr && tid < routes)
             peer_ids_uncached[tid] = (my_cat == 2u) ? my_eid : -1;
@@ -6813,6 +6814,9 @@ __global__ __launch_bounds__(256) void p2p_publish_and_plan_inline_kernel(
                 *reinterpret_cast<const uint32_t*>(&h2),
                 *reinterpret_cast<const uint32_t*>(&h3));
         }
+        if (cpu_x16 && s_n_miss)
+            for (int i = tid; i < n_vec8; i += 256)
+                reinterpret_cast<uint4*>(cpu_x16)[i] = prim4[i];
         if (peer_graph_on && peer_ids_uncached != nullptr && tid == 0)
             peer_ids_uncached[0] = -2;
     }
@@ -7251,7 +7255,7 @@ void exl3_p2p_publish_inline_hits(
         uint32_t* mapped_seq, uint32_t ring, bool peer_graph_on,
         Exl3Mat* d_gate, Exl3Mat* d_up, Exl3Mat* d_down,
         int* d_gfirst, int* d_grows, int* d_in_rows, int* d_dest,
-        float* parts_out, void* stream, Exl3MoeWorkspace* inline_workspace) {
+        float* parts_out, void* stream, Exl3MoeWorkspace* inline_workspace, uint16_t* cpu_x16) {
 #if !defined(STRATA_WMMA_GFX11)
     (void) d_gpu0_layer_table; (void) d_peer_layer_bitmap; (void) rate_gu; (void) rate_d;
     (void) band8; (void) table_stride; (void) peer_bitmap_stride; (void) n_ff;
@@ -7279,7 +7283,7 @@ void exl3_p2p_publish_inline_hits(
         xm, ids, n_tok, k, n_embd,
         d_x16_local, peer_x16_uncached, peer_ids_uncached,
         peer_x_seq_uncached, dev_gen, prim_done_uncached, peer_done_uncached,
-        d_non_gpu0_mask, mapped_ids, mapped_summary, mapped_seq, ring, peer_graph_on, p2p_compact_enabled(),
+        d_non_gpu0_mask, mapped_ids, mapped_summary, mapped_seq, ring, peer_graph_on, p2p_compact_enabled(), cpu_x16,
         d_gate, d_up, d_down, d_gfirst, d_grows, d_in_rows, d_dest);
 
     if (inline_hits) {

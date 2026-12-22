@@ -1,4 +1,5 @@
 #include "strata/kernels/gr.hpp"
+#include "strata/core/geometry.hpp"
 
 #include <cuda_runtime.h>
 
@@ -46,7 +47,8 @@ uint16_t bf16_of(float f) {
 }
 
 int main() {
-    const long long n_embd = 2560, hc = 4, hc_lr = 320, hc_dim = hc * n_embd;
+    constexpr auto g = strata::core::kCompiledGeometry;
+    const long long n_embd = g.n_embd, hc = g.hc, hc_lr = g.hc_lr, hc_dim = hc * n_embd;
     const float eps = 1e-6f;
     std::mt19937 rng(783);
     std::normal_distribution<float> gauss(0.f, 1.f);
