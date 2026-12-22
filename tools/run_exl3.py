@@ -521,11 +521,11 @@ def parser():
     p.add_argument("--reasoning-preserve", choices=("on", "off"),
                    default=os.environ.get("STRATA_REASONING_PRESERVE") or None,
                    help="NemoChonk (Mistral 5) only: whether past assistant turns keep their [THINK] blocks in "
-                        "the prompt (default: on, the template's preserve_thinking=true; off drops them, "
-                        "shortening the prompt for next turns). Other families ignore it. A request's "
+                        "the prompt (default: off to shorten prompts and avoid multi-turn copy loops; pass "
+                        "on to retain previous thinking). Other families ignore it. A request's "
                         "chat_template_kwargs.preserve_thinking wins")
     p.add_argument("--temperature", type=float, default=None,
-                   help="default sampling temperature for requests omitting temperature (Qwen default: 1.0; 0 = greedy)")
+                   help="default sampling temperature for requests omitting temperature (Qwen/Mistral 5 default: 1.0; 0 = greedy)")
     p.add_argument("--top-p", type=float, default=None,
                    help="default nucleus sampling top_p (Qwen default: 0.95; Mistral 5 default: 1.0)")
     p.add_argument("--top-k", type=int, default=None,
@@ -1219,12 +1219,15 @@ def make_config(a):
             sampling["top_k"] = int(top_k)
         if min_p is not None:
             sampling["min_p"] = float(min_p)
+    reasoning_preserve = getattr(a, "reasoning_preserve", None)
+    if reasoning_preserve is None and a.family == "mistral5":
+        reasoning_preserve = "off"
     return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),
             "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer),
             "lib_dirs": _default_rocm_lib_dirs(),
             **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {}),
-            **({"reasoning_preserve": getattr(a, "reasoning_preserve", None) == "on"}
-               if getattr(a, "reasoning_preserve", None) else {}),
+            **({"reasoning_preserve": reasoning_preserve == "on"}
+               if reasoning_preserve else {}),
             **({"sampling": sampling} if sampling else {}),
             **({"reasoning_close_retry": True, "tool_call_recovery": True} if qwen4_moe else {}),
             **({"parallel": parallel} if (parallel is not None and parallel >= 2) else {}),

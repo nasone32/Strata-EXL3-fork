@@ -12329,6 +12329,22 @@ static bool parse_token_ids(const char* s, std::vector<int32_t>& out, std::strin
     return true;
 }
 
+static uint64_t m5_random_seed() {
+    static std::atomic<uint64_t> seq{0};
+    static const uint64_t boot = []() -> uint64_t {
+        std::random_device rd;
+        uint64_t h = ((uint64_t)rd() << 32) ^ (uint64_t)rd();
+        h ^= (uint64_t)std::chrono::high_resolution_clock::now().time_since_epoch().count();
+        return h ? h : 0x9E3779B97F4A7C15ull;
+    }();
+    uint64_t z = boot ^ ((uint64_t)std::chrono::steady_clock::now().time_since_epoch().count()) ^
+                 ((seq.fetch_add(1, std::memory_order_relaxed) + 1) * 0x9E3779B97F4A7C15ull);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return z ? z : 1ull;
+}
+
 static bool parse_gen_tail(const char* p, bool with_image_path, Sampling& smp,
                            std::string& sve_path, std::vector<int32_t>& ids, std::string& error) {
     smp = Sampling{};
@@ -12430,6 +12446,7 @@ static bool parse_gen_tail(const char* p, bool with_image_path, Sampling& smp,
         sve_path.assign(s0, (size_t)(p - s0));
     }
     if (!parse_token_ids(p, ids, error)) return false;
+    if (smp.seed == 0) smp.seed = m5_random_seed();
     return true;
 }
 

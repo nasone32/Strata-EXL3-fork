@@ -661,7 +661,7 @@ For GPU encoding and troubleshooting, see the [AMD setup guide](docs/AI_SETUP_EX
 | Cold experts | `--cpu auto\|on\|off`. Default `auto` shares RAM misses between GPU and AVX-512BW or AVX2 on one GPU. For a fixed cap use `--cpu on --cpu-threads 14 --cpu-experts 2`. See [placement and results](mistral_qwen_comparison/12_nemochonk_arena_cpu.md). |
 | Images | `--vision yes` uses CPU. Select `gpu` or `peer` explicitly for GPU encoding. Use `--mmproj FILE` and `--vision-exe PATH` for `strata-vision`. |
 | Sampling | `--temperature 1 --top-p 1 --top-k 0 --min-p 0.005`. Zero disables top-k. |
-| Reasoning | `--reasoning-effort none\|low\|high\|max` (checkpoint default or `high`); `--reasoning-preserve on\|off` defaults to `on`. |
+| Reasoning | `--reasoning-effort none\|low\|high\|max` (checkpoint default or `high`); `--reasoning-preserve on\|off` defaults to **`off`** (drops past `[THINK]` blocks to keep long sessions stable; pass `on` to retain them). |
 
 Omit Qwen's `--resident`, `--expert-cache`, `--experts`, repacking,
 PLE, QSA, control-vector and external drafter options. For two GPUs use

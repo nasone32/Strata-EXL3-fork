@@ -565,9 +565,13 @@ and spec 4. For a longer session, append `--max-context 500000
   the workers on smaller CPUs. Check `M5CPU` for the selected ISA and
   `M5EXPERTCACHE` for CPU routes. No CPU work is needed with all experts
   in VRAM. See [the HIP notes](MISTRAL5_HIP.md) for the placement policy.
-- Keep checkpoint sampling (`1.0/1.0/0/0.005` for temperature/top-p/top-k/min-p)
+- Keep checkpoint sampling (`1.0/1.0/0/0.005` for temperature/top-p/top-k/min-p;
+  avoid lowering temperature below `1.0`, which increases multi-turn repetition risk)
   and reasoning (`none`, `low`, `high`, `max`; default from Tekken or `high`).
-  `--reasoning-preserve off` drops previous thinking from later prompts.
+  Keep **`--reasoning-preserve off`** (now the default in the NemoChonk launcher and
+  examples): dropping past `[THINK]` blocks from later prompts shortens long contexts
+  and prevents multi-turn copy loops on agentic sessions. Pass `--reasoning-preserve on`
+  only if a user explicitly wants past thinking kept.
 - Check inherited `STRATA_M5_KV_Q8` and `STRATA_M5_MTP` when omitting the
   corresponding flags. CLI values take precedence. The binary alone has
   different defaults; see the [launcher table](../README.md#nemochonk).

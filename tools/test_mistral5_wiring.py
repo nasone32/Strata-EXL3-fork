@@ -63,6 +63,8 @@ class Launcher(Mistral5Fixture):
             self.assertEqual(args[args.index(flag)+1], value)
         self.assertEqual(cfg["arch"], "mistral5")
         self.assertEqual(cfg["reasoning_effort"], "high")
+        self.assertIs(cfg["reasoning_preserve"], False)
+        self.assertIs(self.config("--reasoning-preserve", "on")["reasoning_preserve"], True)
         self.assertEqual(cfg["sampling"], {
             "temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005,
         })
