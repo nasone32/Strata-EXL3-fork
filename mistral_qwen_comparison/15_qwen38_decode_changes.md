@@ -138,6 +138,7 @@ bench cpu2 --cpu-singletons 4
 bench gpu2
 ```
 
-The standard local 250k launcher selects this configuration. `--cpu off`
-restores GPU-only execution. Other launchers require `--cpu on` plus
-`STRATA_EXL3_P2P_CPU_SINGLETONS=4`. Only this dual-card workload was tested.
+The standard local 250k launcher used this configuration. The Qwen3.8
+two-GPU example now defaults to the same quota of four with AVX-512BW,
+one slot, `--resident all` and BAR1 P2P. `--cpu off` restores GPU-only
+execution. Only this dual-card workload was tested.

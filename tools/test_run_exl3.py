@@ -197,9 +197,11 @@ class Launch(unittest.TestCase):
             self.assertNotIn('--no-token-alpha', c['args'])
 
     def test_peer_defaults(self):
-        c = self.config('--peer-device', '1')
+        with patch.object(run.experts, 'probe_avx512bw', return_value=True):
+            c = self.config('--peer-device', '1')
         self.assertEqual(c['gpu'], [0, 1])
-        self.assertEqual(c['env']['STRATA_EXL3_CPU_TIER'], '0')
+        self.assertEqual(c['env']['STRATA_EXL3_CPU_TIER'], '1')
+        self.assertEqual(c['env']['STRATA_EXL3_P2P_CPU_SINGLETONS'], '4')
         self.assertIn('--peer-device', c['args'])
         self.assertNotIn('--peer-p2p', c['args'])
         self.assertEqual(c['args'][c['args'].index('--peer-slots') + 1], '65535')
@@ -207,6 +209,31 @@ class Launch(unittest.TestCase):
             args = [flag] if flag == '--enable-p2p' else [flag, expected]
             p = self.config('--peer-device', '1', *args)['args']
             self.assertEqual(p[p.index('--peer-p2p') + 1], expected)
+
+    def test_peer_cpu_assistance(self):
+        tier, quota = 'STRATA_EXL3_CPU_TIER', 'STRATA_EXL3_P2P_CPU_SINGLETONS'
+        def peer(*opts):
+            return self.config('--peer-device', '1', *opts)['env']
+        with patch.object(run.experts, 'probe_avx512bw', return_value=True):
+            for opts in (('--cpu', 'off'), ('--parallel', '2'), ('--peer-p2p', 'off'),
+                         ('--resident', 'peer'), ('--resident', '0'), ('--peer-prefill-pipe',)):
+                with self.subTest(opts=opts):
+                    env = peer(*opts)
+                    self.assertEqual(env[tier], '0')
+                    self.assertNotIn(quota, env)
+            for key, value in ((tier, '0'), (quota, '0'), ('STRATA_EXL3_PEER_DEVICE_OUT', '1'),
+                               ('STRATA_EXL3_PEER_P2P', 'off'), ('STRATA_EXL3_P2P_INLINE_HITS', '0')):
+                with patch.dict(os.environ, {key: value}):
+                    self.assertEqual(peer()[tier], '0')
+            with patch.dict(os.environ, {quota: '2'}):
+                self.assertEqual(peer()[quota], '2')
+                self.assertEqual(peer('--cpu', 'off')[tier], '0')
+            with patch.object(run, '_is_qwen4_moe', return_value=True):
+                self.assertEqual(peer('--spec', '1')[tier], '0')
+        for isa in (False, None):
+            with patch.object(run.experts, 'probe_avx512bw', return_value=isa):
+                self.assertEqual(peer()[tier], '0')
+                self.assertEqual(peer('--cpu', 'on')[quota], '4')
 
     def test_peer_balance(self):
         self.assertNotIn('--peer-balance', self.config('--peer-device', '1')['args'])

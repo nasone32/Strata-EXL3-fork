@@ -374,9 +374,11 @@ in [docs/AI_SETUP_EXL3_AMD.md](docs/AI_SETUP_EXL3_AMD.md).
 ./examples/qwen-exl3-1gpu.sh --model-dir /path/to/qwen-4.05bpw \
   --draft dflash2 --dflash2-dir /path/to/Qwen3.8-Flash-Next-DFlash2-EXL3-4.00bpw
 
-# 2 GPUs (primary GPU 0 on fastest PCIe slot + peer GPU 1, full RAM residency):
+# 2 GPUs (full RAM residency; single-slot CPU assistance defaults on with AVX-512BW):
 ./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-3.05bpw --mtp-dir /path/to/mtp/rt
 ./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-4.05bpw --mtp-dir /path/to/mtp/rt
+# If decode stalls or slows down, retry with CPU assistance disabled:
+./examples/qwen-exl3-2gpu-peer.sh --model-dir /path/to/qwen-4.05bpw --mtp-dir /path/to/mtp/rt --cpu off
 
 # 2 GPUs with lower pinned-RAM footprint (--resident peer: peer-owned experts live only in peer VRAM):
 ./examples/qwen-exl3-4bpw-resident-peer.sh --model-dir /path/to/qwen-4.05bpw --mtp-dir /path/to/mtp/rt
@@ -526,6 +528,12 @@ by default, and **you decide** whether to pass a lower-RAM flag based on `free -
   - Default `32K`–`64K` context works directly; `--expert-cache auto` fills the remaining VRAM
     (fitting ~`182/256` slots/layer on Qwen4-35B `3.05 bpw` and ~`123/256` slots/layer on `4.5 bpw`
     even with `--reserve 1700` for an attached monitor).
+- **Qwen3.8 on two GPUs with BAR1 P2P:** `--cpu auto` enables CPU assistance by
+  default with AVX-512BW, one slot and `--resident all`. With inline GPU hits,
+  the CPU handles up to four single-use experts per layer per verification window
+  when their weights would otherwise come from RAM. If decode stalls, slows down
+  or uses too much CPU, retry with **`--cpu off`**. This keeps BAR1 P2P enabled.
+  See [measurements on a Ryzen 9 7950X and two RX 7900 XTX cards](mistral_qwen_comparison/15_qwen38_decode_changes.md).
 - **Frequency-aware Cold-CPU + Adaptive Hot-GPU Cache on 1 GPU (`--cpu on` vs `--cpu off`):**
   - By default on 1 GPU when experts exceed VRAM, `STRATA_EXL3_SMART_HYBRID=1` combines **online
     GPU `LRU` cache adaptation** with **cold-expert CPU help**: when a layer's singleton misses
@@ -565,8 +573,8 @@ expert trellises in RAM with **zero extra RAM overhead and zero disk files**:
   (gate+up+down at the Qwen3.8 shape 2560/640, 1 token, 0 MiB cache) on a Ryzen 9 7950X capped
   to the AVX2 tier with `STRATA_EXL3_CPU_MAX_ISA=avx2` (not a Zen 2/3 measurement): 1 thread
   `1.30-1.44x` warm, `1.69-1.72x` cold at K4 and `1.95-2.42x` cold at K3; 8 threads `1.43-1.63x`
-  cold. Pass `--no-repack-in-memory` or `STRATA_QWEN_AVX2_SWZ2=0` to opt out, and keep native
-  weights (`--cpu off`) on 2-GPU Qwen.
+  cold. Pass `--no-repack-in-memory` or `STRATA_QWEN_AVX2_SWZ2=0` to opt out. Two-GPU
+  Qwen uses native weights even when the CPU assists with BAR1 P2P.
 - **Tencent Hy4-Flash EXL3:** `--expert-arena` (enabled by default) stages all 20,992
   routed experts in RAM. For the `3.08 bpw` checkpoint, **AVX-512BW CPUs (Zen 4/5)** stage
   **`Band-8`** (`resident Band-8 RAM arena`), while **AVX2 CPUs without AVX-512BW (Zen 2/3,

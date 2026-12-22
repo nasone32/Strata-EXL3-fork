@@ -627,8 +627,17 @@ trellis tiles in memory with **zero extra files on disk**:
   vs `--cpu off` (pure GPU SDMA) and show the user the prefill/decode compromise before locking in
   the launcher** (see Step 3.3). When all routed experts fit in GPU VRAM, RAM packing and the CPU
   tier are skipped automatically.
-- **Qwen4-35B-A3B & Qwen3.8-Flash-Next on 2 GPUs:** Keep native unrepacked weights with `--cpu off`
-  (`examples/qwen4-35b-exl3-2gpu-peer.sh` and `examples/qwen-exl3-2gpu-peer.sh` do this automatically).
+- **Qwen3.8-Flash-Next on 2 GPUs:** Start with the defaults in
+  `examples/qwen-exl3-2gpu-peer.sh`. With AVX-512BW, one slot, `--resident all`
+  and BAR1 P2P, `--cpu auto` enables CPU assistance. With inline GPU hits the CPU
+  can compute up to four single-use experts per layer per verification window
+  from native weights in RAM. Check `P2P active` at startup and the `cpu` count
+  in the decode VRAM hit report. Zero CPU rows are expected when all experts fit in VRAM.
+  **If generation stalls, slows down or causes excessive CPU load, retry with
+  `--cpu off`** using the same prompt and settings. Leave P2P on. Keep `--cpu off`
+  if it resolves the problem. AVX2-only hosts, `--resident peer`, `--resident 0`
+  and `--parallel 2` or higher keep GPU-only expert execution by default.
+- **Qwen4-35B-A3B on 2 GPUs:** Keep `--cpu off` as in `examples/qwen4-35b-exl3-2gpu-peer.sh`.
 - **Hy4-Flash (1 or 2 GPUs):** `--expert-arena` stages all 20,992 routed experts in RAM (`Band-8`
   on AVX-512BW, `AVX2-Swz2` on AVX2 for `3.08 bpw`, Native for `3.56 bpw`) with default-on
   `--expert-adapt`.

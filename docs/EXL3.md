@@ -822,11 +822,13 @@ environment variable, including `0`, still overrides a default):
   awaiting promotion. Set any switch to `0` to disable it. `STRATA_EXL3_PROF=1`
   prints ordered DMA waves and stale promotions at shutdown.
   See [two-card measurements and limitations](../mistral_qwen_comparison/15_qwen38_decode_changes.md).
-- **Optional CPU assistance with BAR1 P2P:** for Qwen3.8 with `--resident all`,
-  `--cpu on` and inline GPU hits, set `STRATA_EXL3_P2P_CPU_SINGLETONS=4`
-  to compute up to four cold, single-use experts per layer per verify window
-  on CPU. The default is zero; the maximum is eight. `--cpu off` disables it.
-  The peer graph stays active. Check `cpu` in the decode VRAM hit report.
+- **Qwen3.8 CPU assistance with BAR1 P2P:** for one slot with `--resident all`
+  and AVX-512BW, the launcher defaults to `STRATA_EXL3_P2P_CPU_SINGLETONS=4`.
+  With inline GPU hits, the CPU computes up to four cold, single-use experts per
+  layer per verify window. Set the quota to `0` to disable this path or tune it
+  up to `8`. `--cpu on` explicitly requests CPU assistance on other supported CPUs.
+  If decode stalls or slows down, try `--cpu off` while keeping BAR1 P2P enabled.
+  Check `cpu` in the decode VRAM hit report.
 - **Long-context serial prefill defaults:** 5-kernel fused WMMA MoE chain (`gather_h128_gate_up_f16`,
   paired `gate+up` WMMA, `postscale_silu_down_in_f16`, `row_tiles=4` at `>=56` rows, zero-scratch
   descriptor pointers, `stg_slots=12` 32-bank conflict-free 128-bit LDS + CTA scalar SRD `raw_buffer_load_b128`

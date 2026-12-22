@@ -442,7 +442,7 @@ def parser():
     p.add_argument("--resident", choices=("all", "peer", "0"),
                    default=os.environ.get("STRATA_EXL3_RESIDENT", "all"))
     p.add_argument("--cpu", choices=("auto", "on", "off"), default="auto",
-                   help="auto: one-GPU Qwen, MiMo, or NemoChonk with single-GPU RAM spill")
+                   help="auto: one-GPU Qwen, single-slot Qwen3.8 BAR1 P2P with AVX-512BW and --resident all, MiMo, or single-GPU NemoChonk with RAM spill")
     p.add_argument("--cpu-threads", type=int, help="CPU expert workers (default at most 8, NemoChonk at most 14)")
     p.add_argument("--cpu-experts", type=int, help="NemoChonk: maximum cold experts per MoE window (1..80)")
     p.add_argument("--aux-cpus", default=os.environ.get("STRATA_AUX_CPUS"),
@@ -916,7 +916,19 @@ def make_config(a):
         env = {"HIP_VISIBLE_DEVICES": ",".join(map(str, gpus))}
     else:
         cpu_key = "STRATA_MIMO_CPU_TIER" if a.family == "mimo" else "STRATA_EXL3_CPU_TIER"
-        cpu = a.cpu == "on" or (a.cpu == "auto" and (a.family == "mimo" or a.peer_device is None))
+        quota_key = "STRATA_EXL3_P2P_CPU_SINGLETONS"
+        p2p_mode = a.peer_p2p or os.environ.get("STRATA_EXL3_PEER_P2P", "auto")
+        peer_assist = (
+            a.family == "qwen" and not qwen4_moe and a.peer_device is not None
+            and a.resident == "all" and (parallel or 1) == 1 and not a.peer_prefill_pipe
+            and p2p_mode not in ("0", "off", "false")
+            and os.environ.get("STRATA_EXL3_PEER_DEVICE_OUT", "0") in ("", "0")
+            and os.environ.get("STRATA_EXL3_P2P_INLINE_HITS") != "0"
+        )
+        quota = os.environ.get(quota_key, "4")
+        cpu = a.cpu == "on" or (a.cpu == "auto" and (
+            a.family == "mimo" or a.peer_device is None or
+            (peer_assist and quota != "0" and experts.probe_avx512bw() is True)))
         if a.cpu == "auto" and cpu_key in os.environ:
             cpu = os.environ[cpu_key] != "0"
         env = {"HIP_VISIBLE_DEVICES": ",".join(map(str, gpus)),
@@ -1054,8 +1066,8 @@ def make_config(a):
                 env[k] = os.environ.get(k, v)
             if a.peer_device is not None and a.resident != "peer":
                 env["STRATA_EXL3_CPU_HYBRID_PEER"] = os.environ.get("STRATA_EXL3_CPU_HYBRID_PEER", "1")
-                if "STRATA_EXL3_P2P_CPU_SINGLETONS" in os.environ:
-                    env["STRATA_EXL3_P2P_CPU_SINGLETONS"] = os.environ["STRATA_EXL3_P2P_CPU_SINGLETONS"]
+                if peer_assist or quota_key in os.environ:
+                    env[quota_key] = quota
             if (a.peer_device is None and a.resident == "all" and not a.experts and not a.repack_in_memory
                     and bw_probe is False and experts.probe_avx2() is True):
                 env["STRATA_QWEN_AVX2_SWZ2"] = "0" if a.repack_in_memory is False else "memory"

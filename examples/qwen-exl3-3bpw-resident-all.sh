@@ -20,7 +20,7 @@ fi
 
 exec "$ROOT/run-peer.sh" \
     --expert-cache auto \
-    --gpu 0,1 --peer-device 1 --cpu off --resident all \
+    --gpu 0,1 --peer-device 1 --cpu auto --resident all \
     --max-context 250000 --prefill 8192 \
     --reserve 768 --peer-reserve 2048 \
     --spec 4 "$@"
