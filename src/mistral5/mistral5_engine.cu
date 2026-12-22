@@ -6987,17 +6987,14 @@ public:
         CK(cudaGetDeviceCount(&count));
         const bool use_peer = peer_dev >= 0 && peer_dev < count;
         const int probe_count = use_peer ? 2 : 1;
-        bool all_gfx1100 = true;
         for (int i = 0; i < probe_count; ++i) {
             const int dev = i == 0 ? 0 : peer_dev;
             CK(cudaSetDevice(dev));
             cudaDeviceProp prop{};
             CK(cudaGetDeviceProperties(&prop, dev));
-            const bool is_gfx1100 = strata::kernels::gfx_arch_is(prop.gcnArchName, "gfx1100");
             const bool is_wmma = strata::kernels::gfx_arch_is_rdna34_wmma(prop.gcnArchName);
             if (i == 0) wmma_dev0_ok = is_wmma;
             else wmma_dev1_ok = is_wmma;
-            all_gfx1100 = all_gfx1100 && is_gfx1100;
             std::fprintf(stderr, "mistral5: GDP_REG runtime probe device=%d arch=%s name=%s\n",
                          dev, prop.gcnArchName, prop.name);
         }
@@ -7005,7 +7002,8 @@ public:
 
         const char* reg = std::getenv("STRATA_M5_GDP_REG");
         const bool compatible = wmma_dev0_ok && (!use_peer || wmma_dev1_ok);
-        const bool fast_rdna = compatible && m5_opt("STRATA_M5_RDNA_FAST", all_gfx1100);
+        const bool fast_rdna = compatible && m5_opt("STRATA_M5_RDNA_FAST",
+            m5_opt("STRATA_EXL3_RDNA_FAST", true));
         graph_enabled = fast_rdna;
         dense6 = fast_rdna;
 

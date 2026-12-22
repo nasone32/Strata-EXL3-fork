@@ -3250,37 +3250,32 @@ int main(int argc, char** argv) {
         constexpr bool fast_defaults = true;
 #endif
         bool measured = fast_defaults && cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0;
-        bool gfx1100 = measured, both_xtx = devices == 2;
         for (int d = 0; measured && d < devices; ++d) {
             cudaDeviceProp p{};
             measured = cudaGetDeviceProperties(&p, d) == cudaSuccess &&
                        strata::kernels::gfx_arch_is_rdna34_wmma(p.gcnArchName);
-            gfx1100 = gfx1100 && measured && strata::kernels::gfx_arch_is(p.gcnArchName, "gfx1100");
-            both_xtx = both_xtx && std::strstr(p.name, "7900 XTX") && p.totalGlobalMem >= (23ull << 30);
         }
         if (fast_defaults && !measured) (void) cudaGetLastError();
         const char* band8 = strata::core::exl3_env("STRATA_QWEN_BAND8");
         const bool is_band8 = band8 && std::strcmp(band8, "0") != 0;
         const bool native_serial = o.layer_split.empty() && !is_band8;
-        using Model = strata::core::Exl3Gfx1100Model;
-        const auto model = !gfx1100 ? Model::Other :
+        using Model = strata::core::Exl3RdnaModel;
+        const auto model = !strata::core::exl3_rdna_updates(measured) ? Model::Other :
             strata::core::kCompiledGeometry.n_embd == 2048 ? Model::Qwen4 : Model::Qwen38;
         const auto defaults = strata::core::apply_exl3_fast_defaults(measured, native_serial, model);
 
-        const bool tested_pair = model == Model::Qwen4 && both_xtx && o.max_context == 65536 &&
-            o.prefill_chunk == 8192 && (use_df2 ? o.spec == 6 : o.spec == 3);
         q4_balance = measured && strata::core::kCompiledGeometry.n_embd == 2048 &&
-            native_serial && devices == 2 && o.serve && o.batch == 0 &&
-            o.peer_device == 1 && o.peer_p2p != 0 && !o.peer_prefill_pipe && !o.spec_split &&
+            native_serial && devices >= 2 && o.serve && o.batch == 0 &&
+            o.peer_device >= 1 && o.peer_device < devices && o.peer_p2p != 0 &&
+            !o.peer_prefill_pipe && !o.spec_split &&
             (o.peer_p2p > 0 || !strata::core::exl3_env("STRATA_EXL3_PEER_P2P")) &&
             !strata::core::exl3_flag("STRATA_EXL3_VERIFY_HITS", nullptr, false) &&
             !strata::core::exl3_flag("STRATA_EXL3_PEER_DEVICE_OUT", nullptr, false) &&
             !strata::core::exl3_env("STRATA_PEER_HOT") &&
-            o.peer_balance != 0 && (o.peer_balance != -1 || tested_pair);
-        if (o.peer_device == 1 && model == Model::Qwen4 && o.peer_balance != 0 && !q4_balance)
-            std::fprintf(stderr, "strata generate: peer balance skipped (%s); keeping original placement\n",
-                         !both_xtx && o.peer_balance == -1 ? "unmeasured GPU pair" :
-                         !tested_pair && o.peer_balance == -1 ? "unmeasured workload" : "incompatible configuration");
+            strata::core::exl3_balance_requested(o.peer_balance);
+        if (o.peer_device >= 1 && strata::core::kCompiledGeometry.n_embd == 2048 && o.peer_balance != 0 && !q4_balance)
+            std::fprintf(stderr, "strata generate: peer balance skipped (incompatible configuration); "
+                                 "keeping original placement\n");
         if (measured && !native_serial && o.layer_split.empty()) {
             for (const auto& [k, v] : {
                      std::pair{"STRATA_EXL3_PF_SMALL_WMMA_SILU", "1"},
@@ -6841,7 +6836,9 @@ retry_exl3_placement:
                     const char* res_env = std::getenv("STRATA_EXL3_RESIDENT");
                     const char* b8_env = std::getenv("STRATA_QWEN_BAND8");
                     const bool disk_b8 = b8_env && std::strcmp(b8_env, "1") == 0;
-                    if (!disk_b8 && free0 > rsv0 + all_exp_b) {
+                    const bool fits_primary = !disk_b8 && free0 > rsv0 + all_exp_b;
+
+                    if (fits_primary && !q4_balance) {
                         exl3_all_in_vram = true;
                         std::fprintf(stderr, "strata generate: all %lldx%lld routed experts (%.2f GiB) fit in primary "
                                              "GPU VRAM within reserve -> keeping 100%% in VRAM (0 GiB RAM expert arena)\n",
@@ -6875,9 +6872,8 @@ retry_exl3_placement:
                             const int target = (int) g.n_expert - ((int) g.n_expert * peer_percent + 50) / 100;
                             const size_t peer_need = (g.n_expert - target) * per_slot * 106 / 100;
                             int forward = 0, reverse = 0;
-                            if (q4_balance && exl3_slots < 0 && prim_fit > target &&
+                            if (q4_balance && exl3_slots < 0 && prim_fit >= target &&
                                 g.n_expert == 256 && K == 8 && profile.size() == (size_t) (g.n_expert * g.n_layers) &&
-                                all_exp_b > (16ull << 30) && all_exp_b < (18ull << 30) &&
                                 p_free > p_keep + peer_need &&
                                 cudaDeviceCanAccessPeer(&forward, prev_d, o.peer_device) == cudaSuccess && forward &&
                                 cudaDeviceCanAccessPeer(&reverse, o.peer_device, prev_d) == cudaSuccess && reverse) {
@@ -6899,6 +6895,10 @@ retry_exl3_placement:
                                          (long long) g.n_layers, (long long) g.n_expert);
                         }
                         (void) cudaSetDevice(prev_d);
+                    }
+                    if (fits_primary && !balanced) {
+                        exl3_peer_all_in_vram = false;
+                        exl3_all_in_vram = true;
                     }
 
                     if (!disk_b8 && !exl3_all_in_vram && !exl3_peer_all_in_vram &&

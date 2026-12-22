@@ -10,8 +10,9 @@ one or two AMD RDNA3/RDNA4 graphics cards (or NVIDIA on upstream GGUF paths) plu
   **[docs/AI_SETUP_EXL3_AMD.md](docs/AI_SETUP_EXL3_AMD.md)** — inspect the PC (`rocminfo`, `free -h`, `lscpu`), build
   `strata` (`-DSTRATA_QWEN4_35B=ON` into `build-qwen4-exl3-hip` for Qwen4-35B, or default into `build-hip-exl3` for
   Qwen3.8) or `strata-hy4` for the user's exact `gfx11*` or `gfx12*` target, and start on `127.0.0.1:8085` with the
-  clean launchers (all kernel, prefill, default Hadamard-rotated `--kv q8_0` on Qwen EXL3, automatic 100%-VRAM detection,
-  overflow-only peer placement, automatic C++ PCIe BAR1 P2P `--peer-p2p auto`, automatic long-context RAM KV streaming
+  clean launchers (all RDNA3/3.5/4 kernel, prefill, default Hadamard-rotated `--kv q8_0` on Qwen EXL3,
+  automatic 100%-VRAM detection, automatic Qwen4 50/50 two-GPU peer balancing `--peer-balance auto`,
+  automatic C++ PCIe BAR1 P2P `--peer-p2p auto`, automatic long-context RAM KV streaming
   `--kv-resident`, multi-slot `--parallel`, online `--expert-adapt`, and fast in-RAM Band-8/`Avx2Swz2` optimizations are
   enabled by default in C++ with zero disk repack files needed; use `--reserve 512` headless on Qwen4-35B,
   `--reserve 640` headless on Qwen3.8-Flash-Next, and `--reserve 1024` on tight 2-GPU Qwen3.8 or with

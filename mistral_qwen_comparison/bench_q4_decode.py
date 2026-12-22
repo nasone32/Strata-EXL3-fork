@@ -18,7 +18,7 @@ def run(a, case):
     cmd = [sys.executable, "tools/run_exl3.py", "--dry-run",
            "--engine-bin", str(bench.ROOT / "build-qwen4-exl3-hip/strata"),
            "--model-dir", str(a.model), "--gpu", "0,1" if cards == "2" else "0",
-           "--reserve", reserve, "--max-context", "65536", "--prefill", "8192",
+            "--reserve", reserve, "--max-context", str(a.max_context), "--prefill", str(a.prefill),
            "--reasoning-effort", "xhigh", "--parallel", "1"]
     if cards == "2":
         cmd += ["--peer-device", "1", "--peer-reserve", "1700" if draft == "df2" else "640", "--cpu", "off"]
@@ -30,6 +30,8 @@ def run(a, case):
         cmd += ["--peer-balance", balance[0]]
     cfg = json.loads(subprocess.check_output(cmd))["config"]
     env = cfg["env"]
+    if a.rdna_fast is not None:
+        env["STRATA_EXL3_RDNA_FAST"] = a.rdna_fast
     if draft == "df2":
         env.update(STRATA_EXL3_PEER_DEVICE_OUT="0", STRATA_EXL3_VERIFY_HITS="0")
     if kernels != "auto":
@@ -47,7 +49,7 @@ def run(a, case):
                 raise RuntimeError(f"Expected 128/128 with P2P; see {folder}/engine.log")
         for rep in range(a.repeats + 1):
             for task, prompt in enumerate(ids):
-                row = bench.serial(io, prompt, 65536 - len(prompt) - 8)
+                row = bench.serial(io, prompt, a.max_context - len(prompt) - 8)
                 assert row["output"][-1] in (248044, 248046)
                 print(json.dumps(dict(row, rep=rep, task=task)), file=f, flush=True)
                 if rep:
@@ -61,6 +63,9 @@ if __name__ == "__main__":
     parser.add_argument("--df2", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--max-context", type=int, default=65536)
+    parser.add_argument("--prefill", type=int, default=8192)
+    parser.add_argument("--rdna-fast", choices=("0", "1"))
     parser.add_argument("--check-equal", action="store_true", help="require an active 128/128 P2P placement")
     parser.add_argument("cases", nargs="+", help="draft-cards-kernels-reserve-inline[-balance]")
     args = parser.parse_args()

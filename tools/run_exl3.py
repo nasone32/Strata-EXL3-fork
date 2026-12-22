@@ -434,7 +434,7 @@ def parser():
     p.add_argument("--peer-p2p", choices=("off", "auto", "on"), default=None,
                    help="PCIe BAR1 peer-to-peer decode mode (default: engine auto probe)")
     p.add_argument("--peer-balance", metavar="auto|on|off|PERCENT",
-                   help="Qwen4: auto tries 50/50 on tested pairs, on tries 50/50, off uses overflow, or set peer share 1..75")
+                   help="Qwen4: auto (default) tries 50/50 on compatible 2-GPU RDNA3/4 pairs, on tries 50/50, off uses overflow, or set peer share 1..75")
     p.add_argument("--enable-p2p", dest="peer_p2p", action="store_const", const="auto",
                    help="alias for --peer-p2p auto")
     p.add_argument("--peer-prefill-pipe", action="store_true",

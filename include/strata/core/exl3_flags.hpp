@@ -45,10 +45,18 @@ inline std::vector<std::string> apply_exl3_defaults() {
     return set;
 }
 
-enum class Exl3Gfx1100Model { Other, Qwen38, Qwen4 };
+enum class Exl3RdnaModel { Other, Qwen38, Qwen4 };
+
+inline bool exl3_rdna_updates(bool compatible) {
+    return compatible && exl3_flag("STRATA_EXL3_RDNA_FAST", nullptr, true);
+}
+
+inline bool exl3_balance_requested(int mode) {
+    return mode != 0 && (mode != -1 || exl3_flag("STRATA_EXL3_RDNA_FAST", nullptr, true));
+}
 
 inline std::vector<std::string> apply_exl3_fast_defaults(bool rdna34, bool native_serial = false,
-                                                        Exl3Gfx1100Model model = Exl3Gfx1100Model::Other) {
+                                                        Exl3RdnaModel model = Exl3RdnaModel::Other) {
     std::vector<std::string> changed;
     if (!rdna34) return changed;
     const std::pair<const char*, const char*> defaults[] = {
@@ -102,10 +110,10 @@ inline std::vector<std::string> apply_exl3_fast_defaults(bool rdna34, bool nativ
         changed.emplace_back(key);
     };
     for (const auto& [key, value] : defaults) set_default(key, value);
-    if (model != Exl3Gfx1100Model::Other) {
+    if (model != Exl3RdnaModel::Other) {
         set_default("STRATA_Q8_SPLIT_SUM", "1");
         set_default("STRATA_GR_DOWN_CACHED", "1");
-        if (native_serial && model == Exl3Gfx1100Model::Qwen38) {
+        if (native_serial && model == Exl3RdnaModel::Qwen38) {
             set_default("STRATA_EXL3_P2P_ORDERED_DMA", "1");
             set_default("STRATA_EXL3_P2P_PROTECT_PROMOS", "1");
         }

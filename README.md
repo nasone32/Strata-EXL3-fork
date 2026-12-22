@@ -226,16 +226,18 @@ scripts are in the root directory and in [`examples/`](examples/README.md).
   in fast in-RAM `Band-8` (AVX-512BW) or `Avx2Swz2` (AVX2) with CPU singleton-miss help (or pass
   `--resident 0` on 16–32 GB RAM PCs to stream from SSD).
 - **Qwen4 two-GPU placement (`--peer-balance auto|on|off|PERCENT`):** List the primary first
-  (`--gpu 0,1 --peer-device 1`). `off` fills GPU 0 first and sends only overflow to GPU 1.
-  `auto` (default) tries a **50/50 split** on two RX 7900 XTX cards with 4.5 bpw,
-  one slot, `--max-context 65536 --prefill 8192`, MTP spec 3 or DFlash2 spec 6.
-  Other configurations, including mismatched cards, keep overflow placement.
-  `on` tries the same 128/128 split on other supported RDNA3/4 pairs.
-  A number from `1` to `75` requests
+  (`--gpu 0,1 --peer-device 1`). `auto` (default) tries a **50/50 split (128/128 experts per layer)**
+  on any compatible two-GPU RDNA3/3.5/4 pair (single slot, BAR1 P2P, automatic cache sizing,
+  complete expert profile), including when GPU 0 alone could hold all experts.
+  `off` fills GPU 0 first and sends only overflow to GPU 1.
+  `on` explicitly requests the 50/50 split; a number from `1` to `75` requests
   a percentage of experts per layer on GPU 1, rounded to the nearest expert.
   The profile selects which experts each GPU holds. The split stays fixed during
   decode, so the percentage of routed work can differ. For a slower
   peer compare `--peer-balance 30` with `--peer-balance off` on your workload.
+  All Qwen3.8, Qwen4 and NemoChonk RDNA3/3.5/4 optimizations default on across
+  supported `gfx11*`/`gfx12*` WMMA targets (measured on RX 7900 XTX; set
+  `STRATA_EXL3_RDNA_FAST=0` to opt out).
   Balancing requires automatic cache sizing, a complete expert profile, BAR1 P2P
   and room for all experts across both cards within the VRAM reserves. If the
   requested split cannot fit, the peer allocation fails or the P2P probe fails,
@@ -664,8 +666,8 @@ For GPU encoding and troubleshooting, see the [AMD setup guide](docs/AI_SETUP_EX
 Omit Qwen's `--resident`, `--expert-cache`, `--experts`, repacking,
 PLE, QSA, control-vector and external drafter options. For two GPUs use
 `--peer-device 1` instead of `--layer-split`, `--peer-slots` or `--peer-prefill-pipe`.
-Expert parallelism is selected automatically on a compatible `gfx1100`
-pair and requires a working peer link. `--peer-p2p auto` checks
+Expert parallelism is selected automatically on a compatible RDNA3/3.5/4
+(`gfx11*`/`gfx12*`) pair and requires a working peer link. `--peer-p2p auto` checks
 both directions; `on` still requires verified transfers.
 
 Explicit flags override legacy `STRATA_M5_KV_Q8` and `STRATA_M5_MTP` settings.

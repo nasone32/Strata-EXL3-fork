@@ -140,7 +140,7 @@ If an integrated GPU (`gfx1036` on Ryzen 7000/9000 CPUs) appears as ROCm device 
   decode) **and show the user the measured performance and RAM compromise** so they can pick their
   preferred mode.
 
-### 2. Multi-GPU PCIe slot ordering (`x16` main, `x4` peer), Overflow-Only Peer & BAR1 P2P
+### 2. Multi-GPU PCIe slot ordering (`x16` main, `x4` peer), Peer Balancing & BAR1 P2P
 
 - If different PCIe slot speeds are present, **always assign the GPU in the fastest slot
   (e.g. CPU-attached `x16`) as the main/primary GPU** (first in `--gpu`), and **assign the
@@ -149,24 +149,32 @@ If an integrated GPU (`gfx1036` on Ryzen 7000/9000 CPUs) appears as ROCm device 
 - Check the full upstream PCIe bridge path in Step 1 (`current_link_width` all the way to
   the root port): `rocm-smi` often reports endpoint capability `x16` even when an upstream
   chipset bridge restricts the slot to `x4`.
-- **Qwen4-35B `4.5 bpw` expert placement (`--peer-balance auto|on|off|PERCENT`):**
-  - Omit the option for `auto`. With two RX 7900 XTX cards, one slot,
-    `--max-context 65536 --prefill 8192`, it tries **50/50 (128 experts per layer
-    on each GPU)** for both MTP `--spec 3` and DFlash2 `--spec 6`.
-    Other setups, including mismatched GPUs, keep the original overflow placement.
-  - `on` tries the same 50/50 split on other supported RDNA3/4 pairs.
-    `off` fills GPU 0 first and sends only overflow to GPU 1.
-  - `--peer-balance 50` explicitly requests the same split as `on`. A number from `1` to
+- **Qwen4-35B expert placement (`--peer-balance auto|on|off|PERCENT`):**
+  - Omit the option for `auto` (default). On any compatible two-GPU RDNA3/3.5/4 pair
+    (single slot, BAR1 P2P, automatic cache sizing, complete expert profile), `auto`
+    automatically tries a **50/50 split (128 experts per layer on each GPU)** whenever
+    both cards have enough VRAM within reserves — including when GPU 0 alone could hold
+    all experts (measured on `2× RX 7900 XTX` at both `65K/8192` and `16K/2048` with
+    MTP and DFlash2).
+  - `off` disables balancing (fills GPU 0 first and sends only overflow to GPU 1).
+    `on` and `--peer-balance 50` explicitly request the 50/50 split. A number from `1` to
     `75` requests the percentage of experts per layer on GPU 1, rounded to the nearest
     expert. When all experts fit across both GPUs, this assignment stays fixed
     during decode. GPU 0 keeps the hottest ranks from the startup profile.
     Equal expert counts do not guarantee equal work. For a slower peer, benchmark
     `--peer-balance 30` against `off` with the same
     prompts, drafter and context before selecting a setting.
-  - Use automatic cache sizing, the complete expert profile, the usual top-8 routing,
-    `--resident all`, one slot and BAR1 P2P. Keep both VRAM reserves intact. If all
-    experts already fit on GPU 0, the peer can stay idle. If the split cannot fit,
-    allocation fails or P2P is unavailable, the engine uses the original placement.
+  - All recent Qwen3.8, Qwen4 and NemoChonk RDNA3/3.5/4 decode/prefill optimizations
+    (split MMVQ reductions, cached GR down projection, ordered P2P DMA, scratch
+    promotion protection, NemoChonk HIP Graphs, native Dense6, wave2 GDP, and shared-expert
+    overlap) are **enabled automatically by default on every supported RDNA3, RDNA3.5 and
+    RDNA4 WMMA target** (`gfx1100`, `gfx1101`, `gfx1102`, `gfx1103`, `gfx1150`, `gfx1151`,
+    `gfx1200`, `gfx1201`). Maintainer benchmarks were measured on RX 7900 XTX (`gfx1100`);
+    set `STRATA_EXL3_RDNA_FAST=0` (or per-kernel `=0` switches) to opt out if an unmeasured
+    card needs the previous path.
+  - Keep both VRAM reserves intact. If all experts already fit on GPU 0, the peer can
+    stay idle in overflow mode (`--peer-balance off`). If the 50/50 split cannot fit,
+    allocation fails or P2P is unavailable, the engine falls back to the original placement.
     Check `Qwen4 P2P balance`, `peer subset` and `P2P active` in the startup log,
     then check `peer summary` for actual routed rows at shutdown.
 - **Direct PCIe BAR1 P2P is enabled by default (`--peer-p2p auto`, alias `--enable-p2p`)**
@@ -517,18 +525,19 @@ and spec 4. For a longer session, append `--max-context 500000
 - One GPU: use `--gpu 0` and omit peer flags. Two GPUs: `--peer-device 1`
   indexes the visible pair. Omit `--layer-split`, `--peer-slots` and
   `--peer-prefill-pipe`. Automatic expert parallelism requires a compatible
-  `gfx1100` pair and bidirectional P2P. Omit `--peer-p2p off` on two GPUs.
+  RDNA3/3.5/4 pair (`gfx1100`–`gfx1151`, `gfx1200`–`gfx1201`) and bidirectional
+  P2P. Omit `--peer-p2p off` on two GPUs.
   The examples reserve 640 MiB on the headless primary and 1700 MiB on
   the display peer. Pass `--reserve 1700` for a display primary. The
   generic launcher defaults to `2048/4096` MiB. Check `M5EP` or
   `M5EP_CACHE` on startup. If peer access fails, use the one-GPU script.
-- The optimized NemoChonk path defaults on for `gfx1100`. On other supported
-  RDNA3, RDNA3.5 and RDNA4 WMMA targets, set `STRATA_M5_RDNA_FAST=1` to
-  try the same kernel group, including expert parallelism for a compatible
-  peer. Both devices must support the path and bidirectional P2P. The
-  [single-GPU](../mistral_qwen_comparison/22_nemochonk_single_gpu.md) and
+- The optimized NemoChonk path (HIP Graph, native Dense6, wave2 GDP, MoE
+  multi-row, kernel fusion, and automatic 2-GPU EP + shared-expert overlap)
+  defaults on for all supported RDNA3, RDNA3.5 and RDNA4 WMMA targets. Set
+  `STRATA_M5_RDNA_FAST=0` (or `STRATA_EXL3_RDNA_FAST=0`) to opt out if needed.
+  The [single-GPU](../mistral_qwen_comparison/22_nemochonk_single_gpu.md) and
   [dual-GPU](../mistral_qwen_comparison/21_nemochonk_two_gpu_defaults.md)
-  measurements are from RX 7900 XTX cards only.
+  measurements are from RX 7900 XTX (`gfx1100`) cards only.
 - Experimental two-GPU option: `--peer-prefill-borrow on` (native engine:
   `STRATA_M5_EP_BORROW=1`). For chunks above 1024, if static placement
   fails with the full prompt workspace, the engine can temporarily reuse
