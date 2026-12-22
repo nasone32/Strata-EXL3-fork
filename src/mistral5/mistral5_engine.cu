@@ -20,6 +20,7 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/kernels/exl3_arena_layout.hpp"
 #include "m5_retention.hpp"
+#include "m5_ep_borrow.hpp"
 #include "m5_cpu.hpp"
 #include "m5_adaptive_mtp.hpp"
 #if defined(STRATA_WMMA_GFX11)
@@ -2772,6 +2773,11 @@ __global__ void __launch_bounds__(256) k_m5_ep_reduce(const float* routes, const
     sum[dst] = acc;
 }
 
+__global__ void k_m5_ep_copy_k_input(const float* src, float* dst) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    reinterpret_cast<float4*>(dst)[i] = reinterpret_cast<const float4*>(src)[i];
+}
+
 struct M5EpBell { uint32_t incoming, seq, failed, routes; };
 
 __global__ void __launch_bounds__(32) k_m5_ep_signal(M5EpBell* local, M5EpBell* remote, bool primary) {
@@ -3255,6 +3261,7 @@ struct ConnW {
     float* norm = nullptr;
 };
 struct GdpW {
+    MatW peer_k;
     MatW wq, wk, wv, wo_gate, wo;
     BF16Mat w_decay;
     BF16Mat w_beta;
@@ -3292,6 +3299,8 @@ struct DsaW {
 };
 struct DenseW { MatW w1, w2; };
 struct MoeW {
+    int loan_layer = -1;
+    Exl3MatDev* loan_tables[2] = {};
     uint8_t* peer_mask = nullptr;
     Exl3MatDev *peer_w1 = nullptr, *peer_w2 = nullptr;
     MatW shared_w1, shared_w2;
@@ -3741,6 +3750,67 @@ struct M5GttBuffer {
         dev = dp;
         bytes = need;
         mmap_reg = false;
+    }
+};
+
+struct EpLoan {
+    UploadArena host;
+    uint8_t* scratch = nullptr;
+    uint8_t* weights = nullptr;
+    size_t stripe = 0;
+    cudaStream_t dma = nullptr;
+    cudaEvent_t ready[2] = {}, consumed[2] = {};
+    int dev = 0;
+
+    void release() {
+        if (dma) {
+            (void)cudaSetDevice(dev);
+            (void)cudaStreamSynchronize(dma);
+            for (int i : {0, 1}) {
+                if (ready[i]) (void)cudaEventDestroy(ready[i]);
+                if (consumed[i]) (void)cudaEventDestroy(consumed[i]);
+            }
+            (void)cudaStreamDestroy(dma);
+            dma = nullptr;
+        }
+        host.release();
+    }
+    ~EpLoan() { release(); }
+
+    void init(UploadArena& ar, size_t permanent, size_t bytes, size_t stride) {
+        dev = ar.dev;
+        stripe = stride;
+        scratch = static_cast<uint8_t*>(ar.alloc(permanent + bytes));
+        weights = scratch + permanent;
+        CK(cudaSetDevice(dev));
+
+        host.mapped = true;
+        host.dev = -1;
+        CK(cudaHostAlloc((void**)&host.host_base, bytes, cudaHostAllocPortable));
+        host.base = host.host_base;
+        host.cap = bytes;
+        CK(cudaStreamCreateWithFlags(&dma, cudaStreamNonBlocking));
+        for (int i : {0, 1}) {
+            CK(cudaEventCreateWithFlags(&ready[i], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&consumed[i], cudaEventDisableTiming));
+        }
+    }
+
+    uint8_t* bank(int layer) const { return weights + host.cap - (2 - (layer & 1)) * stripe; }
+    void stage(int layer) {
+        const size_t off = size_t(layer) * stripe;
+        if (off >= host.cap) return;
+        const int i = layer & 1;
+        CK(cudaStreamWaitEvent(dma, consumed[i], 0));
+        CK(cudaMemcpyAsync(bank(layer), host.host_base + off, stripe, cudaMemcpyHostToDevice, dma));
+        CK(cudaEventRecord(ready[i], dma));
+    }
+    void finish_layer(int layer, cudaStream_t compute) {
+        CK(cudaEventRecord(consumed[layer & 1], compute));
+        stage(layer + 2);
+    }
+    void restore(cudaStream_t compute) {
+        CK(cudaMemcpyAsync(weights, host.host_base, host.cap, cudaMemcpyHostToDevice, compute));
     }
 };
 
@@ -4642,6 +4712,10 @@ public:
 
     std::vector<BlockW> blocks;
     UploadArena arena0, arena1, arena_host;
+    EpLoan ep_loan[2];
+    int ep_perm_rows = 0;
+    bool ep_borrowed = false;
+    int ep_loan_width[2] = {};
     std::unique_ptr<LoaderBatch> batch0, batch1;
     cudaStream_t stream0 = nullptr, stream1 = nullptr;
     cudaEvent_t ev[2] = {nullptr, nullptr};
@@ -4666,12 +4740,16 @@ public:
     bool wave_grouped = false, ep_reduce = false;
     bool wave_gdp = false, batch_head = false;
     bool dense_p8 = false;
+    bool dense_native = false;
+    bool gdp_wave2 = false, ep_shared_overlap = false;
     bool batch_dense = false, tiled_attn = false, fast_index = false, adaptive_mtp = false;
     bool moe_mr = false;
     bool fuse_kernels = false;
     M5GdpSnapPtrs* gdp_snap_table_[2] = {nullptr, nullptr};
     int gdp_snap_count_[2] = {0, 0};
     bool expert_parallel = false;
+    bool mirror_k = false;
+    float *peer_k_input = nullptr, *main_k_result = nullptr;
     int ep_cut = 0;
     M5EpBell *ep_main = nullptr, *ep_peer = nullptr, *ep_host = nullptr;
     bool ep_replay = false;
@@ -4932,6 +5010,13 @@ public:
         (void)count;
     }
     ~Mistral5Engine() {
+
+        for (auto& loan : ep_loan) {
+            if (!loan.dma) continue;
+            (void)cudaSetDevice(loan.dev);
+            (void)cudaStreamSynchronize(stream_of_dev(loan.dev));
+            loan.release();
+        }
         if (pf_dma) {
             (void)cudaSetDevice(0);
             (void)cudaStreamSynchronize(pf_dma);
@@ -5020,6 +5105,8 @@ public:
             (void)cudaSetDevice(dev_list[i]);
             if (i && ep_peer) (void)cudaFree(ep_peer);
             if (!i && ep_main) (void)cudaFree(ep_main);
+            if (i && peer_k_input) (void)cudaFree(peer_k_input);
+            if (!i && main_k_result) (void)cudaFree(main_k_result);
         }
         for (auto* w : {&ws0, &ws2}) {
             if (w->pinned_logprob_rows) (void)cudaFreeHost(w->pinned_logprob_rows);
@@ -5884,6 +5971,10 @@ public:
         for (const auto& b : cfg.blocks) sub_to_block[b.sublayer] = b.block_idx;
         std::vector<size_t> blk(cfg.blocks.size(), 0);
         std::vector<size_t> expert_bytes(cfg.num_experts, 0);
+        const bool try_loan = expert_parallel && prefill_borrow_enabled && prefill_chunk > 1024 &&
+            !expert_cache_requested && !expert_cache_slots_override_ &&
+            m5_opt("STRATA_M5_EP_BORROW", false);
+        std::vector<size_t> slots(try_loan ? cfg.blocks.size() * cfg.num_experts : 0);
         size_t embed_b = 0, out_b = 0, final_b = 0;
         for (const auto& kv : ck.weight_map()) {
             const std::string& name = kv.first;
@@ -5897,8 +5988,12 @@ public:
                 auto it = sub_to_block.find(s);
                 if (it != sub_to_block.end()) {
                     blk[it->second] += ub;
-                    if (expert_parallel && name.compare(p, 9, ".experts.") == 0)
-                        expert_bytes.at(std::stoul(name.substr(p + 9))) += ub;
+                    if (expert_parallel && name.compare(p, 9, ".experts.") == 0) {
+                        const auto e = std::stoul(name.substr(p + 9));
+                        expert_bytes.at(e) += ub;
+                        if (try_loan)
+                            slots.at(it->second * cfg.num_experts + e) += strata::kernels::Exl3ArenaLayout::align(ub);
+                    }
                 }
             } else if (name == "tok_embeddings.int8_w32" || name == "tok_embeddings.int8_w32_scales") {
                 embed_b += ub;
@@ -6082,11 +6177,95 @@ public:
                         ep_cut_lo = ep_cut;
                         ep_cut_hi = cfg.num_experts;
                         arena0.init_gpu(0, primary);
-                        arena1.init_gpu(peer_dev, peer);
+
+                        constexpr size_t mirror_bytes = 32ull * (192 * 576 * 192 + 32768);
+                        if (m5_opt("NEMO_PEER_K", false) && graph_enabled && fuse_kernels && dense6 &&
+                            !dump_layer0 && cfg.n_gdp == 32 && cap0 - primary >= (1ull << 20) &&
+                            cap1_ep - peer >= mirror_bytes + (1ull << 20)) {
+                            try {
+                                arena1.init_gpu(peer_dev, peer + mirror_bytes);
+                                CK(hipExtMallocWithFlags((void**)&peer_k_input, 3 * 3072 * sizeof(float), hipDeviceMallocUncached));
+                                CK(cudaSetDevice(0));
+                                CK(hipExtMallocWithFlags((void**)&main_k_result, 3 * 9216 * sizeof(float), hipDeviceMallocUncached));
+                                mirror_k = true;
+                            } catch (const std::exception& e) {
+                                CK(cudaSetDevice(peer_dev));
+                                if (peer_k_input) (void)cudaFree(peer_k_input);
+                                peer_k_input = nullptr;
+                                arena1.release();
+                                (void)cudaGetLastError();
+                                std::fprintf(stderr, "M5EP K mirror unavailable: %s\n", e.what());
+                            }
+                        }
+                        if (!mirror_k) arena1.init_gpu(peer_dev, peer);
+                        CK(cudaSetDevice(peer_dev));
                         std::fprintf(stderr, "M5EP primary=%d peer=%d experts/layer, weights=%.2f+%.2f GiB (%s)\n",
                                      ep_cut, cfg.num_experts - ep_cut, primary / 1073741824., peer / 1073741824.,
                                      force_ep ? "forced" : "auto");
                         return 0;
+                    }
+
+                    if (try_loan && cap0 > 1 && cap1_ep > 1) {
+                        int layers = 0;
+                        size_t slot = 0;
+                        bool uniform = true;
+                        for (size_t b = 0; b < cfg.blocks.size(); ++b) {
+                            if (cfg.blocks[b].ffn != 2) continue;
+                            ++layers;
+                            for (int e = 0; e < cfg.num_experts; ++e) {
+                                const size_t bytes = slots[b * cfg.num_experts + e];
+                                if (!slot) slot = bytes;
+                                uniform &= bytes && bytes == slot;
+                            }
+                        }
+                        size_t routed = 0;
+                        for (size_t bytes : expert_bytes) {
+                            uniform &= bytes == slot * layers;
+                            routed += bytes;
+                        }
+                        const size_t tables = size_t(layers) * 2 *
+                            strata::kernels::Exl3ArenaLayout::align(cfg.num_experts * sizeof(Exl3MatDev));
+                        const size_t base[2] = {embed_b + total_blk - routed + tables,
+                            out_b + final_b + mtp_b + tables * 2 + size_t(layers) * 4096};
+                        const size_t full[2] = {ws0_carve_T, ws1_carve_T};
+                        const size_t caps[2] = {cap0 + full[0], cap1_ep + full[1]};
+                        for (int rows = 1024; uniform && rows >= 8; rows /= 2) {
+                            const size_t perm[2] = {carve_ws(dummy_ws, nullptr, rows, true, false),
+                                                    carve_ws(dummy_ws, nullptr, rows, false, true)};
+                            const auto plan = plan_ep_borrow(layers, cfg.num_experts, slot, base, caps, perm, full);
+                            if (!plan.cut) continue;
+                            const size_t host = plan.payload[0] + plan.payload[1];
+                            const size_t need = host + gtt_kv_need_bytes(kv_resident);
+                            try {
+                                const auto opts = strata::kernels::exl3_resident_host_options(need);
+                                if (opts.available_bytes < need + opts.headroom_bytes ||
+                                    (opts.max_gpu_register_bytes && opts.max_gpu_register_bytes < need))
+                                    throw std::runtime_error("insufficient host headroom");
+                                arena0.init_gpu(0, plan.arena[0]);
+                                arena1.init_gpu(peer_dev, plan.arena[1]);
+                                for (int d : {0, 1}) {
+                                    ep_loan[d].init(d ? arena1 : arena0, perm[d], plan.payload[d], plan.stripe[d]);
+                                    ep_loan_width[d] = plan.width[d];
+                                }
+                            } catch (const std::exception& e) {
+                                for (auto& loan : ep_loan) loan.release();
+                                arena0.release();
+                                arena1.release();
+                                (void)cudaGetLastError();
+                                CK(cudaSetDevice(0));
+                                std::fprintf(stderr, "M5EP_BORROW allocation skipped: %s\n", e.what());
+                                break;
+                            }
+                            ep_perm_rows = rows;
+                            ep_cut_lo = ep_cut = plan.cut;
+                            ep_cut_hi = cfg.num_experts;
+                            std::fprintf(stderr, "M5EP_BORROW primary=%d peer=%d permanent_rows=%d "
+                                         "borrowed=%d+%d experts/layer pinned=%.2f GiB graph=%d\n",
+                                         ep_cut, cfg.num_experts - ep_cut, rows, plan.width[0], plan.width[1],
+                                         host / 1073741824., int(graph_enabled));
+                            return 0;
+                        }
+                        std::fprintf(stderr, "M5EP_BORROW unavailable; using original EP planner\n");
                     }
 
                     if (!expert_cache_explicit_off) {
@@ -6825,15 +7004,21 @@ public:
         CK(cudaSetDevice(0));
 
         const char* reg = std::getenv("STRATA_M5_GDP_REG");
-        graph_enabled = all_gfx1100;
-        dense6 = all_gfx1100;
-        moe_mr = all_gfx1100;
-        fuse_kernels = all_gfx1100;
-        expert_parallel = use_peer && peer_dev > 0 && all_gfx1100;
+        const bool compatible = wmma_dev0_ok && (!use_peer || wmma_dev1_ok);
+        const bool fast_rdna = compatible && m5_opt("STRATA_M5_RDNA_FAST", all_gfx1100);
+        graph_enabled = fast_rdna;
+        dense6 = fast_rdna;
+
+        dense_native = fast_rdna;
+        moe_mr = fast_rdna;
+        fuse_kernels = fast_rdna;
+        expert_parallel = use_peer && peer_dev > 0 && fast_rdna;
+        gdp_wave2 = m5_opt("STRATA_M5_GDP_WAVE2", fast_rdna);
+        ep_shared_overlap = m5_opt("STRATA_M5_EP_SHARED_OVERLAP", expert_parallel);
         const char* reason = nullptr;
         if (!reg) {
-            gdp_reg = all_gfx1100;
-            reason = gdp_reg ? "unset: gfx1100 auto-on" : "unset: non-gfx1100 auto-off";
+            gdp_reg = fast_rdna;
+            reason = gdp_reg ? "RDNA fast path enabled" : "RDNA fast path disabled";
         } else if (std::strcmp(reg, "0") == 0) {
             gdp_reg = false;
             reason = "explicit STRATA_M5_GDP_REG=0 opt-out";
@@ -7064,6 +7249,7 @@ public:
         ep_adapt = m5_opt("STRATA_M5_EP_ADAPT", true);
         batch_head = m5_opt("STRATA_M5_BATCH_HEAD", true);
         dense_p8 = m5_opt("STRATA_M5_DENSE6_P8", true);
+        dense_native = m5_opt("STRATA_M5_DENSE6_NATIVE", dense_native);
         batch_dense = m5_opt("STRATA_M5_BATCH_DENSE", true);
         tiled_attn = m5_opt("STRATA_M5_TILED_ATTN", true);
         compact_dsa = m5_opt("STRATA_M5_COMPACT_DSA", true);
@@ -7188,6 +7374,7 @@ public:
             batch1 = std::make_unique<LoaderBatch>();
             batch1->init(dev_list[1], stream1, 32ull << 20);
         }
+        int loan_layer = 0;
 
         {
             UploadArena& ar = arena0;
@@ -7229,6 +7416,11 @@ public:
                 g.wk = load_exl3(pfx + "attention.wk", ar);
                 g.wv = load_exl3(pfx + "attention.wv", ar);
                 g.wo_gate = load_exl3(pfx + "attention.wo_gate", ar);
+
+                if (mirror_k && g.wq.nj == 192 && g.wk.nj == 576 && g.wv.nj == 288 && g.wo_gate.nj == 96 &&
+                    g.wq.ki == 192 && g.wk.ki == 192 && g.wv.ki == 192 && g.wo_gate.ki == 192 &&
+                    g.wq.words == 96 && g.wk.words == 96 && g.wv.words == 96 && g.wo_gate.words == 96)
+                    g.peer_k = load_exl3(pfx + "attention.wk", arena1);
                 g.wo = load_exl3(pfx + "attention.wo", ar);
                 upload_bf16_from(pfx + "attention.w_decay.weight", ar, g.w_decay);
                 upload_bf16_from(pfx + "attention.w_beta.weight", ar, g.w_beta);
@@ -7277,9 +7469,13 @@ public:
                 m.shared_w1 = load_exl3(pfx + "shared_experts.w1", ar);
                 m.shared_w2 = load_exl3(pfx + "shared_experts.w2", ar);
                 std::vector<Exl3MatDev> h1(cfg.num_experts), h2(cfg.num_experts);
+                if (ep_perm_rows) m.loan_layer = loan_layer++;
                 for (int e = 0; e < cfg.num_experts; ++e) {
                     const std::string eb = pfx + "experts." + std::to_string(e) + ".";
-                    UploadArena& owner = expert_parallel
+                    const int d = e < ep_cut_lo ? 0 : 1;
+                    const bool backed = ep_perm_rows && e < (d ? ep_cut_hi : ep_cut_lo) &&
+                        e >= (d ? ep_cut_hi : ep_cut_lo) - ep_loan_width[d];
+                    UploadArena& owner = backed ? ep_loan[d].host : expert_parallel
                         ? (e < ep_cut_lo ? arena0 : (e < ep_cut_hi ? arena1 : arena_host))
                         : expert_ar;
                     MatW w1 = load_exl3(eb + "w1", owner);
@@ -7290,6 +7486,30 @@ public:
                     }
                     h1[e] = w1.dev();
                     h2[e] = w2.dev();
+                    if (backed) {
+                        auto& loan = ep_loan[d];
+                        for (auto* mat : {&h1[e], &h2[e]})
+                            relocate_expert(*mat, loan.host.host_base, loan.weights);
+                    }
+                }
+                if (ep_perm_rows) {
+                    for (int d : {0, 1}) {
+                        auto& loan = ep_loan[d];
+                        const size_t off = size_t(m.loan_layer) * loan.stripe;
+                        if (loan.host.used != off + loan.stripe)
+                            throw std::runtime_error("mistral5: EP loan stripe size mismatch");
+                        const size_t bytes = cfg.num_experts * sizeof(Exl3MatDev);
+                        auto& store = d ? arena1 : arena0;
+                        m.loan_tables[d] = static_cast<Exl3MatDev*>(store.alloc(2 * bytes));
+                        const int end = d ? ep_cut_hi : ep_cut_lo;
+                        for (int j : {0, 1}) {
+                            auto table = j ? h2 : h1;
+                            for (int e = end - ep_loan_width[d]; e < end; ++e)
+                                relocate_expert(table[e], loan.weights + off, loan.bank(m.loan_layer));
+                            batch_of_store(store.dev)->push_bytes(m.loan_tables[d] + j * cfg.num_experts,
+                                                                  table.data(), bytes);
+                        }
+                    }
                 }
                 void* p = nullptr;
                 m.experts_w1 = (Exl3MatDev*)ar.alloc(h1.size() * sizeof(Exl3MatDev), &p);
@@ -7314,6 +7534,11 @@ public:
                 }
             }
         }
+        if (m5_opt("NEMO_PEER_K", false)) {
+            int mirrored = 0;
+            for (const auto& b : blocks) if (b.spec.mixer == 1 && b.gdp.peer_k.tr) ++mirrored;
+            std::fprintf(stderr, "M5EP K mirrors=%d\n", mirrored);
+        }
         finalize_expert_cache(arena0, ec_ki1, ec_nj1, ec_words1, ec_ki2, ec_nj2, ec_words2);
 
         {
@@ -7328,6 +7553,13 @@ public:
         if (use_mtp) load_mtp();
         if (batch0) batch0->flush();
         if (batch1) batch1->flush();
+        if (ep_perm_rows) {
+            for (int d : {0, 1}) {
+                CK(cudaSetDevice(dev_list[d]));
+                ep_loan[d].restore(stream_of_dev(dev_list[d]));
+            }
+            sync_all_devs();
+        }
 
         alloc_workspace(ws0, dev_list[0]);
         if (n_dev == 2) alloc_workspace(ws2, dev_list[1]);
@@ -7523,9 +7755,9 @@ public:
         if (is_primary) {
             w.route_out = (float*)mailbox(R * 768 * 4, true);
         }
-        const int T_perm = w.borrow_prefill_ws ? 8 : w.tmax;
+        const int T_perm = ep_perm_rows ? ep_perm_rows : (w.borrow_prefill_ws ? 8 : w.tmax);
         w.scratch_perm_bytes = carve_ws(w, nullptr, T_perm, is_primary, is_ep_peer);
-        w.scratch_perm = (uint8_t*)A(w.scratch_perm_bytes);
+        w.scratch_perm = ep_perm_rows ? ep_loan[is_ep_peer].scratch : (uint8_t*)A(w.scratch_perm_bytes);
         carve_ws(w, w.scratch_perm, T_perm, is_primary, is_ep_peer);
         const size_t E = (size_t)cfg.num_experts;
         w.sb_expert = (int32_t*)A(E * 4);
@@ -7588,6 +7820,15 @@ public:
         const int Npad = m.nj * 16;
         if (dense6 && m.words == 96 && rows >= 1 && rows <= 8 && (m.ki % 32) == 0) {
             auto launch = [&]<int R>() {
+                if constexpr (R == 3) {
+                    if (dense_native) {
+                        if (m.nj <= 96 || (dense_p8 && m.nj <= 256))
+                            k_m5_dense6<R, 8, true><<<m.nj, 256, 0, st>>>(m.tr, xrot, w.partial, m.ki, m.nj);
+                        else
+                            k_m5_dense6<R, 4, true><<<m.nj, 128, 0, st>>>(m.tr, xrot, w.partial, m.ki, m.nj);
+                        return;
+                    }
+                }
                 if (m.nj <= 96 || (dense_p8 && R >= 3 && m.nj <= 256))
                     k_m5_dense6<R, 8><<<m.nj, 256, 0, st>>>(m.tr, xrot, w.partial, m.ki, m.nj);
                 else
@@ -7669,6 +7910,12 @@ public:
                               const MatW& m2, const float* x2, float* p2,
                               const MatW& m3, const float* x3, float* p3) {
         const dim3 grid((unsigned)(m0.nj + m1.nj + m2.nj + m3.nj));
+        if (rows == 3 && dense_native) {
+            k_m5_dense6_multi4<3, 4, true><<<grid, 128, 0, st>>>(
+                m0.tr, x0, p0, m0.nj, m1.tr, x1, p1, m1.nj,
+                m2.tr, x2, p2, m2.nj, m3.tr, x3, p3, m3.nj, m0.ki);
+            return;
+        }
         auto go = [&]<int R>() {
             if constexpr (R == 8) {
                 if (dense_p8) {
@@ -7703,6 +7950,11 @@ public:
                               const MatW& m1, const float* x1, float* p1,
                               const MatW& m2, const float* x2, float* p2) {
         const dim3 grid((unsigned)(m0.nj + m1.nj + m2.nj));
+        if (rows == 3 && dense_native && dense_p8) {
+            k_m5_dense6_multi3<3, 8, true><<<grid, 256, 0, st>>>(
+                m0.tr, x0, p0, m0.nj, m1.tr, x1, p1, m1.nj, m2.tr, x2, p2, m2.nj, m0.ki);
+            return;
+        }
         auto go = [&]<int R>() {
             if constexpr (R >= 3) {
                 if (dense_p8) {
@@ -8230,7 +8482,43 @@ public:
                          rows, expert_active_slots_);
     }
 
+    static void relocate_expert(Exl3MatDev& m, const uint8_t* src, uint8_t* dst) {
+        m.trellis = reinterpret_cast<const uint32_t*>(dst + (reinterpret_cast<const uint8_t*>(m.trellis) - src));
+        m.suh = reinterpret_cast<const uint16_t*>(dst + (reinterpret_cast<const uint8_t*>(m.suh) - src));
+        m.svh = reinterpret_cast<const uint16_t*>(dst + (reinterpret_cast<const uint8_t*>(m.svh) - src));
+    }
+
+    void start_ep_prefill() {
+        if (!ep_borrowed) {
+            sync_all_devs();
+            ep_borrowed = true;
+            for (int d : {0, 1}) {
+                auto& w = d ? ws2 : ws0;
+                carve_ws(w, w.scratch_perm, w.tmax, !d, d);
+            }
+        }
+        for (int d : {0, 1}) {
+            CK(cudaSetDevice(dev_list[d]));
+            ep_loan[d].stage(0);
+            ep_loan[d].stage(1);
+        }
+    }
+
     void restore_expert_cache_from_prefill() {
+        if (ep_borrowed) {
+
+            sync_all_devs();
+            for (int d : {0, 1}) {
+                CK(cudaSetDevice(dev_list[d]));
+                CK(cudaStreamSynchronize(ep_loan[d].dma));
+                ep_loan[d].restore(stream_of_dev(dev_list[d]));
+                auto& w = d ? ws2 : ws0;
+                carve_ws(w, w.scratch_perm, ep_perm_rows, !d, d);
+            }
+            sync_all_devs();
+            ep_borrowed = false;
+            CK(cudaSetDevice(0));
+        }
         if (!expert_cache_active || borrowed_slots_ <= 0) return;
         try {
             sync_all_devs();
@@ -8639,7 +8927,8 @@ public:
                     invalidate_hot(s);
                 }
                 const size_t need = (size_t)dsa_total * 2 * gtt_per_dsa;
-                sl.gtt_target.alloc(need, dev_list[0], gtt_kv_bytes_ + arena_host.gpu_reg_bytes);
+                sl.gtt_target.alloc(need, dev_list[0], gtt_kv_bytes_ + arena_host.gpu_reg_bytes +
+                                    ep_loan[0].host.cap + ep_loan[1].host.cap);
                 gtt_kv_bytes_ += need;
             }
             for (const auto& bw : blocks) {
@@ -8691,7 +8980,8 @@ public:
             if (mtp.loaded) {
                 if (kv_ring > 0) {
                     const size_t need = 2 * gtt_per_dsa;
-                    sl.gtt_mtp.alloc(need, mtp.dev, gtt_kv_bytes_ + arena_host.gpu_reg_bytes);
+                    sl.gtt_mtp.alloc(need, mtp.dev, gtt_kv_bytes_ + arena_host.gpu_reg_bytes +
+                                     ep_loan[0].host.cap + ep_loan[1].host.cap);
                     gtt_kv_bytes_ += need;
                     uint8_t* gbase = (uint8_t*)sl.gtt_mtp.dev;
                     uint8_t* hbase = (uint8_t*)sl.gtt_mtp.host;
@@ -9629,7 +9919,12 @@ public:
                 CK(cudaStreamWaitEvent(stream1, ev[0], 0));
                 if (reduce) k_m5_ep_unpack<<<rows * 3, 256, 0, stream1>>>(
                     reinterpret_cast<const uint16_t*>(ws2.latent_in), ws2.latent_acc);
-                run_routed(ws2, stream1, m, rows, m.peer_w1, m.peer_w2, ws2.router_ids, reduce);
+                if (ep_borrowed) {
+                    auto* table = m.loan_tables[1];
+                    CK(cudaStreamWaitEvent(stream1, ep_loan[1].ready[m.loan_layer & 1], 0));
+                    run_routed(ws2, stream1, m, rows, table, table + cfg.num_experts, ws2.router_ids, reduce);
+                    ep_loan[1].finish_layer(m.loan_layer, stream1);
+                } else run_routed(ws2, stream1, m, rows, m.peer_w1, m.peer_w2, ws2.router_ids, reduce);
                 if (reduce) k_m5_ep_reduce<false><<<dim3(3, rows), 256, 0, stream1>>>(
                     ws2.route_out, ws2.router_ids, ws2.router_w, w.latent_acc, K);
                 CK(cudaEventRecord(ev[1], stream1));
@@ -9655,7 +9950,12 @@ public:
             account_expert_cache_routes(cache_info, rows);
         }
 
-        run_routed(w, st, m, rows, m.experts_w1, m.experts_w2, w.router_ids);
+        if (ep_borrowed) {
+            auto* table = m.loan_tables[0];
+            CK(cudaStreamWaitEvent(st, ep_loan[0].ready[m.loan_layer & 1], 0));
+            run_routed(w, st, m, rows, table, table + cfg.num_experts, w.router_ids);
+            ep_loan[0].finish_layer(m.loan_layer, st);
+        } else run_routed(w, st, m, rows, m.experts_w1, m.experts_w2, w.router_ids);
         if (streaming) {
             prefetch_layer(pf_index+2,rows);
             if (++pf_index==(int)pf_layers.size()) pf_index=-1;
@@ -9667,7 +9967,8 @@ public:
                 CK(cudaMemcpyAsync(w.route_out+LD*cold_routes[i],cold_jobs[i].output,
                                    LD*sizeof(float),cudaMemcpyHostToDevice,st));
         }
-        if (expert_parallel && !reduce) {
+        const bool overlap_shared = ep_shared_overlap && fuse && ep_replay;
+        if (expert_parallel && !reduce && !overlap_shared) {
             if (ep_replay) k_m5_ep_wait<<<1, 32, 0, st>>>(ep_main, true);
             else CK(cudaStreamWaitEvent(st, ev[1], 0));
         }
@@ -9684,8 +9985,11 @@ public:
                     cache_info.fallback ? 1 : 0);
         }
         if (fuse) {
-            k_m5_combine_rmsnorm<<<rows, 256, 0, st>>>(w.route_out, w.router_w, m.latent_norm, w.latent_normed, K, LD, cfg.eps);
-            linear_bf16(w, st, m.up_proj, LD, D, w.latent_normed, rows, LD, w.routed_out, D, true);
+            auto combine = [&] {
+                k_m5_combine_rmsnorm<<<rows, 256, 0, st>>>(w.route_out, w.router_w, m.latent_norm, w.latent_normed, K, LD, cfg.eps);
+                linear_bf16(w, st, m.up_proj, LD, D, w.latent_normed, rows, LD, w.routed_out, D, true);
+            };
+            if (!overlap_shared) combine();
             if (!shared_w1_prerot)
                 k_rotate_input<<<dim3((m.shared_w1.ki * 16) / 128, rows), 128, 0, st>>>(
                     w.xn, m.shared_w1.suh, w.xrot, rows, m.shared_w1.ki * 16, D);
@@ -9693,6 +9997,10 @@ public:
             k_m5_out_h128_act_rot<<<dim3((m.shared_w1.nj * 16) / 128, rows), 128, 0, st>>>(
                 w.partial, m.shared_w1.svh, m.shared_w2.suh, w.xrot, m.shared_w1.nj * 16, clamp_scale);
             launch_exl3_matvec_xrot(w, st, m.shared_w2, w.xrot, rows);
+            if (overlap_shared) {
+                k_m5_ep_wait<<<1, 32, 0, st>>>(ep_main, true);
+                combine();
+            }
             k_m5_out_h128_wide_write<<<dim3(D / 128, rows), 128, 0, st>>>(
                 w.partial, m.shared_w2.svh, w.routed_out, w.streams,
                 bw.ffn_conn.write_logit, bw.ffn_conn.retention_logit, cfg.max_forget, D, cfg.nstreams);
@@ -9975,7 +10283,9 @@ public:
                     pair->pos[a] < 0 || pair->pos[a] > max_ctx - rows/2 - 1)
                     throw std::runtime_error("mistral5: paired prefill exceeds slot bounds");
         }
-        if (rows <= 8 && expert_cache_active && borrowed_slots_ > 0)
+        if (ep_perm_rows && rows > ep_perm_rows)
+            start_ep_prefill();
+        else if (ep_borrowed || (rows <= 8 && expert_cache_active && borrowed_slots_ > 0))
             restore_expert_cache_from_prefill();
         if (rows > 8 && expert_cache_active && prefill_borrow_enabled)
             borrow_expert_cache_for_prefill(rows);
@@ -10089,7 +10399,19 @@ public:
                         float* pk = pq + (size_t)rows * qdim;
                         float* pv = pk + (size_t)rows * kdim;
                         float* pg = pv + (size_t)rows * vdim;
-                        launch_dense6_multi4(st, rows,
+                        const bool split_k = ep_replay && rows == 3 && g.peer_k.tr;
+                        if (split_k) {
+                            k_m5_ep_copy_k_input<<<9, 256, 0, st>>>(w.xrot_b, peer_k_input);
+                            k_m5_ep_signal<<<1, 32, 0, st>>>(ep_main, ep_peer, true);
+                            auto local = [&]<bool Native>() {
+                                k_m5_dense6_multi3<3, 4, Native><<<576, 128, 0, st>>>(
+                                    g.wq.tr, w.xrot, pq, 192, g.wv.tr, w.xrot_c, pv, 288,
+                                    g.wo_gate.tr, w.xrot_d, pg, 96, 192);
+                            };
+                            if (dense_native) local.template operator()<true>();
+                            else local.template operator()<false>();
+                            pk = main_k_result;
+                        } else launch_dense6_multi4(st, rows,
                                              g.wq, w.xrot, pq,
                                              g.wk, w.xrot_b, pk,
                                              g.wv, w.xrot_c, pv,
@@ -10102,6 +10424,7 @@ public:
                         if (rows == 1) launch_dbg.template operator()<1>();
                         else if (rows <= 4) launch_dbg.template operator()<4>();
                         else launch_dbg.template operator()<8>();
+                        if (split_k) k_m5_ep_wait<<<1, 32, 0, st>>>(ep_main, true);
                         k_m5_gdp_out_h128_conv_qkvg<<<(qdim + kdim + vdim + odim) / 128, 128, 0, st>>>(
                             pq, g.wq.svh, g.conv_q, g.q_conv, w.gq_c, verify ? g.snap_q : nullptr,
                             pk, g.wk.svh, g.conv_k, g.k_conv, w.gk_c, verify ? g.snap_k : nullptr,
@@ -10180,6 +10503,10 @@ public:
                             w.gk_c,w.gq,rows,cfg.gdp_heads);
                         strata::m5_pf::k_m5_gdp_wy<<<dim3(cfg.gdp_heads, 8), 128, 0, st>>>(
                             w.gq_c, w.gk_c, w.gv_c, w.logdec, w.beta, g.ssm_state, w.rec, rows, cfg.gdp_heads,w.gq);
+                    } else if (tiled_gdp && gdp_wave2) {
+
+                        strata::m5_pf::k_m5_gdp_wave<2><<<dim3(cfg.gdp_heads, 8), 128, 0, st>>>(
+                            w.gq_c, w.gk_c, w.gv_c, w.logdec, w.beta, g.ssm_state, w.rec, rows, cfg.gdp_heads);
                     } else if (tiled_gdp) {
                         strata::m5_pf::k_m5_gdp_wave<4><<<dim3(cfg.gdp_heads, 4), 128, 0, st>>>(
                             w.gq_c, w.gk_c, w.gv_c, w.logdec, w.beta, g.ssm_state, w.rec, rows, cfg.gdp_heads);
@@ -10475,7 +10802,19 @@ public:
                     CK(cudaMemsetAsync(&ep_main->routes, 0, sizeof(uint32_t), st));
                     CK(cudaSetDevice(dev_list[1]));
                     submit_graph(dev_list[1], GraphPart::Target, rows, false, [&] {
-                        for (const auto& block : blocks) if (block.spec.ffn == 2) {
+                        for (const auto& block : blocks) {
+                            if (rows == 3 && block.spec.mixer == 1 && block.gdp.peer_k.tr) {
+                                k_m5_ep_wait<<<1, 32, 0, stream1>>>(ep_peer, false);
+                                k_m5_ep_copy_k_input<<<9, 256, 0, stream1>>>(peer_k_input, ws2.xrot_b);
+                                auto remote = [&]<bool Native>() {
+                                    k_m5_dense6<3, 4, Native><<<576, 128, 0, stream1>>>(
+                                        block.gdp.peer_k.tr, ws2.xrot_b, main_k_result, 192, 576);
+                                };
+                                if (dense_native) remote.template operator()<true>();
+                                else remote.template operator()<false>();
+                                k_m5_ep_signal<<<1, 32, 0, stream1>>>(ep_peer, ep_main, false);
+                            }
+                            if (block.spec.ffn != 2) continue;
                             const MoeW& m = block.moe;
                             k_m5_ep_wait<<<1, 32, 0, stream1>>>(ep_peer, false);
                             run_routed(ws2, stream1, m, rows, m.peer_w1, m.peer_w2, ws2.router_ids);

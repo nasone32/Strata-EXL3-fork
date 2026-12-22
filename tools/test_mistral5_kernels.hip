@@ -101,6 +101,23 @@ template<int W> int decode(const uint32_t* tile, int k, int n) {
     return (int((x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + (x >> 24)) - 509) >> 2;
 }
 
+__global__ void dense6_states(int* out) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    out[i] = m5_dense6_weight<true>(i | 0xabcd0000u);
+}
+
+static void check_dense6_states() {
+    Buffer<int> out(65536);
+    dense6_states<<<256, 256>>>(out.ptr);
+    check(hipGetLastError());
+    out.download();
+    for (unsigned i = 0; i < 65536; ++i) {
+        const uint32_t x = i * 0xDCD12Du;
+        const int sum = (x & 255) + ((x >> 8) & 255) + ((x >> 16) & 255) + (x >> 24);
+        if (out.host[i] != ((sum - 509) >> 2)) throw std::runtime_error("dense6 state mismatch");
+    }
+}
+
 template<int R, int Parts> void dense6() {
     constexpr int ki = 64, nj = Parts == 4 ? 104 : 16;
     Buffer<uint32_t> tr(ki * nj * 48);
@@ -126,6 +143,13 @@ template<int R, int Parts> void dense6() {
             sum += acc[0] + acc[1];
         }
         if (sum != y.host[row * nj * 16 + n]) throw std::runtime_error("dense6 FP32 mismatch");
+    }
+    if constexpr (R == 3) {
+        Buffer<float> native(y.host.size());
+        k_m5_dense6<R, Parts, true><<<nj, Parts * 32>>>(tr.ptr, x.ptr, native.ptr, ki, nj);
+        check(hipGetLastError());
+        native.download();
+        if (native.host != y.host) throw std::runtime_error("native dense6 FP32 mismatch");
     }
     if constexpr (R < 8) dense6<R + 1, Parts>();
 }
@@ -831,6 +855,8 @@ static void check_gdp_wave() {
     fill_f(ldec, -1.0f, -0.02f); fill_f(beta, 0.05f, 0.5f);
     fill_f(st_ref, -0.2f, 0.2f);
     st_wav.host = st_ref.host; st_wav.upload();
+    Buffer<float> st_wave2(heads * dv * dk), out_wave2(rows * heads * dv);
+    st_wave2.host = st_ref.host; st_wave2.upload();
     Buffer<float> st_wy(heads * dv * dk), out_wy(rows * heads * dv);
     st_wy.host = st_ref.host; st_wy.upload();
 
@@ -848,12 +874,17 @@ static void check_gdp_wave() {
         hv_wav.ptr, xv.ptr, wv.ptr, v_wav.ptr, rows, vdim, 0, 1.0f);
     k_m5_gdp_wave<4><<<dim3(heads, 4), 128>>>(
         q_wav.ptr, k_wav.ptr, v_wav.ptr, ldec.ptr, beta.ptr, st_wav.ptr, out_wav.ptr, rows, heads);
+    k_m5_gdp_wave<2><<<dim3(heads, 8), 128>>>(
+        q_wav.ptr, k_wav.ptr, v_wav.ptr, ldec.ptr, beta.ptr, st_wave2.ptr, out_wave2.ptr, rows, heads);
 
     hq_ref.download(); hq_wav.download();
     hk_ref.download(); hk_wav.download();
     hv_ref.download(); hv_wav.download();
     out_ref.download(); out_wav.download();
     st_ref.download(); st_wav.download();
+    st_wave2.download(); out_wave2.download();
+    if (out_wave2.host != out_wav.host || st_wave2.host != st_wav.host)
+        throw std::runtime_error("GDP wave2 output or recurrent state mismatch");
     for (size_t i = 0; i < hq_ref.host.size(); ++i)
         if (hq_ref.host[i] != hq_wav.host[i]) throw std::runtime_error("gdp conv hist q mismatch");
     for (size_t i = 0; i < hk_ref.host.size(); ++i)
@@ -908,6 +939,7 @@ int main() try {
     check_adaptation();
     check_selection();
     check_gdp_wave();
+    check_dense6_states();
     dense6<1, 4>();
     dense6<1, 8>();
     std::puts("Dense6 rows 1..8, split-K 4/8 exact FP32 OK");

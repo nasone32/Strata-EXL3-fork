@@ -522,6 +522,22 @@ and spec 4. For a longer session, append `--max-context 500000
   the display peer. Pass `--reserve 1700` for a display primary. The
   generic launcher defaults to `2048/4096` MiB. Check `M5EP` or
   `M5EP_CACHE` on startup. If peer access fails, use the one-GPU script.
+- The optimized NemoChonk path defaults on for `gfx1100`. On other supported
+  RDNA3, RDNA3.5 and RDNA4 WMMA targets, set `STRATA_M5_RDNA_FAST=1` to
+  try the same kernel group, including expert parallelism for a compatible
+  peer. Both devices must support the path and bidirectional P2P. The
+  [single-GPU](../mistral_qwen_comparison/22_nemochonk_single_gpu.md) and
+  [dual-GPU](../mistral_qwen_comparison/21_nemochonk_two_gpu_defaults.md)
+  measurements are from RX 7900 XTX cards only.
+- Experimental two-GPU option: `--peer-prefill-borrow on` (native engine:
+  `STRATA_M5_EP_BORROW=1`). For chunks above 1024, if static placement
+  fails with the full prompt workspace, the engine can temporarily reuse
+  expert memory on both cards. Look for `M5EP_BORROW primary=...` and
+  check `pinned` (extra host RAM) and `permanent_rows`. Larger windows
+  stream those experts and restore them before decode, including when
+  decode interrupts prefill. This can add latency. If the plan does not
+  fit, the original planner runs. Use `--peer-prefill-borrow off` to
+  force the original planner without changing ordinary cache borrowing.
 - Keep `--max-context` at least 256. `--prefill auto` selects 512;
   numeric chunks must be `1..8192`. Use `--parallel 1..4` even with
   `--batch-mtp`. Use one slot for `--slot-save-path`.

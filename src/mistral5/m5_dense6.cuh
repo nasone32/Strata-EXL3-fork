@@ -29,13 +29,24 @@ __device__ __forceinline__ uint32_t m5_load_nt_u32(const uint32_t* p) {
 #endif
 }
 
-template<int R, int Parts>
+template<bool Native>
+__device__ __forceinline__ int m5_dense6_weight(uint32_t state) {
+#if defined(__GFX11__) || defined(__GFX12__)
+    if constexpr (Native) {
+        const uint32_t x = __umul24(state & 0xffffu, 0xDCD12Du);
+        return int(__builtin_amdgcn_sad_u8(x, 0u, 0u - 509u)) >> 2;
+    }
+#endif
+    return m5_decode_mul24_state(state);
+}
+
+template<int R, int Parts, bool Native>
 __device__ __forceinline__ void m5_dense6_tile(
     const uint32_t* __restrict__ tr, const float* __restrict__ x,
     float* __restrict__ partial, int ki, int nj, int nt) {
     static_assert(R >= 1 && R <= 8 && (Parts == 4 || Parts == 8));
 
-    constexpr int Depth = R == 1 ? 4 : R <= 4 ? 2 : 1;
+    constexpr int Depth = R == 1 || (Native && R == 3) ? 4 : R <= 4 ? 2 : 1;
     const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
     const int stride = nj * 48;
     const int start = wave * (ki / Parts);
@@ -67,10 +78,10 @@ __device__ __forceinline__ void m5_dense6_tile(
             const uint32_t p = __builtin_amdgcn_alignbit(a[u], b[u], odd ? 26 : 10);
             const uint32_t q = __builtin_amdgcn_alignbit(odd ? a[u] : b[u], odd ? b[u] : c[u], odd ? 8 : 24);
             const uint32_t t = __builtin_amdgcn_alignbit(b[u], c[u], odd ? 22 : 6);
-            const float v[8] = {float(m5_decode_mul24_state(p >> 16)), float(m5_decode_mul24_state(p >> 10)),
-                                float(m5_decode_mul24_state(p >> 4)), float(m5_decode_mul24_state(q >> 16)),
-                                float(m5_decode_mul24_state(q >> 10)), float(m5_decode_mul24_state(q >> 4)),
-                                float(m5_decode_mul24_state(t >> 16)), float(m5_decode_mul24_state(t >> 10))};
+            const float v[8] = {float(m5_dense6_weight<Native>(p >> 16)), float(m5_dense6_weight<Native>(p >> 10)),
+                                float(m5_dense6_weight<Native>(p >> 4)), float(m5_dense6_weight<Native>(q >> 16)),
+                                float(m5_dense6_weight<Native>(q >> 10)), float(m5_dense6_weight<Native>(q >> 4)),
+                                float(m5_dense6_weight<Native>(t >> 16)), float(m5_dense6_weight<Native>(t >> 10))};
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 const float4 l = lo[u][r], h = hi[u][r];
@@ -97,14 +108,14 @@ __device__ __forceinline__ void m5_dense6_tile(
     }
 }
 
-template<int R, int Parts>
+template<int R, int Parts, bool Native = false>
 __global__ __launch_bounds__(Parts * 32) void k_m5_dense6(
     const uint32_t* __restrict__ tr, const float* __restrict__ x,
     float* __restrict__ partial, int ki, int nj) {
-    m5_dense6_tile<R, Parts>(tr, x, partial, ki, nj, (int)blockIdx.x);
+    m5_dense6_tile<R, Parts, Native>(tr, x, partial, ki, nj, (int)blockIdx.x);
 }
 
-template<int R, int Parts = 4>
+template<int R, int Parts = 4, bool Native = false>
 __global__ __launch_bounds__(Parts * 32) void k_m5_dense6_multi4(
     const uint32_t* __restrict__ tr0, const float* __restrict__ x0, float* __restrict__ p0, int nj0,
     const uint32_t* __restrict__ tr1, const float* __restrict__ x1, float* __restrict__ p1, int nj1,
@@ -113,17 +124,17 @@ __global__ __launch_bounds__(Parts * 32) void k_m5_dense6_multi4(
     int ki) {
     const int bid = (int)blockIdx.x;
     if (bid < nj0) {
-        m5_dense6_tile<R, Parts>(tr0, x0, p0, ki, nj0, bid);
+        m5_dense6_tile<R, Parts, Native>(tr0, x0, p0, ki, nj0, bid);
     } else if (bid < nj0 + nj1) {
-        m5_dense6_tile<R, Parts>(tr1, x1, p1, ki, nj1, bid - nj0);
+        m5_dense6_tile<R, Parts, Native>(tr1, x1, p1, ki, nj1, bid - nj0);
     } else if (bid < nj0 + nj1 + nj2) {
-        m5_dense6_tile<R, Parts>(tr2, x2, p2, ki, nj2, bid - nj0 - nj1);
+        m5_dense6_tile<R, Parts, Native>(tr2, x2, p2, ki, nj2, bid - nj0 - nj1);
     } else {
-        m5_dense6_tile<R, Parts>(tr3, x3, p3, ki, nj3, bid - nj0 - nj1 - nj2);
+        m5_dense6_tile<R, Parts, Native>(tr3, x3, p3, ki, nj3, bid - nj0 - nj1 - nj2);
     }
 }
 
-template<int R, int Parts = 4>
+template<int R, int Parts = 4, bool Native = false>
 __global__ __launch_bounds__(Parts * 32) void k_m5_dense6_multi3(
     const uint32_t* __restrict__ tr0, const float* __restrict__ x0, float* __restrict__ p0, int nj0,
     const uint32_t* __restrict__ tr1, const float* __restrict__ x1, float* __restrict__ p1, int nj1,
@@ -131,10 +142,10 @@ __global__ __launch_bounds__(Parts * 32) void k_m5_dense6_multi3(
     int ki) {
     const int bid = (int)blockIdx.x;
     if (bid < nj0) {
-        m5_dense6_tile<R, Parts>(tr0, x0, p0, ki, nj0, bid);
+        m5_dense6_tile<R, Parts, Native>(tr0, x0, p0, ki, nj0, bid);
     } else if (bid < nj0 + nj1) {
-        m5_dense6_tile<R, Parts>(tr1, x1, p1, ki, nj1, bid - nj0);
+        m5_dense6_tile<R, Parts, Native>(tr1, x1, p1, ki, nj1, bid - nj0);
     } else {
-        m5_dense6_tile<R, Parts>(tr2, x2, p2, ki, nj2, bid - nj0 - nj1);
+        m5_dense6_tile<R, Parts, Native>(tr2, x2, p2, ki, nj2, bid - nj0 - nj1);
     }
 }

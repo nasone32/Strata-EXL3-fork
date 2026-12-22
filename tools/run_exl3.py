@@ -439,6 +439,8 @@ def parser():
                    help="alias for --peer-p2p auto")
     p.add_argument("--peer-prefill-pipe", action="store_true",
                    help="experimental 2-GPU chunk pipeline prefill (clones upper layers onto peer GPU)")
+    p.add_argument("--peer-prefill-borrow", choices=("on", "off"),
+                   help="NemoChonk: temporarily reuse expert VRAM on both GPUs for large prompt chunks")
     p.add_argument("--resident", choices=("all", "peer", "0"),
                    default=os.environ.get("STRATA_EXL3_RESIDENT", "all"))
     p.add_argument("--cpu", choices=("auto", "on", "off"), default="auto",
@@ -747,6 +749,8 @@ def make_config(a):
         a.spec = 3 if (qwen4_moe and a.draft == "mtp") else 4
     if getattr(a, "peer_prefill_pipe", False) and (a.family != "qwen" or a.peer_device is None):
         raise experts.Refused("--peer-prefill-pipe requires --family qwen with --peer-device")
+    if getattr(a, "peer_prefill_borrow", None) is not None and (a.family != "mistral5" or a.peer_device is None):
+        raise experts.Refused("--peer-prefill-borrow requires --family mistral5 with --peer-device")
     if getattr(a, "peer_balance", None) is not None:
         if a.family != "qwen" or a.peer_device is None:
             raise experts.Refused("--peer-balance requires --family qwen with --peer-device")
@@ -914,6 +918,8 @@ def make_config(a):
         cpu_key = None
         cpu = False
         env = {"HIP_VISIBLE_DEVICES": ",".join(map(str, gpus))}
+        if getattr(a, "peer_prefill_borrow", None) is not None:
+            env["STRATA_M5_EP_BORROW"] = "1" if a.peer_prefill_borrow == "on" else "0"
     else:
         cpu_key = "STRATA_MIMO_CPU_TIER" if a.family == "mimo" else "STRATA_EXL3_CPU_TIER"
         quota_key = "STRATA_EXL3_P2P_CPU_SINGLETONS"

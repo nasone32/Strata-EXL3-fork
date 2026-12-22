@@ -126,6 +126,16 @@ class Launcher(Mistral5Fixture):
         peer = self.config("--peer-device", "1")["args"]
         self.assertEqual(peer[peer.index("--peer-reserve-mib") + 1], "4096")
 
+    def test_ep_borrow(self):
+        key = "STRATA_M5_EP_BORROW"
+        self.assertNotIn(key, self.config("--peer-device", "1")["env"])
+        with patch.dict(os.environ, {key: "1"}):
+            for mode, value in (("on", "1"), ("off", "0")):
+                cfg = self.config("--peer-device", "1", "--peer-prefill-borrow", mode)
+                self.assertEqual(cfg["env"][key], value)
+        with self.assertRaisesRegex(experts.Refused, "peer-device"):
+            self.config("--peer-prefill-borrow", "on")
+
     def test_multi_gpu_diagnostic_points_to_peer(self):
         with self.assertRaises(experts.Refused) as caught:
             self.config("--gpu", "0,1")
