@@ -104,6 +104,28 @@ class Mistral5TemplateTests(unittest.TestCase):
         self.assertIn("<s>[MODEL_SETTINGS]", prompt)
         self.assertIn("[INST]First[/INST][THINK]Because[/THINK]Answer</s>[INST]Second[/INST][THINK]", prompt)
 
+    def test_mid_conversation_system_message_preserves_prefix(self):
+        base = [
+            {"role": "system", "content": "Base system"},
+            {"role": "developer", "content": "Extra rules"},
+            {"role": "user", "content": "First"},
+            {"role": "assistant", "content": "Answer"},
+        ]
+        before = self.template.render(base, add_generation_prompt=False)
+        after = self.template.render(
+            base + [
+                {"role": "system", "content": "Catalog updated"},
+                {"role": "user", "content": "Second"},
+            ],
+            add_generation_prompt=True,
+        )
+        self.assertTrue(after.startswith(before), (before, after))
+        self.assertEqual(
+            after[len(before):],
+            "[SYSTEM_PROMPT]Catalog updated[/SYSTEM_PROMPT][INST]Second[/INST][THINK]",
+        )
+        self.assertTrue(after.startswith("<s>[SYSTEM_PROMPT]Base system\n\nExtra rules[/SYSTEM_PROMPT]"))
+
     def test_invalid_builder_is_not_silently_ignored(self):
         for builder in ([], {"reasoning_effort": []},
                         {"reasoning_effort": {"type": "enum", "values": ["high"], "default": "max"}}):

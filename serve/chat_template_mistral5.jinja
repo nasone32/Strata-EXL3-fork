@@ -52,47 +52,55 @@
     {%- set ns.effort = eff -%}
   {%- endif -%}
 {%- endif -%}
-{#- ImmutableSandboxedEnvironment forbids list.append; namespace assignment is safe. -#}
-{%- set sysns = namespace(parts='') -%}
+{#- ImmutableSandboxedEnvironment forbids list.append; namespace assignment is safe.
+    Only hoist leading system/developer messages to token 0; keep later ones inline
+    so mid-conversation system updates do not invalidate the KV prefix cache. -#}
+{%- set sysns = namespace(count=0, parts='') -%}
 {%- for m in messages -%}
-  {%- if m.role in ('system', 'developer') -%}
+  {%- if sysns.count == loop.index0 and m.role in ('system', 'developer') -%}
     {%- set s = text_of(m.content)|trim -%}
     {%- if s -%}{%- set sysns.parts = sysns.parts ~ ('\n\n' if sysns.parts else '') ~ s -%}{%- endif -%}
+    {%- set sysns.count = sysns.count + 1 -%}
   {%- endif -%}
 {%- endfor -%}
 <s>
 {%- if sysns.parts -%}[SYSTEM_PROMPT]{{ sysns.parts }}[/SYSTEM_PROMPT]{%- endif -%}
 {%- set st = namespace(first=true) -%}
 {%- for m in messages -%}
-  {%- if m.role not in ('system', 'developer') -%}
-    {%- set body = body_of(m.content) -%}
-    {%- if m.role == 'user' -%}
-      {%- if st.first -%}
-        {%- if tools -%}[AVAILABLE_TOOLS][
-        {%- for tool in tools -%}
-          {%- set fn = tool.function if tool.function is defined else tool -%}
-          {{- '{"type": ' ~ (tool.type if tool.type is defined else 'function')|tojson ~ ', "function": {"name": ' ~ fn.name|tojson ~ ', "description": ' ~ (fn.description if fn.description is defined and fn.description is not none else '')|tojson ~ ', "parameters": ' ~ (fn.parameters if fn.parameters is defined and fn.parameters is not none else {})|tojson ~ '}}' -}}
-          {%- if not loop.last %}, {% endif -%}
-        {%- endfor -%}
-        ][/AVAILABLE_TOOLS]{%- endif -%}
-        {%- if ns.effort -%}[MODEL_SETTINGS]{"reasoning_effort": {{ ns.effort|tojson }}}[/MODEL_SETTINGS]{%- endif -%}
-        {%- set st.first = false -%}
+  {%- if loop.index0 >= sysns.count -%}
+    {%- if m.role in ('system', 'developer') -%}
+      {%- set s = text_of(m.content)|trim -%}
+      {%- if s -%}[SYSTEM_PROMPT]{{ s }}[/SYSTEM_PROMPT]{%- endif -%}
+    {%- else -%}
+      {%- set body = body_of(m.content) -%}
+      {%- if m.role == 'user' -%}
+        {%- if st.first -%}
+          {%- if tools -%}[AVAILABLE_TOOLS][
+          {%- for tool in tools -%}
+            {%- set fn = tool.function if tool.function is defined else tool -%}
+            {{- '{"type": ' ~ (tool.type if tool.type is defined else 'function')|tojson ~ ', "function": {"name": ' ~ fn.name|tojson ~ ', "description": ' ~ (fn.description if fn.description is defined and fn.description is not none else '')|tojson ~ ', "parameters": ' ~ (fn.parameters if fn.parameters is defined and fn.parameters is not none else {})|tojson ~ '}}' -}}
+            {%- if not loop.last %}, {% endif -%}
+          {%- endfor -%}
+          ][/AVAILABLE_TOOLS]{%- endif -%}
+          {%- if ns.effort -%}[MODEL_SETTINGS]{"reasoning_effort": {{ ns.effort|tojson }}}[/MODEL_SETTINGS]{%- endif -%}
+          {%- set st.first = false -%}
+        {%- endif -%}
+        [INST]{{ body }}[/INST]
+      {%- elif m.role == 'assistant' -%}
+        {%- if m.reasoning_content is defined and m.reasoning_content and (preserve_thinking is not defined or preserve_thinking) -%}
+          [THINK]{{ m.reasoning_content }}[/THINK]
+        {%- endif -%}
+        {{ body }}
+        {%- if m.tool_calls -%}
+          {%- for call in m.tool_calls -%}
+            {%- set fn = call.function if call.function is defined else call -%}
+            [TOOL_CALLS]{{ fn.name }}[ARGS]{% if fn.arguments is string %}{{ fn.arguments if fn.arguments else '{}' }}{% else %}{{ fn.arguments|tojson }}{% endif %}
+          {%- endfor -%}
+        {%- endif -%}
+        </s>
+      {%- elif m.role == 'tool' -%}
+        [TOOL_RESULTS]{{ body }}[/TOOL_RESULTS]
       {%- endif -%}
-      [INST]{{ body }}[/INST]
-    {%- elif m.role == 'assistant' -%}
-      {%- if m.reasoning_content is defined and m.reasoning_content and (preserve_thinking is not defined or preserve_thinking) -%}
-        [THINK]{{ m.reasoning_content }}[/THINK]
-      {%- endif -%}
-      {{ body }}
-      {%- if m.tool_calls -%}
-        {%- for call in m.tool_calls -%}
-          {%- set fn = call.function if call.function is defined else call -%}
-          [TOOL_CALLS]{{ fn.name }}[ARGS]{% if fn.arguments is string %}{{ fn.arguments if fn.arguments else '{}' }}{% else %}{{ fn.arguments|tojson }}{% endif %}
-        {%- endfor -%}
-      {%- endif -%}
-      </s>
-    {%- elif m.role == 'tool' -%}
-      [TOOL_RESULTS]{{ body }}[/TOOL_RESULTS]
     {%- endif -%}
   {%- endif -%}
 {%- endfor -%}
