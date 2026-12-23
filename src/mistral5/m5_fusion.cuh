@@ -1,6 +1,10 @@
 #pragma once
 
+#ifdef STRATA_M5_TURBO
+constexpr float kM5FuseGridStep = 1.f;
+#else
 constexpr float kM5FuseGridStep = 4.0f * 887.0f / 131072.0f;
+#endif
 
 struct M5BatchGdpPtrs {
     float *ssm, *cq, *ck, *cv;

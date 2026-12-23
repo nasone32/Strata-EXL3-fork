@@ -188,7 +188,8 @@ bool detect_mistral5_config(const std::string& config_json_path) {
     std::ostringstream ss;
     ss << f.rdbuf();
     const std::string text = ss.str();
-    if (text.find("\"mistral5\"") == std::string::npos && text.find("Mistral5ForCausalLM") == std::string::npos)
+    if (text.find("\"mistral5\"") == std::string::npos && text.find("Mistral5ForCausalLM") == std::string::npos &&
+        text.find("\"nemochonk_text\"") == std::string::npos)
         return false;
     return text.find("hybrid_layer_pattern") != std::string::npos;
 }

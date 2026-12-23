@@ -46,6 +46,7 @@ struct Buffer {
     ~Buffer() { if (p) (void)hipFree(p); }
     Buffer(const Buffer &) = delete;
     Buffer &operator=(const Buffer &) = delete;
+
     void ensure(size_t b) {
         if (b <= bytes) return;
         if (p) (void)hipFree(p);
@@ -276,16 +277,19 @@ void add(Options &o, bool bf16, int t, int n, int k, int ldy) {
     if (ldy < n) { std::fprintf(stderr, "ldy must be >= N\n"); std::exit(2); }
     o.shapes.push_back({t,n,k,ldy,bf16});
 }
+
 struct NKL { int n, k, ldy; };
 void add_family(Options &o, bool bf16, const std::vector<int> &ts, const std::vector<NKL> &sh) {
     for (int t : ts) for (const auto &s : sh) add(o, bf16, t, s.n, s.k, s.ldy);
 }
+
 const std::vector<int> kT_long{512, 2048, 4096, 8192, 16384};
 const std::vector<int> kT_short{64, 128};
 const std::vector<int> kT_dense{32, 128, 512, 2048, 4096, 8192, 16384};
 const std::vector<int> kT_experts{16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192};
 
 void preset_qwen4(Options &o) {
+
     const std::vector<NKL> bf16_short{
         {2048, 2048, 2048},
         {512, 2048, 512},
@@ -317,6 +321,7 @@ void preset_qwen4(Options &o) {
     };
     add_family(o, false, kT_experts, f16_experts);
 }
+
 void preset_qwen38(Options &o) {
     const std::vector<NKL> bf16_small{
         {2560, 2560, 2560}, {512, 2560, 512}, {128, 2560, 128},
@@ -342,6 +347,7 @@ void preset_qwen38(Options &o) {
     };
     add_family(o, false, kT_experts, f16_experts);
 }
+
 void preset_mimo(Options &o) {
     const std::vector<NKL> f16{
         {12288, 4096, 12288}, {1536, 4096, 1536}, {1024, 4096, 1024}, {768, 4096, 768}, {512, 4096, 512},
@@ -349,19 +355,27 @@ void preset_mimo(Options &o) {
     };
     add_family(o, false, {32, 128, 512, 2048}, f16);
 }
+
+void preset_nemochonk(Options &o) {
+    add_family(o, true, {256,512,1024,2048}, {
+        {128,3072,128}, {512,3072,512}, {768,3072,768}, {3072,768,3072}
+    });
+}
 void add_preset(Options &o, const std::string &names) {
     for (const auto &raw : csv(names)) {
         std::string name = raw;
         for (auto &c : name) c = (char)std::tolower((unsigned char)c);
-        if (name == "all") { preset_qwen4(o); preset_qwen38(o); preset_mimo(o); }
+        if (name == "all") { preset_qwen4(o); preset_qwen38(o); preset_mimo(o); preset_nemochonk(o); }
         else if (name == "qwen") { preset_qwen4(o); preset_qwen38(o); }
         else if (name == "qwen4") preset_qwen4(o);
         else if (name == "qwen38") preset_qwen38(o);
         else if (name == "mimo") preset_mimo(o);
-        else { std::fprintf(stderr,"unknown preset: %s (all, qwen, qwen4, qwen38, mimo)\n",raw.c_str()); std::exit(2); }
+        else if (name == "nemochonk") preset_nemochonk(o);
+        else { std::fprintf(stderr,"unknown preset: %s (all, qwen, qwen4, qwen38, mimo, nemochonk)\n",raw.c_str()); std::exit(2); }
         o.explicit_shapes = true;
     }
 }
+
 void dedup(std::vector<Shape> &shapes) {
     std::set<RowKey> seen;
     std::vector<Shape> out;
@@ -412,7 +426,7 @@ void usage(const char *p) {
     std::printf("Usage: %s [--preset NAME]... [--device N] [--workspace-mib N] [--reps N] [--warmups N]\n",p);
     std::printf("       [--shape T,N,K]... [--case dtype,T,N,K,ldy]... [--shapes-file PATH [--tokens T1,T2,...]]\n");
     std::printf("       [--tuning-out PATH] [--merge PATH]\n");
-    std::printf("Presets: all (default shapes below), qwen (= qwen4,qwen38), qwen4, qwen38, mimo; repeatable or\n");
+    std::printf("Presets: all, qwen (= qwen4,qwen38), qwen4, qwen38, mimo, nemochonk; repeatable or\n");
     std::printf("         comma-separated.  A preset tunes every prefill GEMM shape of that model at its token buckets.\n");
     std::printf("--merge PATH: keep the rows of an existing table (same arch + hipBLASLt version) that this run\n");
     std::printf("         does not tune, so a partial preset never discards the other rows.\n");

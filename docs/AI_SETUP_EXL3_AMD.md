@@ -29,7 +29,7 @@ Supported models in this fork:
    8-bit MLA KV latent + FP16 RoPE) to save ~2.72 GiB VRAM at 500k context with minimal
    perplexity impact (`--kv fp16` remains default on Hy4 when omitted).
 4. **MiMo-V2.6-Flash-MOPD EXL3** (`2.20 bpw`, experimental).
-5. **[NemoChonk Nano 95B-A7B Preview EXL3-INT8](#nemochonk)** (`--revision 3.25bpw`, `--family mistral5`).
+5. **[NemoChonk Nano 95B-A7B Preview EXL3](#nemochonk)** (`--revision sc_3.12bpw`, `--family mistral5`).
 
 All RDNA3/RDNA4 speed optimizations (`fdot2` trellis GEMVs, `DualGU` fused MoE chains,
 `AllResidentGraph` zero-doorbell capture, `16x16x16` WMMA prefill, rank-ordered automatic
@@ -476,23 +476,22 @@ steps. Ask whether the user wants images before downloading a projector.
 
 ### Get the text model
 
-The only supported quant is
-[kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8)
-at **`--revision 3.25bpw`**. The `main` branch has no weights.
+Use [Turboderp 3.12 bpw](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_3.12bpw).
+The same binary detects the previous 3.25 bpw layout automatically.
+See the [HIP notes](MISTRAL5_HIP.md#turboderp-312-bpw) for experimental 4.12 bpw support.
 Check the license, available disk (about 40 GiB for text, plus build,
 download cache and optional images) and existing downloads first.
 Reuse a complete local copy when available.
 
 ```sh
 .venv/bin/python -m pip install -U huggingface_hub
-MODEL="$HOME/models/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8-3.25bpw"
-.venv/bin/hf download kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8 \
-  --revision 3.25bpw --local-dir "$MODEL"
-(cd "$MODEL" && sha256sum -c SHA256SUMS)
+MODEL="$HOME/models/NemoChonk-Nano-95B-A7B-Preview-exl3-3.12bpw"
+.venv/bin/hf download turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \
+  --revision sc_3.12bpw --local-dir "$MODEL"
 ```
 
-Check all six shards, including the two `.int8_w32.safetensors` files,
-`model.safetensors.index.json`, `config.json`, `params.json`,
+Check all six 3.12 bpw shards,
+`model.safetensors.index.json`, `config.json`,
 `quantization_config.json` and `tekken.json`. Keep the original filenames.
 The loader also accepts `tokenizer/tekken.json`. The bundled MTP weights
 are already in the shards.
@@ -500,7 +499,7 @@ are already in the shards.
 ### Choose the launcher
 
 Use the one-GPU example first unless the user has a working peer pair.
-On a 24 GiB RX 7900 XTX with a Ryzen 9 7950X and 96 GiB RAM the single
+With 3.25 bpw on a 24 GiB RX 7900 XTX with a Ryzen 9 7950X and 96 GiB RAM the single
 GPU example planned a 22.11 GiB host arena. Allow additional memory
 for the OS, model loading, server, KV and images. Check `free -h` and
 the process memory limit. If RAM is tight, start with `--parallel 1`
@@ -531,8 +530,8 @@ and spec 4. For a longer session, append `--max-context 500000
   the display peer. Pass `--reserve 1700` for a display primary. The
   generic launcher defaults to `2048/4096` MiB. Check `M5EP` or
   `M5EP_CACHE` on startup. If peer access fails, use the one-GPU script.
-- The optimized NemoChonk path (HIP Graph, native Dense6, wave2 GDP, MoE
-  multi-row, kernel fusion, and automatic 2-GPU EP + shared-expert overlap)
+- The optimized NemoChonk path (HIP Graph, quant-specific wave32 kernels, wave2 GDP,
+  kernel fusion, and automatic 2-GPU EP + shared-expert overlap)
   defaults on for all supported RDNA3, RDNA3.5 and RDNA4 WMMA targets. Set
   `STRATA_M5_RDNA_FAST=0` (or `STRATA_EXL3_RDNA_FAST=0`) to opt out if needed.
   The [single-GPU](../mistral_qwen_comparison/22_nemochonk_single_gpu.md) and
@@ -559,7 +558,8 @@ and spec 4. For a longer session, append `--max-context 500000
   control-vector, QSA and PLE flags. `--prompt-cache` and
   `--prompt-cache-every` are supported.
 - For one GPU, check `expert cache planned` for the number of covered
-  blocks and slots. When experts spill to RAM, compare the default
+  blocks and slots. Turboderp uses GPU execution even for RAM-backed experts
+  (`--cpu auto` or `--cpu off`). Only for 3.25 bpw, compare the default
   `--cpu auto` with `--cpu off` and, for a fixed cap,
   `--cpu on --cpu-threads 14 --cpu-experts 2` on a 16-core host. Reduce
   the workers on smaller CPUs. Check `M5CPU` for the selected ISA and
@@ -568,10 +568,8 @@ and spec 4. For a longer session, append `--max-context 500000
 - Keep checkpoint sampling (`1.0/1.0/0/0.005` for temperature/top-p/top-k/min-p;
   avoid lowering temperature below `1.0`, which increases multi-turn repetition risk)
   and reasoning (`none`, `low`, `high`, `max`; default from Tekken or `high`).
-  Keep **`--reasoning-preserve off`** (now the default in the NemoChonk launcher and
-  examples): dropping past `[THINK]` blocks from later prompts shortens long contexts
-  and prevents multi-turn copy loops on agentic sessions. Pass `--reasoning-preserve on`
-  only if a user explicitly wants past thinking kept.
+  Keep **`--reasoning-preserve on`** (default). Pass `--reasoning-preserve off`
+  to omit previous `[THINK]` blocks from later prompts.
 - Check inherited `STRATA_M5_KV_Q8` and `STRATA_M5_MTP` when omitting the
   corresponding flags. CLI values take precedence. The binary alone has
   different defaults; see the [launcher table](../README.md#nemochonk).

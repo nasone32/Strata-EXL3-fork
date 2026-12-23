@@ -18,10 +18,7 @@
 {%- elif c is not none -%}{{ c }}
 {%- endif -%}
 {%- endmacro -%}
-{%- set ns = namespace(sys='', effort='', out='', efforts=('low', 'high', 'max'), default_effort='high') -%}
-{#- The server can pass tekken.json's builder. The fallback is this checkpoint's
-    declared low/high/max settings; unsupported values are never silently rewritten. -#}
-{%- if model_settings_builder is defined and model_settings_builder is not none -%}
+{%- set ns = namespace(sys='', effort='', out='', efforts=('low', 'high', 'max'), default_effort='high') -%}{%- if model_settings_builder is defined and model_settings_builder is not none -%}
   {%- if model_settings_builder is not mapping -%}
     {{- raise_exception('model_settings_builder must be a mapping') -}}
   {%- endif -%}
@@ -51,11 +48,7 @@
   {%- else -%}
     {%- set ns.effort = eff -%}
   {%- endif -%}
-{%- endif -%}
-{#- ImmutableSandboxedEnvironment forbids list.append; namespace assignment is safe.
-    Only hoist leading system/developer messages to token 0; keep later ones inline
-    so mid-conversation system updates do not invalidate the KV prefix cache. -#}
-{%- set sysns = namespace(count=0, parts='') -%}
+{%- endif -%}{%- set sysns = namespace(count=0, parts='') -%}
 {%- for m in messages -%}
   {%- if sysns.count == loop.index0 and m.role in ('system', 'developer') -%}
     {%- set s = text_of(m.content)|trim -%}

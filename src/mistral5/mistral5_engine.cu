@@ -71,6 +71,11 @@
 #endif
 
 namespace strata::mistral5 {
+#ifdef STRATA_M5_TURBO
+namespace turbo {
+#else
+namespace turbo { int run(int, char**); }
+#endif
 namespace {
 
 #define CK_MSG(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
@@ -163,7 +168,19 @@ __device__ __forceinline__ uint32_t m5_extract_u32_msb(uint32_t w0, uint32_t w1,
 }
 #include "m5_dense6.cuh"
 #include "m5_moe_mr.cuh"
-__device__ __forceinline__ int exl3_decode_win(uint32_t hi, uint32_t lo, int shift, const int8_t* __restrict__ lut) {
+#ifdef STRATA_M5_TURBO
+__device__ __forceinline__ float m5_mul1(uint32_t state) {
+    const unsigned x = (state & 65535u) * 0x83DCD12Du;
+    const int sum = __builtin_amdgcn_sad_u8(x, 0u, 1024u);
+    return (float)(_Float16)fmaf(float(sum), 0.00676727294921875f, -10.3828125f);
+}
+#endif
+#ifdef STRATA_M5_TURBO
+using M5TileValue = _Float16;
+#else
+using M5TileValue = int8_t;
+#endif
+__device__ __forceinline__ M5TileValue exl3_decode_win(uint32_t hi, uint32_t lo, int shift, const int8_t* __restrict__ lut) {
     (void)lut;
     uint32_t state;
     if (shift >= 32) {
@@ -175,7 +192,11 @@ __device__ __forceinline__ int exl3_decode_win(uint32_t hi, uint32_t lo, int shi
         state = ((hi << (32 - shift)) | (lo >> shift)) & 0xffffu;
 #endif
     }
+#ifdef STRATA_M5_TURBO
+    return m5_mul1(state);
+#else
     return m5_decode_mul24_state(state);
+#endif
 }
 
 template <int WORDS>
@@ -481,11 +502,19 @@ __global__ __launch_bounds__(256) void k_exl3_matvec_expert_mul24_w32_8t(
 }
 
 __device__ __forceinline__ int exl3_stream_index_mul24(int ri, int col) {
+#ifdef STRATA_M5_TURBO
+    return (col & 7) * 32 + ((ri & 7) >> 1) * 8 + (col >> 3) * 4 + (ri >> 3) * 2 + (ri & 1);
+#else
 
     return ((ri >> 3) << 7) + (col << 3) + (ri & 7);
+#endif
 }
 
+#ifdef STRATA_M5_TURBO
+constexpr float kExl3GridStep = 1.f;
+#else
 constexpr float kExl3GridStep = 4.0f * 887.0f / 131072.0f;
+#endif
 
 __global__ void __launch_bounds__(256) k_mtp_norm_concat_eh(
     const float* __restrict__ e_in, const float* __restrict__ h_in,
@@ -541,8 +570,32 @@ __global__ void __launch_bounds__(256) k_embed_i8w32(
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= dim) return;
     const int t = toks[row];
+#ifdef STRATA_M5_TURBO
+    const int lane = threadIdx.x;
+    const auto* ring = reinterpret_cast<const uint16_t*>(codes) + ((size_t)t * 12 + blockIdx.x) * 97;
+    unsigned state = 0;
+    for (int j = 0; j < 3; ++j) {
+        const int bit = ((lane - j) & 255) * 6;
+        const unsigned pair = ring[1 + bit / 16] | (unsigned(ring[1 + (bit / 16 + 1) % 96]) << 16);
+        state |= ((pair >> (bit & 15)) & 63u) << (6 * j);
+    }
+    __shared__ float v[256];
+    v[lane] = m5_mul1(state) * f16_to_f32_d(ring[0]);
+    __syncthreads();
+    for (int h = 1; h < 256; h *= 2) {
+        if (lane < 128) {
+            const int a = lane + (lane & -h);
+            const float lo = v[a], hi = v[a+h];
+            v[a] = lo + hi;
+            v[a+h] = lo - hi;
+        }
+        __syncthreads();
+    }
+    const float val = (float)(_Float16)(v[lane] * (1.f / 16) * f16_to_f32_d(scales[d]));
+#else
     const float sc = f16_to_f32_d(scales[(size_t)t * (dim >> 5) + (d >> 5)]);
     const float val = (float)codes[(size_t)t * dim + d] * sc;
+#endif
     float* dst = streams + (size_t)row * nstreams * dim;
     for (int s = 0; s < nstreams; ++s) dst[(size_t)s * dim + d] = val;
 }
@@ -614,7 +667,7 @@ __global__ void __launch_bounds__(256) k_exl3_reconstruct_q16_mul24(
     int wi = 0, wi1 = 0, shift = 0;
     exl3_prep_window(words, t_stream, wi, wi1, shift);
     const uint32_t* tile = trellis + ((size_t)kt * nj + nt) * nwu;
-    const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+    const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
     q16[(size_t)(nt * 16 + col) * Kpad + (size_t)kt * 16 + ri] = f32_to_f16_d((float)q);
     (void)Npad;
 }
@@ -678,7 +731,7 @@ __global__ void __launch_bounds__(256) k_exl3_matvec_mul24_mr(
     for (int r = 0; r < R; ++r) acc[r] = 0.0f;
     for (int kt = 0; kt < ki; ++kt) {
         const uint32_t* tile = trellis + ((size_t)kt * nj + nt) * nwu;
-        const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+        const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
 #pragma unroll
         for (int r = 0; r < R; ++r)
             acc[r] = fmaf(xrot[(size_t)r * Kpad + (size_t)kt * 16 + ri], (float)q, acc[r]);
@@ -711,7 +764,7 @@ __global__ void __launch_bounds__(256) k_exl3_matvec_mul24_mr8_bounded(
     for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
     for (int kt = 0; kt < ki; ++kt) {
         const uint32_t* tile = trellis + ((size_t)kt * nj + nt) * nwu;
-        const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+        const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
 #pragma unroll
         for (int r = 0; r < 8; ++r) {
             const int row = row0 + r;
@@ -748,7 +801,7 @@ __global__ void __launch_bounds__(256) k_exl3_matvec_mul24_mr16_full(
     for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
     for (int kt = 0; kt < ki; ++kt) {
         const uint32_t* tile = trellis + ((size_t)kt * nj + nt) * nwu;
-        const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+        const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
 #pragma unroll
         for (int r = 0; r < 16; ++r)
             acc[r] = fmaf(xrot[(size_t)(row0 + r) * Kpad + (size_t)kt * 16 + ri], (float)q, acc[r]);
@@ -778,18 +831,18 @@ __global__ void __launch_bounds__(512) k_exl3_matvec_mul24_mr32_full(
     const int nwu = words >> 1;
     int wi = 0, wi1 = 0, shift = 0;
     exl3_prep_window(words, t_stream, wi, wi1, shift);
-    __shared__ int8_t qs[256];
+    __shared__ M5TileValue qs[256];
     float acc[16];
 #pragma unroll
     for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
     for (int kt = 0; kt < ki; ++kt) {
         if (half == 0) {
             const uint32_t* tile = trellis + ((size_t)kt * nj + nt) * nwu;
-            const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
-            qs[ri * 16 + col] = (int8_t)q;
+            const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+            qs[ri * 16 + col] = q;
         }
         __syncthreads();
-        const int q = (int)qs[ri * 16 + col];
+        const auto q = qs[ri * 16 + col];
 #pragma unroll
         for (int r = 0; r < 16; ++r)
             acc[r] = fmaf(xrot[(size_t)(row0 + r) * Kpad + (size_t)kt * 16 + ri], (float)q, acc[r]);
@@ -823,7 +876,7 @@ __global__ void __launch_bounds__(256) k_exl3_matvec_mul24_mr32_acc32(
     for (int r = 0; r < 32; ++r) acc[r] = 0.0f;
     for (int kt = 0; kt < ki; ++kt) {
         const uint32_t* tile = trellis + ((size_t)kt * nj + nt) * nwu;
-        const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+        const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
 #pragma unroll
         for (int r = 0; r < 32; ++r)
             acc[r] = fmaf(xrot[(size_t)(row0 + r) * Kpad + (size_t)kt * 16 + ri], (float)q, acc[r]);
@@ -859,7 +912,7 @@ __global__ void __launch_bounds__(256) k_exl3_matvec_expert_mul24(
     float acc = 0.0f;
     for (int kt = 0; kt < ki; ++kt) {
         const uint32_t* tile = tr + ((size_t)kt * nj + nt) * nwu;
-        const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+        const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
         acc = fmaf(xr[(size_t)kt * 16 + ri], (float)q, acc);
     }
     acc += __shfl_down_sync(0xffffffffu, acc, 8, 16);
@@ -878,7 +931,7 @@ __global__ void __launch_bounds__(256) k_exl3_gemm_mul24(
     const int col = tid >> 4;
     const int rl = tid & 15;
     const int t_stream = exl3_stream_index_mul24(rl, col);
-    __shared__ int8_t qs[256];
+    __shared__ M5TileValue qs[256];
     float acc[4];
 #pragma unroll
     for (int g = 0; g < 4; ++g) acc[g] = 0.0f;
@@ -888,8 +941,8 @@ __global__ void __launch_bounds__(256) k_exl3_gemm_mul24(
     exl3_prep_window(words, t_stream, wi, wi1, shift);
     for (int kt = 0; kt < ki; ++kt) {
         const uint32_t* tile = trellis + ((size_t)kt * nj + nt) * nwu;
-        const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
-        qs[rl * 16 + col] = (int8_t)q;
+        const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+        qs[rl * 16 + col] = q;
         __syncthreads();
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
@@ -925,7 +978,7 @@ __global__ void __launch_bounds__(256) k_exl3_gemm_grouped_mul24(
     const int col = tid >> 4;
     const int rl = tid & 15;
     const int t_stream = exl3_stream_index_mul24(rl, col);
-    __shared__ int8_t qs[256];
+    __shared__ M5TileValue qs[256];
     const int nwu = mp->words >> 1;
     int wi = 0, wi1 = 0, shift = 0;
     exl3_prep_window(mp->words, t_stream, wi, wi1, shift);
@@ -939,8 +992,8 @@ __global__ void __launch_bounds__(256) k_exl3_gemm_grouped_mul24(
         for (int g = 0; g < 4; ++g) acc[g] = 0.0f;
         for (int kt = 0; kt < ki; ++kt) {
             const uint32_t* tile = tr + ((size_t)kt * nj + nt) * nwu;
-            const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
-            qs[rl * 16 + col] = (int8_t)q;
+            const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+            qs[rl * 16 + col] = q;
             __syncthreads();
 #pragma unroll
             for (int g = 0; g < 4; ++g) {
@@ -991,7 +1044,7 @@ __global__ void __launch_bounds__(256) k_exl3_gemm_grouped_mul24_mr8(
         for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
         for (int kt = 0; kt < ki; ++kt) {
             const uint32_t* tile = tr + ((size_t)kt * nj + nt) * nwu;
-            const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+            const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 if (r < valid)
@@ -1038,7 +1091,7 @@ __global__ void __launch_bounds__(256) k_exl3_gemm_grouped_mul24_mr16_full(
         for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
         for (int kt = 0; kt < ki; ++kt) {
             const uint32_t* tile = tr + ((size_t)kt * nj + nt) * nwu;
-            const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+            const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
 #pragma unroll
             for (int r = 0; r < 16; ++r)
                 acc[r] = fmaf(xrot[(size_t)(row0 + r) * Kpad + (size_t)kt * 16 + ri],
@@ -1083,7 +1136,7 @@ __global__ void __launch_bounds__(256) k_exl3_gemm_grouped_mul24_mr32_full(
         for (int r = 0; r < 32; ++r) acc[r] = 0.0f;
         for (int kt = 0; kt < ki; ++kt) {
             const uint32_t* tile = tr + ((size_t)kt * nj + nt) * nwu;
-            const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+            const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
 #pragma unroll
             for (int r = 0; r < 32; ++r)
                 acc[r] = fmaf(xrot[(size_t)(row0 + r) * Kpad + (size_t)kt * 16 + ri],
@@ -1129,7 +1182,7 @@ __global__ void __launch_bounds__(256) k_exl3_gemm_grouped_mul24_mr16_tail(
     for (int r = 0; r < 16; ++r) acc[r] = 0.0f;
     for (int kt = 0; kt < ki; ++kt) {
         const uint32_t* tile = tr + ((size_t)kt * nj + nt) * nwu;
-        const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+        const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
 #pragma unroll
         for (int r = 0; r < 16; ++r)
             acc[r] = fmaf(xrot[(size_t)(row0 + r) * Kpad + (size_t)kt * 16 + ri],
@@ -1174,7 +1227,7 @@ __global__ void __launch_bounds__(256) k_exl3_gemm_grouped_mul24_mr8_tail(
         for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
         for (int kt = 0; kt < ki; ++kt) {
             const uint32_t* tile = tr + ((size_t)kt * nj + nt) * nwu;
-            const int q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
+            const auto q = exl3_decode_win(tile[wi], tile[wi1], shift, lut);
 #pragma unroll
             for (int r = 0; r < 8; ++r) {
                 if (r < valid)
@@ -2868,6 +2921,9 @@ struct BlockSpec {
 };
 
 struct ModelConfig {
+#ifdef STRATA_M5_TURBO
+    bool turbo412 = false;
+#endif
     std::string model_dir;
     int dim = 3072;
     int n_vocab = 262144;
@@ -3040,6 +3096,22 @@ static ModelConfig parse_model_config(const std::string& dir) {
             j_int(index, "n_heads", 0) == c.idx_heads && j_int(index, "head_dim", 0) == c.idx_dim &&
             j_int(index, "rope_head_dim", -1) == 0 && (float)j_num(index, "norm_eps", 0) == c.idx_eps;
     }
+#ifdef STRATA_M5_TURBO
+    const auto* quant = doc->find("quantization_config");
+    const double bits = j_num(quant, "bits", 0);
+    c.turbo412 = std::abs(bits - 4.12) < 0.0001;
+    if ((!c.turbo412 && std::abs(bits - 3.12) >= 0.0001) ||
+        j_str(quant, "codebook", "") != "mul1" ||
+        j_int(quant, "head_bits", 0) != (c.turbo412 ? 5 : 4) ||
+        j_int(quant, "mtp_bits", 0) != (c.turbo412 ? 4 : 3))
+        throw std::runtime_error("unsupported NemoChonk quantization; expected sc_3.12bpw or experimental sc_4.12bpw");
+    std::fprintf(stderr,"mistral5: detected NemoChonk Turboderp %s (mul1)\n",
+                 c.turbo412 ? "4.12 bpw experimental" : "3.12 bpw");
+    c.native_mtp_layout = j_int(params, "mtp_depth", 0) == 3 && j_int(params, "mtp_num_hidden_layers", 0) == 1 &&
+        j_str(params, "mtp_norm_strategy", "") == "megatron";
+    if (c.dim != 3072 || c.n_vocab != 262144 || c.pattern != "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-")
+        throw std::runtime_error("unsupported NemoChonk text geometry");
+#endif
     const auto* residual = params->find("residual");
     const auto* wide = residual ? residual->find("wide_residual") : nullptr;
     if (wide) {
@@ -3107,7 +3179,7 @@ static ModelConfig parse_model_config(const std::string& dir) {
 
 class Checkpoint {
 public:
-    explicit Checkpoint(const std::string& dir) : dir_(dir) {
+    explicit Checkpoint(const std::string& dir, [[maybe_unused]] const ModelConfig& cfg) : dir_(dir) {
         const std::string idx = read_text_file(dir + "/model.safetensors.index.json");
         wmap_ = strata::exl3_detail::parse_weight_map(idx);
         for (const auto& kv : wmap_) {
@@ -3121,6 +3193,9 @@ public:
             fds_[kv.second] = ::open(path.c_str(), O_RDONLY);
 #endif
         }
+#ifdef STRATA_M5_TURBO
+        map_turbo(cfg);
+#endif
     }
     ~Checkpoint() {
 #if !defined(_WIN32)
@@ -3130,11 +3205,16 @@ public:
     bool has(const std::string& name) const { return wmap_.count(name) != 0; }
     const std::map<std::string, std::string>& weight_map() const { return wmap_; }
     const strata::StTensor* meta(const std::string& name) const {
+#ifdef STRATA_M5_TURBO
+        auto v = views_.find(name);
+        return v == views_.end() ? nullptr : &v->second;
+#else
         auto it = wmap_.find(name);
         if (it == wmap_.end()) return nullptr;
         auto sit = shards_.find(it->second);
         if (sit == shards_.end()) return nullptr;
         return sit->second->find(name);
+#endif
     }
     const strata::StTensor& req(const std::string& name) const {
         const auto* t = meta(name);
@@ -3173,6 +3253,9 @@ private:
     std::map<std::string, std::unique_ptr<strata::SafetensorsFile>> shards_;
     std::map<std::string, std::string> paths_;
     std::map<std::string, int> fds_;
+#ifdef STRATA_M5_TURBO
+#include "m5_turbo_layout.inc"
+#endif
 };
 
 struct Allocation {
@@ -4730,6 +4813,10 @@ public:
     float* final_read = nullptr;
     float* final_norm = nullptr;
     int8_t* out_codes = nullptr;
+#ifdef STRATA_M5_TURBO
+    MatW turbo_head;
+    float *head_rot = nullptr, *head_part = nullptr;
+#endif
     uint16_t* out_scales = nullptr;
     bool packed_head = false;
     bool fast_head = true;
@@ -4745,6 +4832,35 @@ public:
     bool batch_dense = false, tiled_attn = false, fast_index = false, adaptive_mtp = false;
     bool moe_mr = false;
     bool fuse_kernels = false;
+#ifdef STRATA_M5_TURBO
+    bool mul1_wave = false;
+    bool lt_bf16 = false;
+    void mul1_expert(cudaStream_t st, const ExpertMatDev* mats, const int* ids,
+                     const float* x, float* out, int routes, int ki, int nj) {
+        const dim3 grid(nj,routes);
+        auto launch = [&]<int Bits>() {
+            if (nj >= 128)
+                m5_mul1::project<Bits,1,1,ExpertMatDev,true><<<grid,32,0,st>>>(nullptr,mats,ids,x,out,ki,nj);
+            else
+                m5_mul1::project<Bits,1,8,ExpertMatDev,true><<<grid,256,0,st>>>(nullptr,mats,ids,x,out,ki,nj);
+        };
+        if (cfg.turbo412) launch.template operator()<4>();
+        else launch.template operator()<3>();
+    }
+
+    template<int Bits, int Parts>
+    void mul1_dense(cudaStream_t st, const MatW& m, const float* x, float* out, int rows, int tiles) {
+        auto launch = [&]<int R>() {
+            m5_mul1::project<Bits,R,Parts,ExpertMatDev><<<tiles,Parts*32,0,st>>>(
+                m.tr,nullptr,nullptr,x,out,m.ki,m.nj);
+            x += R*m.ki*16;
+            out += R*m.nj*16;
+        };
+        while (rows >= 3) { launch.template operator()<3>(); rows -= 3; }
+        if (rows == 2) launch.template operator()<2>();
+        if (rows == 1) launch.template operator()<1>();
+    }
+#endif
     M5GdpSnapPtrs* gdp_snap_table_[2] = {nullptr, nullptr};
     int gdp_snap_count_[2] = {0, 0};
     bool expert_parallel = false;
@@ -5002,7 +5118,7 @@ public:
     std::vector<cudaEvent_t> prof_begin, prof_end;
     cudaEvent_t prof_head_begin = nullptr, prof_head_end = nullptr;
 
-    explicit Mistral5Engine(const std::string& dir) : cfg(parse_model_config(dir)), ck(dir) {
+    explicit Mistral5Engine(const std::string& dir) : cfg(parse_model_config(dir)), ck(dir, cfg) {
         clamp_scale = cfg.clamp_scale;
         CK(cudaFree(nullptr));
         int count = 0;
@@ -5196,6 +5312,11 @@ public:
     }
 
     size_t upload_bytes_for_tensor(const strata::StTensor& t) const {
+#ifdef STRATA_M5_TURBO
+        if (t.name.find("routed_expert_down_proj.trellis") != std::string::npos ||
+            t.name.find("routed_expert_up_proj.trellis") != std::string::npos) return 3072*768*2;
+        if (t.name == "embed_tokens.signs") return t.nbytes();
+#endif
         if (t.name.size() >= 5 && t.name.substr(t.name.size() - 5) == ".mul1") return 0;
         if (t.name.size() >= 4 && t.name.substr(t.name.size() - 4) == ".suh") return t.nbytes();
         if (t.name.size() >= 4 && t.name.substr(t.name.size() - 4) == ".svh") return t.nbytes();
@@ -5273,7 +5394,13 @@ public:
         const std::string p = "mtp_layers.0.";
         auto shape = [&](const std::string& name, std::initializer_list<int> dims) {
             const auto& t = ck.req(name);
-            if (t.shape.size() != dims.size() || !std::equal(dims.begin(), dims.end(), t.shape.begin()))
+            std::vector<int> expected(dims);
+#ifdef STRATA_M5_TURBO
+            if (expected.size() == 3)
+                expected[2] = (name.find(".attention.") != std::string::npos ? 112 :
+                              name.find(".experts.") != std::string::npos ? 48 : 80) + (cfg.turbo412 ? 16 : 0);
+#endif
+            if (t.shape.size() != expected.size() || !std::equal(expected.begin(), expected.end(), t.shape.begin()))
                 throw std::runtime_error("mistral5: invalid MTP shape for " + name);
         };
         shape("mtp_linear.trellis", {384, 192, 96});
@@ -5294,8 +5421,10 @@ public:
         shape(p + "gate.weight", {512, 3072});
         shape(p + "router_biases", {512});
         shape(p + "routed_expert_norm.weight", {768});
+#ifndef STRATA_M5_TURBO
         shape(p + "routed_expert_down_proj.weight", {768, 3072});
         shape(p + "routed_expert_up_proj.weight", {3072, 768});
+#endif
         shape(p + "shared_experts.w1.trellis", {192, 256, 96});
         shape(p + "shared_experts.w2.trellis", {256, 192, 96});
         for (int e = 0; e < cfg.num_experts; ++e) {
@@ -5600,6 +5729,10 @@ public:
         if (rows <= 8) {
             k_rotate_input_expert<<<dim3(kpad1 / 128, R), 128, 0, st>>>(
                 w.latent_in, m.experts_w1, w.router_ids, nullptr, w.xrot1_r, R, kpad1, LD, K);
+#ifdef STRATA_M5_TURBO
+            if (mul1_wave) mul1_expert(st,m.experts_w1,w.router_ids,w.xrot1_r,w.partial_r,R,m.ki1,m.nj1);
+            else
+#endif
             if (moe_mr && rows == 1 && m.words1 == 48) {
                 k_m5_moe_t1_pf<Exl3MatDev, 48, 1, 4, 4><<<dim3((m.nj1 + 3) / 4, R), 128, 0, st>>>(
                     m.experts_w1, w.router_ids, w.xrot1_r, w.partial_r, kpad1, npad1, m.nj1);
@@ -5619,6 +5752,10 @@ public:
                 k_rotate_input_expert<<<dim3(kpad2 / 128, R), 128, 0, st>>>(
                     w.mid_r, m.experts_w2, w.router_ids, nullptr, w.xrot_r, R, kpad2, npad1, 0);
             }
+#ifdef STRATA_M5_TURBO
+            if (mul1_wave) mul1_expert(st,m.experts_w2,w.router_ids,w.xrot_r,w.partial2_r,R,m.ki2,m.nj2);
+            else
+#endif
             if (moe_mr && rows == 1 && m.words2 == 56) {
                 k_m5_moe_t1_pf<Exl3MatDev, 56, 8, 1, 4><<<dim3(m.nj2, R), 256, 0, st>>>(
                     m.experts_w2, w.router_ids, w.xrot_r, w.partial2_r, kpad2, npad2, m.nj2);
@@ -5995,10 +6132,13 @@ public:
                             slots.at(it->second * cfg.num_experts + e) += strata::kernels::Exl3ArenaLayout::align(ub);
                     }
                 }
-            } else if (name == "tok_embeddings.int8_w32" || name == "tok_embeddings.int8_w32_scales") {
+            } else if (name.rfind("embed_tokens.", 0) == 0 || name == "tok_embeddings.int8_w32" || name == "tok_embeddings.int8_w32_scales") {
                 embed_b += ub;
-            } else if (name == "output.int8_w32" || name == "output.int8_w32_scales") {
+            } else if (name.rfind("output.", 0) == 0) {
                 out_b += ub;
+#ifdef STRATA_M5_TURBO
+                if (name == "output.trellis") out_b += 8 * (cfg.n_vocab + cfg.dim) * sizeof(float);
+#endif
             } else if (name == "norm.weight" || name == "wide_residual_readout.read_logit") {
                 final_b += ub;
             }
@@ -6691,7 +6831,29 @@ public:
         if (ar.mapped) std::memcpy(host_ptr, f.data(), n * sizeof(float));
         else batch_of_store(ar.dev)->push_bytes(out, f.data(), n * sizeof(float));
     }
+#ifdef STRATA_M5_TURBO
+#include "m5_turbo_projection.inc"
+#endif
     void upload_bf16_from(const std::string& name, UploadArena& ar, BF16Mat& out) {
+#ifdef STRATA_M5_TURBO
+        std::vector<uint16_t> converted;
+        if (name.ends_with("routed_expert_down_proj.weight") || name.ends_with("routed_expert_up_proj.weight")) {
+            converted = turbo_projection(name.substr(0,name.size()-7));
+        } else if (ck.req(name).dtype == "F16") {
+            converted.resize(ck.req(name).nelem());
+            ck.pread_tensor(name,0,converted.size()*2,converted.data());
+            for (auto& h : converted) h = turbo_bf16(host_f16_to_f32(h));
+        }
+        if (!converted.empty()) {
+            void* host = nullptr;
+            auto bytes = converted.size()*2;
+            void* dst = ar.alloc(bytes,&host);
+            if (ar.mapped) std::memcpy(host,converted.data(),bytes);
+            else batch_of_store(ar.dev)->push_bytes(dst,converted.data(),bytes);
+            out.w = (const uint16_t*)dst;
+            return;
+        }
+#endif
         const auto& t = ck.req(name);
         if (t.dtype != "BF16") throw std::runtime_error("mistral5: expected BF16 projection " + name);
         void* p = nullptr;
@@ -6704,7 +6866,11 @@ public:
         uint32_t marker = 0;
         if (mt.nbytes() != 4) throw std::runtime_error("mistral5: invalid mul1 marker for " + base);
         ck.pread_tensor(base + ".mul1", 0, 4, &marker);
+#ifdef STRATA_M5_TURBO
+        if (marker != 0x83DCD12Du)
+#else
         if (marker != 0xDCD12Du)
+#endif
             throw std::runtime_error("mistral5: unsupported EXL3 mul1 marker for " + base);
         const auto& tt = ck.req(base + ".trellis");
         if (tt.shape.size() != 3 || tt.dtype != "I16")
@@ -7010,6 +7176,11 @@ public:
         dense_native = fast_rdna;
         moe_mr = fast_rdna;
         fuse_kernels = fast_rdna;
+#ifdef STRATA_M5_TURBO
+        mul1_wave = fast_rdna && m5_opt("STRATA_M5_MUL1_WAVE",true);
+        lt_bf16 = fast_rdna && m5_opt("STRATA_M5_LT_BF16", false);
+        fast_pf = fast_rdna;
+#endif
         expert_parallel = use_peer && peer_dev > 0 && fast_rdna;
         gdp_wave2 = m5_opt("STRATA_M5_GDP_WAVE2", fast_rdna);
         ep_shared_overlap = m5_opt("STRATA_M5_EP_SHARED_OVERLAP", expert_parallel);
@@ -7184,6 +7355,14 @@ public:
                 throw std::runtime_error("mistral5: STRATA_M5_DENSE6 must be 0 or 1");
             dense6 = *d == '1';
         }
+#ifdef STRATA_M5_TURBO
+
+        mul1_wave = mul1_wave && fast_w32;
+        std::fprintf(stderr, "mistral5: Turboderp mul1 wave32 projections %s\n", mul1_wave ? "enabled" : "off");
+        fast_w32 = false;
+        if (cpu_mode == "on") throw std::runtime_error("NemoChonk mul1: use --cpu off or auto");
+        cpu_mode = "off";
+#endif
         dense6 = dense6 && fast_w32;
         std::fprintf(stderr, "mistral5: dense6 register prefetch %s\n", dense6 ? "enabled" : "off");
         if (const char* mr = std::getenv("STRATA_M5_MOE_MR"); mr && *mr) {
@@ -7198,7 +7377,11 @@ public:
                 throw std::runtime_error("mistral5: STRATA_M5_FUSE must be 0 or 1");
             fuse_kernels = *fk == '1';
         }
+#ifdef STRATA_M5_TURBO
+        fuse_kernels = fuse_kernels && mul1_wave;
+#else
         fuse_kernels = fuse_kernels && fast_w32;
+#endif
         std::fprintf(stderr, "mistral5: decode kernel fusion %s\n", fuse_kernels ? "enabled" : "off");
         if (const char* fp = std::getenv("STRATA_M5_FAST_PF"); fp && std::strcmp(fp, "0") == 0)
             fast_pf = false;
@@ -7241,6 +7424,9 @@ public:
             mtp_gate_bar = (float)parsed;
         }
         wave_grouped = m5_opt("STRATA_M5_WAVE_GROUPED", true);
+#ifdef STRATA_M5_TURBO
+        wave_grouped = false;
+#endif
         ep_reduce = m5_opt("STRATA_M5_EP_REDUCE", true);
         wave_gdp = m5_opt("STRATA_M5_WAVE_GDP", true);
         gdp_wy = m5_opt("STRATA_M5_GDP_WY", false);
@@ -7280,6 +7466,9 @@ public:
         conv_cache_min_tokens = (int)m5_int_env("STRATA_M5_CONV_CACHE_MIN_TOKENS", 512, 1, 10000000);
         if (const char* q16 = std::getenv("STRATA_M5_PF_Q16"); q16 && std::strcmp(q16, "1") == 0)
             pf_q16 = true;
+#ifdef STRATA_M5_TURBO
+        pf_q16 = false;
+#endif
         if (const char* invariant = std::getenv("STRATA_M5_ROW_INVARIANT");
             invariant && std::strcmp(invariant, "0") == 0) {
             row_invariant = false;
@@ -7377,8 +7566,16 @@ public:
         {
             UploadArena& ar = arena0;
             void* p = nullptr;
+#ifdef STRATA_M5_TURBO
+            if (ck.req("embed_tokens.trellis").shape != std::vector<int64_t>{262144,1164} ||
+                ck.req("embed_tokens.signs").shape != std::vector<int64_t>{12,256})
+                throw std::runtime_error("unsupported Nano embedding layout");
+            upload_raw("embed_tokens.trellis", ar, p); embed_codes = (int8_t*)p;
+            upload_raw("embed_tokens.signs", ar, p); embed_scales = (uint16_t*)p;
+#else
             upload_raw("tok_embeddings.int8_w32", ar, p); embed_codes = (int8_t*)p;
             upload_raw("tok_embeddings.int8_w32_scales", ar, p); embed_scales = (uint16_t*)p;
+#endif
         }
 
         blocks.resize(cfg.blocks.size());
@@ -7544,9 +7741,17 @@ public:
             UploadArena& ar = arena_of_store(sd);
             upload_f32_from("wide_residual_readout.read_logit", ar, final_read);
             upload_f32_from("norm.weight", ar, final_norm);
+#ifdef STRATA_M5_TURBO
+            turbo_head = load_exl3("output",ar);
+            if (turbo_head.ki != 192 || turbo_head.nj != 16384 || turbo_head.words != (cfg.turbo412 ? 80 : 64))
+                throw std::runtime_error("unsupported Nano head layout");
+            head_rot = (float*)ar.alloc(8*cfg.dim*sizeof(float));
+            head_part = (float*)ar.alloc(8*cfg.n_vocab*sizeof(float));
+#else
             void* p = nullptr;
             upload_raw("output.int8_w32", ar, p); out_codes = (int8_t*)p;
             upload_raw("output.int8_w32_scales", ar, p); out_scales = (uint16_t*)p;
+#endif
         }
         if (use_mtp) load_mtp();
         if (batch0) batch0->flush();
@@ -7814,6 +8019,20 @@ public:
     }
 
     void launch_exl3_matvec_xrot(Workspace& w, cudaStream_t st, const MatW& m, const float* xrot, int rows) {
+#ifdef STRATA_M5_TURBO
+        if (mul1_wave && m.words == 80)
+            return mul1_dense<5,4>(st,m,xrot,w.partial,rows,m.nj);
+        if (mul1_wave && m.words == 96)
+            return mul1_dense<6,4>(st,m,xrot,w.partial,rows,m.nj);
+        if (mul1_wave && m.words == 128) {
+            if (m.nj <= 192) return mul1_dense<8,8>(st,m,xrot,w.partial,rows,m.nj);
+            return mul1_dense<8,4>(st,m,xrot,w.partial,rows,m.nj);
+        }
+        if (mul1_wave && m.words == 112) {
+            if (m.nj <= 192) return mul1_dense<7,8>(st,m,xrot,w.partial,rows,m.nj);
+            return mul1_dense<7,4>(st,m,xrot,w.partial,rows,m.nj);
+        }
+#endif
         const int Kpad = m.ki * 16;
         const int Npad = m.nj * 16;
         if (dense6 && m.words == 96 && rows >= 1 && rows <= 8 && (m.ki % 32) == 0) {
@@ -8025,7 +8244,11 @@ public:
                              (Kpad & 127) == 0 && (Npad & 127) == 0;
 #if defined(STRATA_WMMA_GFX11)
         const bool use_fast_pf = fast_pf && dev_wmma_ok(w.dev) && rows >= 32 &&
+#ifdef STRATA_M5_TURBO
+                                 (m.words == 80 || m.words == 96 || m.words == 112 || m.words == 128) &&
+#else
                                  (m.words == 48 || m.words == 56 || m.words == 96) &&
+#endif
                                  (Kpad & 127) == 0 && (Npad & 127) == 0 && (m.nj & 3) == 0;
 #else
         const bool use_fast_pf = false;
@@ -8053,12 +8276,23 @@ public:
                         m.tr, x16, w.partial, rows, Kpad, Npad, m.nj);
                 }
             };
+#ifdef STRATA_M5_TURBO
+            if (m.words == 80) launch_pf(std::integral_constant<int, 80>{});
+            else if (m.words == 96) launch_pf(std::integral_constant<int, 96>{});
+            else if (m.words == 128) launch_pf(std::integral_constant<int, 128>{});
+            else launch_pf(std::integral_constant<int, 112>{});
+#else
             if (m.words == 48) launch_pf(std::integral_constant<int, 48>{});
             else if (m.words == 56) launch_pf(std::integral_constant<int, 56>{});
             else launch_pf(std::integral_constant<int, 96>{});
 #endif
+#endif
         } else {
             k_rotate_input<<<dim3(Kpad / 128, rows), 128, 0, st>>>(x, m.suh, w.xrot, rows, Kpad, x_stride);
+#ifdef STRATA_M5_TURBO
+            if (mul1_wave && rows <= 8) launch_exl3_matvec_xrot(w,st,m,w.xrot,rows);
+            else
+#endif
             if (dense6 && m.words == 96 && rows >= 1 && rows <= 8 && (m.ki % 32) == 0) {
                 launch_exl3_matvec_xrot(w, st, m, w.xrot, rows);
             } else if (fast_w32 && rows >= 1 && rows <= 8 && (m.words == 48 || m.words == 56 || m.words == 96)) {
@@ -8153,6 +8387,23 @@ public:
                      const float* x, int rows, int x_stride, float* y, int y_stride, bool bf16_out) {
 #if defined(STRATA_WMMA_GFX11)
         if (fast_pf && dev_wmma_ok(w.dev) && rows >= 32 && (N & 63) == 0 && (K & 15) == 0 && (x_stride & 3) == 0) {
+#ifdef STRATA_M5_TURBO
+
+            auto& handle = w.dev == dev_list[0] ? pf0 : pf2;
+            if (lt_bf16 && rows >= 256 && rows <= 2048 && y_stride == N &&
+                ((K == 3072 && (N == 128 || N == 512 || N == 768)) || (K == 768 && N == 3072)) &&
+                handle && handle->stream() == st) {
+                auto* x16 = reinterpret_cast<uint16_t*>(w.xrot);
+                k_f32_to_bf16_rows<<<dim3(K / 256, rows), 256, 0, st>>>(x, x16, K, x_stride);
+                CK(cudaGetLastError());
+                handle->bf16(x16, m.w, y, rows, N, K, y_stride, 0.f, K);
+                if (bf16_out) {
+                    const int64_t n = int64_t(rows) * N;
+                    k_bf16_round_inplace<<<(int)((n + 255) / 256), 256, 0, st>>>(y, n);
+                }
+                return;
+            }
+#endif
             const dim3 grid((unsigned)(N / 64), (unsigned)((rows + 63) / 64));
             strata::m5_pf::k_m5_bf16_wmma_f32in<<<grid, 128, 0, st>>>(
                 x, x_stride, m.w, y, y_stride, rows, N, K);
@@ -8241,6 +8492,19 @@ public:
     void linear_head(cudaStream_t st, const float* x, int rows, int x_stride, float* logits, int out_vocab = 0) {
         if (rows > 8) throw std::runtime_error("mistral5: lm_head rows > 8");
         const int nv = (out_vocab > 0 && out_vocab < cfg.n_vocab) ? out_vocab : cfg.n_vocab;
+#ifdef STRATA_M5_TURBO
+        const auto& m = turbo_head;
+        k_rotate_input<<<dim3(cfg.dim/128,rows),128,0,st>>>(x,m.suh,head_rot,rows,cfg.dim,x_stride);
+        const int groups = (nv + 127) / 128;
+        if (mul1_wave && fast_head && cfg.turbo412) mul1_dense<5,1>(st,m,head_rot,head_part,rows,groups*8);
+        else if (mul1_wave && fast_head) mul1_dense<4,1>(st,m,head_rot,head_part,rows,groups*8);
+        else
+        for (int r=0; r<rows; ++r)
+            k_exl3_matvec_mul24_mr<1><<<groups*8,256,0,st>>>(
+                m.tr,head_rot+r*cfg.dim,head_part+r*cfg.n_vocab,cfg.dim,cfg.n_vocab,m.words,m.nj,nullptr);
+        k_exl3_out_h128<<<dim3(groups, rows),128,0,st>>>(head_part,m.svh,logits,rows,cfg.n_vocab,nv,nv,0);
+        return;
+#endif
         if (fast_head && !packed_head && cfg.dim % 512 == 0 && x_stride % 4 == 0) {
             const dim3 grid((nv + 31) / 32);
             switch (rows) {
@@ -10100,6 +10364,10 @@ public:
         } else if (rows <= 8) {
             k_rotate_input_expert<<<dim3(kpad1 / 128, R), 128, 0, st>>>(
                 input, active_w1, active_router_ids, nullptr, w.xrot1_r, R, kpad1, LD, K);
+#ifdef STRATA_M5_TURBO
+            if (mul1_wave) mul1_expert(st,active_w1,active_router_ids,w.xrot1_r,w.partial_r,R,m.ki1,m.nj1);
+            else
+#endif
             if (fast_w32 && (m.words1 == 48 || m.words1 == 56 || m.words1 == 96)) {
                 auto launch_e1 = [&](auto words_tag) {
                     constexpr int W = decltype(words_tag)::value;
@@ -10117,10 +10385,22 @@ public:
                 k_exl3_matvec_expert_mul24<<<dim3(m.nj1, R), 256, 0, st>>>(
                     active_w1, active_router_ids, w.xrot1_r, w.partial_r, R, kpad1, npad1, m.nj1, w.mul24_lut);
             }
-            k_exl3_out_h128_expert<<<dim3(npad1 / 128, R), 128, 0, st>>>(
-                w.partial_r, active_w1, active_router_ids, nullptr, w.mid_r, R, npad1, npad1, npad1, 1, clamp_scale);
-            k_rotate_input_expert<<<dim3(kpad2 / 128, R), 128, 0, st>>>(
-                w.mid_r, active_w2, active_router_ids, nullptr, w.xrot_r, R, kpad2, npad1, 0);
+#ifdef STRATA_M5_TURBO
+            if (fuse_kernels && npad1 == kpad2) {
+                k_m5_out_h128_expert_act_rot<<<dim3(npad1 / 128, R),128,0,st>>>(
+                    w.partial_r,active_w1,active_w2,active_router_ids,w.xrot_r,npad1,clamp_scale);
+            } else
+#endif
+            {
+                k_exl3_out_h128_expert<<<dim3(npad1 / 128, R), 128, 0, st>>>(
+                    w.partial_r, active_w1, active_router_ids, nullptr, w.mid_r, R, npad1, npad1, npad1, 1, clamp_scale);
+                k_rotate_input_expert<<<dim3(kpad2 / 128, R), 128, 0, st>>>(
+                    w.mid_r, active_w2, active_router_ids, nullptr, w.xrot_r, R, kpad2, npad1, 0);
+            }
+#ifdef STRATA_M5_TURBO
+            if (mul1_wave) mul1_expert(st,active_w2,active_router_ids,w.xrot_r,w.partial2_r,R,m.ki2,m.nj2);
+            else
+#endif
             if (fast_w32 && (m.words2 == 48 || m.words2 == 56 || m.words2 == 96)) {
                 auto launch_e2 = [&](auto words_tag) {
                     constexpr int W = decltype(words_tag)::value;
@@ -10151,8 +10431,12 @@ public:
             const int groups_cap = std::min(cfg.num_experts, R);
 #if defined(STRATA_WMMA_GFX11)
             const bool use_fast_moe_pf = fast_pf && dev_wmma_ok(w.dev) &&
+#ifdef STRATA_M5_TURBO
+                                         (m.words1 == 48 || m.words1 == 64) && m.words1 == m.words2 &&
+#else
                                          (m.words1 == 48 || m.words1 == 56 || m.words1 == 96) &&
                                          (m.words2 == 48 || m.words2 == 56 || m.words2 == 96) &&
+#endif
                                          (kpad1 & 127) == 0 && (npad1 & 127) == 0 && (m.nj1 & 3) == 0 &&
                                          (kpad2 & 127) == 0 && (npad2 & 127) == 0 && (m.nj2 & 3) == 0;
 #else
@@ -10172,19 +10456,29 @@ public:
                                     float* part, int kp, int np, int nj, int words) {
                     auto go = [&](auto wt) {
                         constexpr int W = decltype(wt)::value;
+#ifndef STRATA_M5_TURBO
                         if (wave_grouped)
                             strata::m5_pf::k_m5_wave_grouped<W><<<dim3(nj / 4, groups_cap), 128, 0, st>>>(
                                 mats_p, w.sb_expert, w.sb_start, w.sb_rows, w.sb_count, xf16, part, nj);
                         else
+#endif
                             strata::m5_pf::k_m5_exl3_grouped_wmma_direct<W, 32><<<dim3(nj / 4, groups_cap), 128, 0, st>>>(
                                 mats_p, w.sb_expert, w.sb_start, w.sb_rows, w.sb_count, xf16, part, kp, np, nj);
                     };
                     if (words == 48) go(std::integral_constant<int, 48>{});
+#ifdef STRATA_M5_TURBO
+                    else go(std::integral_constant<int, 64>{});
+#else
                     else if (words == 56) go(std::integral_constant<int, 56>{});
                     else go(std::integral_constant<int, 96>{});
+#endif
                 };
                 launch_g(aw1, xrot1_f16, w.partial_r, kpad1, npad1, m.nj1, m.words1);
+#ifdef STRATA_M5_TURBO
+                if (fuse_kernels && npad1 == kpad2) {
+#else
                 if (wave_grouped && npad1 == kpad2) {
+#endif
                     k_m5_out_h128_expert_act_rot<<<dim3(npad1 / 128, R), 128, 0, st>>>(
                         w.partial_r, active_w1, active_w2, w.sorted_expert, xrot2_f16, npad1, clamp_scale);
                 } else {
@@ -11354,6 +11648,10 @@ public:
         const int kpad2 = m.ki2 * 16, npad2 = m.nj2 * 16;
         k_rotate_input_expert<<<dim3(kpad1 / 128, R), 128, 0, st>>>(
             w.latent_in, m.experts_w1, w.router_ids, nullptr, w.xrot1_r, R, kpad1, LD, K);
+#ifdef STRATA_M5_TURBO
+        if (mul1_wave) mul1_expert(st,m.experts_w1,w.router_ids,w.xrot1_r,w.partial_r,R,m.ki1,m.nj1);
+        else
+#endif
         if (moe_mr && C == 1 && m.words1 == 48) {
             k_m5_moe_t1_pf<Exl3MatDev, 48, 1, 4, 4><<<dim3((m.nj1 + 3) / 4, R), 128, 0, st>>>(
                 m.experts_w1, w.router_ids, w.xrot1_r, w.partial_r, kpad1, npad1, m.nj1);
@@ -11373,6 +11671,10 @@ public:
             k_rotate_input_expert<<<dim3(kpad2 / 128, R), 128, 0, st>>>(
                 w.mid_r, m.experts_w2, w.router_ids, nullptr, w.xrot_r, R, kpad2, npad1, 0);
         }
+#ifdef STRATA_M5_TURBO
+        if (mul1_wave) mul1_expert(st,m.experts_w2,w.router_ids,w.xrot_r,w.partial2_r,R,m.ki2,m.nj2);
+        else
+#endif
         if (moe_mr && C == 1 && m.words2 == 56) {
             k_m5_moe_t1_pf<Exl3MatDev, 56, 8, 1, 4><<<dim3(m.nj2, R), 256, 0, st>>>(
                 m.experts_w2, w.router_ids, w.xrot_r, w.partial2_r, kpad2, npad2, m.nj2);
@@ -14245,6 +14547,12 @@ int run(int argc, char** argv) {
     }
     try {
         strata::core::apply_exl3_defaults();
+#ifndef STRATA_M5_TURBO
+        if (read_text_file(model_dir + "/config.json").find("\"nemochonk_text\"") != std::string::npos) {
+            return turbo::run(argc, argv);
+        }
+        std::fprintf(stderr, "mistral5: detected NemoChonk EXL3-INT8 3.25 bpw (mul24)\n");
+#endif
         Mistral5Engine E(model_dir);
         E.cpu_mode=cpu_limit ? "on" : cpu_mode;
         E.cpu_threads=cpu_threads;
@@ -14299,4 +14607,7 @@ int run(int argc, char** argv) {
     }
 }
 
+#ifdef STRATA_M5_TURBO
+}
+#endif
 }

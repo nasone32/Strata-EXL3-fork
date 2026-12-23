@@ -55,7 +55,7 @@ __device__ __forceinline__ uint32_t m5_extract_u32_msb(uint32_t w0, uint32_t w1,
 
 template <int WORDS>
 __device__ __forceinline__ void m5_prep_lane8(int lane, int& i0, int& i1, int& i2, int& d_base) {
-    static_assert(WORDS == 48 || WORDS == 56 || WORDS == 96, "unsupported mul24 rate");
+    static_assert(WORDS == 48 || WORDS == 56 || WORDS == 64 || WORDS == 80 || WORDS == 96 || WORDS == 112 || WORDS == 128, "unsupported rate");
     constexpr int nwu = WORDS >> 1;
     constexpr int nbits = WORDS << 4;
     constexpr int rate_x2 = WORDS >> 3;
@@ -188,8 +188,8 @@ __global__ void __launch_bounds__(128) k_m5_exl3_wmma_direct(
 
     int i0, i1, i2, d_base;
     m5_prep_lane8<WORDS>(lane, i0, i1, i2, d_base);
-    const int col = l16;
-    const int ri0 = hi << 3;
+    [[maybe_unused]] const int col = l16;
+    [[maybe_unused]] const int ri0 = hi << 3;
 
     const int m_wave = (BM == 64) ? (wid * 16) : ((wid & 1) * 16);
     const int n_off  = (BM == 64) ? 0 : ((wid >> 1) * 32);
@@ -205,9 +205,13 @@ __global__ void __launch_bounds__(128) k_m5_exl3_wmma_direct(
     uint32_t nw1 = __builtin_nontemporal_load(t_ptr + i1);
     uint32_t nw2 = __builtin_nontemporal_load(t_ptr + i2);
 
+#ifdef STRATA_M5_TURBO
+    m5_mul1::store_tile<WORDS>(&sB[0][wid*16],lane,nw0,nw1,nw2,d_base);
+#else
     _Float16 q[8];
     m5_decode_lane8_f16<WORDS>(nw0, nw1, nw2, d_base, q);
     *reinterpret_cast<uint4*>(&sB[0][wid * 16 + col][ri0]) = *reinterpret_cast<const uint4*>(q);
+#endif
     __syncthreads();
 
     int buf = 0;
@@ -240,8 +244,12 @@ __global__ void __launch_bounds__(128) k_m5_exl3_wmma_direct(
 #endif
         if (more) {
             const int nb = buf ^ 1;
+#ifdef STRATA_M5_TURBO
+            m5_mul1::store_tile<WORDS>(&sB[nb][wid*16],lane,nw0,nw1,nw2,d_base);
+#else
             m5_decode_lane8_f16<WORDS>(nw0, nw1, nw2, d_base, q);
             *reinterpret_cast<uint4*>(&sB[nb][wid * 16 + col][ri0]) = *reinterpret_cast<const uint4*>(q);
+#endif
             __syncthreads();
             buf = nb;
             t_ptr += stride_kt;
@@ -291,8 +299,8 @@ __global__ void __launch_bounds__(128) k_m5_exl3_grouped_wmma_direct(
     const int l16 = lane & 15;
     const int hi = lane >> 4;
     const int nt_base = blockIdx.x * 4;
-    const int col = l16;
-    const int ri0 = hi << 3;
+    [[maybe_unused]] const int col = l16;
+    [[maybe_unused]] const int ri0 = hi << 3;
 
     int i0, i1, i2, d_base;
     m5_prep_lane8<WORDS>(lane, i0, i1, i2, d_base);
@@ -314,9 +322,13 @@ __global__ void __launch_bounds__(128) k_m5_exl3_grouped_wmma_direct(
         uint32_t nw0 = __builtin_nontemporal_load(t_ptr + i0);
         uint32_t nw1 = __builtin_nontemporal_load(t_ptr + i1);
         uint32_t nw2 = __builtin_nontemporal_load(t_ptr + i2);
+#ifdef STRATA_M5_TURBO
+        m5_mul1::store_tile<WORDS>(&sB[0][wid*16],lane,nw0,nw1,nw2,d_base);
+#else
         _Float16 q[8];
         m5_decode_lane8_f16<WORDS>(nw0, nw1, nw2, d_base, q);
         *reinterpret_cast<uint4*>(&sB[0][wid * 16 + col][ri0]) = *reinterpret_cast<const uint4*>(q);
+#endif
         __syncthreads();
 
         int buf = 0;
@@ -349,8 +361,12 @@ __global__ void __launch_bounds__(128) k_m5_exl3_grouped_wmma_direct(
 #endif
             if (more) {
                 const int nb = buf ^ 1;
+#ifdef STRATA_M5_TURBO
+                m5_mul1::store_tile<WORDS>(&sB[nb][wid*16],lane,nw0,nw1,nw2,d_base);
+#else
                 m5_decode_lane8_f16<WORDS>(nw0, nw1, nw2, d_base, q);
                 *reinterpret_cast<uint4*>(&sB[nb][wid * 16 + col][ri0]) = *reinterpret_cast<const uint4*>(q);
+#endif
                 __syncthreads();
                 buf = nb;
                 t_ptr += stride_kt;

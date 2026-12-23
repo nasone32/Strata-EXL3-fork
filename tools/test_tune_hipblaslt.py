@@ -100,7 +100,7 @@ class TuneHipblasLtTests(unittest.TestCase):
         self.assertIn(str(explicit_out), text)
 
     def test_preset_validation_and_argument_errors(self):
-        for preset in ("all", "qwen", "qwen4", "qwen38", "mimo"):
+        for preset in ("all", "qwen", "qwen4", "qwen38", "mimo", "nemochonk"):
             with self.subTest(preset=preset):
                 args = tuner.parser().parse_args(["--preset", preset])
                 self.assertEqual(args.preset, preset)

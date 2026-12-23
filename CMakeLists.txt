@@ -618,6 +618,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   if(STRATA_ENABLE_HIP AND NOT STRATA_HIP_GFX906)
     add_library(strata_mistral5 STATIC src/mistral5/mistral5_engine.cu src/mistral5/m5_cpu.cpp)
+    target_sources(strata_mistral5 PRIVATE src/mistral5/m5_turboderp.cu)
     target_include_directories(strata_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(strata_mistral5 PRIVATE strata_prefill strata_kernels strata_engine strata_spec strata_warnings strata_exl3_band8_store ${_strata_gpu_runtime_target})
     target_link_libraries(strata PRIVATE strata_mistral5)

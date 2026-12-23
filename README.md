@@ -4,7 +4,7 @@
 
 # Strata EXL3
 
-Run **Qwen4-35B-A3B EXL3**, **Qwen3.8-Flash-Next EXL3**, **NemoChonk Nano 95B-A7B EXL3-INT8** and **Tencent Hy4-Flash EXL3**
+Run **Qwen4-35B-A3B EXL3**, **Qwen3.8-Flash-Next EXL3**, **NemoChonk Nano 95B-A7B EXL3** and **Tencent Hy4-Flash EXL3**
 on a PC using one or two AMD graphics cards plus system RAM. Includes a browser chat UI
 and an OpenAI- and Anthropic-compatible HTTP API on port `8085`.
 
@@ -38,7 +38,7 @@ or `config.json` files from different downloads.
 
 | Model / Drafter | Tested EXL3 Checkpoint | Notes |
 | --- | --- | --- |
-| **NemoChonk Nano 95B-A7B Preview** | [EXL3-INT8 3.25 bpw](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8/tree/3.25bpw) | [NemoChonk setup](#nemochonk) · bundled MTP and Tekken tokenizer · Linux wave32 HIP |
+| **NemoChonk Nano 95B-A7B Preview** | [Turboderp EXL3 3.12 bpw](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_3.12bpw) | [NemoChonk setup](#nemochonk) · bundled MTP and Tekken tokenizer · Linux wave32 HIP |
 | **Qwen4-35B-A3B** | [`ProCreations/Qwen4-35B-A3B-EXL3-3.05bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-3.05bpw) | `3.19 bpw` overall (~11.5 GiB routed experts + 15.7 GB 128-D PLE n-gram table); **includes bundled EXL3 MTP & tokenizer** (fits 100% of experts in 1× 24 GB VRAM!) |
 | **Qwen4-35B-A3B** | [`ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw`](https://huggingface.co/ProCreations/Qwen4-35B-A3B-EXL3-4.5bpw) | `4.62 bpw` overall (~16.4 GiB routed experts + 15.7 GB 128-D PLE n-gram table); **includes bundled EXL3 MTP & tokenizer** |
 | **Qwen3.8-Flash-Next** | [EXL3 3.05 bpw (`3.05bpw_h5_ng5`)](https://huggingface.co/turboderp/Qwen3.8-Flash-Next-exl3/tree/3.05bpw_h5_ng5) | ~42.7 GiB routed experts + n-gram table |
@@ -592,16 +592,25 @@ expert trellises in RAM with **zero extra RAM overhead and zero disk files**:
 ### Download the supported quant
 
 On Linux with AMD ROCm, follow **[Build Once](#build-once), steps 1 and 3**.
-**[Download NemoChonk Nano 95B-A7B Preview EXL3-INT8 3.25 bpw from kusuriya-labs](https://huggingface.co/kusuriya-labs/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8/tree/3.25bpw)**.
-This is the only supported quant. Check the model license, then save all
-six shards, the index, metadata, `tekken.json` and `SHA256SUMS` in one
-directory (about 40 GiB). MTP is bundled. From the repository root,
-set `MODEL` to your download directory and verify the files:
+The officially supported checkpoint is **[Turboderp EXL3 3.12 bpw](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_3.12bpw)**.
+Check the model license. Keep all six shards, the index, configuration
+and `tekken.json` together. MTP is bundled.
 
 ```sh
-MODEL="$HOME/models/NemoChonk-Nano-95B-A7B-Preview-EXL3-INT8-3.25bpw"
-(cd "$MODEL" && sha256sum -c SHA256SUMS)
+MODEL="$HOME/models/NemoChonk-Nano-95B-A7B-Preview-exl3-3.12bpw"
+.venv/bin/python -m pip install -U huggingface_hub
+.venv/bin/hf download turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 \
+  --revision sc_3.12bpw --local-dir "$MODEL"
 ```
+
+The same HIP binary detects the layout from `config.json` and retains
+compatibility with the previous EXL3-INT8 3.25 bpw quant. Point `MODEL`
+at either directory. No repacking or quant flag is needed.
+**Experimental:** [Turboderp 4.12 bpw](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_4.12bpw)
+uses the same launchers. Its seven shard headers were checked; full inference is unverified.
+See [3.12 bpw measurements on two RX 7900 XTX cards](mistral_qwen_comparison/23_nemochonk_turboderp.md)
+and [layout details](docs/MISTRAL5_HIP.md#turboderp-312-bpw).
+The older launcher and memory measurements below use 3.25 bpw.
 
 ### Start on one or two GPUs
 
@@ -631,7 +640,7 @@ Start with one slot and check available RAM before increasing `--parallel`.
 ### Optional image input
 
 Use only the [ggml-org Q8_0 projector](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF/blob/main/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf)
-(about 1.8 GiB). The text weights stay EXL3-INT8. Skip this section for
+(about 1.8 GiB). The text weights stay EXL3. Skip this section for
 text-only serving. Stop the previous server before restarting with vision.
 
 ```sh
@@ -658,10 +667,10 @@ For GPU encoding and troubleshooting, see the [AMD setup guide](docs/AI_SETUP_EX
 | Drafting | Bundled `--draft mtp --spec 4`; MTP depth capped at 3. Alternative: `--draft suffix`. `--spec 0` disables drafting; supported range `0..7`. |
 | Concurrent requests | `--parallel 1..4` (`--slots` and `--batch` are aliases). `--batch-mtp` requires MTP and 2–4 slots. Disk sessions require one slot. |
 | Prompt cache | `--prompt-cache 0..64` and `--prompt-cache-every 0..10000000` (defaults `12` and `4096`). |
-| Cold experts | `--cpu auto\|on\|off`. Default `auto` shares RAM misses between GPU and AVX-512BW or AVX2 on one GPU. For a fixed cap use `--cpu on --cpu-threads 14 --cpu-experts 2`. See [placement and results](mistral_qwen_comparison/12_nemochonk_arena_cpu.md). |
+| Cold experts | `--cpu auto` uses GPU execution for 3.12 bpw, including experts staged from RAM. Only 3.25 bpw supports [CPU expert execution](mistral_qwen_comparison/12_nemochonk_arena_cpu.md). |
 | Images | `--vision yes` uses CPU. Select `gpu` or `peer` explicitly for GPU encoding. Use `--mmproj FILE` and `--vision-exe PATH` for `strata-vision`. |
 | Sampling | `--temperature 1 --top-p 1 --top-k 0 --min-p 0.005`. Zero disables top-k. |
-| Reasoning | `--reasoning-effort none\|low\|high\|max` (checkpoint default or `high`); `--reasoning-preserve on\|off` defaults to **`off`** (drops past `[THINK]` blocks to keep long sessions stable; pass `on` to retain them). |
+| Reasoning | `--reasoning-effort none\|low\|high\|max` (checkpoint default or `high`); **`--reasoning-preserve on`** keeps past `[THINK]` blocks by default. Use `off` to omit them or set `chat_template_kwargs.preserve_thinking` per request. |
 
 Omit Qwen's `--resident`, `--expert-cache`, `--experts`, repacking,
 PLE, QSA, control-vector and external drafter options. For two GPUs use

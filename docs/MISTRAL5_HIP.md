@@ -1,7 +1,8 @@
-# NemoChonk Nano EXL3-INT8 on HIP
+# NemoChonk Nano EXL3 on HIP
 
-The wave32 HIP engine reads the Nano 95B-A7B `mul24` checkpoint and its
-bundled MTP layer. The commands below use the native serial protocol.
+The wave32 HIP engine detects Turboderp 3.12 bpw (`mul1`) and the earlier
+3.25 bpw (`mul24`) layout. Both include MTP. The server keeps past reasoning
+by default (`--reasoning-preserve on`). The commands below use the native serial protocol.
 `MODEL` should point to the directory containing `config.json` and the shards.
 
 ```sh
@@ -18,6 +19,63 @@ context. Explicit `--kv` and `--draft` override `STRATA_M5_KV_Q8` and
 For one GPU, remove `--peer-device 1` and set `HIP_VISIBLE_DEVICES=0`.
 After `READY`, send `GEN 8 temperature=0 1,3,21424,4`. Wait for `DONE` before
 sending `QUIT`. `STOP` cancels the current request.
+
+## Turboderp 3.12 bpw
+
+The official revision is `sc_3.12bpw`. For the experimental
+[4.12 bpw revision](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3/tree/sc_4.12bpw),
+use `--revision sc_4.12bpw` and a separate directory for its seven shards.
+The loader checks the quantization settings in `config.json` and the
+compressed tile widths before allocating the expert cache. The 4.12 bpw
+layout uses 4-bit experts, a 5-bit head, 6-bit dense layers and 8-bit
+attention and latent projections. The index lists 52,671,846,934 bytes
+of tensors. All seven headers were inspected; full inference and memory
+requirements have not been verified. The 3.60 bpw revision is unsupported.
+
+The HIP binary detects `nemochonk_text` inside `text_config`. Point the
+launcher at the original six safetensors shards and their index:
+
+```sh
+./run-peer.sh --family mistral5 --model-dir "$MODEL" --gpu 0,1 \
+  --peer-device 1 --peer-p2p auto --cpu off --draft mtp --spec 2 \
+  --kv q8_0 --max-context 65536 --prefill 1024
+```
+
+This layout uses the `0x83DCD12D` mul1 codebook, tensor-core tile order,
+6-bit embedding rings, 3-bit expert pairs and a 4-bit language head.
+The loader maps layer names and splits packed convolutions in memory.
+It expands the 7-bit latent projections and converts the FP16 router and
+other small projections to BF16 at load time. No repacked files are needed.
+Vision still requires a separate compatible GGUF projector.
+
+On compatible wave32 devices the loader selects the mul1 kernels. Each
+lane decodes eight adjacent weights in tensor-core order. Decode uses
+FP32 accumulation for 3-bit experts, the 4-bit language head and 5/7-bit
+dense projections. Prefill stages decoded FP16 tiles in shared memory
+for WMMA. `STRATA_M5_MUL1_WAVE=0` selects scalar decode and disables
+decode fusion. `STRATA_M5_FAST_PF=0` selects scalar prefill. CPU expert
+execution remains unavailable on this checkpoint.
+
+`tools/test_mistral5_mul1.hip` checks each decoded weight using identity
+inputs. Its header gives a standalone build command. Use the headless
+GPU with no inference server running.
+
+For an experimental BF16 prefill comparison on Turboderp, build the
+`tune_hipblaslt` target alongside `strata`, then run:
+
+```sh
+python3 tools/tune_hipblaslt.py --preset nemochonk --gpu 0 \
+  --tuner-bin build-qwen-exl3-hip/tune_hipblaslt --out /tmp/nemo-lt.txt \
+  --reps 7 --warmups 3
+```
+
+Set `STRATA_HIPBLASLT_TUNING=/tmp/nemo-lt.txt` and
+`STRATA_HIPBLASLT_VERBOSE=1` for both runs. Compare `STRATA_M5_LT_BF16=0`
+(native WMMA, default) with `STRATA_M5_LT_BF16=1` (GEMM on the main
+stream for 256–2048 rows). Check the hipBLASLt launch and fallback
+counts at exit. Missing or incompatible solutions can use hipBLASEx.
+The tuner compares against hipBLASEx, so measure end-to-end prefill
+separately. Decode and the compressed EXL3 projections stay native.
 
 ## Speed settings for NemoChonk
 

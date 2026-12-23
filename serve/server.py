@@ -7093,6 +7093,16 @@ def default_model_name(cfg: dict) -> str:
     return cfg.get("model_name") or FAMILY_MODEL_NAMES.get(family_of(cfg), "qwen3.8-flash-next")
 
 
+def chat_template_path(tpath: Path, cfg: dict) -> Path:
+    tpl = tpath / "chat_template.jinja"
+    if cfg.get("arch") == "mistral5":
+        config = tpath / "config.json"
+        if not tpl.exists() or (config.is_file() and
+                                json.loads(config.read_text(encoding="utf-8")).get("model_type") == "nemochonk"):
+            return ROOT / "serve" / "chat_template_mistral5.jinja"
+    return tpl if tpl.exists() else ROOT / "serve" / "chat_template.jinja"
+
+
 def main() -> int:
     global EOS_IDS
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -7248,10 +7258,7 @@ def main() -> int:
         effort_end = None
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."]), None, {}
-    tpl = tpath / "chat_template.jinja"
-    if not tpl.exists() and cfg.get("arch") == "mistral5":
-        tpl = ROOT / "serve" / "chat_template_mistral5.jinja"
-    svc = Service(engine, tok, ChatTemplate(tpl if tpl.exists() else ROOT / "serve/chat_template.jinja"),
+    svc = Service(engine, tok, ChatTemplate(chat_template_path(tpath, cfg)),
                   model_name=default_model_name(cfg), vision=vision,
                   sampling_defaults=sampling_defaults,
                   fit_max_tokens=a.fit_max_tokens or cfg.get("fit_max_tokens") is True,
@@ -7405,14 +7412,14 @@ def main() -> int:
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
         except (OSError, ValueError):
             svc.shared = {}
-    if a.engine == "strata" and cfg.get("reasoning_preserve") is not None \
+    if a.engine == "strata" and (svc.is_mistral5 or cfg.get("reasoning_preserve") is not None) \
             and "preserve_reasoning" not in svc.shared:
         if not getattr(svc, "is_mistral5", False):
             print("[strata] config reasoning_preserve ignored: this model's template does not use it", flush=True)
         else:
             try:
                 default_preserve = clean_shared_defaults(
-                    {"preserve_reasoning": bool(cfg["reasoning_preserve"])}).get("preserve_reasoning")
+                    {"preserve_reasoning": cfg.get("reasoning_preserve") is not False}).get("preserve_reasoning")
             except ValueError as e:
                 raise SystemExit(f"[strata] config {e}")
             if default_preserve is not None:

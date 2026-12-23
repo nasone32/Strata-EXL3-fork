@@ -254,9 +254,9 @@ def detect_family(model_dir: str, weight_map: dict[str, str]) -> tuple[str, dict
     try:
         cfg_path = Path(model_dir) / "config.json"
         cfg_text = cfg_path.read_text(encoding="utf-8")
-        if '"model_type": "mistral5"' in cfg_text or '"mistral5"' in cfg_text and '"hybrid_layer_pattern"' in cfg_text:
+        if '"nemochonk_text"' in cfg_text or '"model_type": "mistral5"' in cfg_text or '"mistral5"' in cfg_text and '"hybrid_layer_pattern"' in cfg_text:
             cfg_j = json.loads(cfg_text)
-            if cfg_j.get("model_type") == "mistral5" or "hybrid_layer_pattern" in cfg_j:
+            if cfg_j.get("model_type") in ("mistral5", "nemochonk") or "hybrid_layer_pattern" in cfg_j:
                 return "mistral5", {"model_type": "mistral5"}
     except (OSError, ValueError):
         pass

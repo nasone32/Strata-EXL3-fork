@@ -47,7 +47,7 @@ def _is_mistral5(model_dir: Path) -> bool:
     if True:
         try:
             cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-            return cfg.get("model_type") == "mistral5" or "mistral5_params" in cfg
+            return cfg.get("model_type") in ("mistral5", "nemochonk") or "mistral5_params" in cfg
         except Exception:
             return False
 
@@ -521,8 +521,7 @@ def parser():
     p.add_argument("--reasoning-preserve", choices=("on", "off"),
                    default=os.environ.get("STRATA_REASONING_PRESERVE") or None,
                    help="NemoChonk (Mistral 5) only: whether past assistant turns keep their [THINK] blocks in "
-                        "the prompt (default: off to shorten prompts and avoid multi-turn copy loops; pass "
-                        "on to retain previous thinking). Other families ignore it. A request's "
+                        "the prompt (default: on; pass off to omit previous thinking). Other families ignore it. A request's "
                         "chat_template_kwargs.preserve_thinking wins")
     p.add_argument("--temperature", type=float, default=None,
                    help="default sampling temperature for requests omitting temperature (Qwen/Mistral 5 default: 1.0; 0 = greedy)")
@@ -1221,7 +1220,7 @@ def make_config(a):
             sampling["min_p"] = float(min_p)
     reasoning_preserve = getattr(a, "reasoning_preserve", None)
     if reasoning_preserve is None and a.family == "mistral5":
-        reasoning_preserve = "off"
+        reasoning_preserve = "on"
     return {"exe": str(Path(a.engine_bin).expanduser().resolve()), "cwd": str(ROOT),
             "backend": "hip", "gpu": gpus, "tokenizer": str(tokenizer),
             "lib_dirs": _default_rocm_lib_dirs(),

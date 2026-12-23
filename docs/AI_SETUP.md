@@ -1,12 +1,12 @@
 # Setting up this fork with an AI assistant
 
-For **Qwen4-35B-A3B EXL3**, **Qwen3.8-Flash-Next EXL3**, **NemoChonk Nano EXL3-INT8**, **Tencent Hy4-Flash EXL3**, or the experimental
+For **Qwen4-35B-A3B EXL3**, **Qwen3.8-Flash-Next EXL3**, **NemoChonk Nano EXL3**, **Tencent Hy4-Flash EXL3**, or the experimental
 MiMo-V2.6 EXL3 path in [nasone32/Strata-EXL3-fork](https://github.com/nasone32/Strata-EXL3-fork),
 follow **[AI_SETUP_EXL3_AMD.md](AI_SETUP_EXL3_AMD.md)**.
 
 That guide covers:
 - [NemoChonk Nano 95B-A7B Preview on Linux](AI_SETUP_EXL3_AMD.md#nemochonk):
-  use the `3.25bpw` revision, built-in Tekken support and bundled MTP.
+  use Turboderp `sc_3.12bpw`, built-in Tekken support and bundled MTP.
   Optional images use the Q8_0 projector and `strata-vision`.
 - Inspecting the user's Linux/ROCm hardware (RDNA3 `gfx11*` and RDNA4 `gfx12*`,
   8–24+ GB cards, single-GPU and dual-GPU topologies, AVX-512 CPU, and free RAM)

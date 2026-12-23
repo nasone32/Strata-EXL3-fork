@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import tempfile
 from pathlib import Path
 import threading
 import unittest
@@ -10,7 +11,31 @@ from serve import responses as responses_api
 from serve.frontend import anthropic_to_messages, openai_to_messages
 from serve.server import (ByteTokenizer, ChatTemplate, MISTRAL5_DEFAULT_SAMPLING, MockEngine, QWEN_DEFAULT_SAMPLING,
                           QWEN_DEFAULT_REASONING_EFFORT, ROOT, Service, StrataEngine, clean_shared_defaults,
-                          family_reasoning_effort, family_sampling_defaults, mistral5_eos_ids)
+                          chat_template_path, family_reasoning_effort, family_sampling_defaults, mistral5_eos_ids)
+
+
+class NemoChonkVisionTemplate(unittest.TestCase):
+    def test_checkpoint_template_does_not_serialize_tool_images(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            hf = path / "chat_template.jinja"
+            hf.write_text("[IMG]", encoding="utf-8")
+            (path / "config.json").write_text('{"model_type":"nemochonk"}', encoding="utf-8")
+            self.assertEqual(chat_template_path(path, {"arch": "qwen4exp"}), hf)
+            template = ChatTemplate(chat_template_path(path, {"arch": "mistral5"}))
+            image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            messages, tools, kwargs = openai_to_messages({"messages": [
+                {"role": "user", "content": [image]},
+                {"role": "assistant", "content": "ok", "reasoning_content": "old reasoning"},
+                {"role": "tool", "content": [{"type": "text", "text": "shot:"}, image]},
+                {"role": "user", "content": "next"},
+            ]})
+            kwargs["preserve_thinking"] = False
+            prompt = template.render(messages, tools, **kwargs)
+            self.assertIn("[INST][IMG][IMG_END][/INST]", prompt)
+            self.assertIn("[TOOL_RESULTS]shot:[IMG][IMG_END][/TOOL_RESULTS]", prompt)
+            self.assertNotIn("base64", prompt)
+            self.assertNotIn("old reasoning", prompt)
 
 
 class CaptureEngine(MockEngine):

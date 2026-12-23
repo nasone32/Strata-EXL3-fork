@@ -63,11 +63,19 @@ class Launcher(Mistral5Fixture):
             self.assertEqual(args[args.index(flag)+1], value)
         self.assertEqual(cfg["arch"], "mistral5")
         self.assertEqual(cfg["reasoning_effort"], "high")
-        self.assertIs(cfg["reasoning_preserve"], False)
+        self.assertIs(cfg["reasoning_preserve"], True)
+        self.assertIs(self.config("--reasoning-preserve", "off")["reasoning_preserve"], False)
         self.assertIs(self.config("--reasoning-preserve", "on")["reasoning_preserve"], True)
         self.assertEqual(cfg["sampling"], {
             "temperature": 1.0, "top_p": 1.0, "top_k": 0, "min_p": 0.005,
         })
+
+    def test_hf_nemochonk_with_nested_text_config(self):
+        cfg = {"model_type": "nemochonk", "text_config": {
+            "model_type": "nemochonk_text", "hybrid_layer_pattern": "M-M-*E"}}
+        (self.model / "config.json").write_text(json.dumps(cfg))
+        self.assertTrue(run._is_mistral5(self.model))
+        self.assertEqual(self.config()["arch"], "mistral5")
 
     def test_top_k_zero_help_and_explicit_forwarding(self):
         help_text = " ".join(run.parser().format_help().split())

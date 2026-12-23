@@ -24,7 +24,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-PRESETS = ("all", "qwen", "qwen4", "qwen38", "mimo")
+PRESETS = ("all", "qwen", "qwen4", "qwen38", "mimo", "nemochonk")
 TUNER_NAME = "tune_hipblaslt.exe" if os.name == "nt" else "tune_hipblaslt"
 TUNER_SEARCH_DIRS = (
     "build-qwen4-exl3-hip",
