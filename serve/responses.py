@@ -440,9 +440,13 @@ def template_kwargs(req: dict, shared: dict) -> dict:
     if effort is None:
         effort = shared.get("reasoning_effort")
     try:
-        return effort_kwargs(effort)
+        out = effort_kwargs(effort)
     except ValueError as e:
         raise ResponsesError(str(e), "reasoning.effort") from None
+    ctk = req.get("chat_template_kwargs")
+    if isinstance(ctk, dict) and isinstance(ctk.get("preserve_thinking"), bool):
+        out["preserve_thinking"] = ctk["preserve_thinking"]
+    return out
 
 
 class Assembler:

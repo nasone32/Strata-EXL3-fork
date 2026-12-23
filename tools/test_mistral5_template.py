@@ -13,7 +13,8 @@ import unittest
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from serve.frontend import ChatTemplate
+from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
+from serve import responses as responses_api
 
 
 UNSET = object()
@@ -125,6 +126,39 @@ class Mistral5TemplateTests(unittest.TestCase):
             "[SYSTEM_PROMPT]Catalog updated[/SYSTEM_PROMPT][INST]Second[/INST][THINK]",
         )
         self.assertTrue(after.startswith("<s>[SYSTEM_PROMPT]Base system\n\nExtra rules[/SYSTEM_PROMPT]"))
+
+    def test_preserve_thinking_false_reaches_template_across_all_dialects(self):
+        openai_req = {
+            "messages": [
+                {"role": "user", "content": "First"},
+                {"role": "assistant", "content": "Answer", "reasoning_content": "Secret chain"},
+                {"role": "user", "content": "Second"},
+            ],
+            "chat_template_kwargs": {"preserve_thinking": False},
+        }
+        msgs, tools, kw = openai_to_messages(openai_req)
+        self.assertIs(kw.get("preserve_thinking"), False)
+        rendered = self.template.render(msgs, tools=tools, **kw)
+        self.assertNotIn("Secret chain", rendered)
+        self.assertIn("[INST]First[/INST]Answer</s>[INST]Second[/INST][THINK]", rendered)
+
+        anthropic_req = {
+            "messages": [
+                {"role": "user", "content": "First"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Secret chain"},
+                    {"type": "text", "text": "Answer"},
+                ]},
+                {"role": "user", "content": "Second"},
+            ],
+            "chat_template_kwargs": {"preserve_thinking": False},
+        }
+        amsgs, atools, akw = anthropic_to_messages(anthropic_req)
+        self.assertIs(akw.get("preserve_thinking"), False)
+        self.assertNotIn("Secret chain", self.template.render(amsgs, tools=atools, **akw))
+
+        rkw = responses_api.template_kwargs({"chat_template_kwargs": {"preserve_thinking": False}}, {})
+        self.assertIs(rkw.get("preserve_thinking"), False)
 
     def test_invalid_builder_is_not_silently_ignored(self):
         for builder in ([], {"reasoning_effort": []},
