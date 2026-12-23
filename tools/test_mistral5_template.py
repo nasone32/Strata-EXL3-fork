@@ -160,6 +160,12 @@ class Mistral5TemplateTests(unittest.TestCase):
         rkw = responses_api.template_kwargs({"chat_template_kwargs": {"preserve_thinking": False}}, {})
         self.assertIs(rkw.get("preserve_thinking"), False)
 
+    def test_responses_preservation_default_and_override(self):
+        shared = {"preserve_reasoning": False}
+        self.assertIs(responses_api.template_kwargs({}, shared)["preserve_thinking"], False)
+        req = {"chat_template_kwargs": {"preserve_thinking": True}}
+        self.assertIs(responses_api.template_kwargs(req, shared)["preserve_thinking"], True)
+
     def test_invalid_builder_is_not_silently_ignored(self):
         for builder in ([], {"reasoning_effort": []},
                         {"reasoning_effort": {"type": "enum", "values": ["high"], "default": "max"}}):

@@ -6391,7 +6391,7 @@ def make_handler(svc: Service):
             responses_api.check_request(req)
             messages = responses_api.input_messages(req)
             tools, names, skipped = responses_api.request_tools(req)
-            kw = responses_api.template_kwargs(req, {"reasoning_effort": svc.effort_default()})
+            kw = responses_api.template_kwargs(req, {**svc.shared, "reasoning_effort": svc.effort_default()})
             kw = svc.family_template_kwargs(req, kw, "responses")
             try:
                 self._no_local_images(messages)

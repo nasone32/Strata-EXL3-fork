@@ -446,6 +446,8 @@ def template_kwargs(req: dict, shared: dict) -> dict:
     ctk = req.get("chat_template_kwargs")
     if isinstance(ctk, dict) and isinstance(ctk.get("preserve_thinking"), bool):
         out["preserve_thinking"] = ctk["preserve_thinking"]
+    elif isinstance(shared.get("preserve_reasoning"), bool):
+        out["preserve_thinking"] = shared["preserve_reasoning"]
     return out
 
 
